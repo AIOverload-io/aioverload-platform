@@ -528,6 +528,28 @@ async fn admins_manage_principals_roles_and_reads() -> TestResult {
         "the fresh org-admin role allows listing"
     );
 
+    // The grant is audited and records the granted roles.
+    let response = api
+        .client(&admin)
+        .get(format!("{}/v0/audit?kind=allow&limit=100", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let page: Value = response.json().await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| {
+                entry["action"] == "iam.role.assign"
+                    && entry["reason"].as_str().is_some_and(|reason| {
+                        reason.contains("org-admin") && reason.contains("granted")
+                    })
+            }),
+        "the role grant records the granted roles: {page}"
+    );
+
     let response = api
         .client(&admin)
         .post(format!(
@@ -1164,6 +1186,37 @@ async fn machine_principals_sign_in_with_api_keys_only() -> TestResult {
     assert_eq!(response.status(), 201);
     let key: Value = response.json().await?;
     let plaintext = key["plaintext"].as_str().expect("key");
+    let key_id = key["id"].as_str().expect("the key id");
+
+    // The issuance is audited with the key id — and never the secret.
+    let response = api
+        .client(&admin)
+        .get(format!("{}/v0/audit?kind=allow&limit=100", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let page: Value = response.json().await?;
+    let entry = page["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|entry| entry["action"] == "iam.apikey.create")
+        .cloned()
+        .expect("the api key issuance is audited");
+    assert_eq!(
+        entry["resource"].as_str().expect("the resource"),
+        format!("ApiKey::{key_id}"),
+        "the event names the issued key id"
+    );
+    let entry_text = serde_json::to_string(&entry)?;
+    assert!(
+        entry_text.contains(key_id),
+        "the audit event carries the key id"
+    );
+    assert!(
+        !entry_text.contains(plaintext),
+        "the secret never enters the audit trail"
+    );
 
     let response = api
         .anon()

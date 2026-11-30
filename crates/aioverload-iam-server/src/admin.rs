@@ -258,6 +258,7 @@ pub async fn list_principals(State(state): State<Arc<AppState>>) -> Response {
 )]
 pub async fn create_principal(
     State(state): State<Arc<AppState>>,
+    Authenticated(actor): Authenticated,
     Json(request): Json<CreatePrincipalRequest>,
 ) -> Response {
     if !matches!(request.kind.as_str(), "human" | "machine" | "agent") {
@@ -299,6 +300,35 @@ pub async fn create_principal(
     }
     if let Err(error) = state.store.grant_scopes(id, &request.scopes).await {
         return error_json(StatusCode::BAD_REQUEST, error.to_string());
+    }
+    // Every issuance is audited — the creation names what was granted: the
+    // initial roles and scopes, so the trail answers who got what from whom.
+    let audit = state
+        .audit
+        .audit(
+            &aioverload_iam::AuditEvent::new(AuditKind::Allow, SERVICE_NAME)
+                .for_principal(id)
+                .with_action("iam.principal.create")
+                .with_resource(format!("Principal::{id}"))
+                .with_reason(format!(
+                    "{} principal `{}` created with roles [{}] and scopes [{}]",
+                    request.kind,
+                    request.name,
+                    request.roles.join(", "),
+                    request.scopes.join(", ")
+                ))
+                .with_context("kind", request.kind.clone())
+                .with_context("roles", request.roles.join(", "))
+                .with_context("scopes", request.scopes.join(", "))
+                .with_context("actor_id", actor.id.to_string()),
+        )
+        .await;
+    if let Err(error) = audit {
+        tracing::error!(error = %error, "the principal creation could not be audited");
+        return error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the principal creation could not be recorded",
+        );
     }
     match principal_detail(&state, id).await {
         Ok(detail) => (StatusCode::CREATED, Json(detail)).into_response(),
@@ -369,6 +399,29 @@ pub async fn assign_roles(
     if let Err(error) = state.store.grant_roles(id, &request.grant).await {
         return error_json(StatusCode::BAD_REQUEST, error.to_string());
     }
+    if !request.grant.is_empty() {
+        // The grant is an issuance: the audit event records the granted
+        // roles — who received which roles from whom.
+        let audit = state
+            .audit
+            .audit(
+                &aioverload_iam::AuditEvent::new(AuditKind::Allow, SERVICE_NAME)
+                    .for_principal(id)
+                    .with_action("iam.role.assign")
+                    .with_resource(format!("Principal::{id}"))
+                    .with_reason(format!("roles granted: [{}]", request.grant.join(", ")))
+                    .with_context("roles", request.grant.join(", "))
+                    .with_context("actor_id", actor.id.to_string()),
+            )
+            .await;
+        if let Err(error) = audit {
+            tracing::error!(error = %error, "the role grant could not be audited");
+            return error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the role grant could not be recorded",
+            );
+        }
+    }
     if !request.revoke.is_empty() {
         if let Err(error) = state.store.revoke_roles(id, &request.revoke).await {
             return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
@@ -430,6 +483,7 @@ pub async fn assign_roles(
 )]
 pub async fn create_api_key(
     State(state): State<Arc<AppState>>,
+    Authenticated(actor): Authenticated,
     Json(request): Json<CreateApiKeyRequest>,
 ) -> Response {
     if state
@@ -462,6 +516,31 @@ pub async fn create_api_key(
         .await
     {
         return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    }
+    // The issuance is audited with the key's id — the secret travels to the
+    // caller exactly once and never enters the trail.
+    let audit = state
+        .audit
+        .audit(
+            &aioverload_iam::AuditEvent::new(AuditKind::Allow, SERVICE_NAME)
+                .for_principal(request.principal_id)
+                .with_action("iam.apikey.create")
+                .with_resource(format!("ApiKey::{}", generated.id))
+                .with_reason(format!(
+                    "api key `{}` issued for {}",
+                    request.name, request.principal_id
+                ))
+                .with_context("key_id", generated.id.to_string())
+                .with_context("principal_id", request.principal_id.to_string())
+                .with_context("actor_id", actor.id.to_string()),
+        )
+        .await;
+    if let Err(error) = audit {
+        tracing::error!(error = %error, "the api key issuance could not be audited");
+        return error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the api key issuance could not be recorded",
+        );
     }
     (
         StatusCode::CREATED,
