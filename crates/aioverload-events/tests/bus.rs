@@ -310,3 +310,49 @@ async fn bus_reconnects_after_a_server_restart() -> TestResult {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn serve_survives_an_unsendable_reply() -> TestResult {
+    let (_container, url) = start_nats().await?;
+    // One-second request timeout: the unsent reply surfaces quickly on the caller.
+    let bus = EventBus::connect(BusOptions::new(&url).with_request_timeout(Duration::from_secs(1)))
+        .await?;
+    let subject = Subject::new("sandbox", Version::V0, "env.echo")?;
+
+    let responder_bus = bus.clone();
+    let serve_subject = subject.clone();
+    let responder = tokio::spawn(async move {
+        responder_bus
+            .serve(&serve_subject, |request: String| async move {
+                if request == "big" {
+                    // Oversized reply: the 1MB server payload limit rejects the publish.
+                    Ok::<String, Box<dyn std::error::Error + Send + Sync>>("x".repeat(2_000_000))
+                } else {
+                    Ok(format!("echo: {request}"))
+                }
+            })
+            .await
+    });
+
+    // First request: the reply cannot be sent, so the caller times out.
+    let big: Result<String, _> = bus
+        .request_with_options(
+            &subject,
+            &"big".to_owned(),
+            &RpcOptions {
+                retries: 0,
+                retry_delay: Duration::from_millis(50),
+            },
+        )
+        .await;
+    assert!(big.is_err(), "the oversized reply cannot reach the caller");
+
+    // The responder loop survived the failed reply and still serves requests.
+    let reply = bus
+        .request::<String, String>(&subject, &String::from("hi"))
+        .await?;
+    assert_eq!(reply, "echo: hi");
+    responder.abort();
+    Ok(())
+}
+

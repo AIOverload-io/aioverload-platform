@@ -92,7 +92,8 @@ attach extension data without inventing a new event type.
 
 - [`rpc`](src/rpc.rs): request-reply with a timeout and bounded retries (`EventBus::request`,
   `EventBus::serve` for the responder side). Transport failures are retried; handler errors
-  are valid responses and are not.
+  are valid responses and are not. A reply that cannot be sent is logged and skipped —
+  the responder loop always keeps serving.
 - [`stream`](src/stream.rs): JetStream wrapper — declarative `StreamSpec`/`ConsumerSpec`,
   `get_or_create_stream` at startup, publish with a `PublishAck` (`publish_with_id` adds a
   `Nats-Msg-Id` so the stream's `duplicate_window` actually deduplicates), durable consumers

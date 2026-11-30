@@ -25,6 +25,7 @@
 //! | handler returned `Err`               | `Err` carrying the handler's message          |
 //! | malformed request payload           | `Err` carrying a parse message (per request)  |
 //! | no responder / timeout after retries| `Err` carrying the transport error            |
+//! | reply could not be sent (responder)  | caller times out; responder logs and keeps serving |
 //!
 //! # Timeout and retry resolution
 //!
@@ -34,6 +35,9 @@
 //!
 //! Only transport-level failures are retried (no responders, timeouts, connection
 //! losses); an error returned by the handler is a valid response and is not retried.
+//! On the responder side, a reply that cannot be sent or serialized is logged
+//! (`warn!`) and skipped — [`EventBus::serve`] only stops if the subscription itself
+//! fails, never because one response failed.
 
 use std::future::Future;
 use std::time::Duration;
@@ -177,8 +181,10 @@ impl EventBus {
     ///
     /// # Errors
     ///
-    /// Returns an error when the subscription cannot be established. Individual
-    /// request failures are answered to the caller, never surfaced here.
+    /// Returns an error when the subscription cannot be established — the only way
+    /// `serve` stops. Individual request failures are answered to the caller, and a
+    /// reply that cannot be sent or serialized is logged (`warn!`) and skipped while
+    /// the loop keeps serving.
     pub async fn serve<Req: DeserializeOwned, Res: Serialize, F, Fut>(
         &self,
         subject: &Subject,
@@ -215,12 +221,24 @@ impl EventBus {
                     },
                     Err(error) => RpcWire::Err(format!("malformed request payload: {error}")),
                 };
-                let payload = serde_json::to_vec(&wire)
-                    .map_err(|e| format!("failed to serialize the response on `{subject}`: {e}"))?;
-                self.client
-                    .publish(reply, payload.into())
-                    .await
-                    .map_err(|e| format!("failed to respond on `{subject}`: {e}"))?;
+                let payload = match serde_json::to_vec(&wire) {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        tracing::warn!(
+                            subject = %subject,
+                            error = %error,
+                            "failed to serialize the response; continuing to serve"
+                        );
+                        continue;
+                    }
+                };
+                if let Err(error) = self.client.publish(reply, payload.into()).await {
+                    tracing::warn!(
+                        subject = %subject,
+                        error = %error,
+                        "failed to send the response; continuing to serve"
+                    );
+                }
             }
             Ok(())
         }
