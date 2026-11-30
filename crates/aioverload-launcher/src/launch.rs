@@ -1,0 +1,1189 @@
+//! The launch pipeline: the whole story of one launch — authorize (the
+//! guard, before any handler logic), mint the delegated agent token and
+//! its NATS credentials, create and provision the sandbox environment,
+//! spawn the harness (ours via its session API, external via its adapter),
+//! emit `agent.v0.launched`, stream the output, record artifacts, destroy
+//! the environment on exit, emit `run.v0.completed`.
+//!
+//! # The credential chain, and whose token drives which call
+//!
+//! - the **caller's token** creates the environment and provisions it: the
+//!   caller owns what it launches, and the sandbox sees the creator as the
+//!   owner;
+//! - the **delegated agent token** (minted per run, strictly smaller subset
+//!   of the caller's scopes) spawns and drives the harness: the agent acts
+//!   on behalf of the caller, which is exactly the delegation iam minted —
+//!   it is also the credential the harness itself uses from inside the
+//!   environment once it runs;
+//! - the **launcher's service token** (optional config) tears environments
+//!   down when no run credential reaches that far: teardown after the
+//!   turn, and the boot reconciler's cleanup of orphaned environments. The
+//!   sandbox's env routes are org-admins-only in its current interim
+//!   (ADR-0012's owner-gating follow-up), so a service token with that
+//!   reach is the practical choice until it lands.
+//!
+//! # Resumable state
+//!
+//! Every phase transition persists as it happens ([`Store::mark_minted`],
+//! [`Store::mark_spawned`], [`Store::finish`]), so the store is the source
+//! of truth a crashed launcher resumes from: [`Launcher::reconcile`] closes
+//! every run left non-terminal — the harness process died with the
+//! launcher's exec stream — destroying the environment left behind. True
+//! reattachment to a still-running harness needs a sandbox exec-session
+//! API (a named follow-up); the reconciler's honest close-out is what
+//! round 1 ships.
+//!
+//! # The iam client half
+//!
+//! [`IamClient`] is the launcher's thin HTTP client over the two iam routes
+//! the pipeline needs — `POST /v0/delegations` (the caller's token) and
+//! `POST /v0/nats-credentials` (the *agent's own* token: the mint route's
+//! contract is self-or-org-admin, so the agent minting its own credentials
+//! is exactly the privilege the delegation designed). The guard reads
+//! principals and delegations through its own sources ([`crate::guard`]);
+//! this client is pipeline-only.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+
+use aioverload_events::EventBus;
+use aioverload_events::events::EventEnvelope;
+use aioverload_events::lifecycle;
+use aioverload_sandbox::SandboxClient;
+use aioverload_sandbox::exec::ExecEvent;
+use aioverload_shared::SharedResult;
+use aioverload_shared::tracing;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::artifacts::Artifacts;
+use crate::config::LauncherConfig;
+use crate::harnesses::ours::HarnessApiClient;
+use crate::harnesses::{self, HarnessKind, LaunchInputs};
+use crate::state::{RunEvent, RunRecord, RunStatus, SequencedEvent, Store};
+
+/// The service name lifecycle events are attributed to.
+pub const SERVICE: &str = "launcher-service";
+
+/// The launch request: which harness, with what task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchRequest {
+    /// The harness catalog id, e.g. `claude-code` or `ours`.
+    pub harness: String,
+    /// The task the harness runs.
+    pub prompt: String,
+    /// The launch profile to use; defaults to the harness id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+}
+
+/// The delegated agent token and its record, minted by iam — the wire shape
+/// of iam's `POST /v0/delegations` response, mirrored field for field.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Delegation {
+    /// The agent principal.
+    pub agent_id: Uuid,
+    /// The delegation record.
+    pub delegation_id: Uuid,
+    /// The agent's short-lived token, carrying the on-behalf-of chain.
+    pub token: String,
+    /// When the delegation expires.
+    pub expires_at: DateTime<Utc>,
+    /// The delegated scopes.
+    pub scopes: Vec<String>,
+}
+
+/// Minted NATS credentials for the harness agent — the wire shape of iam's
+/// `POST /v0/nats-credentials` response. The credentials file is delivered
+/// into the environment and never persisted by the launcher (secrets never
+/// touch the store).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NatsCredentials {
+    /// The principal the credentials belong to.
+    pub principal_id: Uuid,
+    /// The account public key (nkey).
+    pub account_public_key: String,
+    /// The account nkey seed — shown exactly once.
+    pub account_seed: String,
+    /// The scoped account JWT.
+    pub account_jwt: String,
+    /// The standard NATS credentials file content.
+    pub credentials_file: String,
+    /// When the credentials expire.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// The launcher's iam client: delegation minting and NATS credentials.
+#[derive(Debug, Clone)]
+pub struct IamClient {
+    base: reqwest::Url,
+    http: reqwest::Client,
+}
+
+impl IamClient {
+    /// A client for the iam API at `base_url`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the URL is invalid or the HTTP client cannot
+    /// be built.
+    pub fn new(base_url: &str, connect_timeout: Duration, timeout: Duration) -> SharedResult<Self> {
+        let mut base = reqwest::Url::parse(base_url)
+            .map_err(|e| format!("the configured iam URL `{base_url}` is invalid: {e}"))?;
+        base.path_segments_mut()
+            .map_err(|_| format!("the configured iam URL `{base_url}` is invalid"))?
+            .pop_if_empty();
+        let http = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(timeout)
+            .build()
+            .map_err(|e| format!("failed to build the iam API client: {e}"))?;
+        Ok(IamClient { base, http })
+    }
+
+    fn url(&self, segments: &[&str]) -> SharedResult<reqwest::Url> {
+        let mut url = self.base.clone();
+        url.path_segments_mut()
+            .map_err(|_| "the iam URL has no path segments".to_string())?
+            .extend(segments.iter().copied());
+        Ok(url)
+    }
+
+    /// Mints a delegated agent token with the caller's own token — the
+    /// scopes must be a strictly smaller subset of the caller's.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when iam is unreachable, refuses the delegation or
+    /// answers a malformed body.
+    pub async fn create_delegation(
+        &self,
+        caller_token: &str,
+        agent_name: &str,
+        scopes: &[String],
+        ttl_seconds: u64,
+    ) -> SharedResult<Delegation> {
+        let url = self.url(&["v0", "delegations"])?;
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(caller_token)
+            .json(&serde_json::json!({
+                "agent_name": agent_name,
+                "scopes": scopes,
+                "ttl_seconds": ttl_seconds,
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("the iam API is unreachable: {e}"))?;
+        Self::parse(response, "the delegation").await
+    }
+
+    /// Mints NATS credentials for the agent, with the agent's own token —
+    /// the self half of the mint route's self-or-org-admin contract.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when iam is unreachable, refuses the mint or
+    /// answers a malformed body.
+    pub async fn mint_nats_credentials(&self, agent_token: &str) -> SharedResult<NatsCredentials> {
+        let url = self.url(&["v0", "nats-credentials"])?;
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(agent_token)
+            .send()
+            .await
+            .map_err(|e| format!("the iam API is unreachable: {e}"))?;
+        Self::parse(response, "the NATS credentials").await
+    }
+
+    /// One iam answer, checked and parsed.
+    async fn parse<T: serde::de::DeserializeOwned>(
+        response: reqwest::Response,
+        what: &str,
+    ) -> SharedResult<T> {
+        let status = response.status();
+        let body = response
+            .text()
+            .await
+            .map_err(|e| format!("reading iam's answer failed: {e}"))?;
+        if !status.is_success() {
+            return Err(format!("iam refused {what}: {status} {body}").into());
+        }
+        serde_json::from_str(&body)
+            .map_err(|e| format!("iam answered malformed data for {what}: {e}").into())
+    }
+}
+
+/// The lifecycle publisher: `agent.v0.launched` and `run.v0.completed` on
+/// the backbone, best effort — the run is the source of truth, the events
+/// its broadcast (a NATS hiccup is warned, never fails a run).
+#[derive(Clone)]
+pub struct LauncherEvents {
+    bus: Option<EventBus>,
+}
+
+impl LauncherEvents {
+    /// A publisher connected to the backbone.
+    #[must_use]
+    pub fn connected(bus: EventBus) -> Self {
+        LauncherEvents { bus: Some(bus) }
+    }
+
+    /// A publisher without a backbone (unit tests).
+    #[must_use]
+    pub fn disabled() -> Self {
+        LauncherEvents { bus: None }
+    }
+
+    /// Publishes `agent.v0.launched`.
+    pub async fn launched(&self, run: &RunRecord) {
+        let payload = lifecycle::AgentLaunched {
+            agent_id: run.agent_id.unwrap_or_else(Uuid::now_v7),
+            env_id: run.env_id,
+            harness: run.harness.clone(),
+            launched_by: run.owner_id,
+            metadata: crate::state::run_metadata(run),
+        };
+        self.publish(&lifecycle::AGENT_LAUNCHED, payload).await;
+    }
+
+    /// Publishes `run.v0.completed`.
+    pub async fn completed(&self, run: &RunRecord, duration_ms: Option<u64>) {
+        let payload = lifecycle::RunCompleted {
+            run_id: run.id,
+            session_id: run.session_id,
+            agent_id: run.agent_id,
+            outcome: match run.status {
+                RunStatus::Succeeded => lifecycle::RunOutcome::Succeeded,
+                _ => lifecycle::RunOutcome::Failed,
+            },
+            exit_code: run.exit_code,
+            duration_ms,
+            metadata: crate::state::run_metadata(run),
+        };
+        self.publish(&lifecycle::RUN_COMPLETED, payload).await;
+    }
+
+    /// One payload on one lifecycle subject, best effort.
+    async fn publish<T: Serialize>(&self, spec: &lifecycle::LifecycleEventSpec, payload: T) {
+        let Some(bus) = &self.bus else {
+            return;
+        };
+        let Ok(subject) = spec.subject() else {
+            return;
+        };
+        let envelope = EventEnvelope::new(SERVICE, payload);
+        if let Err(e) = bus.publish(&subject, &envelope).await {
+            tracing::warn!(
+                error = %e,
+                subject = spec.subject,
+                "failed to publish a lifecycle event (the run is the source of truth)"
+            );
+        }
+    }
+}
+
+/// The live tail of running runs: one broadcast channel per active run, so
+/// `GET /v0/agents/{id}/output` streams as events arrive instead of
+/// polling the store. Closed when the run finalizes.
+#[derive(Debug, Default)]
+pub struct LiveRuns {
+    inner: std::sync::Mutex<HashMap<Uuid, tokio::sync::broadcast::Sender<SequencedEvent>>>,
+}
+
+impl LiveRuns {
+    /// Joins the live channel of one run, when it is live.
+    #[must_use]
+    pub fn subscribe(
+        &self,
+        run_id: Uuid,
+    ) -> Option<tokio::sync::broadcast::Receiver<SequencedEvent>> {
+        self.inner
+            .lock()
+            .ok()?
+            .get(&run_id)
+            .map(tokio::sync::broadcast::Sender::subscribe)
+    }
+
+    /// Broadcasts one event to the run's live subscribers, if any.
+    pub fn publish(&self, run_id: Uuid, event: &SequencedEvent) {
+        if let Ok(inner) = self.inner.lock()
+            && let Some(sender) = inner.get(&run_id)
+        {
+            let _ = sender.send(event.clone());
+        }
+    }
+
+    /// Opens the live channel of one run.
+    pub fn open(&self, run_id: Uuid) {
+        let Ok(mut inner) = self.inner.lock() else {
+            return;
+        };
+        let (sender, _) = tokio::sync::broadcast::channel(256);
+        inner.insert(run_id, sender);
+    }
+
+    /// Closes the live channel; the subscribers' streams end.
+    pub fn close(&self, run_id: Uuid) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.remove(&run_id);
+        }
+    }
+}
+
+/// The launcher: the pipeline over the store, iam, sandbox, the harness
+/// registry, the backbone and the artifact sink.
+#[derive(Clone)]
+pub struct Launcher {
+    /// The run-state store.
+    pub store: Store,
+    /// The iam client: delegation minting, NATS credentials.
+    pub iam: IamClient,
+    /// The sandbox daemon base URL.
+    pub sandbox_url: String,
+    /// The ours-harness session API base URL.
+    pub harness_api_url: String,
+    /// The harness registry as data.
+    pub registry: crate::config::HarnessRegistry,
+    /// The launch profiles.
+    pub profiles: BTreeMap<String, crate::config::HarnessProfile>,
+    /// The full configuration.
+    pub config: Arc<LauncherConfig>,
+    /// The lifecycle publisher.
+    pub events: LauncherEvents,
+    /// The artifact sink, when configured.
+    pub artifacts: Option<Artifacts>,
+    /// The live output channels.
+    pub live: Arc<LiveRuns>,
+}
+
+impl Launcher {
+    /// Assembles the launcher; the sandbox and harness API URLs come from
+    /// the configuration.
+    #[must_use]
+    pub fn new(
+        store: Store,
+        iam: IamClient,
+        registry: crate::config::HarnessRegistry,
+        config: Arc<LauncherConfig>,
+        events: LauncherEvents,
+        artifacts: Option<Artifacts>,
+    ) -> Self {
+        let profiles = config.profiles.clone();
+        let sandbox_url = config.sandbox.url.clone();
+        let harness_api_url = config.harness_api.url.clone();
+        Launcher {
+            store,
+            iam,
+            sandbox_url,
+            harness_api_url,
+            registry,
+            profiles,
+            config,
+            events,
+            artifacts,
+            live: Arc::new(LiveRuns::default()),
+        }
+    }
+
+    /// The sandbox credential for teardown: the configured service token,
+    /// or nothing when unset (the destroy is then attempted with no token
+    /// and the failure is warned, named in the log).
+    fn teardown_token(&self) -> String {
+        self.config
+            .sandbox
+            .service_token
+            .clone()
+            .unwrap_or_default()
+    }
+
+    /// One launch, through the spawn; the monitoring continues in the
+    /// background and the caller holds a running run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the phase that failed — an unknown harness
+    /// or profile, a refused delegation, a failed environment, a refused
+    /// spawn. The run is recorded as failed on every path.
+    pub async fn launch(
+        &self,
+        caller_token: &str,
+        caller_id: Uuid,
+        request: &LaunchRequest,
+    ) -> SharedResult<RunRecord> {
+        let entry = self.registry.get(&request.harness).ok_or_else(|| {
+            format!(
+                "no harness `{}` in the catalog; GET /v0/harnesses lists them",
+                request.harness
+            )
+        })?;
+        let profile_key = request.profile.clone().unwrap_or_else(|| entry.id.clone());
+        let profile = self.profiles.get(&profile_key).ok_or_else(|| {
+            format!(
+                "no launch profile `{profile_key}` for the harness `{}`",
+                entry.id
+            )
+        })?;
+
+        let run_id = Uuid::now_v7();
+        self.store
+            .create_run(
+                run_id,
+                caller_id,
+                &entry.id,
+                entry.kind.as_str(),
+                &request.prompt,
+            )
+            .await?;
+        self.live.open(run_id);
+        let failed = |error: String| {
+            let store = self.store.clone();
+            let live = self.live.clone();
+            async move {
+                let _ = store
+                    .finish(run_id, RunStatus::Failed, None, Some(&error))
+                    .await;
+                live.close(run_id);
+            }
+        };
+
+        // 1. the delegation: the agent acts on behalf of the caller with a
+        //    strictly smaller subset of the caller's scopes
+        let scopes = profile
+            .delegation_scopes
+            .clone()
+            .unwrap_or_else(|| self.config.iam.delegation_scopes.clone());
+        let delegation = match self
+            .iam
+            .create_delegation(
+                caller_token,
+                &format!("launcher-run-{run_id}"),
+                &scopes,
+                self.config.iam.delegation_ttl_secs,
+            )
+            .await
+        {
+            Ok(delegation) => delegation,
+            Err(error) => {
+                failed(error.to_string()).await;
+                return Err(format!(
+                    "the launch of `{}` failed at the delegation: {error}",
+                    entry.id
+                )
+                .into());
+            }
+        };
+        self.store
+            .mark_minted(run_id, delegation.agent_id, delegation.delegation_id)
+            .await?;
+
+        // 2. the agent's NATS credentials, minted with the agent's own
+        //    token (the self half of iam's self-or-org-admin contract) —
+        //    they ride into the environment for the harness to publish on
+        let nats_credentials = match self.iam.mint_nats_credentials(&delegation.token).await {
+            Ok(credentials) => Some(credentials),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    run = %run_id,
+                    "minting the agent's NATS credentials failed; the harness runs without bus credentials"
+                );
+                None
+            }
+        };
+
+        // 3. the environment, created with the caller's token so the
+        //    caller owns it
+        let sandbox = SandboxClient::with_bearer_token(&self.sandbox_url, caller_token)?;
+        let manifest = crate::config::profile_manifest(profile, run_id, caller_id)
+            .map_err(|e| format!("the profile's manifest is invalid: {e}"))?;
+        let env = match sandbox.create_env(&manifest).await {
+            Ok(env) => env,
+            Err(error) => {
+                failed(error.to_string()).await;
+                return Err(format!(
+                    "the launch of `{}` failed at the environment: {error}",
+                    entry.id
+                )
+                .into());
+            }
+        };
+
+        // 4. provisioning: the runner script, the payloads, the harness
+        //    credentials, the profile's setup commands
+        if let Err(error) = self
+            .setup(
+                &sandbox,
+                env.env_id,
+                entry,
+                profile,
+                &request.prompt,
+                nats_credentials.as_ref(),
+            )
+            .await
+        {
+            let _ = SandboxClient::with_bearer_token(&self.sandbox_url, &self.teardown_token())?
+                .destroy_env(env.env_id)
+                .await;
+            failed(error.to_string()).await;
+            return Err(format!("the launch of `{}` failed at setup: {error}", entry.id).into());
+        }
+
+        // 5. the spawn — ours over the session API, external through the
+        //    adapter's exec stream — then the platform knows
+        let monitor = self.clone();
+        let run = match entry.kind {
+            HarnessKind::Ours => {
+                let client = HarnessApiClient::new(&self.harness_api_url, &delegation.token)?;
+                let session_id = match client
+                    .create_session(Some(env.env_id), &entry.id, None, &[], &request.prompt)
+                    .await
+                {
+                    Ok(session_id) => session_id,
+                    Err(error) => {
+                        let _ = SandboxClient::with_bearer_token(
+                            &self.sandbox_url,
+                            &self.teardown_token(),
+                        )?
+                        .destroy_env(env.env_id)
+                        .await;
+                        failed(error.to_string()).await;
+                        return Err(format!(
+                            "the launch of `{}` failed at the session: {error}",
+                            entry.id
+                        )
+                        .into());
+                    }
+                };
+                self.store
+                    .mark_spawned(run_id, Some(env.env_id), Some(session_id))
+                    .await?;
+                let run = self
+                    .store
+                    .run(run_id)
+                    .await?
+                    .ok_or("the run vanished at its spawn")?;
+                self.events.launched(&run).await;
+                let prompt = request.prompt.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = monitor
+                        .monitor_ours(run_id, client, session_id, &prompt)
+                        .await
+                    {
+                        tracing::error!(error = %error, run = %run_id, "monitoring the run failed");
+                    }
+                });
+                run
+            }
+            kind => {
+                let adapter = harnesses::adapter_for(kind)?;
+                let inputs = LaunchInputs {
+                    entry,
+                    profile,
+                    prompt: &request.prompt,
+                    cwd: harnesses::WORKSPACE,
+                    run_id,
+                };
+                let plan = adapter.plan(&inputs)?;
+                let (spawn_tx, spawn_rx) = tokio::sync::oneshot::channel();
+                let (events_tx, events_rx) = tokio::sync::mpsc::channel::<ExecEvent>(64);
+                let agent_token = delegation.token.clone();
+                let sandbox_url = self.sandbox_url.clone();
+                let env_id = env.env_id;
+                tokio::spawn(async move {
+                    if let Err(error) = pump_exec_stream(
+                        &sandbox_url,
+                        &agent_token,
+                        env_id,
+                        &plan.exec_command(),
+                        spawn_tx,
+                        events_tx,
+                    )
+                    .await
+                    {
+                        tracing::error!(error = %error, env = %env_id, "the harness exec stream failed");
+                    }
+                });
+                // the spawn confirms when the sandbox accepts the exec —
+                // a refusal fails the launch here and now
+                match spawn_rx.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        let error = error.to_string();
+                        let _ = SandboxClient::with_bearer_token(
+                            &self.sandbox_url,
+                            &self.teardown_token(),
+                        )?
+                        .destroy_env(env.env_id)
+                        .await;
+                        failed(error.clone()).await;
+                        return Err(format!(
+                            "the launch of `{}` failed at the spawn: {error}",
+                            entry.id
+                        )
+                        .into());
+                    }
+                    Err(error) => {
+                        let _ = SandboxClient::with_bearer_token(
+                            &self.sandbox_url,
+                            &self.teardown_token(),
+                        )?
+                        .destroy_env(env.env_id)
+                        .await;
+                        failed(error.to_string()).await;
+                        return Err(format!(
+                            "the launch of `{}` failed at the spawn: {error}",
+                            entry.id
+                        )
+                        .into());
+                    }
+                }
+                self.store
+                    .mark_spawned(run_id, Some(env.env_id), None)
+                    .await?;
+                let run = self
+                    .store
+                    .run(run_id)
+                    .await?
+                    .ok_or("the run vanished at its spawn")?;
+                self.events.launched(&run).await;
+                let started = std::time::Instant::now();
+                tokio::spawn(async move {
+                    if let Err(error) = monitor
+                        .monitor_external(run_id, kind, adapter, events_rx, started)
+                        .await
+                    {
+                        tracing::error!(error = %error, run = %run_id, "monitoring the run failed");
+                    }
+                });
+                run
+            }
+        };
+        Ok(run)
+    }
+
+    /// Provisioning: the runner script, the payloads and the harness's
+    /// NATS credentials into the workspace, then the profile's setup
+    /// commands.
+    async fn setup(
+        &self,
+        sandbox: &SandboxClient,
+        env_id: Uuid,
+        entry: &crate::config::HarnessEntry,
+        profile: &crate::config::HarnessProfile,
+        prompt: &str,
+        nats: Option<&NatsCredentials>,
+    ) -> SharedResult<()> {
+        use base64::Engine;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let mut files = Vec::new();
+        // ours is driven through its session API — no runner script
+        // rides into its environment; the external adapters compose
+        // their driver from the catalog data
+        if !matches!(entry.kind, HarnessKind::Ours) {
+            let adapter = harnesses::adapter_for(entry.kind)?;
+            let inputs = LaunchInputs {
+                entry,
+                profile,
+                // the payloads copied here (the ACP followup, the pi
+                // stdin) carry the real prompt: the harness reads its
+                // prompt from them, not from the argv
+                prompt,
+                cwd: harnesses::WORKSPACE,
+                run_id: Uuid::now_v7(),
+            };
+            let plan = adapter
+                .plan(&inputs)
+                .map_err(|e| format!("the catalog entry and the profile do not compose: {e}"))?;
+            files.push(aioverload_sandbox::http::FilePayload {
+                path: format!("{}/{}", harnesses::LAUNCHER_DIR, harnesses::RUNNER_SCRIPT),
+                content_base64: engine.encode(plan.runner_script()),
+            });
+            if let Some(stdin) = &plan.stdin {
+                files.push(aioverload_sandbox::http::FilePayload {
+                    path: format!("{}/{}", harnesses::LAUNCHER_DIR, harnesses::STDIN_PAYLOAD),
+                    content_base64: engine.encode(stdin),
+                });
+            }
+            if let Some(followup) = &plan.stdin_after_session {
+                files.push(aioverload_sandbox::http::FilePayload {
+                    path: format!(
+                        "{}/{}",
+                        harnesses::LAUNCHER_DIR,
+                        harnesses::FOLLOWUP_PAYLOAD
+                    ),
+                    content_base64: engine.encode(followup),
+                });
+            }
+        }
+        if let Some(nats) = nats {
+            files.push(aioverload_sandbox::http::FilePayload {
+                path: format!("{}/nats.creds", harnesses::LAUNCHER_DIR),
+                content_base64: engine.encode(&nats.credentials_file),
+            });
+        }
+        sandbox.copy_in(env_id, files).await?;
+        for command in &profile.setup_commands {
+            let words = shlex_split(command)
+                .ok_or_else(|| format!("a setup command cannot be split into words: {command}"))?;
+            let outcome = sandbox.exec(env_id, words).await?;
+            if outcome.exit_code != 0 {
+                return Err(format!(
+                    "the setup command `{command}` failed with exit code {}",
+                    outcome.exit_code
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
+    /// The external monitoring half: the exec stream's chunks parse
+    /// through the adapter into run events — recorded, broadcast, kept for
+    /// the artifact — and the exit finalizes the run.
+    async fn monitor_external(
+        &self,
+        run_id: Uuid,
+        kind: HarnessKind,
+        adapter: &'static dyn harnesses::HarnessAdapter,
+        mut events: tokio::sync::mpsc::Receiver<ExecEvent>,
+        started: std::time::Instant,
+    ) -> SharedResult<()> {
+        let mut seq = self.store.last_seq(run_id).await?;
+        let mut raw_lines = Vec::new();
+        let mut exit: Option<i32> = None;
+        while let Some(event) = events.recv().await {
+            match event {
+                ExecEvent::Stdout { text } => {
+                    for line in text.lines() {
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        raw_lines.push(line.to_string());
+                        let mut parsed = Vec::new();
+                        adapter.parse_line(line, &mut parsed);
+                        for run_event in parsed {
+                            seq += 1;
+                            self.record(run_id, seq, run_event).await?;
+                        }
+                    }
+                }
+                ExecEvent::Stderr { text } => {
+                    seq += 1;
+                    self.record(
+                        run_id,
+                        seq,
+                        RunEvent::new(RunEvent::LOG, serde_json::json!({ "stderr": text })),
+                    )
+                    .await?;
+                }
+                ExecEvent::Exit { code } => {
+                    seq += 1;
+                    self.record(
+                        run_id,
+                        seq,
+                        RunEvent::new(RunEvent::EXIT, serde_json::json!({ "code": code })),
+                    )
+                    .await?;
+                    exit = Some(code);
+                    break;
+                }
+            }
+        }
+        let _ = kind;
+        match exit {
+            Some(0) => self
+                .finalize(
+                    run_id,
+                    RunStatus::Succeeded,
+                    Some(0),
+                    None,
+                    started,
+                    raw_lines,
+                )
+                .await
+                .map(|_| ()),
+            Some(code) => self
+                .finalize(
+                    run_id,
+                    RunStatus::Failed,
+                    Some(code),
+                    Some(&format!("the harness exited with code {code}")),
+                    started,
+                    raw_lines,
+                )
+                .await
+                .map(|_| ()),
+            None => self
+                .finalize(
+                    run_id,
+                    RunStatus::Failed,
+                    None,
+                    Some("the harness stream ended without an exit event"),
+                    started,
+                    raw_lines,
+                )
+                .await
+                .map(|_| ()),
+        }
+    }
+
+    /// The ours monitoring half: one turn over the session API, its events
+    /// recorded and broadcast as they arrive, then the finalize.
+    async fn monitor_ours(
+        &self,
+        run_id: Uuid,
+        client: HarnessApiClient,
+        session_id: Uuid,
+        prompt: &str,
+    ) -> SharedResult<()> {
+        let started = std::time::Instant::now();
+        let start_seq = self.store.last_seq(run_id).await?;
+        let raw_lines: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RunEvent>();
+        let store = self.store.clone();
+        let live = self.live.clone();
+        let mut seq = start_seq;
+        // the recorder drains as events arrive: durable record plus live
+        // broadcast, in order
+        let recorder = tokio::spawn(async move {
+            while let Some(event) = rx.recv().await {
+                seq += 1;
+                if let Err(e) = store.append_event(run_id, seq, &event).await {
+                    tracing::warn!(error = %e, run = %run_id, "an event could not be recorded");
+                }
+                live.publish(run_id, &SequencedEvent { seq, event });
+            }
+        });
+        let raw = Arc::clone(&raw_lines);
+        let result = client
+            .send_message_stream(session_id, prompt, move |event| {
+                if let Ok(mut lines) = raw.lock() {
+                    lines.push(serde_json::to_string(&event).unwrap_or_default());
+                }
+                let _ = tx.send(event);
+            })
+            .await;
+        // the closure is gone with the stream: the sender dropped, the
+        // recorder drains and ends
+        let _ = recorder.await;
+        let raw_lines = raw_lines
+            .lock()
+            .map(|mut lines| std::mem::take(&mut *lines))
+            .unwrap_or_default();
+        let status = if result.is_ok() {
+            RunStatus::Succeeded
+        } else {
+            RunStatus::Failed
+        };
+        let error = result.err().map(|e| e.to_string());
+        self.finalize(run_id, status, None, error.as_deref(), started, raw_lines)
+            .await
+            .map(|_| ())
+    }
+
+    /// Records one run event durably and on the live channel.
+    async fn record(&self, run_id: Uuid, seq: i64, event: RunEvent) -> SharedResult<()> {
+        self.store.append_event(run_id, seq, &event).await?;
+        self.live.publish(run_id, &SequencedEvent { seq, event });
+        Ok(())
+    }
+
+    /// The terminal phase: upload the artifacts, finish the run, destroy
+    /// the environment, close the live channel, emit `run.v0.completed`.
+    async fn finalize(
+        &self,
+        run_id: Uuid,
+        status: RunStatus,
+        exit_code: Option<i32>,
+        error: Option<&str>,
+        started: std::time::Instant,
+        raw_lines: Vec<String>,
+    ) -> SharedResult<Option<RunRecord>> {
+        if let Some(artifacts) = &self.artifacts
+            && let Err(e) = artifacts
+                .upload_run_logs(&self.store, run_id, &raw_lines)
+                .await
+        {
+            tracing::warn!(error = %e, run = %run_id, "uploading the run logs failed");
+        }
+        self.store.finish(run_id, status, exit_code, error).await?;
+        let run = self.store.run(run_id).await?;
+        if let Some(run) = &run {
+            if let Some(env_id) = run.env_id {
+                // the environment dies with the run: nothing outlives the
+                // exit; the teardown credential is the launcher's own
+                let sandbox =
+                    SandboxClient::with_bearer_token(&self.sandbox_url, &self.teardown_token())?;
+                if let Err(e) = sandbox.destroy_env(env_id).await {
+                    tracing::warn!(
+                        error = %e,
+                        run = %run_id,
+                        env = %env_id,
+                        "destroying the run's environment failed"
+                    );
+                }
+            }
+            self.live.close(run_id);
+            self.events
+                .completed(run, Some(started.elapsed().as_millis() as u64))
+                .await;
+        }
+        Ok(run)
+    }
+
+    /// Stops a run: the ours session stops best effort, the environment is
+    /// destroyed (which kills the harness inside it), the run enters
+    /// `stopped`, the platform hears `run.v0.completed`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no run has this id or the store transition
+    /// fails.
+    pub async fn stop(&self, run_id: Uuid) -> SharedResult<RunRecord> {
+        let run = self
+            .store
+            .run(run_id)
+            .await?
+            .ok_or_else(|| format!("no run {run_id}"))?;
+        if let Some(env_id) = run.env_id {
+            let sandbox =
+                SandboxClient::with_bearer_token(&self.sandbox_url, &self.teardown_token())?;
+            if let Err(e) = sandbox.destroy_env(env_id).await {
+                tracing::warn!(
+                    error = %e,
+                    run = %run_id,
+                    env = %env_id,
+                    "destroying the stopped run's environment failed"
+                );
+            }
+        }
+        self.live.close(run_id);
+        self.store
+            .finish(run_id, RunStatus::Stopped, None, Some("stopped by request"))
+            .await?;
+        let run = self
+            .store
+            .run(run_id)
+            .await?
+            .ok_or_else(|| format!("no run {run_id}"))?;
+        self.events.completed(&run, None).await;
+        Ok(run)
+    }
+
+    /// The boot reconciler: the store is the source of truth a crashed
+    /// launcher resumes from. Every run left non-terminal by a dead
+    /// launcher process is closed — its harness died with the launcher's
+    /// exec stream — and the environment left behind is destroyed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot answer.
+    pub async fn reconcile(&self) -> SharedResult<usize> {
+        let dangling = self.store.non_terminal().await?;
+        let sandbox = SandboxClient::with_bearer_token(&self.sandbox_url, &self.teardown_token())?;
+        let mut closed = 0;
+        for run in dangling {
+            let reason = match run.env_id {
+                None => "the launcher restarted mid-launch; the launch never completed".to_string(),
+                Some(env_id) => {
+                    if sandbox.destroy_env(env_id).await.is_ok() {
+                        "the launcher restarted; the harness process died with its exec stream"
+                            .to_string()
+                    } else {
+                        "the launcher restarted and the environment was already gone".to_string()
+                    }
+                }
+            };
+            self.store
+                .finish(run.id, RunStatus::Failed, None, Some(&reason))
+                .await?;
+            self.live.close(run.id);
+            closed += 1;
+        }
+        Ok(closed)
+    }
+}
+
+/// Pumps one sandbox exec stream: opens the exec request with the agent's
+/// token, confirms the spawn the moment the sandbox accepts it, then
+/// relays every NDJSON event chunk until the stream ends. A refusal or a
+/// transport failure reaches the spawn confirmation as an error.
+async fn pump_exec_stream(
+    sandbox_url: &str,
+    token: &str,
+    env_id: Uuid,
+    cmd: &[String],
+    spawn_tx: tokio::sync::oneshot::Sender<SharedResult<()>>,
+    events_tx: tokio::sync::mpsc::Sender<ExecEvent>,
+) -> SharedResult<()> {
+    use futures::StreamExt;
+    let mut url = reqwest::Url::parse(sandbox_url)
+        .map_err(|e| format!("the sandbox URL `{sandbox_url}` is invalid: {e}"))?;
+    url.path_segments_mut()
+        .map_err(|_| "the sandbox URL has no path segments".to_string())?
+        .extend(["v0", "envs", &env_id.to_string(), "exec"]);
+    let client = reqwest::Client::builder().build()?;
+    let response = client
+        .post(url)
+        .bearer_auth(token)
+        .json(&aioverload_sandbox::http::ExecRequest {
+            cmd: cmd.to_vec(),
+            working_dir: None,
+        })
+        .send()
+        .await
+        .map_err(|e| format!("the sandbox daemon is unreachable: {e}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        let error = format!("the sandbox daemon refused the exec: {status} {body}");
+        let _ = spawn_tx.send(Err(error.clone().into()));
+        return Err(error.into());
+    }
+    // the process spawned: the launcher can mark the run running
+    if spawn_tx.send(Ok(())).is_err() {
+        return Err("the launch went away while the harness spawned".into());
+    }
+    let mut buffer = String::new();
+    let mut stream = response.bytes_stream();
+    let mut sent_exit = false;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("the exec stream failed: {e}"))?;
+        buffer.push_str(&String::from_utf8_lossy(&chunk));
+        while let Some(newline) = buffer.find('\n') {
+            let line: String = buffer.drain(..=newline).collect();
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            match serde_json::from_str::<ExecEvent>(line) {
+                Ok(event) => {
+                    if matches!(event, ExecEvent::Exit { .. }) {
+                        sent_exit = true;
+                    }
+                    if events_tx.send(event).await.is_err() {
+                        return Ok(()); // the monitor went away; nothing to relay
+                    }
+                }
+                Err(_) => {
+                    // a malformed line is relayed as stderr-shaped log
+                    let _ = events_tx
+                        .send(ExecEvent::Stderr {
+                            text: format!("unparsable exec stream line: {line}"),
+                        })
+                        .await;
+                }
+            }
+        }
+    }
+    if !sent_exit {
+        let _ = events_tx
+            .send(ExecEvent::Stderr {
+                text: "the exec stream ended without an exit event".to_string(),
+            })
+            .await;
+    }
+    Ok(())
+}
+
+/// A minimal word splitter for the profile's setup commands: the rule is
+/// `sh`'s word splitting for the simple case (whitespace, no quoting
+/// tricks) — a profile needing shell features wants a script in the image,
+/// not a setup line, so quotes and backslashes refuse rather than surprise.
+#[must_use]
+pub fn shlex_split(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut in_word = false;
+    for character in command.chars() {
+        if character.is_whitespace() {
+            if in_word {
+                words.push(std::mem::take(&mut current));
+                in_word = false;
+            }
+        } else {
+            if character == '\'' || character == '"' || character == '\\' {
+                return None;
+            }
+            current.push(character);
+            in_word = true;
+        }
+    }
+    if in_word {
+        words.push(current);
+    }
+    Some(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_commands_split_into_words_or_refuse() {
+        assert_eq!(
+            shlex_split("npm install -g @anthropic-ai/claude-code"),
+            Some(vec![
+                "npm".to_string(),
+                "install".to_string(),
+                "-g".to_string(),
+                "@anthropic-ai/claude-code".to_string(),
+            ])
+        );
+        assert_eq!(shlex_split(""), Some(vec![]));
+        assert_eq!(shlex_split("   "), Some(vec![]));
+        // quoting is a script's job, not a setup line's
+        assert_eq!(shlex_split("echo 'hi'"), None);
+        assert_eq!(shlex_split("echo \"hi\""), None);
+    }
+
+    #[tokio::test]
+    async fn the_live_tail_broadcasts_and_closes() {
+        let live = LiveRuns::default();
+        let run_id = Uuid::now_v7();
+        assert!(live.subscribe(run_id).is_none());
+        live.open(run_id);
+        let mut receiver = live.subscribe(run_id).expect("the live channel");
+        let event = SequencedEvent {
+            seq: 1,
+            event: RunEvent::new(RunEvent::TURN_STARTED, serde_json::json!({})),
+        };
+        live.publish(run_id, &event);
+        assert_eq!(receiver.recv().await.expect("the broadcast"), event);
+        live.close(run_id);
+        assert!(live.subscribe(run_id).is_none());
+    }
+
+    /// The lifecycle payloads compose from a run record.
+    #[tokio::test]
+    async fn lifecycle_payloads_compose_from_run_records() {
+        let events = LauncherEvents::disabled();
+        let run = RunRecord {
+            id: Uuid::now_v7(),
+            owner_id: Uuid::now_v7(),
+            harness: "ours".into(),
+            harness_kind: "ours".into(),
+            prompt: "x".into(),
+            status: RunStatus::Succeeded,
+            env_id: Some(Uuid::now_v7()),
+            session_id: Some(Uuid::now_v7()),
+            agent_id: Some(Uuid::now_v7()),
+            delegation_id: Some(Uuid::now_v7()),
+            exit_code: Some(0),
+            error: None,
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            started_at: Some(Utc::now()),
+            finished_at: Some(Utc::now()),
+        };
+        // best effort with no bus: completes, never panics
+        events.launched(&run).await;
+        events.completed(&run, Some(1200)).await;
+    }
+}
