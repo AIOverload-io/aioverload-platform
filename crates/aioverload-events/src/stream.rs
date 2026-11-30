@@ -17,9 +17,15 @@
 //!
 //! Acknowledgment policy is explicit: a message must be [`ack`](JetMessage::ack)ed
 //! once handled, and an unacknowledged message is redelivered after the consumer's
-//! `ack_wait`. A message that cannot be parsed surfaces as an error item and is *not*
-//! acknowledged, so a poison message stays visible instead of disappearing silently.
+//! `ack_wait`. A message that cannot be parsed surfaces as
+//! [`ConsumeError::Malformed`] and is *not* acknowledged by default, so a poison
+//! message stays visible instead of disappearing silently; because the raw JetStream
+//! message travels in the error, the app can decide to
+//! [`skip`](MalformedMessage::skip) or [`terminate`](MalformedMessage::terminate)
+//! it — or let it redeliver — instead of being stuck with an infinite redelivery it
+//! cannot acknowledge.
 
+use std::fmt;
 use std::time::Duration;
 
 use aioverload_shared::tracing;
@@ -395,14 +401,17 @@ impl Consumer {
     ///
     /// The pull-based stream ends only when the consumer is deleted; use it with
     /// `futures::StreamExt`. Every item must be [`ack`](JetMessage::ack)ed once
-    /// handled, or it will be redelivered after `ack_wait`.
+    /// handled, or it will be redelivered after `ack_wait`. A message that does not
+    /// parse into the expected event surfaces as [`ConsumeError::Malformed`],
+    /// unacknowledged, with the raw JetStream message carried along so the app can
+    /// skip, terminate or redeliver it.
     ///
     /// # Errors
     ///
     /// Returns an error when the server rejects the pull requests.
     pub async fn messages<T>(
         &self,
-    ) -> SharedResult<impl futures::Stream<Item = SharedResult<JetMessage<T>>> + Send + Unpin>
+    ) -> SharedResult<impl futures::Stream<Item = Result<JetMessage<T>, ConsumeError>> + Send + Unpin>
     where
         T: DeserializeOwned + Send + 'static,
     {
@@ -474,23 +483,149 @@ impl<T> JetMessage<T> {
     }
 }
 
-/// Parses one raw JetStream message into a typed [`JetMessage`].
-fn parse_jet_message<T, E>(message: Result<jetstream::Message, E>) -> SharedResult<JetMessage<T>>
+/// Parses one raw JetStream message into a typed [`JetMessage`], or a
+/// [`ConsumeError`] that keeps the raw message when parsing failed.
+fn parse_jet_message<T, E>(
+    message: Result<jetstream::Message, E>,
+) -> Result<JetMessage<T>, ConsumeError>
 where
     T: DeserializeOwned,
     E: std::error::Error + Send + Sync + 'static,
 {
-    let message = message.map_err(|e| format!("failed to fetch the message: {e}"))?;
+    let message = message.map_err(|e| ConsumeError::Transport(e.into()))?;
     let raw_subject = message.subject.to_string();
-    let subject = Subject::parse(&raw_subject).inspect_err(|e| {
-        tracing::warn!(subject = %raw_subject, error = %e, "dropping message on an unversioned subject");
-    })?;
-    let envelope = serde_json::from_slice(&message.payload).inspect_err(|e| {
-        tracing::warn!(subject = %raw_subject, error = %e, "dropping message with an unparsable envelope");
-    })?;
+    let subject = match Subject::parse(&raw_subject) {
+        Ok(subject) => subject,
+        Err(error) => {
+            tracing::warn!(subject = %raw_subject, error = %error, "message on an unversioned subject");
+            return Err(ConsumeError::Malformed(Box::new(MalformedMessage {
+                message,
+                subject: raw_subject,
+                cause: format!("unparsable subject: {error}"),
+            })));
+        }
+    };
+    let envelope = match serde_json::from_slice(&message.payload) {
+        Ok(envelope) => envelope,
+        Err(error) => {
+            tracing::warn!(subject = %raw_subject, error = %error, "message with an unparsable envelope");
+            return Err(ConsumeError::Malformed(Box::new(MalformedMessage {
+                message,
+                subject: raw_subject,
+                cause: format!("unparsable event envelope: {error}"),
+            })));
+        }
+    };
     Ok(JetMessage {
         subject,
         envelope,
         message,
     })
+}
+
+/// What went wrong while consuming typed messages from a JetStream stream.
+#[derive(Debug)]
+pub enum ConsumeError {
+    /// The message could not be parsed into the expected event. The raw JetStream
+    /// message is carried along (boxed with the error, it is large) so the app can
+    /// still act on it — see [`MalformedMessage::skip`],
+    /// [`MalformedMessage::terminate`] and [`MalformedMessage::raw`].
+    Malformed(Box<MalformedMessage>),
+    /// The pull failed at the transport level. JetStream retries internally; this
+    /// surfaces the failure for observability.
+    Transport(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl ConsumeError {
+    /// The malformed message, when the error carries one.
+    #[must_use]
+    pub fn malformed(&self) -> Option<&MalformedMessage> {
+        match self {
+            ConsumeError::Malformed(malformed) => Some(malformed),
+            ConsumeError::Transport(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for ConsumeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ConsumeError::Malformed(malformed) => {
+                write!(
+                    f,
+                    "malformed message on `{}`: {}",
+                    malformed.subject, malformed.cause
+                )
+            }
+            ConsumeError::Transport(error) => write!(f, "JetStream transport error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ConsumeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            ConsumeError::Transport(error) => Some(error.as_ref()),
+            ConsumeError::Malformed(_) => None,
+        }
+    }
+}
+
+/// A message that could not be parsed into the expected event, with the raw
+/// JetStream message kept so the app can act on it instead of watching an
+/// unacknowledgable message redeliver forever.
+#[derive(Debug)]
+pub struct MalformedMessage {
+    message: jetstream::Message,
+    subject: String,
+    cause: String,
+}
+
+impl MalformedMessage {
+    /// The subject the message arrived on.
+    #[must_use]
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
+
+    /// Why the message could not be parsed.
+    #[must_use]
+    pub fn cause(&self) -> &str {
+        &self.cause
+    }
+
+    /// The raw JetStream message: the full escape hatch for ack, nak, term or
+    /// inspection through async-nats.
+    #[must_use]
+    pub fn raw(&self) -> &jetstream::Message {
+        &self.message
+    }
+
+    /// Acknowledges the poison message as handled: it will never be redelivered.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the acknowledgment cannot be delivered.
+    pub async fn skip(&self) -> SharedResult<()> {
+        Ok(self
+            .message
+            .ack()
+            .await
+            .map_err(|e| format!("failed to skip the malformed message: {e}"))?)
+    }
+
+    /// Terminates the poison message: no redelivery, even under a `max_deliver`
+    /// policy — the semantically right end for a message the app will never be able
+    /// to parse.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the termination cannot be delivered.
+    pub async fn terminate(&self) -> SharedResult<()> {
+        Ok(self
+            .message
+            .ack_with(jetstream::AckKind::Term)
+            .await
+            .map_err(|e| format!("failed to terminate the malformed message: {e}"))?)
+    }
 }

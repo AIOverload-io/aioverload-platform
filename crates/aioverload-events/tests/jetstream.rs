@@ -16,7 +16,7 @@ use uuid::Uuid;
 use aioverload_events::bus::EventBus;
 use aioverload_events::events::EventEnvelope;
 use aioverload_events::lifecycle::{EnvCreated, EnvReady};
-use aioverload_events::stream::{ConsumerSpec, JetMessage, StreamSpec};
+use aioverload_events::stream::{ConsumeError, ConsumerSpec, JetMessage, StreamSpec};
 use aioverload_events::subject::{Subject, SubjectFilter, Version};
 use aioverload_shared::SharedResult;
 
@@ -53,7 +53,7 @@ fn env_created(name: &str) -> EnvCreated {
 /// Waits for the next message on a typed JetStream stream, failing the test on
 /// timeout.
 async fn receive<T>(
-    messages: &mut (impl Stream<Item = SharedResult<JetMessage<T>>> + Unpin),
+    messages: &mut (impl Stream<Item = Result<JetMessage<T>, ConsumeError>> + Unpin),
 ) -> JetMessage<T>
 where
     T: serde::de::DeserializeOwned,
@@ -203,6 +203,65 @@ async fn unacknowledged_messages_are_redelivered_after_ack_wait() -> TestResult 
             .await
             .is_err(),
         "an acked message must stop being redelivered"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn poison_messages_can_be_terminated_without_infinite_redelivery() -> TestResult {
+    let (_container, url) = start_nats().await?;
+    let bus = EventBus::connect(&url).await?;
+    let jetstream = bus.jetstream();
+    let stream = jetstream.get_or_create_stream(&sandbox_spec()?).await?;
+
+    // One good event, then a poison message: bytes that are not an envelope at all.
+    let subject = Subject::new("sandbox", Version::V0, "env.ready")?;
+    let good = EventEnvelope::new(
+        "sandbox-service",
+        EnvReady {
+            env_id: Uuid::now_v7(),
+            services: vec!["postgres".to_owned()],
+            metadata: Default::default(),
+        },
+    );
+    jetstream.publish(&subject, &good).await?;
+    bus.client()
+        .publish(subject.to_string(), "not an envelope".into())
+        .await?;
+
+    // ack_wait of 1s: an unacknowledged poison message would redeliver quickly.
+    let consumer = stream
+        .durable_consumer(&ConsumerSpec::new("poison", None).with_ack_wait(Duration::from_secs(1)))
+        .await?;
+    let mut messages = consumer.messages::<EnvReady>().await?;
+
+    let first = receive(&mut messages).await;
+    assert_eq!(first.envelope.id, good.id);
+    first.ack().await?;
+
+    // The poison message surfaces as an error that carries the raw message.
+    let next = tokio::time::timeout(RECEIVE_TIMEOUT, messages.next())
+        .await
+        .expect("timed out waiting for the poison message")
+        .expect("message stream ended");
+    let error = next.expect_err("the unparsable message must surface as an error");
+    let malformed = error
+        .malformed()
+        .expect("the parse error carries the raw message");
+    assert_eq!(malformed.subject(), "sandbox.v0.env.ready");
+    assert!(
+        malformed.cause().contains("envelope"),
+        "the cause explains the parse failure: {}",
+        malformed.cause()
+    );
+    malformed.terminate().await?;
+
+    // Terminated: no redelivery even after the 1s ack_wait would have fired.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(2500), messages.next())
+            .await
+            .is_err(),
+        "a terminated poison message must not redeliver"
     );
     Ok(())
 }
