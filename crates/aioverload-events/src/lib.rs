@@ -4,3 +4,11 @@
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+
+pub mod subject;
+
+pub use subject::{Subject, SubjectBuilder, SubjectFilter, Version};
+
+// One version-sensitive copy of the shared plumbing, re-exported so consumers see
+// the same types this crate uses in its signatures.
+pub use aioverload_shared::SharedResult;
