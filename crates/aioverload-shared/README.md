@@ -66,3 +66,7 @@ a notice and waits.
 - `--set` keys are case-sensitive and must match serde field names; unknown keys are ignored (like unknown file keys).
 - Env and `--set` values are magic-parsed like env vars: bools must be lowercase ("TRUE" does not parse).
 - `service.name` is the name passed to `init`, unless `$OTEL_SERVICE_NAME` is set.
+
+## License
+
+Apache License 2.0 — see [LICENSE](LICENSE).
