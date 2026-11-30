@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The last sequence number recorded for one run: where a replay resumes.\nSELECT COALESCE(MAX(seq), 0) AS last_seq\nFROM run_events\nWHERE run_id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "last_seq",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d7411701f33168f07501fb09dfc4a94a7e79f06865e9c8b3504a8169288da9b5"
+}

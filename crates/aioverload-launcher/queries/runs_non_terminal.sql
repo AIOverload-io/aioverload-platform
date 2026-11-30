@@ -1,0 +1,8 @@
+-- Every run still in flight (or dangling), for the boot reconciler: the store
+-- is the source of truth a crashed launcher resumes from.
+SELECT id, owner_id, harness, harness_kind, prompt, status, env_id, session_id,
+       agent_id, delegation_id, exit_code, error, created_at, updated_at,
+       started_at, finished_at
+FROM runs
+WHERE status IN ('launching', 'running')
+ORDER BY created_at
