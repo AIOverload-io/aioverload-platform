@@ -53,14 +53,26 @@ fn reserve_host_port() -> std::io::Result<u16> {
 
 /// Starts a NATS server bound to a fixed host port, so the container can be
 /// killed and restarted without moving the port.
+///
+/// Docker binds the port only after the reservation above released it, so a
+/// concurrent grabber can steal the port in between (TOCTOU); on that race the
+/// container start fails and we retry with a fresh port.
 async fn start_nats_on_fixed_port() -> TestResult<(ContainerAsync<Nats>, String)> {
-    let host_port = reserve_host_port()?;
-    let container = Nats::default()
-        .with_cmd(&NatsServerCmd::default().with_jetstream())
-        .with_mapped_port(host_port, 4222.tcp())
-        .start()
-        .await?;
-    Ok((container, format!("nats://127.0.0.1:{host_port}")))
+    const ATTEMPTS: usize = 5;
+    let mut last_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+    for _ in 0..ATTEMPTS {
+        let host_port = reserve_host_port()?;
+        match Nats::default()
+            .with_cmd(&NatsServerCmd::default().with_jetstream())
+            .with_mapped_port(host_port, 4222.tcp())
+            .start()
+            .await
+        {
+            Ok(container) => return Ok((container, format!("nats://127.0.0.1:{host_port}"))),
+            Err(error) => last_error = Some(error.into()),
+        }
+    }
+    Err(last_error.expect("at least one start attempt was made"))
 }
 
 /// A sample `env.created` payload.
@@ -356,3 +368,79 @@ async fn serve_survives_an_unsendable_reply() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn unparsable_response_surfaces_as_an_error() -> TestResult {
+    let (_container, url) = start_nats().await?;
+    let bus = EventBus::connect(&url).await?;
+
+    // A raw responder that answers outside the tagged wire protocol.
+    let subject = Subject::new("sandbox", Version::V0, "env.garbage")?;
+    let responder_bus = bus.clone();
+    let serve_subject = subject.clone();
+    let responder = tokio::spawn(async move {
+        let mut requests = responder_bus
+            .client()
+            .subscribe(serve_subject.to_string())
+            .await?;
+        while let Some(message) = requests.next().await {
+            if let Some(reply) = message.reply {
+                responder_bus
+                    .client()
+                    .publish(reply, "garbage".into())
+                    .await?;
+            }
+        }
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    });
+
+    let reply = bus
+        .request::<String, EchoReply>(&subject, &String::from("ping"))
+        .await;
+    let error = reply.expect_err("a garbage response must surface as an error");
+    assert!(
+        error.to_string().contains("malformed response"),
+        "expected a malformed-response error, got: {error}"
+    );
+    responder.abort();
+    Ok(())
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct HandlerShape {
+    a: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct SenderShape {
+    b: String,
+}
+
+#[tokio::test]
+async fn unparsable_requests_are_answered_as_errors() -> TestResult {
+    let (_container, url) = start_nats().await?;
+    let bus = EventBus::connect(&url).await?;
+    let subject = Subject::new("sandbox", Version::V0, "env.mismatch")?;
+
+    // The responder only understands HandlerShape...
+    let responder_bus = bus.clone();
+    let serve_subject = subject.clone();
+    let responder = tokio::spawn(async move {
+        responder_bus
+            .serve(&serve_subject, |request: HandlerShape| async move {
+                Ok::<HandlerShape, Box<dyn std::error::Error + Send + Sync>>(request)
+            })
+            .await
+    });
+
+    // ...but the caller sends SenderShape: the request payload cannot parse.
+    let reply = bus
+        .request::<SenderShape, HandlerShape>(&subject, &SenderShape { b: "value".into() })
+        .await;
+    let error = reply.expect_err("a request the responder cannot parse must surface as an error");
+    assert!(
+        error.to_string().contains("malformed request payload"),
+        "expected a malformed-request error, got: {error}"
+    );
+    responder.abort();
+    Ok(())
+}
