@@ -154,6 +154,13 @@
           "attributes": {
             "id": {
               "type": "String"
+            },
+            "owner": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              },
+              "required": false
             }
           }
         }
@@ -221,6 +228,21 @@
         }
       },
       "iam.delegation.create": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Delegation"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.delegation.read": {
         "appliesTo": {
           "principalTypes": [
             "Human",

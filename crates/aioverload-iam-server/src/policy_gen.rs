@@ -59,8 +59,10 @@ pub struct GeneratedContracts {
 /// Returns an error when a contract is malformed (empty action or resource
 /// kind, an access mode without a known policy shape).
 pub fn generate(contracts: &[RouteContract]) -> SharedResult<GeneratedContracts> {
-    // Sorted resource kinds, one Cedar entity type each.
-    let mut resource_kinds: BTreeMap<String, ()> = BTreeMap::new();
+    // Sorted resource kinds, one Cedar entity type each — and which of
+    // them carry owner-gated routes, so their entity type declares the
+    // `owner` attribute the generated policies reference.
+    let mut resource_kinds: BTreeMap<String, bool> = BTreeMap::new();
     for contract in contracts {
         if contract.action.is_empty() || contract.resource.kind.is_empty() {
             return Err(format!(
@@ -69,7 +71,10 @@ pub fn generate(contracts: &[RouteContract]) -> SharedResult<GeneratedContracts>
             )
             .into());
         }
-        resource_kinds.insert(contract.resource.kind.clone(), ());
+        let kind = resource_kinds
+            .entry(contract.resource.kind.clone())
+            .or_insert(false);
+        *kind = *kind || contract.who.owner;
     }
 
     let request_context = json!({
@@ -103,13 +108,29 @@ pub fn generate(contracts: &[RouteContract]) -> SharedResult<GeneratedContracts>
             }),
         );
     }
-    for kind in resource_kinds.keys() {
+    for (kind, owner_gated) in &resource_kinds {
+        // The owner attribute is resolved by the owning service at decision
+        // time and fed into the entity; `required: false` because the schema
+        // serves non-owner routes on the same kind, and a policy referencing
+        // an absent attribute fails closed.
+        let mut attributes = serde_json::Map::new();
+        attributes.insert("id".to_string(), json!({ "type": "String" }));
+        if *owner_gated {
+            attributes.insert(
+                "owner".to_string(),
+                json!({
+                    "type": "Set",
+                    "element": { "type": "String" },
+                    "required": false
+                }),
+            );
+        }
         entity_types.insert(
             kind.clone(),
             json!({
                 "shape": {
                     "type": "Record",
-                    "attributes": { "id": { "type": "String" } }
+                    "attributes": Value::Object(attributes)
                 }
             }),
         );
@@ -172,6 +193,11 @@ fn baseline_policy(contract: &RouteContract) -> String {
     }
     if contract.who.self_resource {
         conditions.push("resource.id == principal.id".to_string());
+    }
+    if contract.who.owner {
+        // The resource owners — resolved by the owning service's attribute
+        // resolver, never from client input — may act.
+        conditions.push("resource.owner.contains(principal.id)".to_string());
     }
     let target = format!(
         "principal,\n    action == {NAMESPACE}::Action::\"{}\",\n    resource is {NAMESPACE}::{}",
@@ -296,15 +322,37 @@ mod tests {
     }
 
     #[test]
-    fn the_document_generates_a_schema_and_nine_policies() -> SharedResult<()> {
+    fn the_document_generates_a_schema_and_ten_policies() -> SharedResult<()> {
         let contracts = crate::openapi::contracts()?;
         let generated = generate(&contracts)?;
         // one action per contract, one policy per signed-in contract
         let actions = generated.schema[NAMESPACE]["actions"]
             .as_object()
             .expect("the actions section is an object");
-        assert_eq!(actions.len(), 9);
-        assert_eq!(generated.policies.len(), 8, "the exchange is public");
+        assert_eq!(actions.len(), 10);
+        assert_eq!(generated.policies.len(), 9, "the exchange is public");
+
+        // The delegation read is owner-gated: its kind declares the owner
+        // attribute and its policy carries the owner clause.
+        let delegation = generated.schema[NAMESPACE]["entityTypes"]["Delegation"]
+            .as_object()
+            .expect("the Delegation entity type");
+        let shape = delegation["shape"]["attributes"]
+            .as_object()
+            .expect("the Delegation shape");
+        assert!(
+            shape.contains_key("owner"),
+            "owner-gated kinds declare the owner attribute: {delegation:?}"
+        );
+        let read = generated
+            .policies
+            .iter()
+            .find(|policy| policy.id == "iam.delegation.read")
+            .expect("the delegation read policy");
+        assert!(
+            read.cedar.contains("resource.owner.contains(principal.id)"),
+            "the owner clause gates on the resolved owners: {read:?}"
+        );
         Ok(())
     }
 
@@ -338,7 +386,57 @@ mod tests {
         let generated = generate(&contracts)?;
         let store = aioverload_iam::policy::PolicyStore::new();
         store.reload(&generated.schema, &generated.policies)?;
-        assert_eq!(store.snapshot().policy_count(), 8);
+        assert_eq!(store.snapshot().policy_count(), 9);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_conditions_render() -> SharedResult<()> {
+        // An owner route with roles: admins or the resolved owners.
+        let mut owned = contract("iam.env.read", "Environment", &["org-admin"], false);
+        owned.who.owner = true;
+        let policy = baseline_policy(&owned);
+        assert!(
+            policy.contains(
+                "principal.roles.contains(\"org-admin\") || resource.owner.contains(principal.id)"
+            ),
+            "the owner clause joins the conditions: {policy}"
+        );
+
+        // An owner route with no roles: only the resolved owners may act.
+        let mut owner_only = contract("iam.env.exec", "Environment", &[], false);
+        owner_only.who.owner = true;
+        let policy = baseline_policy(&owner_only);
+        assert!(
+            policy.contains("when { resource.owner.contains(principal.id) };"),
+            "the owner clause is the whole condition: {policy}"
+        );
+
+        // The schema: owner-gated kinds declare the owner attribute, others
+        // do not.
+        let contracts = [owned, owner_only];
+        let generated = generate(&[contracts[0].clone()])?;
+        let entity =
+            &generated.schema[NAMESPACE]["entityTypes"]["Environment"]["shape"]["attributes"];
+        assert!(
+            entity["owner"]["type"] == "Set",
+            "the owner attribute is a set of principal ids: {entity}"
+        );
+        assert!(
+            entity["owner"]["required"] == false,
+            "the owner attribute is optional — absent attributes can only deny: {entity}"
+        );
+        let plain = contract("iam.widget.list", "Widget", &["org-admin"], false);
+        let generated = generate(&[plain])?;
+        let entity = &generated.schema[NAMESPACE]["entityTypes"]["Widget"]["shape"]["attributes"];
+        assert!(
+            entity
+                .as_object()
+                .expect("the shape")
+                .get("owner")
+                .is_none(),
+            "kinds without owner routes carry no owner attribute: {entity}"
+        );
         Ok(())
     }
 

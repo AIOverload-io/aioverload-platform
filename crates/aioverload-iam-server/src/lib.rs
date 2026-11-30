@@ -59,18 +59,26 @@ pub fn build_guard(state: &AppState) -> SharedResult<Arc<Guard>> {
     let contracts: Vec<RouteContract> = openapi::contracts()?;
     let source: Arc<dyn aioverload_iam::guard::PrincipalSource> = Arc::new(state.store.clone());
     let audit: Arc<dyn aioverload_iam::audit::AuditSink> = state.audit.clone();
-    Ok(Arc::new(Guard::new(
-        contracts,
-        state.tokens.clone(),
-        source,
-        state.authorizer.clone(),
-        audit,
-        public_routes(),
-        crate::state::SERVICE_NAME,
-    )))
+    // This service owns the delegation data, so it resolves Delegation
+    // attributes from its own store — the same composition a service owning
+    // environments or sessions will use for its kinds.
+    let attributes: Arc<dyn aioverload_iam::resource::AttributeResolver> =
+        Arc::new(state.store.clone());
+    Ok(Arc::new(
+        Guard::new(
+            contracts,
+            state.tokens.clone(),
+            source,
+            state.authorizer.clone(),
+            audit,
+            public_routes(),
+            crate::state::SERVICE_NAME,
+        )
+        .attributes(Some(attributes)),
+    ))
 }
 
-/// The whole API behind the guard: the nine planned routes plus the public
+/// The whole API behind the guard: the ten planned routes plus the public
 /// OpenAPI document. A route mounted here without a declared contract is
 /// denied by the guard before any handler logic runs.
 ///
@@ -99,6 +107,7 @@ pub fn router_with_extra(
             "/v0/delegations",
             axum::routing::post(http::create_delegation),
         )
+        .route("/v0/delegations/{id}", get(http::read_delegation))
         .route(
             "/v0/nats-credentials",
             axum::routing::post(http::mint_nats_credentials),

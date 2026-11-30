@@ -461,6 +461,25 @@ impl Store {
             .map_err(|e| format!("failed to load the delegation `{id}`: {e}").into())
     }
 
+    /// Loads one delegation as the introspection route surfaces it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn introspection(
+        &self,
+        id: Uuid,
+    ) -> SharedResult<Option<DelegationIntrospectionRow>> {
+        sqlx::query_file_as!(
+            DelegationIntrospectionRow,
+            "queries/delegation_introspect.sql",
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("failed to load the delegation `{id}`: {e}").into())
+    }
+
     /// The delegations that concern a principal (received and granted).
     ///
     /// # Errors
@@ -635,6 +654,60 @@ impl Store {
             .await
             .map_err(|e| format!("failed to check for the org-admin role: {e}"))?;
         Ok(row.has_admin.unwrap_or(false))
+    }
+}
+
+/// One delegation as the introspection route surfaces it: the parties, the
+/// scopes, the whole lifetime.
+#[derive(Debug, sqlx::FromRow)]
+pub struct DelegationIntrospectionRow {
+    /// The delegation id.
+    pub id: Uuid,
+    /// The agent the delegation was minted for.
+    pub agent_id: Uuid,
+    /// The delegator.
+    pub delegator_id: Uuid,
+    /// The granted scopes — the strictly smaller subset.
+    pub scopes: Vec<String>,
+    /// When the delegation was issued.
+    pub issued_at: DateTime<Utc>,
+    /// When the delegation expires.
+    pub expires_at: DateTime<Utc>,
+    /// When the delegation was revoked, when it was.
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl aioverload_iam::resource::AttributeResolver for Store {
+    fn resolve(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> BoxFuture<'_, SharedResult<Option<aioverload_iam::ResourceAttributes>>> {
+        // The trait's returned future borrows only this store; the kind and
+        // id travel in as owned copies.
+        let kind = kind.to_string();
+        let id = id.to_string();
+        Box::pin(async move {
+            match kind.as_str() {
+                // A delegation's owners are its two parties: the delegator
+                // who minted it and the agent who holds it.
+                "Delegation" => {
+                    let id: Uuid = id
+                        .parse()
+                        .map_err(|_| format!("the resource id `{id}` is not a uuid"))?;
+                    let Some(row) = self.introspection(id).await? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(aioverload_iam::ResourceAttributes::owned_by([
+                        row.delegator_id,
+                        row.agent_id,
+                    ])))
+                }
+                other => {
+                    Err(format!("no resource attributes are served for kind `{other}`").into())
+                }
+            }
+        })
     }
 }
 

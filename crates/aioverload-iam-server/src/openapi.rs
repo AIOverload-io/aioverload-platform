@@ -38,6 +38,7 @@ pub const CONTRACT_EXTENSION: &str = "x-aioverload-contract";
     paths(
         http::exchange,
         http::create_delegation,
+        http::read_delegation,
         http::mint_nats_credentials,
         admin::list_principals,
         admin::create_principal,
@@ -51,6 +52,7 @@ pub const CONTRACT_EXTENSION: &str = "x-aioverload-contract";
         http::TokenResponse,
         http::CreateDelegationRequest,
         http::DelegationResponse,
+        http::DelegationIntrospection,
         http::NatsCredentialsResponse,
         admin::PrincipalSummary,
         admin::CreatePrincipalRequest,
@@ -178,8 +180,8 @@ mod tests {
         let contracts = contracts()?;
         assert_eq!(
             contracts.len(),
-            9,
-            "the nine planned endpoints carry nine contracts"
+            10,
+            "the ten planned endpoints carry ten contracts"
         );
         for contract in &contracts {
             assert!(!contract.action.is_empty(), "{:?}", contract.path);
@@ -200,6 +202,7 @@ mod tests {
             declared,
             [
                 "GET /v0/audit",
+                "GET /v0/delegations/{id}",
                 "GET /v0/principals",
                 "GET /v0/principals/{id}",
                 "POST /v0/api-keys",

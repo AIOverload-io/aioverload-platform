@@ -231,6 +231,67 @@
         }
       }
     },
+    "/v0/delegations/{id}": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Reads one delegation: introspection for consumers — the delegator, the\nagent, the scopes, the expiry and the revoked state, so a guard can verify\na delegation chain (`act.delegation_id` → here) before trusting an agent\nacting on behalf of a principal.",
+        "description": "The who-contract is a two-party self-resource: the delegator, the\ndelegated agent, or org admins — the resource's owners, resolved from the\nstore, never from client input.",
+        "operationId": "read_delegation",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The delegation id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The delegation: delegator, agent, scopes, expiry and revoked state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DelegationIntrospection"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid bearer token"
+          },
+          "403": {
+            "description": "Not the delegator, the delegated agent or an org admin"
+          },
+          "404": {
+            "description": "No such delegation"
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.delegation.read",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Delegation",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
     "/v0/nats-credentials": {
       "post": {
         "tags": [
@@ -752,6 +813,65 @@
               "type": "string"
             },
             "description": "Scopes to grant immediately."
+          }
+        }
+      },
+      "DelegationIntrospection": {
+        "type": "object",
+        "description": "A delegation as consumers verify it: the parties, the scopes, the\nlifetime, the state — the piece a consumer-side guard needs to verify a\ndelegation chain before trusting an agent acting on behalf of a\nprincipal.",
+        "required": [
+          "delegation_id",
+          "delegator_id",
+          "agent_id",
+          "scopes",
+          "created_at",
+          "expires_at",
+          "revoked"
+        ],
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The agent holding the delegation."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the delegation was issued."
+          },
+          "delegation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The delegation id."
+          },
+          "delegator_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The delegator the agent acts on behalf of."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the delegation expires."
+          },
+          "revoked": {
+            "type": "boolean",
+            "description": "Whether the delegation was revoked."
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the delegation was revoked, when it was."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The delegated scopes — the strictly smaller subset."
           }
         }
       },

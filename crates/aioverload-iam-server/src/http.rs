@@ -19,7 +19,7 @@ use aioverload_iam::token::TokenRequest;
 use aioverload_shared::SharedResult;
 use aioverload_shared::tracing;
 use axum::Json;
-use axum::extract::{ConnectInfo, Query, State};
+use axum::extract::{ConnectInfo, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
@@ -85,6 +85,30 @@ pub struct DelegationResponse {
     pub expires_at: DateTime<Utc>,
     /// The delegated scopes — a strictly smaller subset of the caller's.
     pub scopes: Vec<String>,
+}
+
+/// A delegation as consumers verify it: the parties, the scopes, the
+/// lifetime, the state — the piece a consumer-side guard needs to verify a
+/// delegation chain before trusting an agent acting on behalf of a
+/// principal.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DelegationIntrospection {
+    /// The delegation id.
+    pub delegation_id: Uuid,
+    /// The delegator the agent acts on behalf of.
+    pub delegator_id: Uuid,
+    /// The agent holding the delegation.
+    pub agent_id: Uuid,
+    /// The delegated scopes — the strictly smaller subset.
+    pub scopes: Vec<String>,
+    /// When the delegation was issued.
+    pub created_at: DateTime<Utc>,
+    /// When the delegation expires.
+    pub expires_at: DateTime<Utc>,
+    /// Whether the delegation was revoked.
+    pub revoked: bool,
+    /// When the delegation was revoked, when it was.
+    pub revoked_at: Option<DateTime<Utc>>,
 }
 
 /// The target of a NATS credentials mint.
@@ -496,6 +520,60 @@ pub async fn create_delegation(
         }),
     )
         .into_response()
+}
+
+/// Reads one delegation: introspection for consumers — the delegator, the
+/// agent, the scopes, the expiry and the revoked state, so a guard can verify
+/// a delegation chain (`act.delegation_id` → here) before trusting an agent
+/// acting on behalf of a principal.
+///
+/// The who-contract is a two-party self-resource: the delegator, the
+/// delegated agent, or org admins — the resource's owners, resolved from the
+/// store, never from client input.
+#[utoipa::path(
+    get,
+    path = "/v0/delegations/{id}",
+    operation_id = "read_delegation",
+    tag = "auth",
+    params(("id" = Uuid, Path, description = "The delegation id")),
+    responses(
+        (status = 200, description = "The delegation: delegator, agent, scopes, expiry and revoked state", body = DelegationIntrospection),
+        (status = 401, description = "No or invalid bearer token"),
+        (status = 403, description = "Not the delegator, the delegated agent or an org admin"),
+        (status = 404, description = "No such delegation"),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "iam.delegation.read",
+            "access": "signed_in",
+            "resource": {"kind": "Delegation", "selector": {"from": "path_param", "name": "id"}},
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+        }))
+    )
+)]
+pub async fn read_delegation(
+    State(state): State<Arc<AppState>>,
+    Authenticated(_caller): Authenticated,
+    Path(id): Path<Uuid>,
+) -> Response {
+    match state.store.introspection(id).await {
+        Ok(Some(row)) => (
+            StatusCode::OK,
+            Json(DelegationIntrospection {
+                delegation_id: row.id,
+                delegator_id: row.delegator_id,
+                agent_id: row.agent_id,
+                scopes: row.scopes,
+                created_at: row.issued_at,
+                expires_at: row.expires_at,
+                revoked: row.revoked_at.is_some(),
+                revoked_at: row.revoked_at,
+            }),
+        )
+            .into_response(),
+        Ok(None) => error_json(StatusCode::NOT_FOUND, "unknown delegation"),
+        Err(error) => error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
 }
 
 /// Mints scoped NATS credentials: a fresh nkey and an account JWT whose

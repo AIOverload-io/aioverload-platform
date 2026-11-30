@@ -19,6 +19,13 @@ permit(principal,
     resource is AiOverload::Delegation)
 when { resource.id == principal.id };
 
+// iam.delegation.read
+@id("iam.delegation.read")
+permit(principal,
+    action == AiOverload::Action::"iam.delegation.read",
+    resource is AiOverload::Delegation)
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
+
 // iam.nats.mint
 @id("iam.nats.mint")
 permit(principal,
