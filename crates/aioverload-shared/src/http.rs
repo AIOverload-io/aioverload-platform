@@ -13,7 +13,7 @@
 //! groups until consumers have migrated, then drops `/v0` in a release of its
 //! own.
 
-use std::future::Future;
+use std::future::{Future, IntoFuture};
 use std::sync::OnceLock;
 use std::time::Instant;
 
@@ -275,9 +275,13 @@ async fn observability_middleware(req: Request, next: Next) -> Response {
 }
 
 /// Serve the bootstrapped router on `listener` until `shutdown` resolves, then
-/// drain: stop accepting, let every in-flight request finish, return. Handlers
-/// get `ConnectInfo<SocketAddr>` for their remote-address needs (the IAM
-/// guard's rate limiter uses it).
+/// drain: stop accepting and let every in-flight request finish — however
+/// long that takes; the drain has no timeout of its own. The escape hatch is
+/// a second signal: once the drain has begun, the next ctrl-c (SIGINT) or
+/// SIGTERM force-stops the server — `serve` returns `Ok` immediately, closing
+/// the listener and dropping in-flight connections. Handlers get
+/// `ConnectInfo<SocketAddr>` for their remote-address needs (the IAM guard's
+/// rate limiter uses it).
 ///
 /// # Errors
 ///
@@ -288,19 +292,48 @@ pub async fn serve(
     service: axum::Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> SharedResult<()> {
-    axum::serve(
+    // observing when the drain begins lets the force-stop listen only for the
+    // SECOND signal — a listener installed from the start would also see the
+    // first one and abort the drain before it began
+    let draining = std::sync::Arc::new(tokio::sync::Notify::new());
+    let shutdown = {
+        let draining = std::sync::Arc::clone(&draining);
+        async move {
+            shutdown.await;
+            draining.notify_one();
+        }
+    };
+    let server = axum::serve(
         listener,
         service.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
     .with_graceful_shutdown(shutdown)
-    .await
-    .map_err(|error| format!("the HTTP server failed: {error}"))?;
-    Ok(())
+    // WithGracefulShutdown implements IntoFuture, not Future; select needs the latter
+    .into_future();
+    tokio::pin!(server);
+
+    let force_stop = async {
+        draining.notified().await;
+        shutdown_signal().await;
+    };
+
+    tokio::select! {
+        result = &mut server => result.map_err(|error| format!("the HTTP server failed: {error}").into()),
+        // dropping `server` closes the listener and aborts the drain
+        () = force_stop => Ok(()),
+    }
 }
 
-/// The standard service shutdown signal: resolves on ctrl-c (SIGINT) or, on
-/// unix, SIGTERM. A failure to install a signal handler is logged and resolves
-/// the future — a service must stay killable.
+/// Resolves on ctrl-c (SIGINT) or, on unix, SIGTERM — the standard service
+/// shutdown signal, and the force stop once a drain is under way: [`serve`]
+/// listens for the next one from the moment the drain begins.
+///
+/// The OS handlers tokio installs are never unregistered, so a signal that
+/// arrives while nothing listens for it is swallowed rather than fatal — which
+/// is why the second-signal force stop listens explicitly instead of relying
+/// on the default disposition. A failure to install a handler is logged and
+/// the future still resolves (on the remaining signal) — a service must stay
+/// killable.
 pub async fn shutdown_signal() {
     #[cfg(unix)]
     {
