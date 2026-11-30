@@ -49,6 +49,14 @@ expand to `::clap`/`::serde` paths; this crate's re-exports share the API types 
 - Config values: struct defaults < `--config` file (`.toml`/`.json` by extension) < `${PREFIX}__` env
   vars (`__` nests: `MYAPP_DB__URL` -> `db.url`) < `--set key=value` (dots nest: `--set db.url=...`).
 
+## Releases
+
+Releases are automated by release-plz (git-only: git tags + GitHub Releases, no crates.io
+publishing). Conventional `feat`/`fix` commits on `main` open a version-bump PR; merging it
+produces the tag and the GitHub release. The pipeline runs with a dedicated release GitHub
+App: until the `APP_ID` / `APP_PRIVATE_KEY` repo secrets are set, the release job only emits
+a notice and waits.
+
 ## Notes
 
 - The OTLP/HTTP (http-proto) exporters use reqwest's blocking client on their own background threads; no ambient
