@@ -165,7 +165,7 @@ fn baseline_policy(contract: &RouteContract) -> String {
             .who
             .roles
             .iter()
-            .map(|role| format!("{role:?} in principal.roles"))
+            .map(|role| format!("principal.roles.contains({role:?})"))
             .collect::<Vec<_>>()
             .join(" || ");
         conditions.push(roles);
@@ -346,7 +346,7 @@ mod tests {
         let admin = contract("iam.widget.list", "Widget", &["org-admin"], false);
         let policy = baseline_policy(&admin);
         assert!(
-            policy.contains(r#""org-admin" in principal.roles"#),
+            policy.contains("principal.roles.contains(\"org-admin\")"),
             "the role condition must render: {policy}"
         );
         assert!(
