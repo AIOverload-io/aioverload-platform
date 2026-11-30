@@ -1,0 +1,995 @@
+//! The shared boot of the launcher's integration tests: real Postgres and
+//! NATS containers (through bollard — the org's precedent from the
+//! sandbox's full-stack test, because testcontainers pins an older bollard
+//! than the sandbox crate), the real iam server in process exactly the way
+//! its own API tests boot it, and the two HTTP-boundary stubs round 1 is
+//! honest about:
+//!
+//! - the **stub sandbox**: the sandbox API's contract (create, inspect,
+//!   exec, copy, destroy) implemented over a local workspace directory and
+//!   real local process execution — the client boundary is the real
+//!   `SandboxClient` code; only the daemon behind it is a test double. The
+//!   real sandbox puts the same commands inside containers.
+//! - the **stub harness**: the ours-harness session API's contract per
+//!   the floorplan (`POST /v0/sessions`, `POST /v0/sessions/{id}/messages`,
+//!   stop), streaming the platform's run event vocabulary. The real
+//!   harness is being built in parallel against the same plan; the
+//!   end-to-end scenario with it is gated on its landing.
+//!
+//! No dev bypass exists anywhere: every request through the guarded router
+//! carries a real token minted by the real iam.
+
+#![allow(dead_code)]
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+/// Everything a test can fail with.
+pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// The stubs' error type: any failure becomes a `500` naming it.
+pub struct StubError(pub String);
+
+impl std::fmt::Debug for StubError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "StubError({})", self.0)
+    }
+}
+
+impl From<Box<dyn std::error::Error + Send + Sync>> for StubError {
+    fn from(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
+        StubError(error.to_string())
+    }
+}
+
+impl From<std::io::Error> for StubError {
+    fn from(error: std::io::Error) -> Self {
+        StubError(error.to_string())
+    }
+}
+
+impl From<base64::DecodeError> for StubError {
+    fn from(error: base64::DecodeError) -> Self {
+        StubError(error.to_string())
+    }
+}
+
+impl axum::response::IntoResponse for StubError {
+    fn into_response(self) -> axum::response::Response {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": self.0 })),
+        )
+            .into_response()
+    }
+}
+
+/// One started container: its name and the localhost port something is
+/// published on.
+pub struct Container {
+    /// The container name, for cleanup.
+    pub name: String,
+    /// The published port, as text.
+    pub port: String,
+}
+
+/// Starts one image with one published container port, bound to 127.0.0.1
+/// on an ephemeral host port — the pattern proven by the sandbox's
+/// full-stack test.
+pub async fn start_container(
+    docker: &bollard::Docker,
+    name: &str,
+    image: &str,
+    container_port: &str,
+    env: Vec<String>,
+) -> TestResult<Container> {
+    use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
+    use futures::StreamExt;
+    let mut pull = docker.create_image(
+        Some(
+            bollard::query_parameters::CreateImageOptionsBuilder::default()
+                .from_image(image)
+                .build(),
+        ),
+        None,
+        None,
+    );
+    while let Some(progress) = pull.next().await {
+        progress.map_err(|e| format!("pulling {image} failed: {e}"))?;
+    }
+    docker
+        .create_container(
+            Some(
+                bollard::query_parameters::CreateContainerOptionsBuilder::default()
+                    .name(name)
+                    .build(),
+            ),
+            ContainerCreateBody {
+                image: Some(image.into()),
+                env: Some(env),
+                labels: Some(
+                    [(
+                        aioverload_sandbox::isolation::LABEL_MANAGED.to_string(),
+                        "false".to_string(),
+                    )]
+                    .into(),
+                ),
+                host_config: Some(HostConfig {
+                    port_bindings: Some(
+                        std::iter::once((
+                            container_port.to_string(),
+                            Some(vec![PortBinding {
+                                host_ip: Some("127.0.0.1".into()),
+                                host_port: None,
+                            }]),
+                        ))
+                        .collect(),
+                    ),
+                    ..HostConfig::default()
+                }),
+                ..ContainerCreateBody::default()
+            },
+        )
+        .await
+        .map_err(|e| format!("creating {name} failed: {e}"))?;
+    docker
+        .start_container(name, None)
+        .await
+        .map_err(|e| format!("starting {name} failed: {e}"))?;
+    let inspect = docker
+        .inspect_container(name, None)
+        .await
+        .map_err(|e| format!("inspecting {name} failed: {e}"))?;
+    let port = inspect
+        .network_settings
+        .as_ref()
+        .and_then(|settings| settings.ports.clone())
+        .and_then(|ports| ports.get(container_port).cloned())
+        .and_then(|bindings| bindings.and_then(|bindings| bindings.first().cloned()))
+        .and_then(|binding| binding.host_port)
+        .unwrap_or_default();
+    if port.is_empty() {
+        return Err(
+            format!("the {name} container published no host port for {container_port}").into(),
+        );
+    }
+    Ok(Container {
+        name: name.to_string(),
+        port,
+    })
+}
+
+/// Force-removes one container, ignoring errors — the cleanup path.
+pub async fn remove_container(docker: &bollard::Docker, name: &str) {
+    let _ = docker
+        .remove_container(
+            name,
+            Some(
+                bollard::query_parameters::RemoveContainerOptionsBuilder::default()
+                    .force(true)
+                    .v(true)
+                    .build(),
+            ),
+        )
+        .await;
+}
+
+/// A platform bearer token with the principal it speaks for.
+pub struct Token {
+    /// The opaque PASETO token.
+    pub token: String,
+    /// The principal id.
+    pub principal_id: Uuid,
+}
+
+/// The whole stack under test.
+pub struct Stack {
+    /// The iam API base URL (the real iam, in process).
+    pub iam_base: String,
+    /// The bootstrap admin's token.
+    pub admin: Token,
+    /// The launcher daemon's base URL.
+    pub launcher_base: String,
+    /// The stub sandbox's base URL.
+    pub sandbox_base: String,
+    /// The stub harness's base URL.
+    pub harness_base: String,
+    /// The engine client, for container cleanup.
+    pub docker: bollard::Docker,
+    /// The containers, for cleanup.
+    pub containers: Vec<Container>,
+    /// The launcher's store, for seeding and asserting.
+    pub store: aioverload_launcher::state::Store,
+    /// The stub sandbox's workspaces, for teardown assertions.
+    pub workspaces: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, std::path::PathBuf>>>,
+    /// The iam database pool, for the record-side expiry probe.
+    pub iam_pool: sqlx::PgPool,
+    /// The platform signing authority, for locally minted broken chains.
+    pub authority: Arc<aioverload_iam::TokenAuthority>,
+    /// The NATS URL, for bus subscriptions.
+    pub nats_url: String,
+    /// The daemon's server task.
+    pub daemon: tokio::task::JoinHandle<TestResult<()>>,
+    /// The stub sandbox's server task.
+    pub sandbox_task: tokio::task::JoinHandle<TestResult<()>>,
+    /// The stub harness's server task.
+    pub harness_task: tokio::task::JoinHandle<TestResult<()>>,
+    /// The iam server task.
+    pub iam_server: tokio::task::JoinHandle<TestResult<()>>,
+}
+
+impl Stack {
+    /// Exchanges credentials for a real token through iam's own door.
+    pub async fn exchange_password(&self, username: &str, password: &str) -> TestResult<Token> {
+        let response = reqwest::Client::new()
+            .post(format!("{}/v0/tokens/exchange", self.iam_base))
+            .json(&json!({ "username": username, "password": password }))
+            .send()
+            .await?;
+        let status = response.status();
+        let body: Value = response.json().await?;
+        if !status.is_success() {
+            return Err(format!("the exchange for `{username}` failed: {status} {body}").into());
+        }
+        Ok(Token {
+            token: body["token"].as_str().expect("the token").to_string(),
+            principal_id: body["principal_id"]
+                .as_str()
+                .expect("the principal id")
+                .parse()?,
+        })
+    }
+
+    /// A raw HTTP client for the launcher API.
+    pub fn client(&self) -> reqwest::Client {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(120))
+            .build()
+            .unwrap()
+    }
+
+    /// Tears the stack down, leaving nothing behind on the engine.
+    pub async fn teardown(self) -> TestResult<()> {
+        self.daemon.abort();
+        self.sandbox_task.abort();
+        self.harness_task.abort();
+        self.iam_server.abort();
+        for container in &self.containers {
+            remove_container(&self.docker, &container.name).await;
+        }
+        Ok(())
+    }
+}
+
+/// Boots the whole stack. Every started container is pushed into `started`
+/// first, so a boot failure lets the caller clean up.
+pub async fn boot_stack(
+    docker: &bollard::Docker,
+    started: &mut Vec<Container>,
+    bin_dir: Option<&std::path::Path>,
+) -> TestResult<Stack> {
+    let run = format!("{}-{}", std::process::id(), Uuid::now_v7().simple());
+    let postgres = start_container(
+        docker,
+        &format!("launcher-test-pg-{run}"),
+        "postgres:16-alpine",
+        "5432/tcp",
+        vec!["POSTGRES_PASSWORD=postgres".into()],
+    )
+    .await?;
+    started.push(postgres);
+    let nats = start_container(
+        docker,
+        &format!("launcher-test-nats-{run}"),
+        "nats:2.12.4",
+        "4222/tcp",
+        vec![],
+    )
+    .await?;
+    started.push(nats);
+    let pg_port = &started[0].port;
+    let nats_port = &started[1].port;
+    let _base_db_url = format!("postgres://postgres:postgres@127.0.0.1:{pg_port}/postgres");
+    let nats_url = format!("nats://127.0.0.1:{nats_port}");
+
+    // two databases on the one Postgres: iam's store and the launcher's
+    // store, each with its own migration history (sqlx keeps one history
+    // table per database)
+    let postgres_pool = {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match sqlx::PgPool::connect(&format!(
+                "postgres://postgres:postgres@127.0.0.1:{pg_port}/postgres"
+            ))
+            .await
+            {
+                Ok(pool) => break pool,
+                Err(_not_ready_yet) if attempt < 30 => {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Err(e) => {
+                    return Err(format!("connecting to the test Postgres failed: {e}").into());
+                }
+            }
+        }
+    };
+    // literal statements only: CREATE DATABASE cannot bind its name
+    sqlx::query("CREATE DATABASE \"iam\"")
+        .execute(&postgres_pool)
+        .await
+        .ok();
+    sqlx::query("CREATE DATABASE \"launcher\"")
+        .execute(&postgres_pool)
+        .await
+        .ok();
+    let iam_db_url = format!("postgres://postgres:postgres@127.0.0.1:{pg_port}/iam");
+    let launcher_db_url = format!("postgres://postgres:postgres@127.0.0.1:{pg_port}/launcher");
+
+    // --- the iam server, exactly the way its own api tests boot it -----
+    use aioverload_iam_server::policy_gen;
+    use aioverload_iam_server::state::{AppState as IamState, Config, SERVICE_NAME, ServerAudit};
+
+    let pool = aioverload_iam_server::db::connect(&iam_db_url).await?;
+    aioverload_iam_server::db::migrate(&pool).await?;
+    let iam_pool_for_stack = pool.clone();
+    let store = aioverload_iam_server::db::Store::new(pool);
+
+    let authority = aioverload_iam::TokenAuthority::generate()?;
+    let (signing_secret, signing_public) = authority.to_config();
+
+    let mut config = Config::default();
+    config.db.url = iam_db_url.clone();
+    config.token.ttl_seconds = 900;
+    config.token.signing_key = Some(signing_secret);
+    config.token.signing_public_key = Some(signing_public.clone());
+    config.policy.reload_seconds = 3600;
+    config.exchange.rate_limit_per_minute = 1000;
+    config.nats.url = Some(nats_url.clone());
+    config.validate()?;
+
+    let authority_for_stack = Arc::new(authority);
+    let publisher = aioverload_iam::audit::AuditPublisher::new(
+        aioverload_events::EventBus::connect(nats_url.as_str()).await?,
+        SERVICE_NAME,
+    );
+    let tokens = authority_for_stack.clone();
+    let policies = Arc::new(aioverload_iam::policy::PolicyStore::new());
+    let audit = Arc::new(ServerAudit::new(store.clone(), Some(publisher)));
+    let state = Arc::new(IamState::new(
+        config,
+        store.pool().clone(),
+        tokens,
+        policies,
+        audit,
+    ));
+
+    let contracts = aioverload_iam_server::openapi::contracts()?;
+    let generated = policy_gen::generate(&contracts)?;
+    policy_gen::sync_to_store(&state.store, &generated).await?;
+    aioverload_iam_server::reload_policies(&state).await?;
+
+    // the day-one bootstrap admin
+    let admin_password = "launcher-test-admin".to_string();
+    if !state.store.has_org_admin().await? {
+        let hash = state.hasher.hash(&admin_password)?;
+        let id = Uuid::now_v7();
+        state
+            .store
+            .create_principal(id, "human", "admin", false, Some(&hash), None)
+            .await?;
+        state
+            .store
+            .grant_roles(id, &["org-admin".to_string()])
+            .await?;
+    }
+    // a plain human principal, for the ownership matrix
+    let alice_password = "launcher-test-alice".to_string();
+    if state.store.principal_by_name("alice").await?.is_none() {
+        let hash = state.hasher.hash(&alice_password)?;
+        let id = Uuid::now_v7();
+        state
+            .store
+            .create_principal(id, "human", "alice", false, Some(&hash), None)
+            .await?;
+        // two scopes so the delegation can be a strictly smaller subset
+        state
+            .store
+            .grant_scopes(id, &["events.agent".to_string(), "events.run".to_string()])
+            .await?;
+    }
+    // iam persists every OTHER service's audit events off the bus
+    aioverload_iam_server::spawn_audit_subscriber(state.clone());
+    let iam_router = aioverload_iam_server::router(state.clone())?;
+    let iam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let iam_addr = iam_listener.local_addr()?;
+    let iam_server = tokio::spawn(async move {
+        axum::serve(
+            iam_listener,
+            iam_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .map_err(|e| format!("the iam server failed: {e}"))?;
+        Ok(())
+    });
+    let iam_base = format!("http://{iam_addr}");
+
+    // --- the stub sandbox: the sandbox API's contract, local execution --
+    let sandbox = StubSandbox::start().await?;
+    let sandbox_base = sandbox.base.clone();
+    let sandbox_task = sandbox.task;
+
+    // --- the stub harness: the ours-harness session API's contract ------
+    let harness = StubHarness::start().await?;
+    let harness_base = harness.base.clone();
+    let harness_task = harness.task;
+
+    // --- the launcher daemon, the guarded router over the same bus -----
+    let launcher_pool = aioverload_launcher::state::connect(&launcher_db_url).await?;
+    aioverload_launcher::state::migrate(&launcher_pool).await?;
+    let launcher_store = aioverload_launcher::state::Store::new(launcher_pool);
+
+    let bus = aioverload_events::EventBus::connect(nats_url.as_str()).await?;
+    let launcher_config = test_config(
+        &iam_base,
+        &nats_url,
+        &sandbox_base,
+        &harness_base,
+        &signing_public,
+        &launcher_db_url,
+        bin_dir,
+    );
+    let registry =
+        aioverload_launcher::config::HarnessRegistry::assemble(&launcher_config.catalog)?;
+    let (schema, policies) = aioverload_launcher::guard::committed_cedar()?;
+    let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
+    policy_store.reload(&schema, &policies)?;
+    let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
+    let audit: Arc<dyn aioverload_iam::audit::AuditSink> =
+        Arc::new(aioverload_iam::audit::AuditPublisher::new(
+            bus.clone(),
+            aioverload_launcher::guard::SERVICE,
+        ));
+    let read_timeouts = (Duration::from_secs(2), Duration::from_secs(5));
+    let guard_state = Arc::new(
+        aioverload_launcher::guard::GuardState::new(
+            aioverload_launcher::openapi::contracts()?,
+            aioverload_launcher::guard::TokenVerifier::from_public_key(&signing_public)?,
+            aioverload_launcher::guard::IamPrincipalSource::new(
+                &iam_base,
+                read_timeouts.0,
+                read_timeouts.1,
+            )?,
+            aioverload_launcher::guard::IamDelegationSource::new(
+                &iam_base,
+                read_timeouts.0,
+                read_timeouts.1,
+            )?,
+            authorizer,
+            audit,
+            aioverload_launcher::guard::public_routes(),
+        )
+        .attributes(Some(Arc::new(
+            aioverload_launcher::guard::RunAttributeResolver::new(launcher_store.clone()),
+        ))),
+    );
+
+    let iam_client =
+        aioverload_launcher::IamClient::new(&iam_base, read_timeouts.0, read_timeouts.1)?;
+    let launcher = aioverload_launcher::launch::Launcher::new(
+        launcher_store.clone(),
+        iam_client,
+        registry,
+        Arc::new(launcher_config),
+        aioverload_launcher::launch::LauncherEvents::connected(bus),
+        Some(aioverload_launcher::artifacts::Artifacts::new(
+            Arc::new(aioverload_shared::object_store::memory::InMemory::new()),
+            "test",
+        )),
+    );
+    let app_state = Arc::new(aioverload_launcher::http::AppState { launcher });
+    let router = aioverload_launcher::http::router(app_state, guard_state);
+    let daemon_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let daemon_addr = daemon_listener.local_addr()?;
+    let daemon = tokio::spawn(async move {
+        axum::serve(
+            daemon_listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .map_err(|e| format!("the launcher daemon failed: {e}"))?;
+        Ok(())
+    });
+
+    let admin = Token {
+        token: String::new(),
+        principal_id: Uuid::now_v7(),
+    };
+    let mut stack = Stack {
+        iam_base,
+        admin,
+        launcher_base: format!("http://{daemon_addr}"),
+        sandbox_base,
+        harness_base,
+        docker: docker.clone(),
+        containers: std::mem::take(started),
+        store: launcher_store,
+        workspaces: sandbox.workspaces,
+        iam_pool: iam_pool_for_stack,
+        authority: authority_for_stack,
+        nats_url,
+        daemon,
+        sandbox_task,
+        harness_task,
+        iam_server,
+    };
+    // real tokens through iam's own door
+    let admin = stack.exchange_password("admin", &admin_password).await?;
+    stack.admin = admin;
+    Ok(stack)
+}
+
+/// The launcher's configuration for the tests: the committed catalog plus
+/// the test-only fake-harness extras, profiles for every adapter kind, and
+/// the iam/sandbox/harness URLs of the stack.
+pub fn test_config(
+    iam_base: &str,
+    nats_url: &str,
+    sandbox_base: &str,
+    harness_base: &str,
+    signing_public: &str,
+    db_url: &str,
+    bin_dir: Option<&std::path::Path>,
+) -> aioverload_launcher::config::LauncherConfig {
+    use aioverload_launcher::config::{CatalogConfig, LauncherConfig};
+    let mut config = LauncherConfig::default();
+    config.iam.url = iam_base.to_string();
+    config.iam.delegation_scopes = vec!["events.agent".to_string()];
+    config.events.nats_url = Some(nats_url.to_string());
+    config.guard.token_public_key = signing_public.to_string();
+    config.db.url = db_url.to_string();
+    config.sandbox.url = sandbox_base.to_string();
+    config.harness_api.url = harness_base.to_string();
+    // the committed catalog plus the fake harnesses the tests execute
+    let mut catalog = CatalogConfig::default();
+    if let Some(fake_dir) = bin_dir {
+        let fake_dir = fake_dir.display().to_string();
+        catalog.harnesses.push(fake_harness_entry(
+            "fake-acp",
+            "acp",
+            "acp",
+            &format!("{fake_dir}/fake-acp.sh"),
+            &[],
+        ));
+        catalog.harnesses.push(fake_harness_entry(
+            "fake-claude",
+            "claude-cli",
+            "claude-stream-json",
+            &format!("{fake_dir}/fake-claude.sh"),
+            &["-p", "{prompt}", "--bare", "--output-format", "stream-json"],
+        ));
+        catalog.harnesses.push(fake_harness_entry(
+            "fake-pi",
+            "pi-rpc",
+            "pi-rpc-jsonl",
+            &format!("{fake_dir}/fake-pi.sh"),
+            &["--mode", "rpc", "--no-session"],
+        ));
+    }
+    config.catalog = catalog;
+    // profiles: every kind gets one, with a minimal environment
+    for (harness, toolset) in [
+        ("ours", "node"),
+        ("fake-acp", "node"),
+        ("fake-claude", "node"),
+        ("fake-pi", "node"),
+    ] {
+        let mut profile = aioverload_launcher::config::HarnessProfile::default();
+        profile.manifest.toolsets = vec![toolset.to_string()];
+        config.profiles.insert(harness.to_string(), profile);
+    }
+    config
+}
+
+/// One catalog entry for a fake harness the tests execute for real.
+pub fn fake_harness_entry(
+    id: &str,
+    kind: &str,
+    protocol: &str,
+    command: &str,
+    args: &[&str],
+) -> aioverload_launcher::config::HarnessEntry {
+    aioverload_launcher::config::HarnessEntry {
+        id: id.to_string(),
+        name: format!("{id} (test fake)"),
+        description: "A test fake executing the real protocol shape on the host.".to_string(),
+        kind: aioverload_launcher::harnesses::HarnessKind::parse(kind).unwrap(),
+        protocol: protocol.to_string(),
+        command: command.to_string(),
+        args: args.iter().map(|a| a.to_string()).collect(),
+        env: Default::default(),
+        capabilities: vec!["test-fake".to_string()],
+    }
+}
+
+/// The stub sandbox: the sandbox API's contract over a local workspace
+/// directory and real local process execution. The launcher drives it
+/// with the real `SandboxClient` — only the daemon behind the HTTP
+/// boundary is a double.
+pub struct StubSandbox {
+    /// The base URL.
+    pub base: String,
+    /// The server task.
+    pub task: tokio::task::JoinHandle<TestResult<()>>,
+    /// The workspaces, by env id.
+    pub workspaces: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, std::path::PathBuf>>>,
+}
+
+impl StubSandbox {
+    /// Boots the stub on an ephemeral port.
+    pub async fn start() -> TestResult<Self> {
+        use axum::extract::{Path, State};
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+        use base64::Engine;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let workspaces: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, std::path::PathBuf>>> =
+            Arc::default();
+        let state = workspaces.clone();
+        let state_for_routes = state.clone();
+
+        async fn workspace_of(
+            state: &Arc<std::sync::Mutex<std::collections::HashMap<Uuid, std::path::PathBuf>>>,
+            id: Uuid,
+        ) -> TestResult<std::path::PathBuf> {
+            state
+                .lock()
+                .unwrap()
+                .get(&id)
+                .cloned()
+                .ok_or_else(|| format!("no such environment: {id}").into())
+        }
+
+        let ws = state_for_routes.clone();
+        let create = post(move |State(_s): State<Arc<std::sync::Mutex<std::collections::HashMap<Uuid, std::path::PathBuf>>>>, axum::Json(manifest): axum::Json<aioverload_sandbox::manifest::Manifest>| {
+            let ws = ws.clone();
+            async move {
+                manifest.validate()?;
+                let env_id = Uuid::now_v7();
+                let root = std::env::temp_dir().join(format!("launcher-stub-env-{env_id}"));
+                std::fs::create_dir_all(&root)?;
+                ws.lock().unwrap().insert(env_id, root.clone());
+                let record = serde_json::json!({
+                    "env_id": env_id,
+                    "name": manifest.name,
+                    "owner": manifest.owner,
+                    "created_at": chrono::Utc::now().to_rfc3339(),
+                    "status": "ready",
+                    "network": { "name": format!("stub-{env_id}"), "internal": true },
+                    "workspace_volume": format!("stub-ws-{env_id}"),
+                    "primary_container": format!("stub-{env_id}"),
+                    "toolsets": [],
+                    "services": [],
+                });
+                Ok::<_, StubError>((
+                    axum::http::StatusCode::CREATED,
+                    axum::Json(record),
+                ))
+            }
+        });
+
+        let ws = state_for_routes.clone();
+        let inspect = get(
+            move |State(_s): State<
+                Arc<std::sync::Mutex<std::collections::HashMap<Uuid, std::path::PathBuf>>>,
+            >,
+                  Path(id): Path<Uuid>| {
+                let ws = ws.clone();
+                async move {
+                    let root = workspace_of(&ws, id).await?;
+                    let record = serde_json::json!({
+                        "env_id": id,
+                        "name": format!("stub-{id}"),
+                        "owner": "stub",
+                        "created_at": chrono::Utc::now().to_rfc3339(),
+                        "status": "ready",
+                        "network": { "name": format!("stub-{id}"), "internal": true },
+                        "workspace_volume": format!("stub-ws-{id}"),
+                        "primary_container": format!("stub-{id}"),
+                        "toolsets": [],
+                        "services": [],
+                        "workspace": root.display().to_string(),
+                    });
+                    let _ = _s;
+                    Ok::<_, StubError>(axum::Json(record))
+                }
+            },
+        );
+
+        let ws = state_for_routes.clone();
+        let exec = post(move |State(_s): State<Arc<std::sync::Mutex<std::collections::HashMap<Uuid, std::path::PathBuf>>>>, Path(id): Path<Uuid>, axum::Json(request): axum::Json<aioverload_sandbox::http::ExecRequest>| {
+            let ws = ws.clone();
+            async move {
+                let root = workspace_of(&ws, id).await?;
+                if request.cmd.is_empty() {
+                    return Err(StubError("the command must not be empty".to_string()));
+                }
+                // real local execution, the workspace as the working
+                // directory — the same NDJSON event stream the real
+                // sandbox's exec route answers with. The sandbox's
+                // in-container workspace is `/workspace`; the stub maps
+                // that prefix onto its local tempdir, the same way the
+                // real sandbox serves it inside the container
+                let map_arg = |arg: &str| -> String {
+                    let prefix = format!("{}/", aioverload_launcher::harnesses::WORKSPACE.trim_end_matches('/'));
+                    match arg.strip_prefix(&prefix) {
+                        // strip the prefix with its slash: an absolute
+                        // remainder would discard the workspace root
+                        Some(relative) => root.join(relative).to_string_lossy().into_owned(),
+                        None => arg.to_string(),
+                    }
+                };
+                let mut command = tokio::process::Command::new(&request.cmd[0]);
+                command
+                    .args(request.cmd[1..].iter().map(|arg| map_arg(arg)))
+                    .current_dir(&root)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                let mut child = command.spawn()?;
+                let mut stdout = child.stdout.take().expect("piped stdout");
+                let mut stderr = child.stderr.take().expect("piped stderr");
+                let (tx, rx) = tokio::sync::mpsc::channel::<aioverload_sandbox::exec::ExecEvent>(64);
+                let tx_for_stdout = tx.clone();
+                let tx_for_stderr = tx.clone();
+                let tx_for_exit = tx.clone();
+                drop(tx);
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut buffer = [0u8; 4096];
+                    loop {
+                        let read = stdout.read(&mut buffer).await?;
+                        if read == 0 {
+                            break;
+                        }
+                        let _ = tx_for_stdout
+                            .send(aioverload_sandbox::exec::ExecEvent::Stdout {
+                                text: String::from_utf8_lossy(&buffer[..read]).into_owned(),
+                            })
+                            .await;
+                    }
+                    Ok::<_, std::io::Error>(())
+                });
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut buffer = [0u8; 4096];
+                    loop {
+                        let read = stderr.read(&mut buffer).await?;
+                        if read == 0 {
+                            break;
+                        }
+                        let _ = tx_for_stderr
+                            .send(aioverload_sandbox::exec::ExecEvent::Stderr {
+                                text: String::from_utf8_lossy(&buffer[..read]).into_owned(),
+                            })
+                            .await;
+                    }
+                    Ok::<_, std::io::Error>(())
+                });
+                tokio::spawn(async move {
+                    let status = child.wait().await?;
+                    let _ = tx_for_exit
+                        .send(aioverload_sandbox::exec::ExecEvent::Exit {
+                            code: status.code().unwrap_or(-1),
+                        })
+                        .await;
+                    Ok::<_, std::io::Error>(())
+                });
+                // the response streams live, the way the real sandbox's
+                // exec route does: the readers and the waiter feed the
+                // channel as they happen, and the stream ends when the
+                // last sender drops — a long-running harness stays
+                // streaming, not pending
+                let stream = futures::stream::unfold(rx, |mut rx| async move {
+                    rx.recv().await.map(|event| {
+                        let mut line = serde_json::to_vec(&event).unwrap_or_default();
+                        line.push(b'\n');
+                        (Ok::<Vec<u8>, std::io::Error>(line), rx)
+                    })
+                });
+                let response = (
+                    axum::http::StatusCode::OK,
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static("application/x-ndjson"),
+                    )],
+                    axum::body::Body::from_stream(stream),
+                )
+                    .into_response();
+                Ok::<_, StubError>(response)
+            }
+        });
+
+        let ws = state_for_routes.clone();
+        let files =
+            post(
+                move |State(_s): State<
+                    Arc<std::sync::Mutex<std::collections::HashMap<Uuid, std::path::PathBuf>>>,
+                >,
+                      Path(id): Path<Uuid>,
+                      axum::Json(request): axum::Json<
+                    aioverload_sandbox::http::CopyFilesRequest,
+                >| {
+                    let ws = ws.clone();
+                    let engine = engine.clone();
+                    async move {
+                        let root = workspace_of(&ws, id).await?;
+                        match request.direction {
+                            aioverload_sandbox::http::CopyDirection::In => {
+                                let mut copied = 0;
+                                for file in &request.files {
+                                    let contents = engine.decode(&file.content_base64)?;
+                                    let path = root.join(&file.path);
+                                    if let Some(parent) = path.parent() {
+                                        std::fs::create_dir_all(parent)?;
+                                    }
+                                    std::fs::write(&path, &contents)?;
+                                    copied += 1;
+                                }
+                                Ok::<_, StubError>((
+                                    axum::http::StatusCode::OK,
+                                    axum::Json(
+                                        serde_json::json!({ "copied": copied, "files": [] }),
+                                    ),
+                                ))
+                            }
+                            aioverload_sandbox::http::CopyDirection::Out => {
+                                let mut files = Vec::new();
+                                for path in &request.paths {
+                                    let contents = std::fs::read(root.join(path))?;
+                                    files.push(serde_json::json!({
+                                        "path": path,
+                                        "content_base64": engine.encode(contents),
+                                    }));
+                                }
+                                Ok((
+                                    axum::http::StatusCode::OK,
+                                    axum::Json(serde_json::json!({ "files": files })),
+                                ))
+                            }
+                        }
+                    }
+                },
+            );
+
+        let ws = state_for_routes.clone();
+        let destroy = axum::routing::delete(
+            move |State(_s): State<
+                Arc<std::sync::Mutex<std::collections::HashMap<Uuid, std::path::PathBuf>>>,
+            >,
+                  Path(id): Path<Uuid>| {
+                let ws = ws.clone();
+                async move {
+                    let root = ws.lock().unwrap().remove(&id);
+                    if let Some(root) = root {
+                        let _ = std::fs::remove_dir_all(root);
+                    }
+                    Ok::<_, StubError>(axum::http::StatusCode::NO_CONTENT)
+                }
+            },
+        );
+
+        let app = axum::Router::new()
+            .route("/v0/envs", create)
+            .route("/v0/envs/{id}", inspect.delete(destroy))
+            .route("/v0/envs/{id}/exec", exec)
+            .route("/v0/envs/{id}/files", files)
+            .with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await?;
+            Ok(())
+        });
+        Ok(StubSandbox {
+            base: format!("http://{addr}"),
+            task,
+            workspaces,
+        })
+    }
+}
+
+/// The stub harness: the ours-harness session API's contract, one canned
+/// turn in the platform's run event vocabulary.
+pub struct StubHarness {
+    /// The base URL.
+    pub base: String,
+    /// The server task.
+    pub task: tokio::task::JoinHandle<TestResult<()>>,
+}
+
+impl StubHarness {
+    /// Boots the stub on an ephemeral port.
+    pub async fn start() -> TestResult<Self> {
+        use axum::extract::Path;
+        use axum::response::IntoResponse;
+        use axum::routing::post;
+        let sessions: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, String>>> =
+            Arc::default();
+        let sessions_for_create = sessions.clone();
+        let sessions_for_messages = sessions.clone();
+
+        let create = post(move |axum::Json(request): axum::Json<Value>| {
+            let sessions = sessions_for_create.clone();
+            async move {
+                let session_id = Uuid::now_v7();
+                let prompt = request["prompt"].as_str().unwrap_or_default().to_string();
+                sessions.lock().unwrap().insert(session_id, prompt);
+                (
+                    axum::http::StatusCode::CREATED,
+                    axum::Json(serde_json::json!({ "session_id": session_id })),
+                )
+            }
+        });
+
+        let messages = post(
+            move |Path(id): Path<Uuid>, axum::Json(request): axum::Json<Value>| {
+                let sessions = sessions_for_messages.clone();
+                async move {
+                    let known = sessions.lock().unwrap().contains_key(&id);
+                    if !known {
+                        return (
+                            axum::http::StatusCode::NOT_FOUND,
+                            axum::Json(serde_json::json!({ "error": "no such session" })),
+                        )
+                            .into_response();
+                    }
+                    let _ = request;
+                    // one canned turn in the platform's vocabulary (ADR-0011)
+                    let events = [
+                        json!({ "kind": "turn.started", "data": {} }),
+                        json!({
+                            "kind": "item.completed",
+                            "data": { "item_type": "agent_message", "text": "the stub harness answers" }
+                        }),
+                        json!({ "kind": "usage", "data": { "input_tokens": 3, "output_tokens": 5 } }),
+                        json!({ "kind": "turn.completed", "data": { "reason": "end_turn" } }),
+                    ];
+                    let body: String = events.iter().map(|event| format!("{event}\n")).collect();
+                    (
+                        axum::http::StatusCode::OK,
+                        [(
+                            axum::http::header::CONTENT_TYPE,
+                            axum::http::HeaderValue::from_static("application/x-ndjson"),
+                        )],
+                        body,
+                    )
+                        .into_response()
+                }
+            },
+        );
+
+        let stop = post(move |Path(id): Path<Uuid>| async move {
+            let _ = id;
+            axum::http::StatusCode::NO_CONTENT
+        });
+
+        let app = axum::Router::new()
+            .route("/v0/sessions", create)
+            .route("/v0/sessions/{id}/messages", messages)
+            .route("/v0/sessions/{id}/stop", stop);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await?;
+            Ok(())
+        });
+        Ok(StubHarness {
+            base: format!("http://{addr}"),
+            task,
+        })
+    }
+}

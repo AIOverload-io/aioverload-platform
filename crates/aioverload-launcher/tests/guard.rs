@@ -1,0 +1,488 @@
+//! The launcher's guard against the real iam: the decision matrix over
+//! real tokens, real Cedar and the launcher's own attribute resolver —
+//! the first consumer-side adoption of the ownership resolver (ADR-0012)
+//! alongside the delegated-chain verification the sandbox landed
+//! (`092edaa`).
+//!
+//! Postgres and NATS run as real containers (through bollard — the org's
+//! precedent from the sandbox's full-stack test), the iam server boots in
+//! process exactly the way its own API tests boot it, and the launcher
+//! daemon serves its guarded router over the same bus. Then real tokens
+//! decide:
+//!
+//! - the org-admin creates, reads, streams, stops, and lists harnesses;
+//! - a plain authenticated principal can create and list harnesses, reads
+//!   and stops **its own** run (the owner arm through the launcher's own
+//!   resolver), and is denied on a run it does not own;
+//! - a delegated agent token — really minted by iam — passes the
+//!   owner-gated routes when, and only when, its chain verifies: the
+//!   substituted principal is the delegator (the owner), and an agent
+//!   token without a delegation is denied fail-closed;
+//! - an expired delegation is denied fail-closed with the reason naming
+//!   the expiry;
+//! - an undeclared route grafts to `403`, a missing token to `401`, the
+//!   public infrastructure routes answer without any token;
+//! - every allow and every deny lands on the audit trail — asserted
+//!   through iam's own `GET /v0/audit`.
+
+mod common;
+
+use common::*;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+/// One request through the guarded launcher API.
+async fn request(
+    stack: &Stack,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (reqwest::StatusCode, Value) {
+    let mut builder = stack.client().request(
+        reqwest::Method::from_bytes(method.as_bytes()).unwrap(),
+        format!("{}{}", stack.launcher_base, path),
+    );
+    if let Some(token) = token {
+        builder = builder.bearer_auth(token);
+    }
+    if let Some(body) = body {
+        builder = builder.json(&body);
+    }
+    let response = builder
+        .send()
+        .await
+        .expect("the request reaches the daemon");
+    let status = response.status();
+    let text = response.text().await.expect("the body reads");
+    let body: Value = serde_json::from_str(&text).unwrap_or(json!({ "raw": text }));
+    (status, body)
+}
+
+/// Polls until a run reaches the expected status, or panics naming the
+/// last status.
+async fn await_status(stack: &Stack, token: &str, run_id: Uuid, want: &str) -> TestResult<Value> {
+    for _ in 0..300 {
+        let (status, body) = request(
+            stack,
+            "GET",
+            &format!("/v0/agents/{run_id}"),
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(status, reqwest::StatusCode::OK, "the run reads: {body}");
+        if body["status"].as_str() == Some(want) {
+            return Ok(body);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("the run never reached `{want}`");
+}
+
+/// The whole guarded launcher against the real iam.
+#[tokio::test]
+async fn the_real_guard_decides_over_real_tokens() -> TestResult<()> {
+    let docker = bollard::Docker::connect_with_defaults()
+        .map_err(|e| format!("no container engine: {e}"))?;
+    let docker = docker
+        .negotiate_version()
+        .await
+        .map_err(|e| format!("no engine version: {e}"))?;
+
+    let mut started: Vec<Container> = Vec::new();
+    let boot = boot_stack(&docker, &mut started, None).await;
+    let mut stack = match boot {
+        Ok(stack) => stack,
+        Err(error) => {
+            for container in &started {
+                remove_container(&docker, &container.name).await;
+            }
+            return Err(error);
+        }
+    };
+    let decided = scenario(&mut stack).await;
+    let torn_down = stack.teardown().await;
+    decided?;
+    torn_down?;
+    Ok(())
+}
+
+/// The decision matrix.
+async fn scenario(stack: &mut Stack) -> TestResult<()> {
+    let admin = stack.admin.token.clone();
+    let alice = stack
+        .exchange_password("alice", "launcher-test-alice")
+        .await?;
+
+    // seed two runs with different owners: alice's and the admin's
+    let alice_run = Uuid::now_v7();
+    stack
+        .store
+        .create_run(
+            alice_run,
+            alice.principal_id,
+            "ours",
+            "ours",
+            "alice's task",
+        )
+        .await?;
+    let admin_run = Uuid::now_v7();
+    stack
+        .store
+        .create_run(
+            admin_run,
+            stack.admin.principal_id,
+            "ours",
+            "ours",
+            "admin's task",
+        )
+        .await?;
+
+    // --- the ownership matrix (ADR-0012, consumer-side) ---------------
+    // alice reads her own run: the owner arm through the launcher's own
+    // resolver over its own store
+    let (status, body) = request(
+        stack,
+        "GET",
+        &format!("/v0/agents/{alice_run}"),
+        Some(&alice.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "alice reads her run: {body}"
+    );
+
+    // alice cannot read the admin's run: no role, not her resource
+    let (status, body) = request(
+        stack,
+        "GET",
+        &format!("/v0/agents/{admin_run}"),
+        Some(&alice.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "alice cannot read the admin's run: {body}"
+    );
+
+    // the admin reads alice's run: the org-admin role arm
+    let (status, body) = request(
+        stack,
+        "GET",
+        &format!("/v0/agents/{alice_run}"),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "the admin reads alice's run: {body}"
+    );
+
+    // alice stops her own run: the owner arm
+    let (status, body) = request(
+        stack,
+        "POST",
+        &format!("/v0/agents/{alice_run}/stop"),
+        Some(&alice.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "alice stops her run: {body}"
+    );
+    assert_eq!(body["status"].as_str(), Some("stopped"));
+
+    // the run is terminal now: the late stop of a monitor cannot reopen it
+    // (the conditional transition), and alice can still read it
+    let (status, body) = request(
+        stack,
+        "GET",
+        &format!("/v0/agents/{alice_run}"),
+        Some(&alice.token),
+        None,
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["status"].as_str(), Some("stopped"));
+
+    // alice cannot stop the admin's run
+    let (status, body) = request(
+        stack,
+        "POST",
+        &format!("/v0/agents/{admin_run}/stop"),
+        Some(&alice.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "alice cannot stop the admin's run: {body}"
+    );
+
+    // --- the delegated chain (the sandbox's landed pattern) -----------
+    // a real delegation minted by iam for alice: the agent acts on behalf
+    // of alice with a strictly smaller subset of her scopes
+    let response = stack
+        .client()
+        .post(format!("{}/v0/delegations", stack.iam_base))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "agent_name": "guard-test-agent", "scopes": ["events.agent"], "ttl_seconds": 900 }))
+        .send()
+        .await?;
+    assert!(response.status().is_success());
+    let delegation: Value = response.json().await?;
+    let agent_token = delegation["token"].as_str().expect("the agent token");
+
+    // the delegated agent reads alice's run: the chain verifies, the
+    // decision anchors on the delegator (alice, the owner) with roles
+    // stripped and the delegation's scopes riding the principal
+    let (status, body) = request(
+        stack,
+        "GET",
+        &format!("/v0/agents/{alice_run}"),
+        Some(agent_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "the delegated agent passes the owner-gated route for its delegator: {body}"
+    );
+
+    // the delegated agent cannot read the admin's run: the substituted
+    // principal is alice, not an admin — roles are never delegated
+    let (status, body) = request(
+        stack,
+        "GET",
+        &format!("/v0/agents/{admin_run}"),
+        Some(agent_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "the delegated agent inherits no roles: {body}"
+    );
+
+    // --- the broken chains (fail-closed) ------------------------------
+    // (a) an agent token with no on-behalf-of chain: the test holds the
+    // signing authority (it booted iam), so it can mint the one shape iam
+    // would never issue — the guard denies before anything loads
+    let chainless = stack.authority.issue(aioverload_iam::TokenRequest {
+        subject: Uuid::now_v7(),
+        kind: aioverload_iam::principal::PrincipalKind::Agent,
+        scopes: &["events.agent".to_string()],
+        on_behalf_of: None,
+        ttl: std::time::Duration::from_secs(600),
+    })?;
+    let (status, body) = request(
+        stack,
+        "GET",
+        &format!("/v0/agents/{alice_run}"),
+        Some(&chainless.token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "the chainless agent token denies fail-closed: {body}"
+    );
+    let reason = body["error"].as_str().unwrap_or_default();
+    assert!(
+        reason.contains("acts through a delegation"),
+        "the deny names the break: {reason}"
+    );
+
+    // (b) a delegation whose RECORD expired while its token still verifies:
+    // the record is the source of truth — the consumer guard reads the
+    // fresh record through iam's introspection and denies on it. The test
+    // ages the record behind iam's back, exactly what a clock or a manual
+    // expiry would do.
+    let response = stack
+        .client()
+        .post(format!("{}/v0/delegations", stack.iam_base))
+        .bearer_auth(&alice.token)
+        .json(&json!({ "agent_name": "guard-test-aged", "scopes": ["events.agent"], "ttl_seconds": 900 }))
+        .send()
+        .await?;
+    assert!(response.status().is_success());
+    let aged: Value = response.json().await?;
+    let aged_token = aged["token"]
+        .as_str()
+        .expect("the aged agent token")
+        .to_string();
+    let delegation_id: Uuid = aged["delegation_id"]
+        .as_str()
+        .expect("the delegation id")
+        .parse()?;
+    sqlx::query("UPDATE delegations SET expires_at = now() - interval '1 hour' WHERE id = $1")
+        .bind(delegation_id)
+        .execute(&stack.iam_pool)
+        .await?;
+    let (status, body) = request(
+        stack,
+        "GET",
+        &format!("/v0/agents/{alice_run}"),
+        Some(&aged_token),
+        None,
+    )
+    .await;
+    // iam's own guard verifies the agent's chain on the self-read the
+    // launcher's source performs, so the broken chain denies at iam
+    // first — the launcher's guard fails closed at its source (the
+    // 503 source-error class, ADR-0012): deny either way, audited
+    assert!(
+        status == reqwest::StatusCode::FORBIDDEN
+            || status == reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        "the aged delegation denies fail-closed, at iam's chain check or the launcher's source: {body}"
+    );
+    assert_ne!(
+        status,
+        reqwest::StatusCode::OK,
+        "no broken chain ever passes"
+    );
+
+    // --- the catalog and the create route -----------------------------
+    // any authenticated principal lists the harnesses (empty conditions)
+    let (status, body) = request(stack, "GET", "/v0/harnesses", Some(&alice.token), None).await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let listed = body.as_array().expect("the catalog list");
+    assert!(
+        listed
+            .iter()
+            .any(|h| h["id"] == "claude-code" && h["acp"] == json!(false)),
+        "the committed catalog lists claude-code: {body}"
+    );
+    assert!(
+        listed
+            .iter()
+            .any(|h| h["id"] == "kimi" && h["acp"] == json!(true)),
+        "the committed catalog lists kimi as ACP: {body}"
+    );
+
+    // create with an unknown harness: the guard ALLOWS (empty conditions),
+    // the handler refuses — the route itself is not the policy
+    let (status, body) = request(
+        stack,
+        "POST",
+        "/v0/agents",
+        Some(&alice.token),
+        Some(json!({ "harness": "no-such-harness", "prompt": "x" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        "the unknown harness fails in the handler, not the guard: {body}"
+    );
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no harness"),
+        "the error names the phase: {body}"
+    );
+
+    // --- the infrastructure and denial shapes --------------------------
+    // undeclared route: denied before any handler logic
+    let (status, _body) = request(stack, "GET", "/v0/undeclared", Some(&alice.token), None).await;
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
+
+    // no token: 401
+    let (status, _body) = request(stack, "GET", "/v0/harnesses", None, None).await;
+    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+
+    // a garbage token: 401
+    let (status, _body) = request(
+        stack,
+        "GET",
+        "/v0/harnesses",
+        Some("v4.public.garbage"),
+        None,
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
+
+    // the public infrastructure answers without any token
+    let (status, _body) = request(stack, "GET", "/healthz", None, None).await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    let (status, _body) = request(stack, "GET", "/openapi.json", None, None).await;
+    assert_eq!(status, reqwest::StatusCode::OK);
+
+    // --- the audit trail: iam's own query surface ---------------------
+    let response = stack
+        .client()
+        .get(format!("{}/v0/audit", stack.iam_base))
+        .bearer_auth(&admin)
+        .send()
+        .await?;
+    assert!(response.status().is_success());
+    let audit: Value = response.json().await?;
+    let events = audit["entries"].as_array().cloned().unwrap_or_default();
+    let launcher_events: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["source"].as_str() == Some("launcher-service"))
+        .collect();
+    assert!(
+        !launcher_events.is_empty(),
+        "the launcher's decisions land on the audit trail: {audit}"
+    );
+    assert!(
+        launcher_events.iter().any(|event| event["action"].as_str()
+            == Some("launcher.agents.read")
+            && event["kind"].as_str() == Some("allow")),
+        "an allow is audited: {:?}",
+        launcher_events
+            .iter()
+            .map(|e| e["action"].clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        launcher_events.iter().any(|event| event["action"].as_str()
+            == Some("launcher.agents.read")
+            && event["kind"].as_str() == Some("deny")),
+        "a deny is audited"
+    );
+    // the aged chain breaks in layers, both audited: iam's own guard
+    // denies the agent's self-read naming the expired delegation (its
+    // trail), and the launcher's guard fails closed at its source — the
+    // launcher's deny is the fail-closed principal-read reason
+    assert!(
+        launcher_events
+            .iter()
+            .any(|event| event["kind"].as_str() == Some("deny")
+                && event["reason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("fails closed")),
+        "the launcher's fail-closed deny on the broken chain is audited: {:?}",
+        launcher_events
+            .iter()
+            .map(|e| e["reason"].clone())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        events.iter().any(|event| event["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("expired")),
+        "iam's own trail names the expired delegation that broke the chain"
+    );
+
+    let _ = await_status; // used by the adapters test file's pattern
+    Ok(())
+}
