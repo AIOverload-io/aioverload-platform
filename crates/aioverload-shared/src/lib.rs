@@ -1,6 +1,8 @@
 //! Shared base for AiOverload Rust apps: common CLI flags, layered configuration,
 //! logging, and optional OTLP traces + metrics, all wired up by [`init`].
 
+#![deny(missing_docs)]
+
 pub mod cli;
 pub mod config;
 pub mod logging;
