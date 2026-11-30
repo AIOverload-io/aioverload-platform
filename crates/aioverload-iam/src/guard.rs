@@ -1,8 +1,9 @@
 //! The HTTP guard: every request becomes a Cedar decision, or a denial.
 //!
 //! Routes declare their action/resource contract; the guard turns each
-//! incoming request into the single [`crate::authorizer::authorize`] call and
-//! refuses everything else:
+//! incoming request into the single
+//! [`Authorizer::authorize`](crate::authorizer::Authorizer::authorize) call
+//! and refuses everything else:
 //!
 //! 1. the contract registry resolves the `(method, path)` pair — a route
 //!    without a declared contract is **denied** (`403`) before any handler
@@ -18,7 +19,7 @@
 //!    closed).
 //!
 //! The infrastructure routes (the OpenAPI document) are declared in the
-//! [`Guard::public`] list; they are the only requests that reach a handler
+//! guard's public list; they are the only requests that reach a handler
 //! without a contract.
 //!
 //! # Examples
