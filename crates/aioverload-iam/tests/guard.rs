@@ -508,20 +508,22 @@ async fn a_failing_attribute_resolver_fails_closed_and_names_the_reason() -> Tes
         "a broken resolver fails closed: {body}"
     );
 
-    // The denial is on the trail and names the resolution failure.
+    // The denial is on the trail, names the resolution failure, and — as the
+    // middleware writes source-failure events — names the attempted action.
     let recorded = sink.0.lock().expect("the recording sink");
     assert!(
         recorded
             .iter()
             .any(|event| event.kind == aioverload_iam::AuditKind::Deny
+                && event.action == "iam.guard.owner-check"
                 && event
                     .reason
                     .as_deref()
                     .is_some_and(|reason| reason.contains("could not be resolved"))),
-        "the audited deny names the attribute failure: {:?}",
+        "the audited deny names the action and the attribute failure: {:?}",
         recorded
             .iter()
-            .map(|event| event.reason.clone())
+            .map(|event| (event.action.clone(), event.reason.clone()))
             .collect::<Vec<_>>()
     );
     Ok(())

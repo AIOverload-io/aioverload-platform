@@ -122,6 +122,11 @@ pub struct Who {
     /// service's [`crate::resource::AttributeResolver`] names as the
     /// resource's owners, e.g. an environment's creator, a delegation's
     /// delegator and agent. Never derived from client input.
+    ///
+    /// Declare `owner` only on per-request resource routes (a path or query
+    /// param id): on a literal-id collection route the resolver fails to
+    /// parse the literal as a uuid and denies — fail-closed and
+    /// misdeclare-safe, but an accidental trip.
     #[serde(default)]
     pub owner: bool,
 }
