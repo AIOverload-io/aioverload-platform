@@ -6,12 +6,24 @@
       {
         "ordinal": 0,
         "name": "direction",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "scope_subjects",
+            "name": "direction"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "subject",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "scope_subjects",
+            "name": "subject"
+          }
+        }
       }
     ],
     "parameters": {
