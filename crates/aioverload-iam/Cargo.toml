@@ -1,0 +1,25 @@
+[package]
+name = "aioverload-iam"
+description = "IAM core library for the AiOverload platform: principals and delegation, PASETO v4 tokens, argon2id API keys, Cedar policies, the authorizer and the HTTP guard, scoped NATS credentials and audit events."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+aioverload-events = { workspace = true }
+aioverload-shared = { workspace = true }
+argon2 = { workspace = true }
+axum = { workspace = true }
+base64 = { workspace = true }
+cedar-policy = { workspace = true }
+chrono = { workspace = true }
+nkeys = { workspace = true }
+pasetors = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

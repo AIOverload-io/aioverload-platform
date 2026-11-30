@@ -1,0 +1,27 @@
+[package]
+name = "aioverload-iam-server"
+description = "The deployable IAM API: token exchange, delegations, NATS credentials, principal, role and API-key administration, the audit query, and the Cedar policy generator fed by route contracts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+aioverload-events = { workspace = true }
+aioverload-iam = { workspace = true }
+aioverload-shared = { workspace = true }
+argon2 = { workspace = true }
+axum = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+tokio = { workspace = true }
+utoipa = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+reqwest = { workspace = true }
+testcontainers = { workspace = true }
+testcontainers-modules = { workspace = true }
+tokio = { workspace = true }
