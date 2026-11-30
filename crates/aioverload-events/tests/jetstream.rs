@@ -265,3 +265,54 @@ async fn poison_messages_can_be_terminated_without_infinite_redelivery() -> Test
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn publish_with_id_deduplicates_within_the_duplicate_window() -> TestResult {
+    let (_container, url) = start_nats().await?;
+    let bus = EventBus::connect(&url).await?;
+    let jetstream = bus.jetstream();
+    let stream = jetstream.get_or_create_stream(&sandbox_spec()?).await?;
+
+    let subject = Subject::new("sandbox", Version::V0, "env.created")?;
+    let first = jetstream
+        .publish_with_id(
+            &subject,
+            &EventEnvelope::new("sandbox-service", env_created("one")),
+            "stable-id",
+        )
+        .await?;
+    assert!(!first.duplicate);
+
+    // Same id, different payload: stored once, flagged duplicate.
+    let second = jetstream
+        .publish_with_id(
+            &subject,
+            &EventEnvelope::new("sandbox-service", env_created("two")),
+            "stable-id",
+        )
+        .await?;
+    assert!(
+        second.duplicate,
+        "the same Nats-Msg-Id within the window dedups"
+    );
+    assert_eq!(
+        second.sequence, first.sequence,
+        "the duplicate ack points at the stored message"
+    );
+
+    // Plain publish sends no id, so it never deduplicates.
+    let third = jetstream
+        .publish(
+            &subject,
+            &EventEnvelope::new("sandbox-service", env_created("three")),
+        )
+        .await?;
+    assert!(!third.duplicate);
+
+    let info = stream.info().await?;
+    assert_eq!(
+        info.state.messages, 2,
+        "two stored messages: one id-deduped, one plain"
+    );
+    Ok(())
+}

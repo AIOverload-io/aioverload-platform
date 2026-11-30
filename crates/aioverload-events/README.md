@@ -94,9 +94,12 @@ attach extension data without inventing a new event type.
   `EventBus::serve` for the responder side). Transport failures are retried; handler errors
   are valid responses and are not.
 - [`stream`](src/stream.rs): JetStream wrapper — declarative `StreamSpec`/`ConsumerSpec`,
-  `get_or_create_stream` at startup, publish with a `PublishAck`, durable consumers that
-  replay the whole history when they are new and resume when they exist, explicit acks
-  with `ack_wait` redelivery.
+  `get_or_create_stream` at startup, publish with a `PublishAck` (`publish_with_id` adds a
+  `Nats-Msg-Id` so the stream's `duplicate_window` actually deduplicates), durable consumers
+  that replay the whole history when they are new and resume when they exist, explicit acks
+  with `ack_wait` redelivery. A message that cannot be parsed surfaces as
+  `ConsumeError::Malformed` carrying the raw JetStream message, so poison messages can be
+  skipped or terminated instead of redelivering forever.
 
 ## The schema contract gate
 

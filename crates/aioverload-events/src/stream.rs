@@ -30,6 +30,7 @@ use std::time::Duration;
 
 use aioverload_shared::tracing;
 use aioverload_shared::tracing::instrument::Instrument;
+use async_nats as nats;
 use async_nats::jetstream;
 use futures::StreamExt;
 use serde::Serialize;
@@ -125,8 +126,11 @@ impl JetStream {
     }
 
     /// Publishes a typed event envelope on a validated subject and returns the
-    /// server's acknowledgment: durable delivery, with deduplication within the
-    /// stream's `duplicate_window`.
+    /// server's acknowledgment: durable delivery.
+    ///
+    /// No deduplication happens on this path: the stream's `duplicate_window` only
+    /// bites when a message carries a `Nats-Msg-Id` header, which plain publish never
+    /// sets. Use [`JetStream::publish_with_id`] for that.
     ///
     /// # Errors
     ///
@@ -158,6 +162,48 @@ impl JetStream {
         .instrument(span)
         .await
     }
+
+    /// Like [`JetStream::publish`], with a deduplication id: the message carries the
+    /// `Nats-Msg-Id` header, so re-publishing the same id within the stream's
+    /// `duplicate_window` stores the event once and the second [`PublishAck`] reports
+    /// `duplicate == true` with the original stream sequence.
+    ///
+    /// The id should be stable and bounded (an envelope id, a content hash): the
+    /// server keeps a window of them per stream.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`JetStream::publish`].
+    pub async fn publish_with_id<T: Serialize>(
+        &self,
+        subject: &Subject,
+        envelope: &EventEnvelope<T>,
+        message_id: &str,
+    ) -> SharedResult<PublishAck> {
+        let span = tracing::debug_span!(
+            "events.jetstream.publish",
+            subject = %subject,
+            event_id = %envelope.id,
+            source = %envelope.source,
+            message_id = %message_id
+        );
+        async {
+            let payload = serde_json::to_vec(envelope)
+                .map_err(|e| format!("failed to serialize event for `{subject}`: {e}"))?;
+            let mut headers = nats::HeaderMap::new();
+            headers.insert(nats::header::NATS_MESSAGE_ID, message_id.to_owned());
+            let ack = self
+                .context
+                .publish_with_headers(subject.to_string(), headers, payload.into())
+                .await
+                .map_err(|e| format!("failed to publish on `{subject}`: {e}"))?
+                .await
+                .map_err(|e| format!("no JetStream acknowledgment for `{subject}`: {e}"))?;
+            Ok(ack)
+        }
+        .instrument(span)
+        .await
+    }
 }
 
 /// Declarative JetStream configuration: which subjects a stream captures and how it
@@ -172,7 +218,8 @@ pub struct StreamSpec {
     pub storage: Storage,
     /// How long messages are kept.
     pub retention: Retention,
-    /// Server-side deduplication window for [`JetStream::publish`].
+    /// Server-side deduplication window, active for messages published with an id
+    /// through [`JetStream::publish_with_id`].
     pub duplicate_window: Duration,
 }
 
