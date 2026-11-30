@@ -1,0 +1,225 @@
+//! Guard security tests against the committed Cedar contracts: the
+//! fail-closed promises of the middleware, proven over real HTTP calls into
+//! the layer — a decision that cannot be audited is not allowed to stand,
+//! and the same request flows when the audit trail is healthy.
+//!
+//! The store is loaded with the *committed* contracts under
+//! `contracts/cedar/` — the same data the service syncs into Postgres — so
+//! these tests exercise the real authorization surface, not a fixture.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use aioverload_iam::guard::{DelegationRecord, PrincipalRecord, PrincipalSource, ResourceSelector};
+use aioverload_iam::{
+    Access, AuditEvent, AuditSink, Authorizer, BoxFuture, Guard, PolicyStore, PrincipalKind,
+    ResourceSpec, RouteContract, SharedResult, TokenAuthority, TokenRequest, Who,
+};
+use tower::util::ServiceExt;
+use uuid::Uuid;
+
+/// Everything a test can fail with.
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// The workspace root, `..` from this crate's manifest.
+fn workspace_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+/// Loads the committed Cedar contracts: the schema JSON and the baseline
+/// policies split back into their `@id`-annotated units. Same shape as the
+/// policy tests' loader — the committed data is the fixture.
+fn committed_contracts() -> TestResult<(serde_json::Value, Vec<aioverload_iam::policy::PolicyText>)>
+{
+    use aioverload_iam::policy::PolicyText;
+    let root = workspace_root();
+    let schema: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
+        root.join("contracts/cedar/schema.json"),
+    )?)?;
+    let baseline = std::fs::read_to_string(root.join("contracts/cedar/baseline.cedar"))?;
+    let mut policies = Vec::new();
+    for block in baseline.split("\n\n") {
+        let trimmed = block.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let id = trimmed
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("@id(\"")?
+                    .strip_suffix("\")")?
+                    .parse::<String>()
+                    .ok()
+            })
+            .ok_or_else(|| format!("a baseline block misses its @id: {trimmed}"))?;
+        policies.push(PolicyText {
+            id,
+            cedar: trimmed.lines().skip(2).collect::<Vec<_>>().join("\n"),
+        });
+    }
+    Ok((schema, policies))
+}
+
+/// An audit sink that always fails: the broken trail.
+struct BrokenSink;
+
+impl AuditSink for BrokenSink {
+    fn audit<'a>(&'a self, _event: &'a AuditEvent) -> BoxFuture<'a, SharedResult<()>> {
+        Box::pin(std::future::ready(Err("the audit store is down".into())))
+    }
+}
+
+/// An audit sink that records every event: the healthy trail.
+struct RecordingSink(std::sync::Mutex<Vec<AuditEvent>>);
+
+impl AuditSink for RecordingSink {
+    fn audit<'a>(&'a self, event: &'a AuditEvent) -> BoxFuture<'a, SharedResult<()>> {
+        self.0
+            .lock()
+            .expect("the recording sink")
+            .push(event.clone());
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+/// A principal source answering with one fixed record: the org-admin behind
+/// the token, with no delegation.
+struct FixedSource(PrincipalRecord);
+
+impl PrincipalSource for FixedSource {
+    fn load(&self, _id: Uuid) -> BoxFuture<'_, SharedResult<Option<PrincipalRecord>>> {
+        Box::pin(std::future::ready(Ok(Some(self.0.clone()))))
+    }
+
+    fn delegation(&self, _id: Uuid) -> BoxFuture<'_, SharedResult<Option<DelegationRecord>>> {
+        Box::pin(std::future::ready(Ok(None)))
+    }
+}
+
+/// One guarded app: a single route whose contract is allowed for org-admins
+/// by the committed Cedar baseline (`iam.principal.list` on a Principal
+/// resource), guarded by the real middleware with the given audit sink.
+fn guarded_app(audit: Arc<dyn AuditSink>) -> TestResult<(axum::Router, String)> {
+    let (store, _) = {
+        let store = Arc::new(PolicyStore::new());
+        let (schema, policies) = committed_contracts()?;
+        store.reload(&schema, &policies)?;
+        (store, ())
+    };
+    let authorizer = Arc::new(Authorizer::new(store));
+    let authority = Arc::new(TokenAuthority::generate()?);
+    let principal_id = Uuid::now_v7();
+    let record = PrincipalRecord {
+        id: principal_id,
+        kind: PrincipalKind::Human,
+        name: "auditor".to_string(),
+        roles: vec!["org-admin".to_string()],
+        scopes: Vec::new(),
+        disabled: false,
+    };
+    let source = Arc::new(FixedSource(record));
+    let contract = RouteContract {
+        method: "GET".to_string(),
+        path: "/guard/check".to_string(),
+        operation_id: "guard_check".to_string(),
+        action: "iam.principal.list".to_string(),
+        resource: ResourceSpec {
+            kind: "Principal".to_string(),
+            selector: ResourceSelector::Literal {
+                id: "all".to_string(),
+            },
+        },
+        access: Access::SignedIn,
+        who: Who {
+            roles: Vec::new(),
+            self_resource: false,
+        },
+    };
+    let guard = Arc::new(Guard::new(
+        vec![contract],
+        authority.clone(),
+        source,
+        authorizer,
+        audit,
+        Vec::new(),
+        "iam-test",
+    ));
+    let app = axum::Router::new()
+        .route("/guard/check", axum::routing::get(|| async { "checked" }))
+        .layer(axum::middleware::from_fn_with_state(
+            guard,
+            aioverload_iam::guard::guard_middleware,
+        ));
+    let issued = authority.issue(TokenRequest {
+        subject: principal_id,
+        kind: PrincipalKind::Human,
+        scopes: &[],
+        on_behalf_of: None,
+        ttl: Duration::from_secs(60),
+    })?;
+    Ok((app, issued.token))
+}
+
+/// A GET on the guarded route with the given bearer token. The real server
+/// supplies the connect info through `into_make_service_with_connect_info`;
+/// a one-shot request carries it as a manually inserted extension.
+async fn request(app: axum::Router, token: &str) -> TestResult<(axum::http::StatusCode, String)> {
+    let mut request = axum::http::Request::builder()
+        .method("GET")
+        .uri("/guard/check")
+        .header("authorization", format!("Bearer {token}"))
+        .body(axum::body::Body::empty())?;
+    request.extensions_mut().insert(axum::extract::ConnectInfo(
+        "127.0.0.1:42424".parse::<std::net::SocketAddr>()?,
+    ));
+    let response = app.oneshot(request).await?;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+#[tokio::test]
+async fn an_unauditable_allow_is_withdrawn() -> TestResult {
+    let (app, token) = guarded_app(Arc::new(BrokenSink))?;
+
+    // The Cedar policies would allow this org-admin request — but the audit
+    // sink is broken, so the allow is withdrawn instead of standing
+    // unaudited: the response is a failure, never the handler's 200.
+    let (status, body) = request(app, &token).await?;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "an allow that cannot be audited must not stand"
+    );
+    assert!(
+        body.contains("withdrawn"),
+        "the withdrawal says so: {status} {body}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_same_request_flows_when_the_trail_is_healthy() -> TestResult {
+    let sink = Arc::new(RecordingSink(std::sync::Mutex::new(Vec::new())));
+    let (app, token) = guarded_app(sink.clone())?;
+
+    // The control: with a working sink the same request reaches the handler.
+    let (status, body) = request(app, &token).await?;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::OK,
+        "a healthy audit trail must not block an allowed request: {body}"
+    );
+    assert_eq!(body, "checked", "the handler ran");
+
+    // And the decision was audited as an allow with the contract's action.
+    let recorded = sink.0.lock().expect("the recording sink");
+    assert!(
+        recorded
+            .iter()
+            .any(|event| event.kind == aioverload_iam::AuditKind::Allow
+                && event.action == "iam.principal.list"),
+        "the allow must be on the trail"
+    );
+    Ok(())
+}

@@ -37,6 +37,9 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 struct Api {
     /// The bound base URL, e.g. `http://127.0.0.1:12345`.
     base: String,
+    /// The test Postgres URL — for mid-life row surgery the route surface
+    /// does not offer yet (e.g. revoking a delegation directly).
+    db_url: String,
     /// Holds the containers alive.
     _postgres: ContainerAsync<Postgres>,
     /// The NATS container, when the test started one.
@@ -103,7 +106,7 @@ async fn start_api_with(
     };
 
     let mut config = Config::default();
-    config.db.url = db_url;
+    config.db.url = db_url.clone();
     config.token.ttl_seconds = 900;
     config.policy.reload_seconds = 3600; // no reload noise in tests
     config.exchange.rate_limit_per_minute = 100; // most tests don't rate-limit
@@ -171,6 +174,7 @@ async fn start_api_with(
 
     let api = Api {
         base: format!("http://{addr}"),
+        db_url,
         _postgres: postgres,
         _nats: nats,
         server,
@@ -680,6 +684,198 @@ async fn delegations_mint_strictly_smaller_scope_subsets() -> TestResult {
             .iter()
             .any(|entry| entry["action"] == "iam.delegation.create"),
         "the delegation is audited"
+    );
+    Ok(())
+}
+
+/// A client speaking for an agent (the minted delegation token).
+fn agent_client(token: &str) -> TestResult<reqwest::Client> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert(
+        reqwest::header::AUTHORIZATION,
+        reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))?,
+    );
+    Ok(reqwest::Client::builder()
+        .default_headers(headers)
+        .build()?)
+}
+
+/// Mints a delegation as the given caller: an agent token plus the record id.
+async fn mint_delegation(
+    api: &Api,
+    caller: &Token,
+    agent_name: &str,
+    scopes: &[&str],
+) -> TestResult<(String, Uuid)> {
+    let response = api
+        .client(caller)
+        .post(format!("{}/v0/delegations", api.base))
+        .json(&json!({
+            "agent_name": agent_name,
+            "scopes": scopes,
+            "ttl_seconds": 600,
+        }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 201, "the delegation must mint");
+    let delegation: Value = response.json().await?;
+    Ok((
+        delegation["token"]
+            .as_str()
+            .expect("the agent token")
+            .to_string(),
+        delegation["delegation_id"]
+            .as_str()
+            .expect("the delegation id")
+            .parse()?,
+    ))
+}
+
+/// The guard's answer for an agent self-minting NATS credentials.
+async fn agent_nats_status(api: &Api, client: &reqwest::Client) -> TestResult<(u16, String)> {
+    let response = client
+        .post(format!("{}/v0/nats-credentials", api.base))
+        .send()
+        .await?;
+    let status = response.status().as_u16();
+    let body: Value = response.json().await?;
+    Ok((
+        status,
+        body["error"].as_str().unwrap_or_default().to_string(),
+    ))
+}
+
+/// Runs one row-surgery statement against the test Postgres — the mid-life
+/// changes the v0 surface does not expose (revocation, expiry).
+async fn surgery(api: &Api, statement: &'static str, id: Uuid) -> TestResult<u64> {
+    let pool = sqlx::postgres::PgPool::connect(&api.db_url).await?;
+    let result = sqlx::query(statement).bind(id).execute(&pool).await?;
+    Ok(result.rows_affected())
+}
+
+#[tokio::test]
+async fn a_delegation_revoked_mid_life_denies_the_agent() -> TestResult {
+    let (api, admin) = start_api().await?;
+    let ada = create_user(
+        &api,
+        &admin,
+        "ada-revoke",
+        "pw-ada-revoke",
+        &[],
+        &["events.sandbox", "events.agent"],
+    )
+    .await?;
+
+    let (token, delegation_id) =
+        mint_delegation(&api, &ada, "ada-revoked-agent", &["events.sandbox"]).await?;
+    let client = agent_client(&token)?;
+
+    // Baseline: the fresh delegation lets the agent act.
+    let (status, _) = agent_nats_status(&api, &client).await?;
+    assert_eq!(status, 200, "a live delegation must let the agent act");
+
+    // Revoke the delegation in the store mid-life, the way an operator or a
+    // future revoke endpoint would.
+    let rows = surgery(
+        &api,
+        "UPDATE delegations SET revoked_at = now() WHERE id = $1",
+        delegation_id,
+    )
+    .await?;
+    assert_eq!(rows, 1, "the delegation row exists");
+
+    // The guard denies the same token on its next use, and says why.
+    let (status, reason) = agent_nats_status(&api, &client).await?;
+    assert_eq!(status, 403, "a revoked delegation must deny");
+    assert!(
+        reason.contains("revoked"),
+        "the denial names the revocation: {reason}"
+    );
+
+    // And the denial is on the audit trail.
+    let response = api
+        .client(&admin)
+        .get(format!("{}/v0/audit?kind=deny&limit=50", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let page: Value = response.json().await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| {
+                entry["action"] == "iam.nats.mint"
+                    && entry["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("revoked"))
+            }),
+        "the revocation denial is audited"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_delegation_expired_mid_life_denies_the_agent() -> TestResult {
+    let (api, admin) = start_api().await?;
+    let ada = create_user(
+        &api,
+        &admin,
+        "ada-expire",
+        "pw-ada-expire",
+        &[],
+        &["events.sandbox", "events.agent"],
+    )
+    .await?;
+
+    let (token, delegation_id) =
+        mint_delegation(&api, &ada, "ada-expired-agent", &["events.sandbox"]).await?;
+    let client = agent_client(&token)?;
+
+    // Baseline: the fresh delegation lets the agent act.
+    let (status, _) = agent_nats_status(&api, &client).await?;
+    assert_eq!(status, 200, "a live delegation must let the agent act");
+
+    // Expire the delegation in the store mid-life — while the agent token
+    // itself is still within its own ttl.
+    let rows = surgery(
+        &api,
+        "UPDATE delegations SET expires_at = now() - interval '1 second' WHERE id = $1",
+        delegation_id,
+    )
+    .await?;
+    assert_eq!(rows, 1, "the delegation row exists");
+
+    // The guard denies on the delegation record: fresh scopes and expiry are
+    // the store's truth over the token's claims.
+    let (status, reason) = agent_nats_status(&api, &client).await?;
+    assert_eq!(status, 403, "an expired delegation must deny");
+    assert!(
+        reason.contains("expired"),
+        "the denial names the expiry: {reason}"
+    );
+
+    // And the denial is on the audit trail.
+    let response = api
+        .client(&admin)
+        .get(format!("{}/v0/audit?kind=deny&limit=50", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let page: Value = response.json().await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| {
+                entry["action"] == "iam.nats.mint"
+                    && entry["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("expired"))
+            }),
+        "the expiry denial is audited"
     );
     Ok(())
 }
