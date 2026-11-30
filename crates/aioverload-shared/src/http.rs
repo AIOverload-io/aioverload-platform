@@ -513,6 +513,18 @@ mod tests {
         assert!(uuid::Uuid::parse_str(&id).is_ok());
     }
 
+    /// Pins the boundary: exactly 128 characters is the last honored length
+    /// (129 and above are replaced by a generated id).
+    #[tokio::test]
+    async fn boundary_length_request_id_honored() {
+        let id = "a".repeat(MAX_INCOMING_REQUEST_ID);
+        let app = bootstrap(service()).build().unwrap();
+        let (status, echoed, body) = request(app, "/v0/echo", Some(&id)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(echoed.as_deref(), Some(id.as_str()), "128 chars is honored");
+        assert_eq!(body, id, "the handler sees the same id");
+    }
+
     #[tokio::test]
     async fn openapi_mounted_when_provided() {
         let document = "{\"openapi\": \"3.1.0\", \"info\": {\"title\": \"svc\"}}";
