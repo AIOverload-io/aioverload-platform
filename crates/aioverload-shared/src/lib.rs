@@ -2,7 +2,8 @@
 //! logging, and optional OTLP traces + metrics, all wired up by [`init`].
 //! Optional capabilities sit behind cargo features, off by default so
 //! dependents gain nothing unless they opt in — the common axum service
-//! bootstrap (module `http`, feature `http`).
+//! bootstrap (module `http`, feature `http`) and the S3-compatible object
+//! storage client (module `objects`, feature `objects`).
 
 #![deny(missing_docs)]
 
@@ -13,6 +14,8 @@ pub mod observability;
 
 #[cfg(feature = "http")]
 pub mod http;
+#[cfg(feature = "objects")]
+pub mod objects;
 
 // re-exported so consuming apps share the same version-sensitive crates
 pub use clap;
@@ -21,6 +24,8 @@ pub use tracing;
 
 #[cfg(feature = "http")]
 pub use axum;
+#[cfg(feature = "objects")]
+pub use object_store;
 
 pub use observability::ObservabilityGuard;
 

@@ -10,6 +10,7 @@ description = "Shared base for AiOverload Rust apps: CLI flags, layered config, 
 # Off by default: every service builds on this crate and must not silently
 # gain heavy dependencies — each service opts into what it serves/uses.
 http = ["dep:axum", "dep:tokio", "dep:uuid"]
+objects = ["dep:object_store"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -26,6 +27,9 @@ tracing-opentelemetry = { version = "0.34", default-features = false }
 axum = { version = "0.8", optional = true }
 tokio = { version = "1", optional = true, features = ["net", "signal"] }
 uuid = { version = "1", optional = true, features = ["v7"] }
+
+# objects feature: the S3-compatible object storage client (src/objects.rs)
+object_store = { version = "0.14", optional = true, default-features = false, features = ["aws"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "io-util"] }
