@@ -70,7 +70,7 @@ The `s3` config section (normal layering: `MYAPP_S3__…` env vars nest under `s
 | field | env | default | meaning |
 |---|---|---|---|
 | `endpoint` | `S3__ENDPOINT` | unset | S3 API endpoint override, e.g. `http://seaweedfs:8333`; unset = real AWS S3, addressed by region |
-| `bucket` | `S3__BUCKET` | — | bucket name (S3 rules: 3–63 chars of lowercase letters, digits, dots, hyphens) |
+| `bucket` | `S3__BUCKET` | — | bucket name (enforced subset: 3–63 chars of lowercase letters, digits, dots, hyphens; AWS's stricter edges — leading/trailing dots or hyphens, adjacent dots — are the backend's to reject) |
 | `region` | `S3__REGION` | unset (`us-east-1` in object_store) | signing region |
 | `access_key_id` | `S3__ACCESS_KEY_ID` | — | static credentials, required as a pair |
 | `secret_access_key` | `S3__SECRET_ACCESS_KEY` | — | static credentials, required as a pair |

@@ -24,8 +24,12 @@ pub struct ObjectStorageConfig {
     /// platform's SeaweedFS; unset means real AWS S3, addressed by region.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
-    /// The bucket name, per S3 rules: 3-63 characters of lowercase letters,
-    /// digits, dots and hyphens.
+    /// The bucket name. This config enforces a conservative subset of the S3
+    /// bucket rules — 3-63 characters of lowercase letters, digits, dots and
+    /// hyphens — enough to catch config mistakes (empty, spaces, slashes,
+    /// uppercase); AWS's stricter edges (leading or trailing dots or hyphens,
+    /// adjacent dots, reserved prefixes) are left to the backend to reject,
+    /// because backends differ and the platform default (SeaweedFS) is laxer.
     pub bucket: String,
     /// The region used for signing; `object_store` defaults to `us-east-1`
     /// when unset.
@@ -100,10 +104,13 @@ impl ObjectStorageConfig {
     }
 }
 
-/// The bucket name, trimmed, when it satisfies the S3 rules this config
-/// enforces (a conservative subset: 3-63 characters of lowercase letters,
-/// digits, dots and hyphens) — the charset check also catches the silent
-/// misrouting of a bucket containing `/`.
+/// The bucket name, trimmed, when it satisfies the subset of the S3 rules
+/// this config enforces: 3-63 characters of lowercase letters, digits, dots
+/// and hyphens. Deliberately not enforced: AWS's stricter edges (leading or
+/// trailing dots or hyphens, adjacent dots, reserved prefixes) — backends
+/// differ, and the charset check already catches the silent misrouting of a
+/// bucket containing `/`. [`ObjectStorageConfig::bucket`] states the same
+/// contract.
 fn valid_bucket(bucket: &str) -> SharedResult<String> {
     let bucket = bucket.trim();
     let charset = bucket
@@ -278,6 +285,22 @@ mod tests {
             assert!(
                 error.contains("bucket"),
                 "the error should name the bucket for {bucket:?}: {error}"
+            );
+        }
+    }
+
+    /// Pins the subset's lax edges the docs state: AWS's stricter rules are
+    /// the backend's to enforce, not this config's — these would fail on real
+    /// AWS but must resolve here.
+    #[test]
+    fn lax_bucket_edges_are_accepted() {
+        for bucket in ["-abc", "abc-", "a..c", "a.b."] {
+            let mut config = config();
+            config.bucket = bucket.to_string();
+            assert_eq!(
+                config.resolve().unwrap().bucket,
+                bucket,
+                "{bucket} is within the enforced subset and must be accepted"
             );
         }
     }
