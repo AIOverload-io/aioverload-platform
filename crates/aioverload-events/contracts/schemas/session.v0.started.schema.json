@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SessionStarted",
+  "description": "Payload of the `session.v0.started` lifecycle event.",
+  "type": "object",
+  "properties": {
+    "agent_id": {
+      "description": "Agent the session runs against.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "metadata": {
+      "description": "Free-form extension data.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    },
+    "principal_id": {
+      "description": "Principal the session belongs to; an agent always acts on behalf of one.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "session_id": {
+      "description": "Id of the started session.",
+      "type": "string",
+      "format": "uuid"
+    }
+  },
+  "required": [
+    "session_id",
+    "agent_id",
+    "principal_id"
+  ]
+}

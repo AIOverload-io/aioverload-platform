@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RunCompleted",
+  "description": "Payload of the `run.v0.completed` lifecycle event.",
+  "type": "object",
+  "properties": {
+    "agent_id": {
+      "description": "Agent that ran, when there is one.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    },
+    "duration_ms": {
+      "description": "Wall-clock duration of the run in milliseconds.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
+    "exit_code": {
+      "description": "Harness exit code, when the harness provides one.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int32"
+    },
+    "metadata": {
+      "description": "Free-form extension data.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    },
+    "outcome": {
+      "description": "How the run ended.",
+      "$ref": "#/$defs/RunOutcome"
+    },
+    "run_id": {
+      "description": "Id of the finished run.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "session_id": {
+      "description": "Session the run belongs to, when it ran inside one.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    }
+  },
+  "required": [
+    "run_id",
+    "outcome"
+  ],
+  "$defs": {
+    "RunOutcome": {
+      "description": "How an agent run ended.",
+      "oneOf": [
+        {
+          "description": "The run produced its result.",
+          "type": "string",
+          "const": "succeeded"
+        },
+        {
+          "description": "The run aborted or errored.",
+          "type": "string",
+          "const": "failed"
+        }
+      ]
+    }
+  }
+}
