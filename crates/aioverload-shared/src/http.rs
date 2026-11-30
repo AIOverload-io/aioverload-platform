@@ -12,6 +12,12 @@
 //! contract rule: `/v0` is unstable; a surface graduating to `/v1` serves both
 //! groups until consumers have migrated, then drops `/v0` in a release of its
 //! own.
+//!
+//! Telemetry ordering: call [`crate::init`] before [`serve`]. The middleware
+//! binds its metric instruments against the global meter on the first request
+//! it sees, once for the process lifetime — a request served before `init`
+//! pins the no-op meter and its metrics never exist, and its spans go nowhere
+//! for lack of a subscriber.
 
 use std::future::{Future, IntoFuture};
 use std::sync::OnceLock;
@@ -198,10 +204,12 @@ fn incoming_request_id(headers: &HeaderMap) -> Option<String> {
     Some(raw.to_string())
 }
 
-/// The request-scoped instruments, built once against the global meter. They
-/// are no-ops until [`crate::init`] installs a meter provider, and real
-/// instruments afterwards — the middleware never branches on telemetry being
-/// configured.
+/// The request-scoped instruments, built once — on the first request —
+/// against whatever the global meter is at that moment, and never re-bound:
+/// a first request before [`crate::init`] pins the no-op meter for the rest
+/// of the process (see the module's telemetry-ordering note). Real
+/// instruments appear only when `init` ran first; either way the middleware
+/// never branches on telemetry being configured.
 struct Instruments {
     requests: opentelemetry::metrics::Counter<u64>,
     duration: opentelemetry::metrics::Histogram<f64>,
