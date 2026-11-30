@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Persist one audit event; the durable trail fails closed with the guard.\n-- Idempotent on the event id: this service persists its own events before\n-- publishing them, so a subscriber echo of the same event (or an at-least-once\n-- redelivery) must not error — it is already on the trail. Real store errors\n-- still fail: the ON CONFLICT arm swallows only duplicate ids.\nINSERT INTO audit_events (id, occurred_at, kind, action, resource, principal_id, reason, source, context)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)\nON CONFLICT (id) DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f82105dc721c93762c1fc5c1a8f040512884007cf9cd266be0e604feeae903a1"
+}

@@ -138,8 +138,10 @@ pub async fn reload_policies(state: &AppState) -> SharedResult<()> {
 }
 
 /// Subscribes to the platform audit subjects (`iam.v0.audit.>`) and persists
-/// every published audit event, whatever the emitting service — the store
-/// behind `GET /v0/audit`. No-op when NATS is not configured: the trail then
+/// every *other* service's audit events — the store behind `GET /v0/audit`.
+/// This service's own events are already persisted by [`ServerAudit`] before
+/// they are published, so their bus echo is skipped: no double write, no
+/// misleading warn. No-op when NATS is not configured: the trail then
 /// persists this service's own decisions only.
 pub fn spawn_audit_subscriber(state: std::sync::Arc<AppState>) {
     use futures::StreamExt;
@@ -174,12 +176,28 @@ pub fn spawn_audit_subscriber(state: std::sync::Arc<AppState>) {
             match received {
                 Ok(received) => {
                     let event = received.envelope.payload;
-                    if let Err(error) = store.insert_audit(&event).await {
-                        aioverload_shared::tracing::warn!(
-                            error = %error,
+                    // This service persists its own events before publishing
+                    // them (the guard fails closed otherwise), so its own
+                    // bus echo is already on the trail: skip it instead of
+                    // writing it twice. Foreign events — other services'
+                    // decisions — are the subscriber's actual work, and the
+                    // idempotent insert covers their echoes and redeliveries.
+                    if event.source == crate::state::SERVICE_NAME {
+                        aioverload_shared::tracing::trace!(
                             decision_id = %event.decision_id,
-                            "an audit event could not be persisted"
+                            "skipping this service's own audit echo"
                         );
+                        continue;
+                    }
+                    match store.insert_audit(&event).await {
+                        Ok(()) => {}
+                        Err(error) => {
+                            aioverload_shared::tracing::warn!(
+                                error = %error,
+                                decision_id = %event.decision_id,
+                                "an audit event could not be persisted"
+                            );
+                        }
                     }
                 }
                 Err(error) => {

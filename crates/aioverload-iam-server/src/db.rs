@@ -480,7 +480,10 @@ impl Store {
         .map_err(|e| format!("failed to list the delegations: {e}").into())
     }
 
-    /// Persists one audit event; the durable trail fails closed with the guard.
+    /// Persists one audit event; the durable trail fails closed with the
+    /// guard. Idempotent on the event id: duplicate ids (a subscriber echo,
+    /// an at-least-once redelivery) are silently already on the trail;
+    /// every other store error still fails.
     ///
     /// # Errors
     ///
