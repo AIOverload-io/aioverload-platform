@@ -7,6 +7,7 @@
 
 pub mod bus;
 pub mod events;
+pub mod lifecycle;
 pub mod rpc;
 pub mod stream;
 pub mod subject;
