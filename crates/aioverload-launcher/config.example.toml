@@ -1,0 +1,66 @@
+# Example configuration for the aioverload-launcher daemon.
+#
+# Every field can also arrive from the environment with the LAUNCHER_ prefix
+# (e.g. LAUNCHER_DB__URL, LAUNCHER_GUARD__TOKEN_PUBLIC_KEY) or from CLI
+# overrides. Secrets never live in committed files.
+
+# Where the launcher serves its API.
+[http]
+bind = "127.0.0.1:8910"
+
+# The run-state store (Postgres, SQL-first): runs, run events, artifacts.
+[db]
+url = "postgres://launcher:launcher@127.0.0.1:5432/launcher"
+
+# The event backbone: run lifecycle events and the guard's audit trail.
+# Required — an allow that cannot be audited is withdrawn (fail closed).
+[events]
+nats_url = "nats://127.0.0.1:4222"
+
+# The iam service: delegation minting, NATS credentials, the guard's reads.
+[iam]
+url = "http://127.0.0.1:8900"
+delegation_ttl_secs = 3600
+# The scopes a launched run's delegation carries; the harness's NATS
+# credentials derive their subjects from them.
+delegation_scopes = ["events.agent", "events.run"]
+
+# The sandbox service: environment creation, setup exec, teardown.
+[sandbox]
+url = "http://127.0.0.1:8920"
+# Optional: the launcher's own service token for environment teardown and
+# the boot reconciler. Unset means the caller's token is used where the
+# pipeline holds it.
+# service_token = "v4.public...."
+
+# The ours-harness session API (POST /v0/sessions).
+[harness_api]
+url = "http://127.0.0.1:8930"
+
+# The harness registry as data: the committed catalog is always loaded;
+# `file` adds another catalog on top (merged by id), and inline `[[harness]]`
+# entries layer after that. See catalog/harnesses.toml for the fields.
+[catalog]
+# file = "/etc/aioverload/harnesses.extra.toml"
+
+# Launch profiles, keyed by harness id: extra argv, environment, setup
+# commands, toolsets and limits for the sandbox manifest.
+[profiles.ours]
+extra_args = []
+setup_commands = []
+
+# Run artifacts (S3-compatible object storage); artifacts are skipped when
+# the section is unset.
+[artifacts]
+prefix = "launcher"
+[artifacts.s3]
+bucket = "aioverload-artifacts"
+region = "us-east-1"
+# endpoint = "http://seaweedfs:8333"   # the platform default (SeaweedFS)
+# access_key_id and secret_access_key arrive from the environment or the
+# secret layer — never this file.
+
+# The guard: the platform token public key (base64, published by iam).
+# Required — every route passes the guard, deny by default.
+[guard]
+token_public_key = "BASE64_ED25519_PUBLIC_KEY"
