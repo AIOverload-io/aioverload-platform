@@ -110,7 +110,10 @@ INSERT INTO roles (name, description) VALUES
     ('service', 'A machine service account');
 
 INSERT INTO scopes (name, description) VALUES
-    ('events.audit', 'Publish platform audit events on iam.v0.audit.*'),
+    -- events.audit is administrative and tightly held: the audit trail trusts
+    -- what publishers put on iam.v0.audit.*, so any holder can forge events
+    -- into the shared trail. Granting it is an admin-only sanctioned risk.
+    ('events.audit', 'Publish platform audit events on iam.v0.audit.* — administrative, tightly held'),
     ('events.sandbox', 'Publish and subscribe sandbox lifecycle events'),
     ('events.agent', 'Publish agent lifecycle events'),
     ('events.session', 'Publish session lifecycle events'),
