@@ -1,0 +1,17 @@
+[package]
+name = "aioverload-shared"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Shared base for AiOverload Rust apps: CLI flags, layered config, logging, OTLP observability."
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+figment = { version = "0.10", features = ["toml", "json", "env"] }
+serde = { version = "1", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
