@@ -1,6 +1,86 @@
 # aioverload-shared
 
-Shared base for AiOverload Rust apps: CLI flags, layered config, logging, and OTLP traces + metrics, errors as `Box<dyn Error + Send + Sync>` (no anyhow/thiserror).
+Shared base for AiOverload Rust apps: CLI flags, layered config, logging, and OTLP traces + metrics, errors as `Box<dyn Error + Send + Sync>` (no anyhow/thiserror). Two optional cargo features add the common axum HTTP bootstrap and the S3-compatible object storage client — both off by default.
+
+## Optional features (off by default)
+
+Every service builds on this crate, so its heavy dependencies stay behind cargo features a service opts into; dependents that do not enable a feature gain nothing from it.
+
+### `http` — the common axum service bootstrap
+
+[src/http.rs](src/http.rs): router setup, tracing and metrics middleware, request-id propagation, graceful shutdown, versioned route groups (`/v0` now; a surface graduating to `/v1` serves both until consumers migrate) and the mount for each service's OpenAPI document and IAM guard — one HTTP setup instead of five, so no service ever grows its own.
+
+```rust
+use aioverload_shared::http::{self, ApiVersion};
+use axum::routing::get;
+# fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+let service = axum::Router::new().route("/ping", get(|| async { "pong" }));
+// fully assembled: state applied, IAM guard layered, contracts declared
+let app = http::bootstrap(service)
+    .versions([ApiVersion::V0]) // default; serve [V0, V1] while consumers migrate
+    .openapi("{\"openapi\": \"3.1.0\"}".to_string()) // GET /openapi.json, the committed contract
+    .build()?;
+# Ok(())
+# }
+```
+
+then, on a tokio runtime:
+
+```rust
+let listener = tokio::net::TcpListener::bind("0.0.0.0:8080").await?;
+http::serve(listener, app, http::shutdown_signal()).await?; // ctrl-c or SIGTERM, then drain
+```
+
+What the bootstrap adds to every request:
+
+- **request ids**: the incoming `x-request-id` is honored when usable (non-empty, ≤128 chars) and propagated, otherwise a UUIDv7 is generated; the id is echoed on the response and extractable in handlers as `http::RequestId` from request extensions.
+- **tracing**: a `http.request` span per request — method, path, request id, then status and duration — flowing to OTLP once `init` installed the subscriber.
+- **metrics**: through the global OTel meter, `http.server.request.count` and `http.server.request.duration` (ms), labeled with method, route and status. The route label is the matched path template (e.g. `/v0/principals/{id}`) — the version prefix keeps the groups distinct during a migration; unmatched requests label `unmatched` so cardinality stays bounded.
+- **graceful shutdown**: `serve` stops accepting once the shutdown future resolves, then drains every in-flight request before returning.
+
+The router handed to `bootstrap` must already carry the service's IAM guard layer (aioverload-iam): routes declare their action/resource contract, the guard denies by default, and the OpenAPI document is the one public route. `serve` provides `ConnectInfo<SocketAddr>` to handlers (the guard's rate limiter uses it). The crate re-exports `axum` so services stay on the same version.
+
+### `objects` — S3-compatible object storage (ADR-0008)
+
+[src/objects.rs](src/objects.rs): the platform's object storage client via `object_store` — endpoint, bucket, region, credentials and `allow_http` from the layered config, so run artifacts and session exports land wherever the backend points (SeaweedFS by default; RustFS or any S3-compatible endpoint is a config change, never a code change).
+
+```rust
+use aioverload_shared::objects::ObjectStorageConfig;
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct AppConfig {
+    s3: ObjectStorageConfig,
+}
+
+# fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+let config: AppConfig = aioverload_shared::config::load(aioverload_shared::config::ConfigRequest {
+    file: None,
+    env_prefix: "MYAPP_",
+    overrides: &[],
+})?;
+let store = config.s3.client()?; // object_store::aws::AmazonS3
+// store.put(&path, payload.into()).await?; — any ObjectStore operation
+# Ok(())
+# }
+```
+
+The `s3` config section (normal layering: `MYAPP_S3__…` env vars nest under `s3.…`):
+
+| field | env | default | meaning |
+|---|---|---|---|
+| `endpoint` | `S3__ENDPOINT` | unset | S3 API endpoint override, e.g. `http://seaweedfs:8333`; unset = real AWS S3, addressed by region |
+| `bucket` | `S3__BUCKET` | — | bucket name (S3 rules: 3–63 chars of lowercase letters, digits, dots, hyphens) |
+| `region` | `S3__REGION` | unset (`us-east-1` in object_store) | signing region |
+| `access_key_id` | `S3__ACCESS_KEY_ID` | — | static credentials, required as a pair |
+| `secret_access_key` | `S3__SECRET_ACCESS_KEY` | — | static credentials, required as a pair |
+| `allow_http` | `S3__ALLOW_HTTP` | `false` | permit plain `http://` endpoints (local SeaweedFS) |
+
+`client()` fails fast at boot on incomplete or inconsistent config (empty bucket or credentials, endpoint without a scheme or host, `http://` without `allow_http`) — a typo dies at startup, not at the first request. The secret never renders in `Debug`. The client maps onto `AmazonS3Builder` per ADR-0008: the bucket rides on `with_url("s3://<bucket>")` (object_store 0.14 rejects plain `http://` URLs there), the endpoint override on `with_endpoint`, plus region, credentials and `with_allow_http` as configured. The crate re-exports `object_store`.
+
+## MSRV
+
+Rust **1.97.1** — the platform MSRV (ADR-0010: cedar-policy 4.15 needs ≥1.89, rig-core 0.47.1 needs ≥1.97.1; revisit quarterly). Declared as `rust-version` in [Cargo.toml](Cargo.toml).
 
 ## Quickstart
 
@@ -59,6 +139,7 @@ a notice and waits.
 
 ## Notes
 
+- This crate keeps a direct `tracing` dependency by design: it IS the org's tracing source, re-exporting `tracing` for every other crate. Services instrument through `aioverload_shared::tracing` (manual spans) instead of adding their own dependency; this crate's own modules use it directly.
 - The OTLP/HTTP (http-proto) exporters use reqwest's blocking client on their own background threads; no ambient
   tokio runtime is needed. `shutdown()` is safe inside multi-thread tokio runtimes but blocks the calling thread
   up to ~5s per signal; never call it from a current-thread runtime's main thread (deadlock); `drop()` flushes best-effort.
