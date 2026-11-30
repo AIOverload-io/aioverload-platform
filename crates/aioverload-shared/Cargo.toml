@@ -4,7 +4,12 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.97.1"
 license = "Apache-2.0"
-description = "Shared base for AiOverload Rust apps: CLI flags, layered config, logging, OTLP observability."
+description = "Shared base for AiOverload Rust apps: CLI flags, layered config, logging, OTLP observability; optional axum HTTP bootstrap and S3-compatible object storage behind cargo features."
+
+[features]
+# Off by default: every service builds on this crate and must not silently
+# gain heavy dependencies — each service opts into what it serves/uses.
+http = ["dep:axum", "dep:tokio", "dep:uuid"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -16,3 +21,12 @@ opentelemetry = { version = "0.33.1", default-features = false, features = ["tra
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client"] }
 tracing-opentelemetry = { version = "0.34", default-features = false }
+
+# http feature: the common axum service bootstrap (src/http.rs)
+axum = { version = "0.8", optional = true }
+tokio = { version = "1", optional = true, features = ["net", "signal"] }
+uuid = { version = "1", optional = true, features = ["v7"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "io-util"] }
+tower = { version = "0.5", features = ["util"] }
