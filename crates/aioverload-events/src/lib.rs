@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod events;
 pub mod subject;
 
 pub use subject::{Subject, SubjectBuilder, SubjectFilter, Version};
