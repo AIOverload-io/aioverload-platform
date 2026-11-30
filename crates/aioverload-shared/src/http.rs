@@ -286,8 +286,11 @@ async fn observability_middleware(req: Request, next: Next) -> Response {
 /// drain: stop accepting and let every in-flight request finish — however
 /// long that takes; the drain has no timeout of its own. The escape hatch is
 /// a second signal: once the drain has begun, the next ctrl-c (SIGINT) or
-/// SIGTERM force-stops the server — `serve` returns `Ok` immediately, closing
-/// the listener and dropping in-flight connections. Handlers get
+/// SIGTERM force-stops the server — `serve` returns `Ok` immediately and the
+/// listener closes. In-flight connections are abandoned, not dropped: their
+/// connection tasks are orphaned on the runtime and the sockets close only at
+/// process exit, so a re-serve loop after a force-stop would accumulate hung
+/// connections — exit the process instead. Handlers get
 /// `ConnectInfo<SocketAddr>` for their remote-address needs (the IAM guard's
 /// rate limiter uses it).
 ///

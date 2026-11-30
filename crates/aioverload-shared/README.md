@@ -36,7 +36,7 @@ What the bootstrap adds to every request:
 - **request ids**: the incoming `x-request-id` is honored when usable (non-empty, ≤128 chars) and propagated, otherwise a UUIDv7 is generated; the id is echoed on the response and extractable in handlers as `http::RequestId` from request extensions.
 - **tracing**: a `http.request` span per request — method, path, request id, then status and duration — flowing to OTLP once `init` installed the subscriber.
 - **metrics**: through the global OTel meter, `http.server.request.count` and `http.server.request.duration` (ms), labeled with method, route and status. The route label is the matched path template (e.g. `/v0/principals/{id}`) — the version prefix keeps the groups distinct during a migration; unmatched requests label `unmatched` so cardinality stays bounded.
-- **graceful shutdown**: `serve` stops accepting once the shutdown future resolves, then drains every in-flight request before returning.
+- **graceful shutdown**: `serve` stops accepting once the shutdown future resolves, then drains every in-flight request before returning — the drain has no timeout. A second ctrl-c or SIGTERM during the drain force-stops immediately: `serve` returns and the listener closes, while in-flight connections are abandoned and close at process exit (exit the process, don't re-serve).
 
 The router handed to `bootstrap` must already carry the service's IAM guard layer (aioverload-iam): routes declare their action/resource contract, the guard denies by default, and the OpenAPI document is the one public route. `serve` provides `ConnectInfo<SocketAddr>` to handlers (the guard's rate limiter uses it). The crate re-exports `axum` so services stay on the same version.
 
