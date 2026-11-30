@@ -139,7 +139,7 @@ pub async fn reload_policies(state: &AppState) -> SharedResult<()> {
 
 /// Subscribes to the platform audit subjects (`iam.v0.audit.>`) and persists
 /// every *other* service's audit events — the store behind `GET /v0/audit`.
-/// This service's own events are already persisted by [`ServerAudit`] before
+/// This service's own events are already persisted by [`state::ServerAudit`] before
 /// they are published, so their bus echo is skipped: no double write, no
 /// misleading warn. No-op when NATS is not configured: the trail then
 /// persists this service's own decisions only.
