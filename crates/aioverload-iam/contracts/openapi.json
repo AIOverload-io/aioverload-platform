@@ -1,0 +1,1098 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AiOverload IAM",
+    "description": "Identity and access: token exchange, delegations, NATS credentials, principal, role and API-key administration, and the audit query. v0 is unstable.",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "this service"
+    }
+  ],
+  "paths": {
+    "/v0/api-keys": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Creates a machine API key and returns it once; only the argon2id hash is\nstored.",
+        "operationId": "create_api_key",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateApiKeyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The key, shown once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKeyResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown principal"
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.apikey.create",
+          "access": "signed_in",
+          "resource": {
+            "kind": "ApiKey",
+            "selector": {
+              "from": "literal",
+              "id": "new"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/audit": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Searches the audit events every service published.",
+        "operationId": "query_audit",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "path",
+            "description": "Filter by kind: `allow`, `deny`, `delegated` or `revoked`.",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "principal_id",
+            "in": "path",
+            "description": "Filter by principal.",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "action",
+            "in": "path",
+            "description": "Filter by action, e.g. `iam.principal.list`.",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "since",
+            "in": "path",
+            "description": "Only events that occurred at or after this RFC 3339 timestamp.",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "date-time"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "path",
+            "description": "Page size (default 50, maximum 500).",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "path",
+            "description": "Page offset.",
+            "required": true,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The audit trail, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditPage"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.audit.query",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Audit",
+            "selector": {
+              "from": "literal",
+              "id": "iam"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/delegations": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Mints a delegated agent token: the agent acts on behalf of the caller\nwith a strictly smaller subset of the caller's scopes.",
+        "operationId": "create_delegation",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDelegationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The delegation and its agent token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DelegationResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The requested scopes are not a strictly smaller subset of the caller's"
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.delegation.create",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Delegation",
+            "selector": {
+              "from": "caller"
+            }
+          },
+          "who": {
+            "roles": [],
+            "self_resource": true
+          }
+        }
+      }
+    },
+    "/v0/nats-credentials": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Mints scoped NATS credentials: a fresh nkey and an account JWT whose\nsubject permissions derive from the principal's scopes.",
+        "operationId": "mint_nats_credentials",
+        "parameters": [
+          {
+            "name": "principal_id",
+            "in": "path",
+            "description": "The principal to mint credentials for; defaults to the caller.",
+            "required": true,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The scoped credentials",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NatsCredentialsResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The target principal is unknown"
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.nats.mint",
+          "access": "signed_in",
+          "resource": {
+            "kind": "NatsCredentials",
+            "selector": {
+              "from": "query_param",
+              "name": "principal_id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": true
+          }
+        }
+      }
+    },
+    "/v0/principals": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Lists the principals known to the platform.",
+        "operationId": "list_principals",
+        "responses": {
+          "200": {
+            "description": "Humans, machines and agents",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/PrincipalSummary"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.principal.list",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Principal",
+            "selector": {
+              "from": "literal",
+              "id": "all"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Creates a human, machine or agent principal.",
+        "operationId": "create_principal",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePrincipalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The created principal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrincipalDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid kind, name, roles or scopes"
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.principal.create",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Principal",
+            "selector": {
+              "from": "literal",
+              "id": "new"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/principals/{id}": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Reads one principal with its roles and delegations.",
+        "operationId": "read_principal",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The principal id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The principal, its roles and delegations",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrincipalDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown principal"
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.principal.read",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Principal",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": true
+          }
+        }
+      }
+    },
+    "/v0/principals/{id}/roles": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Grants or revokes roles for a principal; the next decision already sees\nthe change.",
+        "operationId": "assign_roles",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The principal id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetRolesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The roles held after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RolesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown role"
+          },
+          "404": {
+            "description": "Unknown principal"
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.role.assign",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Principal",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/tokens/exchange": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Exchanges an API key or a password for a short-lived token.",
+        "description": "Public because it must work before anyone is authenticated; keys are\nargon2id-hashed, requests are rate-limited, tokens expire within minutes\nand every exchange is audited.",
+        "operationId": "exchange_token",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExchangeRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The token and its principal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TokenResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No usable credential was provided"
+          },
+          "401": {
+            "description": "The credential was wrong"
+          },
+          "403": {
+            "description": "The principal is disabled"
+          },
+          "429": {
+            "description": "Too many attempts from this origin"
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.token.exchange",
+          "access": "public",
+          "publicBecause": "it must work before anyone is authenticated; keys are argon2id-hashed, requests are rate-limited, tokens expire within minutes and every exchange is audited",
+          "resource": {
+            "kind": "Token",
+            "selector": {
+              "from": "caller"
+            }
+          },
+          "who": {
+            "roles": [],
+            "self_resource": false
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ApiKeyResponse": {
+        "type": "object",
+        "description": "A freshly minted API key: the plaintext is shown exactly once; only the\nargon2id hash is stored.",
+        "required": [
+          "id",
+          "principal_id",
+          "name",
+          "plaintext"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The key id."
+          },
+          "name": {
+            "type": "string",
+            "description": "The key name."
+          },
+          "plaintext": {
+            "type": "string",
+            "description": "The plaintext key — write it down now, it will never be shown again."
+          },
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The principal the key belongs to."
+          }
+        }
+      },
+      "AuditEntry": {
+        "type": "object",
+        "description": "One audit event, as the query returns it.",
+        "required": [
+          "id",
+          "occurred_at",
+          "kind",
+          "action",
+          "resource",
+          "source",
+          "context"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "The action."
+          },
+          "context": {
+            "description": "The context (actor, origin, method, path, ...)."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The audit id (the decision id)."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The kind: `allow`, `deny`, `delegated` or `revoked`."
+          },
+          "occurred_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it occurred."
+          },
+          "principal_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The principal, when known."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The reason, when recorded."
+          },
+          "resource": {
+            "type": "string",
+            "description": "The resource, as `Type::id`."
+          },
+          "source": {
+            "type": "string",
+            "description": "The emitting source."
+          }
+        }
+      },
+      "AuditPage": {
+        "type": "object",
+        "description": "One page of the audit trail.",
+        "required": [
+          "entries"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuditEntry"
+            },
+            "description": "The events, newest first."
+          }
+        }
+      },
+      "CreateApiKeyRequest": {
+        "type": "object",
+        "description": "An API key creation request.",
+        "required": [
+          "principal_id",
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "A name for the key."
+          },
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The principal the key belongs to."
+          }
+        }
+      },
+      "CreateDelegationRequest": {
+        "type": "object",
+        "description": "A delegation request: mint an agent for a strictly smaller scope subset.",
+        "required": [
+          "agent_name",
+          "scopes"
+        ],
+        "properties": {
+          "agent_name": {
+            "type": "string",
+            "description": "The name of the agent principal to create."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The scopes to delegate — a proper subset of the caller's scopes."
+          },
+          "ttl_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long the delegation lives, in seconds (bounded by the service\nconfiguration); defaults to the maximum.",
+            "minimum": 0
+          }
+        }
+      },
+      "CreatePrincipalRequest": {
+        "type": "object",
+        "description": "A principal creation request.",
+        "required": [
+          "kind",
+          "name"
+        ],
+        "properties": {
+          "disabled": {
+            "type": "boolean",
+            "description": "Whether to create the principal disabled."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The kind to create."
+          },
+          "name": {
+            "type": "string",
+            "description": "The unique name."
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The local password (humans only; hashed with argon2id)."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Roles to grant immediately."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Scopes to grant immediately."
+          }
+        }
+      },
+      "DelegationResponse": {
+        "type": "object",
+        "description": "A minted delegation: the agent, the record and its token.",
+        "required": [
+          "agent_id",
+          "delegation_id",
+          "token",
+          "expires_at",
+          "scopes"
+        ],
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The agent principal."
+          },
+          "delegation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The delegation record."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the delegation (and the token) expires."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The delegated scopes — a strictly smaller subset of the caller's."
+          },
+          "token": {
+            "type": "string",
+            "description": "The agent's short-lived token, carrying the on-behalf-of chain."
+          }
+        }
+      },
+      "DelegationSummary": {
+        "type": "object",
+        "description": "One delegation concerning a principal, as principal reads show it.",
+        "required": [
+          "id",
+          "agent_id",
+          "delegator_id",
+          "scopes",
+          "issued_at",
+          "expires_at"
+        ],
+        "properties": {
+          "agent_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The agent the delegation was minted for."
+          },
+          "delegator_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The delegator."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it expires."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The delegation id."
+          },
+          "issued_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it was issued."
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When it was revoked."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The delegated scopes."
+          }
+        }
+      },
+      "ExchangeRequest": {
+        "type": "object",
+        "description": "The exchange request: an API key, or a username and password.",
+        "properties": {
+          "api_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A machine API key (`aio_<uuid>_<secret>`)."
+          },
+          "password": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The local password, for humans."
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The login name, for humans."
+          }
+        }
+      },
+      "NatsCredentialsResponse": {
+        "type": "object",
+        "description": "Minted NATS credentials: the artifacts plus the ready-to-use file.",
+        "required": [
+          "principal_id",
+          "account_public_key",
+          "account_seed",
+          "account_jwt",
+          "credentials_file",
+          "expires_at"
+        ],
+        "properties": {
+          "account_jwt": {
+            "type": "string",
+            "description": "The scoped account JWT."
+          },
+          "account_public_key": {
+            "type": "string",
+            "description": "The account public key (nkey)."
+          },
+          "account_seed": {
+            "type": "string",
+            "description": "The account nkey seed — shown exactly once."
+          },
+          "credentials_file": {
+            "type": "string",
+            "description": "The standard NATS credentials file content (JWT + seed)."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the credentials expire."
+          },
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The principal the credentials belong to."
+          }
+        }
+      },
+      "PrincipalDetail": {
+        "type": "object",
+        "description": "A principal with its roles, scopes and delegations.",
+        "required": [
+          "id",
+          "kind",
+          "name",
+          "disabled",
+          "roles",
+          "scopes",
+          "delegations"
+        ],
+        "properties": {
+          "delegations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DelegationSummary"
+            },
+            "description": "The delegations that concern this principal."
+          },
+          "disabled": {
+            "type": "boolean",
+            "description": "Whether disabled."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The principal id."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The kind."
+          },
+          "name": {
+            "type": "string",
+            "description": "The unique name."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The roles held, fresh from the store."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The scopes held (agents: their active delegation's scopes)."
+          }
+        }
+      },
+      "PrincipalSummary": {
+        "type": "object",
+        "description": "A principal summary, as listings show it.",
+        "required": [
+          "id",
+          "kind",
+          "name",
+          "disabled",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the principal was created."
+          },
+          "disabled": {
+            "type": "boolean",
+            "description": "Whether disabled: disabled principals are denied everywhere."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The principal id."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The kind: `human`, `machine` or `agent`."
+          },
+          "name": {
+            "type": "string",
+            "description": "The unique name."
+          }
+        }
+      },
+      "RolesResponse": {
+        "type": "object",
+        "description": "The roles a principal holds after a change.",
+        "required": [
+          "principal_id",
+          "roles"
+        ],
+        "properties": {
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The principal."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The roles held now."
+          }
+        }
+      },
+      "SetRolesRequest": {
+        "type": "object",
+        "description": "A role grant/revoke request.",
+        "properties": {
+          "grant": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Roles to grant; unknown roles are rejected."
+          },
+          "revoke": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Roles to revoke."
+          }
+        }
+      },
+      "TokenResponse": {
+        "type": "object",
+        "description": "A successful token exchange.",
+        "required": [
+          "token",
+          "expires_at",
+          "principal_id",
+          "kind",
+          "scopes"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the token expires."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The principal kind."
+          },
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The principal the token speaks for."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The scopes the token grants."
+          },
+          "token": {
+            "type": "string",
+            "description": "The opaque PASETO v4 public token."
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "auth",
+      "description": "The doors in: exchange, delegations, NATS credentials"
+    },
+    {
+      "name": "admin",
+      "description": "Principal, role and API-key administration, the audit query"
+    }
+  ]
+}

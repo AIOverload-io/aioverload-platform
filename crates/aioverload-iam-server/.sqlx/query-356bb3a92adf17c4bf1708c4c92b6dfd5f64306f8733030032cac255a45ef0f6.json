@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The NATS subjects a set of scopes grants, by direction.\nSELECT direction, subject\nFROM scope_subjects\nWHERE scope = ANY($1::text[])\nORDER BY direction, subject\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "direction",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "subject",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "356bb3a92adf17c4bf1708c4c92b6dfd5f64306f8733030032cac255a45ef0f6"
+}

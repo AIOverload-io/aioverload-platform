@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Drop generated policies that no longer have a contract behind them;\n-- manual policies are never touched by the generator.\nDELETE FROM cedar_policies\nWHERE generated\n  AND NOT (id = ANY($1::text[]))\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "74f2faaf87a6b7871e7d9b34c0887803ec30629eb4ba611ec7dc6a2e66a2b607"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Store the generated Cedar schema (single row).\nINSERT INTO cedar_schema (id, schema, updated_at)\nVALUES (1, $1::jsonb, now())\nON CONFLICT (id) DO UPDATE SET schema = $1::jsonb, updated_at = now()\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b5191d46f1607c0f3ee9037152953e3040e91ca7553150d3e9eac9ea102b0ab3"
+}

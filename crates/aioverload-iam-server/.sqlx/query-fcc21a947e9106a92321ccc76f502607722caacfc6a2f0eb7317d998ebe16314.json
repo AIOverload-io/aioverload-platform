@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Store an API key: only the argon2id hash ever lands here.\nINSERT INTO api_keys (id, principal_id, name, hash)\nVALUES ($1, $2, $3, $4)\nRETURNING created_at\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "created_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "fcc21a947e9106a92321ccc76f502607722caacfc6a2f0eb7317d998ebe16314"
+}

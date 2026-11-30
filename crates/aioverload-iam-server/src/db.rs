@@ -1,0 +1,670 @@
+//! The IAM store, SQL-first: queries live in `queries/*.sql`, compile-time
+//! checked against the schema with the sqlx offline cache committed under
+//! `server/.sqlx/` — types resolved at build time, no ORM.
+//!
+//! The Rust way of the sqlc philosophy: the query is the source of truth.
+//! [`Store`] wraps the pool with typed functions, and implements the guard's
+//! [`aioverload_iam::guard::PrincipalSource`] so fresh principal data reaches every
+//! decision.
+
+use aioverload_iam::audit::BoxFuture;
+use aioverload_iam::guard::{DelegationRecord, PrincipalRecord, PrincipalSource};
+use aioverload_iam::principal::PrincipalKind;
+use aioverload_shared::tracing;
+use aioverload_shared::tracing::instrument::Instrument;
+use chrono::{DateTime, Utc};
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use uuid::Uuid;
+
+use aioverload_shared::SharedResult;
+
+/// Runs the embedded migrations against the database.
+///
+/// # Errors
+///
+/// Returns an error when the database is unreachable or a migration fails.
+pub async fn migrate(pool: &PgPool) -> SharedResult<()> {
+    sqlx::migrate!("./migrations")
+        .run(pool)
+        .await
+        .map_err(|e| format!("failed to run the IAM migrations: {e}"))?;
+    Ok(())
+}
+
+/// Connects a pool with the platform's sane defaults.
+///
+/// # Errors
+///
+/// Returns an error when the database is unreachable.
+pub async fn connect(url: &str) -> SharedResult<PgPool> {
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(url)
+        .await
+        .map_err(|e| format!("failed to connect to the IAM database: {e}"))?;
+    Ok(pool)
+}
+
+/// One principal with fresh roles and scopes, as the guard loads it.
+#[derive(Debug, sqlx::FromRow)]
+pub struct PrincipalRow {
+    /// The principal id.
+    pub id: Uuid,
+    /// The kind, as stored.
+    pub kind: String,
+    /// The name.
+    pub name: String,
+    /// Whether disabled.
+    pub disabled: bool,
+    /// Fresh roles; the aggregate is nullable in Postgres, empty when NULL.
+    pub roles: Option<Vec<String>>,
+    /// Fresh scopes (agents: their active delegation's scopes); nullable
+    /// aggregate, empty when NULL.
+    pub scopes: Option<Vec<String>>,
+}
+
+impl PrincipalRow {
+    /// Parses the stored kind into the platform enum.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stored kind is not one of the three.
+    pub fn kind(&self) -> Result<PrincipalKind, String> {
+        self.kind
+            .parse()
+            .map_err(|e| format!("the stored principal kind of `{}` is invalid: {e}", self.id))
+    }
+
+    /// Converts into the guard's record type.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stored kind is invalid.
+    pub fn into_record(self) -> SharedResult<PrincipalRecord> {
+        Ok(PrincipalRecord {
+            id: self.id,
+            kind: self.kind()?,
+            name: self.name,
+            roles: self.roles.unwrap_or_default(),
+            scopes: self.scopes.unwrap_or_default(),
+            disabled: self.disabled,
+        })
+    }
+}
+
+/// A principal by name, with its password hash, for the exchange door.
+#[derive(Debug, sqlx::FromRow)]
+pub struct PrincipalByNameRow {
+    /// The principal id.
+    pub id: Uuid,
+    /// The kind, as stored.
+    pub kind: String,
+    /// The name.
+    pub name: String,
+    /// Whether disabled.
+    pub disabled: bool,
+    /// The argon2id PHC string, when the principal has a password.
+    pub password_hash: Option<String>,
+    /// Fresh roles; nullable aggregate, empty when NULL.
+    pub roles: Option<Vec<String>>,
+    /// Fresh scopes; nullable aggregate, empty when NULL.
+    pub scopes: Option<Vec<String>>,
+}
+
+/// A principal summary, for listings.
+#[derive(Debug, sqlx::FromRow)]
+pub struct PrincipalSummaryRow {
+    /// The principal id.
+    pub id: Uuid,
+    /// The kind, as stored.
+    pub kind: String,
+    /// The name.
+    pub name: String,
+    /// Whether disabled.
+    pub disabled: bool,
+    /// When the principal was created.
+    pub created_at: DateTime<Utc>,
+}
+
+/// One stored API key: never the plaintext, only its argon2id hash.
+#[derive(Debug, sqlx::FromRow)]
+pub struct ApiKeyRow {
+    /// The key id.
+    pub id: Uuid,
+    /// The principal the key belongs to.
+    pub principal_id: Uuid,
+    /// The key name.
+    pub name: String,
+    /// The stored argon2id PHC string.
+    pub hash: String,
+    /// When the key was created.
+    pub created_at: DateTime<Utc>,
+    /// When the key was last used successfully.
+    pub last_used_at: Option<DateTime<Utc>>,
+    /// When the key was revoked.
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// One delegation record, for the guard's chain check.
+#[derive(Debug, sqlx::FromRow)]
+pub struct DelegationRow {
+    /// The delegation id.
+    pub id: Uuid,
+    /// The agent.
+    pub agent_id: Uuid,
+    /// The delegator.
+    pub delegator_id: Uuid,
+    /// The delegator's stored kind.
+    pub delegator_kind: String,
+    /// The granted scopes.
+    pub scopes: Vec<String>,
+    /// When the delegation expires.
+    pub expires_at: DateTime<Utc>,
+    /// When the delegation was revoked.
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// One delegation summary, for principal reads.
+#[derive(Debug, sqlx::FromRow)]
+pub struct DelegationSummaryRow {
+    /// The delegation id.
+    pub id: Uuid,
+    /// The agent.
+    pub agent_id: Uuid,
+    /// The delegator.
+    pub delegator_id: Uuid,
+    /// The granted scopes.
+    pub scopes: Vec<String>,
+    /// When it was issued.
+    pub issued_at: DateTime<Utc>,
+    /// When it expires.
+    pub expires_at: DateTime<Utc>,
+    /// When it was revoked.
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// One persisted audit event.
+#[derive(Debug, sqlx::FromRow)]
+pub struct AuditRow {
+    /// The audit id (the decision id).
+    pub id: Uuid,
+    /// When it occurred.
+    pub occurred_at: DateTime<Utc>,
+    /// The kind, as stored.
+    pub kind: String,
+    /// The action.
+    pub action: String,
+    /// The resource.
+    pub resource: String,
+    /// The principal, when known.
+    pub principal_id: Option<Uuid>,
+    /// The reason, when recorded.
+    pub reason: Option<String>,
+    /// The emitting source.
+    pub source: String,
+    /// The context (actor, origin, method, path, ...).
+    pub context: serde_json::Value,
+}
+
+/// One stored Cedar policy.
+#[derive(Debug, sqlx::FromRow)]
+pub struct CedarPolicyRow {
+    /// The policy id.
+    pub id: String,
+    /// The Cedar source.
+    pub policy_text: String,
+    /// Whether generated from route contracts.
+    pub generated: bool,
+    /// Whether enabled.
+    pub enabled: bool,
+}
+
+/// One NATS subject grant of a scope, by direction.
+#[derive(Debug, sqlx::FromRow)]
+pub struct ScopeSubjectRow {
+    /// `publish` or `subscribe`.
+    pub direction: String,
+    /// The NATS subject (wildcards allowed).
+    pub subject: String,
+}
+
+/// The IAM store over Postgres.
+#[derive(Clone)]
+pub struct Store {
+    pool: PgPool,
+}
+
+impl Store {
+    /// Wraps a connected pool.
+    #[must_use]
+    pub fn new(pool: PgPool) -> Self {
+        Store { pool }
+    }
+
+    /// The underlying pool, for host wiring (migrations at boot, transactions).
+    #[must_use]
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// Loads one principal by id with fresh roles and scopes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn principal(&self, id: Uuid) -> SharedResult<Option<PrincipalRow>> {
+        sqlx::query_file_as!(PrincipalRow, "queries/principal_get.sql", id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to load the principal `{id}`: {e}").into())
+    }
+
+    /// Loads one principal by name, with its password hash.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn principal_by_name(&self, name: &str) -> SharedResult<Option<PrincipalByNameRow>> {
+        sqlx::query_file_as!(
+            PrincipalByNameRow,
+            "queries/principal_get_by_name.sql",
+            name
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("failed to load the principal `{name}`: {e}").into())
+    }
+
+    /// Lists every principal, light.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn principals(&self) -> SharedResult<Vec<PrincipalSummaryRow>> {
+        sqlx::query_file_as!(PrincipalSummaryRow, "queries/principals_list.sql")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to list the principals: {e}").into())
+    }
+
+    /// Creates a principal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the insert fails (duplicate name, invalid kind).
+    pub async fn create_principal(
+        &self,
+        id: Uuid,
+        kind: &str,
+        name: &str,
+        disabled: bool,
+        password_hash: Option<&str>,
+        delegator_id: Option<Uuid>,
+    ) -> SharedResult<DateTime<Utc>> {
+        let created = sqlx::query_file!(
+            "queries/principal_create.sql",
+            id,
+            kind,
+            name,
+            disabled,
+            password_hash,
+            delegator_id
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| format!("failed to create the principal `{name}`: {e}"))?;
+        Ok(created.created_at)
+    }
+
+    /// Grants roles to a principal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the insert fails (unknown role).
+    pub async fn grant_roles(&self, principal_id: Uuid, roles: &[String]) -> SharedResult<()> {
+        if roles.is_empty() {
+            return Ok(());
+        }
+        sqlx::query_file!("queries/principal_roles_grant.sql", principal_id, roles)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("failed to grant the roles: {e}"))?;
+        Ok(())
+    }
+
+    /// Revokes roles from a principal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the delete fails.
+    pub async fn revoke_roles(&self, principal_id: Uuid, roles: &[String]) -> SharedResult<()> {
+        if roles.is_empty() {
+            return Ok(());
+        }
+        sqlx::query_file!("queries/principal_roles_revoke.sql", principal_id, roles)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("failed to revoke the roles: {e}"))?;
+        Ok(())
+    }
+
+    /// Lists the roles of a principal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn roles(&self, principal_id: Uuid) -> SharedResult<Vec<String>> {
+        let rows = sqlx::query_file!("queries/principal_roles_list.sql", principal_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to list the roles: {e}"))?;
+        Ok(rows.into_iter().map(|row| row.role).collect())
+    }
+
+    /// Grants scopes to a principal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the insert fails (unknown scope).
+    pub async fn grant_scopes(&self, principal_id: Uuid, scopes: &[String]) -> SharedResult<()> {
+        if scopes.is_empty() {
+            return Ok(());
+        }
+        sqlx::query_file!("queries/principal_scopes_grant.sql", principal_id, scopes)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("failed to grant the scopes: {e}"))?;
+        Ok(())
+    }
+
+    /// Creates an API key row from its hash.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the insert fails.
+    pub async fn create_api_key(
+        &self,
+        id: Uuid,
+        principal_id: Uuid,
+        name: &str,
+        hash: &str,
+    ) -> SharedResult<DateTime<Utc>> {
+        let created = sqlx::query_file!("queries/api_key_create.sql", id, principal_id, name, hash)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| format!("failed to store the api key: {e}"))?;
+        Ok(created.created_at)
+    }
+
+    /// Loads an API key by id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn api_key(&self, id: Uuid) -> SharedResult<Option<ApiKeyRow>> {
+        sqlx::query_file_as!(ApiKeyRow, "queries/api_key_get.sql", id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to load the api key `{id}`: {e}").into())
+    }
+
+    /// Records the last use of an API key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn touch_api_key(&self, id: Uuid) -> SharedResult<()> {
+        sqlx::query_file!("queries/api_key_touch.sql", id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("failed to touch the api key `{id}`: {e}"))?;
+        Ok(())
+    }
+
+    /// Records a delegation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the insert fails.
+    pub async fn create_delegation(
+        &self,
+        id: Uuid,
+        agent_id: Uuid,
+        delegator_id: Uuid,
+        scopes: &[String],
+        expires_at: DateTime<Utc>,
+    ) -> SharedResult<DateTime<Utc>> {
+        let created = sqlx::query_file!(
+            "queries/delegation_create.sql",
+            id,
+            agent_id,
+            delegator_id,
+            scopes,
+            expires_at
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| format!("failed to record the delegation: {e}"))?;
+        Ok(created.issued_at)
+    }
+
+    /// Loads a delegation with its delegator's kind, for the chain check.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn delegation(&self, id: Uuid) -> SharedResult<Option<DelegationRow>> {
+        sqlx::query_file_as!(DelegationRow, "queries/delegation_get.sql", id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to load the delegation `{id}`: {e}").into())
+    }
+
+    /// The delegations that concern a principal (received and granted).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn delegations_for(
+        &self,
+        principal_id: Uuid,
+    ) -> SharedResult<Vec<DelegationSummaryRow>> {
+        sqlx::query_file_as!(
+            DelegationSummaryRow,
+            "queries/delegations_for_principal.sql",
+            principal_id
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("failed to list the delegations: {e}").into())
+    }
+
+    /// Persists one audit event; the durable trail fails closed with the guard.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the insert fails.
+    pub async fn insert_audit(&self, event: &aioverload_iam::AuditEvent) -> SharedResult<()> {
+        let context = serde_json::to_value(&event.context)
+            .map_err(|e| format!("the audit context cannot be serialized: {e}"))?;
+        sqlx::query_file!(
+            "queries/audit_insert.sql",
+            event.decision_id,
+            event.occurred_at,
+            event.kind.to_string(),
+            event.action,
+            event.resource,
+            event.principal_id,
+            event.reason,
+            event.source,
+            context,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("failed to persist the audit event: {e}"))?;
+        Ok(())
+    }
+
+    /// The audit trail with optional filters, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn audit(
+        &self,
+        kind: Option<&str>,
+        principal_id: Option<Uuid>,
+        action: Option<&str>,
+        since: Option<DateTime<Utc>>,
+        limit: i64,
+        offset: i64,
+    ) -> SharedResult<Vec<AuditRow>> {
+        sqlx::query_file_as!(
+            AuditRow,
+            "queries/audit_list.sql",
+            kind,
+            principal_id,
+            action,
+            since,
+            limit,
+            offset
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("failed to query the audit trail: {e}").into())
+    }
+
+    /// Stores the generated Cedar schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the upsert fails.
+    pub async fn put_cedar_schema(&self, schema: &serde_json::Value) -> SharedResult<()> {
+        sqlx::query_file!("queries/cedar_schema_put.sql", schema)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("failed to store the cedar schema: {e}"))?;
+        Ok(())
+    }
+
+    /// The stored Cedar schema, when one was generated.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn cedar_schema(&self) -> SharedResult<Option<serde_json::Value>> {
+        let row = sqlx::query_file!("queries/cedar_schema_get.sql")
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to load the cedar schema: {e}"))?;
+        Ok(row.map(|row| row.schema))
+    }
+
+    /// Upserts one Cedar policy (generated or manual).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the upsert fails.
+    pub async fn put_cedar_policy(
+        &self,
+        id: &str,
+        policy_text: &str,
+        generated: bool,
+    ) -> SharedResult<()> {
+        sqlx::query_file!(
+            "queries/cedar_policy_upsert.sql",
+            id,
+            policy_text,
+            generated
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("failed to store the cedar policy `{id}`: {e}"))?;
+        Ok(())
+    }
+
+    /// Drops generated policies with no contract behind them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the delete fails.
+    pub async fn delete_stale_generated_policies(&self, keep: &[String]) -> SharedResult<()> {
+        sqlx::query_file!("queries/cedar_policies_delete_stale_generated.sql", keep)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("failed to drop the stale generated policies: {e}"))?;
+        Ok(())
+    }
+
+    /// Every enabled Cedar policy, for the hot-reloadable store.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn cedar_policies(&self) -> SharedResult<Vec<CedarPolicyRow>> {
+        sqlx::query_file_as!(CedarPolicyRow, "queries/cedar_policies_load.sql")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to load the cedar policies: {e}").into())
+    }
+
+    /// The NATS subjects a set of scopes grants, by direction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn scope_subjects(&self, scopes: &[String]) -> SharedResult<Vec<ScopeSubjectRow>> {
+        sqlx::query_file_as!(ScopeSubjectRow, "queries/scope_subjects_for.sql", scopes)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to resolve the scope subjects: {e}").into())
+    }
+
+    /// Whether any principal holds the org-admin role yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn has_org_admin(&self) -> SharedResult<bool> {
+        let row = sqlx::query_file!("queries/has_org_admin.sql")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| format!("failed to check for the org-admin role: {e}"))?;
+        Ok(row.has_admin.unwrap_or(false))
+    }
+}
+
+impl PrincipalSource for Store {
+    fn load(&self, id: Uuid) -> BoxFuture<'_, SharedResult<Option<PrincipalRecord>>> {
+        Box::pin(async move {
+            let row = self.principal(id).await?;
+            row.map(|row| row.into_record()).transpose()
+        })
+    }
+
+    fn delegation(&self, id: Uuid) -> BoxFuture<'_, SharedResult<Option<DelegationRecord>>> {
+        Box::pin(
+            async move {
+                let row = self.delegation(id).await?;
+                row.map(|row| {
+                    let delegator_kind: PrincipalKind =
+                        row.delegator_kind.parse().map_err(|e: String| {
+                            format!("the stored delegator kind is invalid: {e}")
+                        })?;
+                    Ok(DelegationRecord {
+                        id: row.id,
+                        agent_id: row.agent_id,
+                        delegator_id: row.delegator_id,
+                        delegator_kind,
+                        scopes: row.scopes,
+                        expires_at: row.expires_at,
+                        revoked: row.revoked_at.is_some(),
+                    })
+                })
+                .transpose()
+            }
+            .instrument(tracing::debug_span!("iam.store.delegation", delegation = %id)),
+        )
+    }
+}

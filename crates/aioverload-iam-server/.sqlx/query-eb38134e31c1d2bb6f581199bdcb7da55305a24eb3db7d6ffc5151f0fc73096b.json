@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Persist one audit event; the durable trail fails closed with the guard.\nINSERT INTO audit_events (id, occurred_at, kind, action, resource, principal_id, reason, source, context)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Text",
+        "Text",
+        "Jsonb"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "eb38134e31c1d2bb6f581199bdcb7da55305a24eb3db7d6ffc5151f0fc73096b"
+}

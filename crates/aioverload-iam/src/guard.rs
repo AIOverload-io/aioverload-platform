@@ -108,7 +108,7 @@ pub struct ResourceSpec {
 
 /// Who a route is for, as the policy generator turns it into Cedar
 /// conditions.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Who {
     /// Roles that grant access; any of them suffices.
     #[serde(default)]
@@ -125,11 +125,17 @@ pub struct Who {
 /// parsed from the `x-aioverload-contract` extension of the operation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteContract {
-    /// The HTTP method, e.g. `GET`.
+    /// The HTTP method, e.g. `GET`; filled by the contract parser from the
+    /// operation's position in the document.
+    #[serde(default)]
     pub method: String,
-    /// The path template in OpenAPI syntax, e.g. `/v0/principals/{id}`.
+    /// The path template in OpenAPI syntax, e.g. `/v0/principals/{id}`;
+    /// filled by the contract parser.
+    #[serde(default)]
     pub path: String,
-    /// Stable operation id, e.g. `read_principal`.
+    /// Stable operation id, e.g. `read_principal`; filled by the contract
+    /// parser from the operation's `operationId`.
+    #[serde(default)]
     pub operation_id: String,
     /// The action id, e.g. `iam.principal.read`.
     pub action: String,

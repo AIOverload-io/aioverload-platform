@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Record the last successful use of an API key.\nUPDATE api_keys\nSET last_used_at = now()\nWHERE id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "12159350184e7e17e3b274440fb42242129f7272bed495ad69051fb4812c0ccf"
+}

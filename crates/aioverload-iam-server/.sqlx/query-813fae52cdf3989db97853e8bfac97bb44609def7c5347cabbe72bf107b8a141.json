@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The stored Cedar schema, when one was generated.\nSELECT schema FROM cedar_schema WHERE id = 1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "schema",
+        "type_info": "Jsonb"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "813fae52cdf3989db97853e8bfac97bb44609def7c5347cabbe72bf107b8a141"
+}

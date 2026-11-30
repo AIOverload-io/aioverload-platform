@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Upsert one Cedar policy (generated or manual).\nINSERT INTO cedar_policies (id, policy_text, generated, updated_at)\nVALUES ($1, $2, $3, now())\nON CONFLICT (id) DO UPDATE SET\n    policy_text = $2,\n    generated = $3,\n    enabled = true,\n    updated_at = now()\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b3ba0b3dabee371a7594a8e3dfa60db53b511c0b641734455b803dd52449afe8"
+}

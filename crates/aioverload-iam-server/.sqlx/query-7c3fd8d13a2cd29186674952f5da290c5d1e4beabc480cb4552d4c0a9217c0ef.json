@@ -1,0 +1,58 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- One principal by name, with its password hash, roles and scopes.\n-- The token exchange's username/password door.\nSELECT\n    p.id,\n    p.kind,\n    p.name,\n    p.disabled,\n    p.password_hash,\n    COALESCE(ARRAY_AGG(DISTINCT pr.role) FILTER (WHERE pr.role IS NOT NULL), '{}') AS roles,\n    COALESCE(ARRAY_AGG(DISTINCT ps.scope) FILTER (WHERE ps.scope IS NOT NULL), '{}') AS scopes\nFROM principals p\nLEFT JOIN principal_roles pr ON pr.principal_id = p.id\nLEFT JOIN principal_scopes ps ON ps.principal_id = p.id\nWHERE p.name = $1\nGROUP BY p.id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "disabled",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 4,
+        "name": "password_hash",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "roles",
+        "type_info": "TextArray"
+      },
+      {
+        "ordinal": 6,
+        "name": "scopes",
+        "type_info": "TextArray"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      null,
+      null
+    ]
+  },
+  "hash": "7c3fd8d13a2cd29186674952f5da290c5d1e4beabc480cb4552d4c0a9217c0ef"
+}

@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The roles of one principal.\nSELECT role FROM principal_roles\nWHERE principal_id = $1\nORDER BY role\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "role",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "add671e0261a5c4400c9b72dccbd0f7fb22369c1e962d5d281c9a9fde3b29d99"
+}

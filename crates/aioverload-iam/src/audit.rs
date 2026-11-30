@@ -56,7 +56,6 @@ impl AuditKind {
             AuditKind::Revoked => "audit.revoked",
         }
     }
-
     /// The full audit subject of the kind: `iam.v0.audit.<kind>`.
     ///
     /// # Errors
@@ -65,6 +64,17 @@ impl AuditKind {
     /// a bug caught by this module's tests.
     pub fn subject(self) -> SharedResult<Subject> {
         Subject::new("iam", Version::V0, self.event_segment())
+    }
+}
+
+impl std::fmt::Display for AuditKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuditKind::Allow => f.write_str("allow"),
+            AuditKind::Deny => f.write_str("deny"),
+            AuditKind::Delegated => f.write_str("delegated"),
+            AuditKind::Revoked => f.write_str("revoked"),
+        }
     }
 }
 
@@ -175,6 +185,12 @@ impl AuditPublisher {
             bus,
             source: source.into(),
         }
+    }
+
+    /// The wrapped bus, for hosts wiring subscribers alongside publishing.
+    #[must_use]
+    pub fn bus(&self) -> &EventBus {
+        &self.bus
     }
 
     /// Publishes one audit event in the common envelope on its kind's subject.

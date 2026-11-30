@@ -1,0 +1,574 @@
+//! The authentication routes — token exchange, delegations and NATS
+//! credential minting — each declaring its action contract with its OpenAPI
+//! annotation and passing through the IAM guard.
+//!
+//! The exchange is the only public door, and it honors its `publicBecause`:
+//! argon2id proofs, per-origin rate limiting, tokens that expire within
+//! minutes, and every attempt audited. Delegations mint an agent principal
+//! with a *strictly smaller* scope subset of the caller. NATS credentials
+//! derive their subject permissions from the target principal's scopes.
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use aioverload_iam::audit::{AuditKind, AuditSink};
+use aioverload_iam::authorizer::Authenticated;
+use aioverload_iam::principal::{Actor, validate_delegation_scopes};
+use aioverload_iam::token::TokenRequest;
+use aioverload_shared::SharedResult;
+use aioverload_shared::tracing;
+use axum::Json;
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use crate::error_json;
+use crate::state::{AppState, SERVICE_NAME};
+
+/// The exchange request: an API key, or a username and password.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ExchangeRequest {
+    /// A machine API key (`aio_<uuid>_<secret>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// The login name, for humans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// The local password, for humans.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+/// A successful token exchange.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TokenResponse {
+    /// The opaque PASETO v4 public token.
+    pub token: String,
+    /// When the token expires.
+    pub expires_at: DateTime<Utc>,
+    /// The principal the token speaks for.
+    pub principal_id: Uuid,
+    /// The principal kind.
+    pub kind: String,
+    /// The scopes the token grants.
+    pub scopes: Vec<String>,
+}
+
+/// A delegation request: mint an agent for a strictly smaller scope subset.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CreateDelegationRequest {
+    /// The name of the agent principal to create.
+    pub agent_name: String,
+    /// The scopes to delegate — a proper subset of the caller's scopes.
+    pub scopes: Vec<String>,
+    /// How long the delegation lives, in seconds (bounded by the service
+    /// configuration); defaults to the maximum.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+}
+
+/// A minted delegation: the agent, the record and its token.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct DelegationResponse {
+    /// The agent principal.
+    pub agent_id: Uuid,
+    /// The delegation record.
+    pub delegation_id: Uuid,
+    /// The agent's short-lived token, carrying the on-behalf-of chain.
+    pub token: String,
+    /// When the delegation (and the token) expires.
+    pub expires_at: DateTime<Utc>,
+    /// The delegated scopes — a strictly smaller subset of the caller's.
+    pub scopes: Vec<String>,
+}
+
+/// The target of a NATS credentials mint.
+#[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
+pub struct NatsCredentialsQuery {
+    /// The principal to mint credentials for; defaults to the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal_id: Option<Uuid>,
+}
+
+/// Minted NATS credentials: the artifacts plus the ready-to-use file.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct NatsCredentialsResponse {
+    /// The principal the credentials belong to.
+    pub principal_id: Uuid,
+    /// The account public key (nkey).
+    pub account_public_key: String,
+    /// The account nkey seed — shown exactly once.
+    pub account_seed: String,
+    /// The scoped account JWT.
+    pub account_jwt: String,
+    /// The standard NATS credentials file content (JWT + seed).
+    pub credentials_file: String,
+    /// When the credentials expire.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// Exchanges an API key or a password for a short-lived token.
+///
+/// Public because it must work before anyone is authenticated; keys are
+/// argon2id-hashed, requests are rate-limited, tokens expire within minutes
+/// and every exchange is audited.
+#[utoipa::path(
+    post,
+    path = "/v0/tokens/exchange",
+    operation_id = "exchange_token",
+    tag = "auth",
+    request_body = ExchangeRequest,
+    responses(
+        (status = 200, description = "The token and its principal", body = TokenResponse),
+        (status = 400, description = "No usable credential was provided"),
+        (status = 401, description = "The credential was wrong"),
+        (status = 403, description = "The principal is disabled"),
+        (status = 429, description = "Too many attempts from this origin"),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "iam.token.exchange",
+            "access": "public",
+            "publicBecause": "it must work before anyone is authenticated; keys are argon2id-hashed, requests are rate-limited, tokens expire within minutes and every exchange is audited",
+            "resource": {"kind": "Token", "selector": {"from": "caller"}},
+            "who": {"roles": [], "self_resource": false}
+        }))
+    )
+)]
+pub async fn exchange(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(remote): ConnectInfo<SocketAddr>,
+    Json(request): Json<ExchangeRequest>,
+) -> Response {
+    if !state.rate.allow(remote.ip()) {
+        audit_deny(
+            &state,
+            aioverload_iam::AuditEvent::new(AuditKind::Deny, SERVICE_NAME)
+                .with_action("iam.token.exchange")
+                .with_resource("Token::rate-limited")
+                .with_reason("too many exchange attempts from this origin")
+                .with_context("source", remote.to_string()),
+        )
+        .await;
+        return error_json(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many attempts; wait a minute",
+        );
+    }
+
+    match authenticate(&state, &request).await {
+        Ok(Ok(record)) => {
+            let issued = match state.tokens.issue(TokenRequest {
+                subject: record.id,
+                kind: record.kind,
+                scopes: &record.scopes,
+                on_behalf_of: None,
+                ttl: state.config.token_ttl(),
+            }) {
+                Ok(issued) => issued,
+                Err(error) => {
+                    tracing::error!(error = %error, "the token could not be minted");
+                    return error_json(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "the token could not be minted",
+                    );
+                }
+            };
+            let audit = state
+                .audit
+                .audit(
+                    &aioverload_iam::AuditEvent::new(AuditKind::Allow, SERVICE_NAME)
+                        .for_principal(record.id)
+                        .with_action("iam.token.exchange")
+                        .with_resource(format!("Token::{}", record.id))
+                        .with_reason("credentials proven with argon2id")
+                        .with_context("kind", record.kind.to_string())
+                        .with_context("source", remote.to_string()),
+                )
+                .await;
+            if let Err(error) = audit {
+                tracing::error!(error = %error, "the token exchange could not be audited");
+                return error_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "the token could not be minted",
+                );
+            }
+            (
+                StatusCode::OK,
+                Json(TokenResponse {
+                    token: issued.token,
+                    expires_at: issued.expires_at,
+                    principal_id: record.id,
+                    kind: record.kind.to_string(),
+                    scopes: record.scopes.clone(),
+                }),
+            )
+                .into_response()
+        }
+        Ok(Err(denied)) => {
+            audit_deny(
+                &state,
+                aioverload_iam::AuditEvent::new(AuditKind::Deny, SERVICE_NAME)
+                    .with_action("iam.token.exchange")
+                    .with_resource("Token::exchange")
+                    .with_reason(denied.reason.clone())
+                    .with_context("source", remote.to_string()),
+            )
+            .await;
+            error_json(denied.status, denied.reason)
+        }
+        Err(error) => {
+            tracing::error!(error = %error, "the authentication could not be checked");
+            error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the authentication could not be checked",
+            )
+        }
+    }
+}
+
+/// Why an authentication attempt failed.
+struct Denied {
+    status: StatusCode,
+    reason: String,
+}
+
+/// Proves one exchange request's credential and returns the fresh principal
+/// record behind it.
+async fn authenticate(
+    state: &AppState,
+    request: &ExchangeRequest,
+) -> SharedResult<Result<aioverload_iam::guard::PrincipalRecord, Denied>> {
+    if let Some(key) = &request.api_key {
+        let (id, secret) = match aioverload_iam::apikey::parse(key) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                return Ok(Err(Denied {
+                    status: StatusCode::UNAUTHORIZED,
+                    reason: error.to_string(),
+                }));
+            }
+        };
+        let row = state
+            .store
+            .api_key(id)
+            .await?
+            .ok_or_else(|| "the api key is unknown".to_string())?;
+        if row.revoked_at.is_some() {
+            return Ok(Err(Denied {
+                status: StatusCode::UNAUTHORIZED,
+                reason: "the api key was revoked".to_string(),
+            }));
+        }
+        if !state.hasher.verify(secret, &row.hash)? {
+            return Ok(Err(Denied {
+                status: StatusCode::UNAUTHORIZED,
+                reason: "the api key is wrong".to_string(),
+            }));
+        }
+        let row = state
+            .store
+            .principal(row.principal_id)
+            .await?
+            .ok_or_else(|| "the api key speaks for an unknown principal".to_string())?;
+        if row.disabled {
+            return Ok(Err(Denied {
+                status: StatusCode::FORBIDDEN,
+                reason: "the principal is disabled".to_string(),
+            }));
+        }
+        let _ = state.store.touch_api_key(id).await;
+        return Ok(Ok(row.into_record()?));
+    }
+
+    if let (Some(username), Some(password)) = (&request.username, &request.password) {
+        let row = state
+            .store
+            .principal_by_name(username)
+            .await?
+            .ok_or_else(|| "unknown principal or wrong password".to_string())?;
+        let stored = row
+            .password_hash
+            .as_deref()
+            .ok_or_else(|| "unknown principal or wrong password".to_string())?;
+        if !state.hasher.verify(password, stored)? {
+            return Ok(Err(Denied {
+                status: StatusCode::UNAUTHORIZED,
+                reason: "unknown principal or wrong password".to_string(),
+            }));
+        }
+        if row.disabled {
+            return Ok(Err(Denied {
+                status: StatusCode::FORBIDDEN,
+                reason: "the principal is disabled".to_string(),
+            }));
+        }
+        let record = crate::db::PrincipalRow {
+            id: row.id,
+            kind: row.kind,
+            name: row.name,
+            disabled: row.disabled,
+            roles: row.roles,
+            scopes: row.scopes,
+        };
+        return Ok(Ok(record.into_record()?));
+    }
+
+    Ok(Err(Denied {
+        status: StatusCode::BAD_REQUEST,
+        reason: "provide an api_key, or a username and password".to_string(),
+    }))
+}
+
+/// Mints a delegated agent token: the agent acts on behalf of the caller
+/// with a strictly smaller subset of the caller's scopes.
+#[utoipa::path(
+    post,
+    path = "/v0/delegations",
+    operation_id = "create_delegation",
+    tag = "auth",
+    request_body = CreateDelegationRequest,
+    responses(
+        (status = 201, description = "The delegation and its agent token", body = DelegationResponse),
+        (status = 400, description = "The requested scopes are not a strictly smaller subset of the caller's"),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "iam.delegation.create",
+            "access": "signed_in",
+            "resource": {"kind": "Delegation", "selector": {"from": "caller"}},
+            "who": {"roles": [], "self_resource": true}
+        }))
+    )
+)]
+pub async fn create_delegation(
+    State(state): State<Arc<AppState>>,
+    Authenticated(caller): Authenticated,
+    Json(request): Json<CreateDelegationRequest>,
+) -> Response {
+    let requested: std::collections::BTreeSet<String> = request.scopes.iter().cloned().collect();
+    let held: std::collections::BTreeSet<String> = caller.scopes.clone();
+    if let Err(error) = validate_delegation_scopes(&held, &requested) {
+        audit_deny(
+            &state,
+            aioverload_iam::AuditEvent::new(AuditKind::Deny, SERVICE_NAME)
+                .for_principal(caller.id)
+                .with_action("iam.delegation.create")
+                .with_resource("Delegation::rejected")
+                .with_reason(error.to_string()),
+        )
+        .await;
+        return error_json(StatusCode::BAD_REQUEST, error.to_string());
+    }
+
+    let ttl = request
+        .ttl_seconds
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| state.config.max_delegation_ttl())
+        .min(state.config.max_delegation_ttl());
+    let agent_id = Uuid::now_v7();
+    let delegation_id = Uuid::now_v7();
+
+    if let Err(error) = state
+        .store
+        .create_principal(
+            agent_id,
+            "agent",
+            &request.agent_name,
+            false,
+            None,
+            Some(caller.id),
+        )
+        .await
+    {
+        return error_json(StatusCode::BAD_REQUEST, error.to_string());
+    }
+    let expires_at = Utc::now() + chrono::Duration::from_std(ttl).expect("bounded ttl");
+    if let Err(error) = state
+        .store
+        .create_delegation(
+            delegation_id,
+            agent_id,
+            caller.id,
+            &request.scopes,
+            expires_at,
+        )
+        .await
+    {
+        return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+    }
+
+    let issued = match state.tokens.issue(TokenRequest {
+        subject: agent_id,
+        kind: aioverload_iam::principal::PrincipalKind::Agent,
+        scopes: &request.scopes,
+        on_behalf_of: Some(Actor {
+            id: caller.id,
+            kind: caller.kind,
+            delegation_id: Some(delegation_id),
+        }),
+        ttl,
+    }) {
+        Ok(issued) => issued,
+        Err(error) => {
+            return error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("the delegated token could not be minted: {error}"),
+            );
+        }
+    };
+
+    let audit = state
+        .audit
+        .audit(
+            &aioverload_iam::AuditEvent::new(AuditKind::Delegated, SERVICE_NAME)
+                .for_principal(caller.id)
+                .with_action("iam.delegation.create")
+                .with_resource(format!("Delegation::{delegation_id}"))
+                .with_reason(format!(
+                    "agent {} acts on behalf of {} with the strictly smaller subset [{}]",
+                    agent_id,
+                    caller.id,
+                    request.scopes.join(", ")
+                ))
+                .with_context("agent_id", agent_id.to_string())
+                .with_context("delegation_id", delegation_id.to_string())
+                .with_context("actor_id", caller.id.to_string()),
+        )
+        .await;
+    if let Err(error) = audit {
+        tracing::error!(error = %error, "the delegation could not be audited");
+        return error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the delegation could not be recorded",
+        );
+    }
+
+    (
+        StatusCode::CREATED,
+        Json(DelegationResponse {
+            agent_id,
+            delegation_id,
+            token: issued.token,
+            expires_at: issued.expires_at,
+            scopes: request.scopes,
+        }),
+    )
+        .into_response()
+}
+
+/// Mints scoped NATS credentials: a fresh nkey and an account JWT whose
+/// subject permissions derive from the principal's scopes.
+#[utoipa::path(
+    post,
+    path = "/v0/nats-credentials",
+    operation_id = "mint_nats_credentials",
+    tag = "auth",
+    params(NatsCredentialsQuery),
+    responses(
+        (status = 200, description = "The scoped credentials", body = NatsCredentialsResponse),
+        (status = 404, description = "The target principal is unknown"),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "iam.nats.mint",
+            "access": "signed_in",
+            "resource": {"kind": "NatsCredentials", "selector": {"from": "query_param", "name": "principal_id"}},
+            "who": {"roles": ["org-admin"], "self_resource": true}
+        }))
+    )
+)]
+pub async fn mint_nats_credentials(
+    State(state): State<Arc<AppState>>,
+    Authenticated(caller): Authenticated,
+    Query(target): Query<NatsCredentialsQuery>,
+) -> Response {
+    let target_id = target.principal_id.unwrap_or(caller.id);
+    let row = state.store.principal(target_id).await.unwrap_or_else(|error| {
+        tracing::error!(error = %error, principal = %target_id, "the principal could not be loaded");
+        None
+    });
+    let Some(record) = row.map(|row| row.into_record()).transpose().ok().flatten() else {
+        return error_json(StatusCode::NOT_FOUND, "the target principal is unknown");
+    };
+
+    let subjects = match state.store.scope_subjects(&record.scopes).await {
+        Ok(subjects) => subjects,
+        Err(error) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let mut scope = aioverload_iam::nats_creds::NatsScope::empty();
+    for row in &subjects {
+        if row.direction == "publish" {
+            scope = scope.publishing(row.subject.clone());
+        } else {
+            scope = scope.subscribing(row.subject.clone());
+        }
+    }
+    // The request-reply inbox pattern: every scoped principal may subscribe
+    // to its own inbox subjects.
+    scope = scope.subscribing("_INBOX.>");
+
+    let credentials =
+        match aioverload_iam::nats_creds::mint(record.id, &scope, state.config.nats_creds_ttl()) {
+            Ok(credentials) => credentials,
+            Err(error) => {
+                return error_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("the credentials could not be minted: {error}"),
+                );
+            }
+        };
+
+    let audit = state
+        .audit
+        .audit(
+            &aioverload_iam::AuditEvent::new(AuditKind::Allow, SERVICE_NAME)
+                .for_principal(record.id)
+                .with_action("iam.nats.mint")
+                .with_resource(format!("NatsCredentials::{}", record.id))
+                .with_reason(format!(
+                    "subjects derived from scopes [{}]",
+                    record.scopes.join(", ")
+                ))
+                .with_context("actor_id", caller.id.to_string()),
+        )
+        .await;
+    if let Err(error) = audit {
+        tracing::error!(error = %error, "the credentials mint could not be audited");
+        return error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the credentials could not be minted",
+        );
+    }
+
+    (
+        StatusCode::OK,
+        Json(NatsCredentialsResponse {
+            principal_id: record.id,
+            account_public_key: credentials.account_public_key,
+            account_seed: credentials.account_seed,
+            account_jwt: credentials.account_jwt,
+            credentials_file: credentials.credentials_file,
+            expires_at: credentials.expires_at,
+        }),
+    )
+        .into_response()
+}
+
+/// Audits a handler-level denial. Best effort: the response is already a
+/// deny, so an audit failure is warned about, never swallowed silently.
+async fn audit_deny(state: &AppState, event: aioverload_iam::AuditEvent) {
+    if let Err(error) = state.audit.audit(&event).await {
+        tracing::warn!(
+            error = %error,
+            kind = ?event.kind,
+            action = %event.action,
+            "a handler deny could not be audited"
+        );
+    }
+}
