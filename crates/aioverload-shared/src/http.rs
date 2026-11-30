@@ -527,6 +527,30 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
+    /// The route pins `application/json` explicitly — axum's default for a
+    /// String body would be `text/plain`.
+    #[tokio::test]
+    async fn openapi_route_pins_the_json_content_type() {
+        let app = bootstrap(service())
+            .openapi("{\"openapi\": \"3.1.0\"}".to_string())
+            .build()
+            .unwrap();
+        let response = app
+            .oneshot(
+                HttpRequest::builder()
+                    .uri("/openapi.json")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()["content-type"].to_str().unwrap(),
+            "application/json"
+        );
+    }
+
     #[tokio::test]
     async fn unmatched_routes_still_get_a_request_id() {
         let app = bootstrap(service()).build().unwrap();
