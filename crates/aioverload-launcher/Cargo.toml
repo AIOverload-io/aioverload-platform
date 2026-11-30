@@ -1,0 +1,48 @@
+[package]
+name = "aioverload-launcher"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+description = "Agent launcher for AiOverload: harness adapters as a committed catalog (universal ACP plus curated CLIs), the launch pipeline over iam, sandbox and the events backbone, run state in Postgres, artifacts in S3-compatible storage."
+
+[dependencies]
+aioverload-shared = { version = "0.1.0", path = "../aioverload-shared", features = ["http", "objects"] }
+aioverload-events = { version = "0.1.0", path = "../aioverload-events" }
+aioverload-iam = { version = "0.1.0", path = "../aioverload-iam/iam" }
+aioverload-sandbox = { version = "0.1.0", path = "../aioverload-sandbox" }
+agent-client-protocol = "5.6.1"
+axum = { version = "0.8", features = ["json"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.9"
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "chrono",
+    "json",
+    "macros",
+    "migrate",
+    "postgres",
+    "runtime-tokio",
+    "tls-rustls",
+    "uuid",
+] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "process"] }
+utoipa = { version = "5", features = ["chrono", "uuid"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+
+[dev-dependencies]
+aioverload-iam-server = { version = "0.1.0", path = "../aioverload-iam/server" }
+# The integration tests start real Postgres and NATS containers through
+# bollard itself — the org's precedent (the sandbox's full-stack test) —
+# because testcontainers 0.27/0.28 pins an older bollard than the sandbox
+# crate (0.22) and cargo cannot resolve the two bollard-stubs pins.
+bollard = "0.22"
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+lto = "thin"
