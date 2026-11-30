@@ -6,8 +6,10 @@
 #![deny(missing_docs)]
 
 pub mod events;
+pub mod stream;
 pub mod subject;
 
+pub use events::{EventEnvelope, SCHEMA_VERSION};
 pub use subject::{Subject, SubjectBuilder, SubjectFilter, Version};
 
 // One version-sensitive copy of the shared plumbing, re-exported so consumers see
