@@ -255,9 +255,13 @@ async fn authenticate(
             }
         };
         let Some(row) = state.store.api_key(id).await? else {
+            // Timing equalization: an unknown key id must cost the same
+            // argon2id verification as a known one, or the response time
+            // enumerates which key ids exist.
+            let _ = state.hasher.verify_dummy(secret)?;
             return Ok(Err(Denied {
                 status: StatusCode::UNAUTHORIZED,
-                reason: "the api key is unknown".to_string(),
+                reason: "the api key is unknown or wrong".to_string(),
             }));
         };
         if row.revoked_at.is_some() {
@@ -269,7 +273,7 @@ async fn authenticate(
         if !state.hasher.verify(secret, &row.hash)? {
             return Ok(Err(Denied {
                 status: StatusCode::UNAUTHORIZED,
-                reason: "the api key is wrong".to_string(),
+                reason: "the api key is unknown or wrong".to_string(),
             }));
         }
         let row = state
@@ -289,12 +293,19 @@ async fn authenticate(
 
     if let (Some(username), Some(password)) = (&request.username, &request.password) {
         let Some(row) = state.store.principal_by_name(username).await? else {
+            // Timing equalization: an unknown username must cost the same
+            // argon2id verification as a known one, or the response time
+            // enumerates which accounts exist.
+            let _ = state.hasher.verify_dummy(password)?;
             return Ok(Err(Denied {
                 status: StatusCode::UNAUTHORIZED,
                 reason: "unknown principal or wrong password".to_string(),
             }));
         };
         let Some(stored) = row.password_hash.as_deref() else {
+            // The named principal exists but has no password (a machine or
+            // an agent): burn the same cost, keep the same message.
+            let _ = state.hasher.verify_dummy(password)?;
             return Ok(Err(Denied {
                 status: StatusCode::UNAUTHORIZED,
                 reason: "unknown principal or wrong password".to_string(),
