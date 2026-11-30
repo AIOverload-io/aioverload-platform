@@ -512,3 +512,83 @@ async fn strictly_smaller_delegations_are_enforced_as_proper_subsets() -> TestRe
     assert!(aioverload_iam::principal::validate_delegation_scopes(&delegator, &unknown).is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn the_delegation_read_gates_on_the_resolved_owners() -> TestResult {
+    let (store, _) = committed_store()?;
+    let authorizer = Authorizer::new(store);
+    let context = AuthContext::default();
+
+    // The two parties — role-less — plus an admin and a bystander.
+    let delegator = principal(PrincipalKind::Human, &[], &[]);
+    let agent = principal(PrincipalKind::Agent, &[], &[]);
+    let admin = principal(PrincipalKind::Human, &["org-admin"], &[]);
+    let third = principal(PrincipalKind::Human, &[], &[]);
+
+    let delegation_id = Uuid::now_v7();
+    let owned = aioverload_iam::Resource::with_attributes(
+        "Delegation",
+        delegation_id.to_string(),
+        aioverload_iam::ResourceAttributes::owned_by([delegator.id, agent.id]),
+    );
+
+    // The admin reads any delegation.
+    assert_allowed(
+        &authorizer
+            .authorize(&admin, "iam.delegation.read", &owned, &context)
+            .await,
+        "an org admin reads the delegation",
+    );
+    // The delegator and the agent — both owners, no roles — read it.
+    assert_allowed(
+        &authorizer
+            .authorize(&delegator, "iam.delegation.read", &owned, &context)
+            .await,
+        "the delegator reads its delegation",
+    );
+    assert_allowed(
+        &authorizer
+            .authorize(&agent, "iam.delegation.read", &owned, &context)
+            .await,
+        "the agent reads its delegation",
+    );
+    // A third principal is denied.
+    assert_denied(
+        &authorizer
+            .authorize(&third, "iam.delegation.read", &owned, &context)
+            .await,
+        "a bystander is denied",
+    );
+
+    // An absent owner attribute can only deny: the same resource without
+    // resolved attributes refuses even the delegator (the owner clause
+    // cannot be satisfied), while the admin passes through the role arm.
+    let unresolved = aioverload_iam::Resource::new("Delegation", delegation_id.to_string());
+    assert_denied(
+        &authorizer
+            .authorize(&delegator, "iam.delegation.read", &unresolved, &context)
+            .await,
+        "no resolved attributes means no owner can be proven",
+    );
+    assert_allowed(
+        &authorizer
+            .authorize(&admin, "iam.delegation.read", &unresolved, &context)
+            .await,
+        "the role arm needs no attributes",
+    );
+
+    // An empty owner set — the resource is known but owns nobody — denies
+    // everyone but the role arm.
+    let unowned = aioverload_iam::Resource::with_attributes(
+        "Delegation",
+        delegation_id.to_string(),
+        aioverload_iam::ResourceAttributes::empty(),
+    );
+    assert_denied(
+        &authorizer
+            .authorize(&delegator, "iam.delegation.read", &unowned, &context)
+            .await,
+        "an empty owner set denies",
+    );
+    Ok(())
+}

@@ -1245,3 +1245,133 @@ async fn machine_principals_sign_in_with_api_keys_only() -> TestResult {
     assert_eq!(response.status(), 401);
     Ok(())
 }
+
+#[tokio::test]
+async fn delegation_introspection_serves_the_parties_and_admins() -> TestResult {
+    let (api, admin) = start_api().await?;
+    let ada = create_user(
+        &api,
+        &admin,
+        "ada-intro",
+        "pw-ada-intro",
+        &[],
+        &["events.sandbox", "events.agent"],
+    )
+    .await?;
+    let (agent_token, delegation_id) =
+        mint_delegation(&api, &ada, "ada-intro-agent", &["events.sandbox"]).await?;
+    let path = format!("{}/v0/delegations/{delegation_id}", api.base);
+
+    // Unauthenticated: 401 as usual.
+    let response = api.anon().get(&path).send().await?;
+    assert_eq!(response.status(), 401, "introspection needs a token");
+
+    // The delegator reads it, with the whole state.
+    let response = api.client(&ada).get(&path).send().await?;
+    assert_eq!(response.status(), 200, "the delegator reads the delegation");
+    let body: Value = response.json().await?;
+    assert_eq!(
+        body["delegation_id"].as_str().expect("the id"),
+        delegation_id.to_string()
+    );
+    let delegator_id: Uuid = body["delegator_id"]
+        .as_str()
+        .expect("the delegator")
+        .parse()?;
+    assert_eq!(delegator_id, ada.principal_id);
+    let agent_id: Uuid = body["agent_id"].as_str().expect("the agent").parse()?;
+    assert_eq!(body["scopes"], json!(["events.sandbox"]));
+    assert_eq!(body["revoked"], json!(false), "a fresh delegation is live");
+    assert!(body["created_at"].is_string(), "the issuance time surfaces");
+    assert!(body["expires_at"].is_string(), "the expiry surfaces");
+    assert!(body["revoked_at"].is_null(), "no revocation yet");
+
+    // The delegated agent — its token — reads it too.
+    let client = agent_client(&agent_token)?;
+    let response = client.get(&path).send().await?;
+    assert_eq!(response.status(), 200, "the agent reads the delegation");
+    let agent_body: Value = response.json().await?;
+    assert_eq!(
+        agent_body["agent_id"].as_str().expect("the agent"),
+        agent_id.to_string()
+    );
+
+    // The org admin reads any delegation.
+    let response = api.client(&admin).get(&path).send().await?;
+    assert_eq!(response.status(), 200, "an org admin reads any delegation");
+
+    // A third principal is denied — the two-party self-resource.
+    let mallory = create_user(&api, &admin, "mallory-intro", "pw-mallory", &[], &[]).await?;
+    let response = api.client(&mallory).get(&path).send().await?;
+    assert_eq!(response.status(), 403, "a third principal is denied");
+
+    // Revoked state surfaces to the parties.
+    surgery(
+        &api,
+        "UPDATE delegations SET revoked_at = now() WHERE id = $1",
+        delegation_id,
+    )
+    .await?;
+    let response = api.client(&ada).get(&path).send().await?;
+    assert_eq!(
+        response.status(),
+        200,
+        "introspection still serves the delegator of a revoked delegation"
+    );
+    let body: Value = response.json().await?;
+    assert_eq!(body["revoked"], json!(true), "the revoked state surfaces");
+    assert!(
+        body["revoked_at"].is_string(),
+        "the revocation time surfaces"
+    );
+
+    // Expired state surfaces too, on a second delegation.
+    let (_, second_id) =
+        mint_delegation(&api, &ada, "ada-intro-agent-2", &["events.agent"]).await?;
+    surgery(
+        &api,
+        "UPDATE delegations SET expires_at = now() - interval '1 second' WHERE id = $1",
+        second_id,
+    )
+    .await?;
+    let response = api
+        .client(&ada)
+        .get(format!("{}/v0/delegations/{second_id}", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200, "the expired delegation is readable");
+    let body: Value = response.json().await?;
+    let expires_at: chrono::DateTime<chrono::Utc> =
+        body["expires_at"].as_str().expect("the expiry").parse()?;
+    assert!(
+        expires_at < chrono::Utc::now(),
+        "the expired state surfaces: {expires_at}"
+    );
+
+    // An unknown delegation: the guard denies, uniformly with the
+    // not-your-delegation case — no existence oracle.
+    let response = api
+        .client(&ada)
+        .get(format!("{}/v0/delegations/{}", api.base, Uuid::now_v7()))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 403, "an unknown delegation denies");
+
+    // And the denials are audited under the route's action.
+    let response = api
+        .client(&admin)
+        .get(format!("{}/v0/audit?kind=deny&limit=100", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let page: Value = response.json().await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["action"] == "iam.delegation.read"),
+        "the introspection denials are audited"
+    );
+    Ok(())
+}
