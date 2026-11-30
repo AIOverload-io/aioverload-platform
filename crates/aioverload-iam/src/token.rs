@@ -86,6 +86,7 @@ pub struct IssuedToken {
 #[derive(Clone, Debug)]
 pub struct TokenAuthority {
     keypair: AsymmetricKeyPair<V4>,
+    verifier: TokenVerifier,
 }
 
 impl TokenAuthority {
@@ -99,7 +100,10 @@ impl TokenAuthority {
     pub fn generate() -> SharedResult<Self> {
         let keypair = AsymmetricKeyPair::<V4>::generate()
             .map_err(|e| format!("failed to generate the token signing keypair: {e}"))?;
-        Ok(TokenAuthority { keypair })
+        Ok(TokenAuthority {
+            verifier: TokenVerifier::from_key(&keypair.public),
+            keypair,
+        })
     }
 
     /// Restores an authority from its configured keys: the base64 (standard
@@ -125,6 +129,7 @@ impl TokenAuthority {
         let public_key = AsymmetricPublicKey::<V4>::from(&public_bytes)
             .map_err(|e| format!("the configured token public key is not a valid v4 key: {e}"))?;
         let authority = TokenAuthority {
+            verifier: TokenVerifier::from_key(&public_key),
             keypair: AsymmetricKeyPair {
                 secret,
                 public: public_key,
@@ -218,10 +223,89 @@ impl TokenAuthority {
         })
     }
 
+    /// The public-key-only verifier behind this authority — the half any
+    /// consumer service verifies tokens with; never requires the secret.
+    #[must_use]
+    pub fn verifier(&self) -> &TokenVerifier {
+        &self.verifier
+    }
+
     /// Verifies a token and parses its claims.
     ///
     /// Expiry is validated against the wall clock by the PASETO library, so an
-    /// expired token is simply a failed verification.
+    /// expired token is simply a failed verification. Delegates to the
+    /// [`TokenVerifier`] — the public half — so issuer and consumer verify
+    /// identically by construction.
+    ///
+    /// # Errors
+    ///
+    /// Returns a single opaque error for every failure — malformed token,
+    /// wrong signing key, tampered payload, expired — because callers treat
+    /// them identically: deny.
+    pub fn verify(&self, token: &str) -> SharedResult<TokenClaims> {
+        self.verifier.verify(token)
+    }
+}
+
+/// The public half of the token authority: verifies PASETO v4 public tokens
+/// with the public key alone — never requires the secret.
+///
+/// Consumer services (sandbox, harness, bridge) verify bearer tokens — and
+/// the delegation chains they carry — with this type, constructed from the
+/// platform's published public key ([`TokenAuthority::public_key_b64`] or
+/// the `token.signing_public_key` configuration). The issuer side stays
+/// with [`TokenAuthority`].
+#[derive(Clone, Debug)]
+pub struct TokenVerifier {
+    public: AsymmetricPublicKey<V4>,
+}
+
+impl TokenVerifier {
+    /// Builds a verifier from an existing key — the authority's constructor
+    /// path, keeping issuer and consumer verification identical.
+    fn from_key(public: &AsymmetricPublicKey<V4>) -> Self {
+        TokenVerifier {
+            public: public.clone(),
+        }
+    }
+
+    /// Restores a verifier from the base64 (standard alphabet) 32-byte
+    /// public key alone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the key fails to decode or has the wrong
+    /// length.
+    pub fn from_public_key(public_b64: &str) -> SharedResult<Self> {
+        let public_bytes = BASE64
+            .decode(public_b64.trim())
+            .map_err(|e| format!("the configured token public key is not valid base64: {e}"))?;
+        TokenVerifier::from_bytes(&public_bytes)
+    }
+
+    /// Restores a verifier from the raw 32-byte public key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the bytes are not a valid v4 public key.
+    pub fn from_bytes(public: &[u8]) -> SharedResult<Self> {
+        let public_key = AsymmetricPublicKey::<V4>::from(public)
+            .map_err(|e| format!("the token public key is not a valid v4 key: {e}"))?;
+        Ok(TokenVerifier { public: public_key })
+    }
+
+    /// The base64 public key this verifier verifies with — for service
+    /// configuration and key-rotation ceremonies.
+    #[must_use]
+    pub fn public_key_b64(&self) -> String {
+        BASE64.encode(self.public.as_bytes())
+    }
+
+    /// Verifies a token and parses its claims — the same verification the
+    /// issuer's [`TokenAuthority::verify`] performs, by construction.
+    ///
+    /// Expiry is validated against the wall clock by the PASETO library, so
+    /// an expired token is simply a failed verification.
     ///
     /// # Errors
     ///
@@ -232,8 +316,8 @@ impl TokenAuthority {
         let untrusted = UntrustedToken::<Public, V4>::try_from(token)
             .map_err(|_| "the bearer token is not a valid PASETO v4 public token".to_string())?;
         let rules = ClaimsValidationRules::new();
-        let trusted = public::verify(&self.keypair.public, &untrusted, &rules, None, None)
-            .map_err(|_| {
+        let trusted =
+            public::verify(&self.public, &untrusted, &rules, None, None).map_err(|_| {
                 "the bearer token failed verification (wrong key, tampered or expired)".to_string()
             })?;
         let claims = trusted

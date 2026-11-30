@@ -39,7 +39,8 @@ use crate::principal::{Actor, Principal};
 /// The Cedar namespace of every generated entity type and action.
 pub const NAMESPACE: &str = "AiOverload";
 
-/// The resource of a decision: a Cedar entity type and its id.
+/// The resource of a decision: a Cedar entity type, its id, and the
+/// attributes the owning service resolved for it at decision time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resource {
     /// The Cedar entity type name, e.g. `Principal`, `Delegation`.
@@ -47,15 +48,36 @@ pub struct Resource {
     /// The entity id, e.g. a principal uuid, `all` for collections, `new` for
     /// creations.
     pub id: String,
+    /// The attributes the owning service's resolver produced, when the
+    /// contract's `who` needed them; the pure decision consumes, never
+    /// fetches.
+    pub attributes: Option<crate::resource::ResourceAttributes>,
 }
 
 impl Resource {
-    /// Builds a resource from its entity type name and id.
+    /// Builds a resource from its entity type name and id, with no
+    /// attributes — the shape non-owner routes use.
     #[must_use]
     pub fn new(kind: impl Into<String>, id: impl Into<String>) -> Self {
         Resource {
             kind: kind.into(),
             id: id.into(),
+            attributes: None,
+        }
+    }
+
+    /// Builds a resource carrying the attributes the owning service
+    /// resolved for it — the shape owner-gated routes use.
+    #[must_use]
+    pub fn with_attributes(
+        kind: impl Into<String>,
+        id: impl Into<String>,
+        attributes: crate::resource::ResourceAttributes,
+    ) -> Self {
+        Resource {
+            kind: kind.into(),
+            id: id.into(),
+            attributes: Some(attributes),
         }
     }
 }
@@ -243,6 +265,19 @@ fn entities_for(
     if let Some(actor) = &principal.on_behalf_of {
         principal_attrs["delegator_id"] = json!(actor.id.to_string());
     }
+    let mut resource_attrs = json!({ "id": resource.id });
+    if let Some(attributes) = &resource.attributes {
+        // The owning service resolved these at decision time; the schema
+        // declares `owner` optional, and a policy referencing an absent
+        // attribute fails closed (the clause cannot be satisfied).
+        resource_attrs["owner"] = json!(
+            attributes
+                .owner
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
     let entities = json!([
         {
             "uid": { "type": format!("{NAMESPACE}::{}", principal.entity_type()), "id": principal.id.to_string() },
@@ -251,7 +286,7 @@ fn entities_for(
         },
         {
             "uid": { "type": format!("{NAMESPACE}::{}", resource.kind), "id": resource.id },
-            "attrs": { "id": resource.id },
+            "attrs": resource_attrs,
             "parents": [],
         }
     ]);

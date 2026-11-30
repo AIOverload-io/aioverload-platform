@@ -118,6 +118,12 @@ pub struct Who {
     /// resource id equals the caller's id).
     #[serde(default)]
     pub self_resource: bool,
+    /// Whether the resource owners may act: the principals the owning
+    /// service's [`crate::resource::AttributeResolver`] names as the
+    /// resource's owners, e.g. an environment's creator, a delegation's
+    /// delegator and agent. Never derived from client input.
+    #[serde(default)]
+    pub owner: bool,
 }
 
 /// The action/resource contract a route declares with its OpenAPI annotation.
@@ -315,6 +321,10 @@ pub struct Guard {
     source: Arc<dyn PrincipalSource>,
     authorizer: Arc<Authorizer>,
     audit: Arc<dyn AuditSink>,
+    /// The resource attribute resolver of the owning service, when this
+    /// composition guards owner routes. `None` denies every `who.owner`
+    /// contract — fail closed.
+    attributes: Option<Arc<dyn crate::resource::AttributeResolver>>,
     /// Infrastructure routes reachable without a contract, e.g.
     /// `("GET", "/openapi.json")`. Everything else denies.
     public: Vec<(String, String)>,
@@ -340,9 +350,23 @@ impl Guard {
             source,
             authorizer,
             audit,
+            attributes: None,
             public,
             service: service.into(),
         }
+    }
+
+    /// Registers the resource attribute resolver of the owning service —
+    /// the composition step owner-gated routes need. Without it every
+    /// `who.owner` contract denies: fail closed. Call it with the owning
+    /// service's resolver when the guarded routes gate on ownership.
+    #[must_use]
+    pub fn attributes(
+        mut self,
+        attributes: Option<Arc<dyn crate::resource::AttributeResolver>>,
+    ) -> Self {
+        self.attributes = attributes;
+        self
     }
 
     /// The registry of declared contracts.
@@ -399,7 +423,12 @@ impl Guard {
         let record = match self.source.load(claims.subject).await {
             Ok(Some(record)) => record,
             Ok(None) => return GuardDecision::UnknownPrincipal(claims.subject),
-            Err(error) => return GuardDecision::SourceError(error.to_string()),
+            Err(error) => {
+                return GuardDecision::SourceError {
+                    action: contract.action.to_string(),
+                    reason: error.to_string(),
+                };
+            }
         };
 
         let context = AuthContext {
@@ -457,7 +486,12 @@ impl Guard {
                         context,
                     };
                 }
-                Err(error) => return GuardDecision::SourceError(error.to_string()),
+                Err(error) => {
+                    return GuardDecision::SourceError {
+                        action: contract.action.to_string(),
+                        reason: error.to_string(),
+                    };
+                }
             }
         }
 
@@ -471,12 +505,53 @@ impl Guard {
             disabled: record.disabled,
         };
         let principal_id = principal.id;
-        let resource = match resolve_resource(contract, &resolved.path_params, uri, principal_id) {
-            Ok(resource) => resource,
-            Err(error) => return GuardDecision::SourceError(error.to_string()),
-        };
+        let mut resource =
+            match resolve_resource(contract, &resolved.path_params, uri, principal_id) {
+                Ok(resource) => resource,
+                Err(error) => {
+                    return GuardDecision::SourceError {
+                        action: contract.action.to_string(),
+                        reason: error.to_string(),
+                    };
+                }
+            };
         let mut context = context;
         context.actor = principal.on_behalf_of.clone();
+        // Owner-gated contracts resolve the resource's attributes from the
+        // owning service at decision time — never from client input. Every
+        // failure denies; an audited deny can only be wrong about *denying*.
+        if contract.who.owner {
+            match self.attributes.as_ref() {
+                None => {
+                    return GuardDecision::Denied {
+                        principal_id: Some(principal_id),
+                        action: contract.action.to_string(),
+                        resource: format!("{}::{}", resource.kind, resource.id),
+                        reason: "the route gates on resource ownership but no attribute resolver is registered"
+                            .to_string(),
+                        context,
+                    }
+                }
+                Some(resolver) => match resolver.resolve(&resource.kind, &resource.id).await {
+                    Ok(Some(attributes)) => resource.attributes = Some(attributes),
+                    Ok(None) => {
+                        return GuardDecision::Denied {
+                            principal_id: Some(principal_id),
+                            action: contract.action.to_string(),
+                            resource: format!("{}::{}", resource.kind, resource.id),
+                            reason: "the resource is unknown to the attribute resolver".into(),
+                            context,
+                        }
+                    }
+                    Err(error) => {
+                        return GuardDecision::SourceError {
+                            action: contract.action.to_string(),
+                            reason: format!("the resource attributes could not be resolved: {error}"),
+                        }
+                    }
+                },
+            }
+        }
         let decision = self
             .authorizer
             .authorize(&principal, &contract.action, &resource, &context)
@@ -514,8 +589,10 @@ enum GuardDecision {
     BadToken(String),
     /// The token's subject matches no principal.
     UnknownPrincipal(Uuid),
-    /// The principal source failed; fail closed.
-    SourceError(String),
+    /// A data source the decision needed failed (the principal source, the
+    /// resource attribute resolver); fail closed. The action names what was
+    /// being attempted for the audit trail.
+    SourceError { action: String, reason: String },
     /// Cedar (or the guard) denied.
     Denied {
         /// The principal, when known.
@@ -639,16 +716,16 @@ pub async fn guard_middleware(
                 }
                 denied(StatusCode::UNAUTHORIZED, reason)
             }
-            GuardDecision::SourceError(reason) => {
+            GuardDecision::SourceError { action, reason } => {
                 let event = AuditEvent::new(AuditKind::Deny, &guard.service)
-                    .with_action("iam.route.authentication")
+                    .with_action(action.clone())
                     .with_resource(format!("{method} {path}"))
                     .with_reason(reason.clone())
                     .with_context("method", &method)
                     .with_context("path", &path)
                     .with_context("source", remote.to_string());
                 if let Err(error) = guard.audit(AuditKind::Deny, event).await {
-                    tracing::error!(error = %error, "principal-source deny could not be audited");
+                    tracing::error!(error = %error, "source-error deny could not be audited");
                 }
                 denied(StatusCode::SERVICE_UNAVAILABLE, reason)
             }
@@ -760,6 +837,7 @@ mod tests {
             who: Who {
                 roles: vec!["org-admin".to_string()],
                 self_resource: false,
+                owner: false,
             },
         }
     }
@@ -809,6 +887,7 @@ mod tests {
             who: Who {
                 roles: vec!["org-admin".to_string()],
                 self_resource: true,
+                owner: false,
             },
         };
         let json = serde_json::to_value(&contract)?;

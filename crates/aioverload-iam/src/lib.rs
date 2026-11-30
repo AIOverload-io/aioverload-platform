@@ -90,6 +90,7 @@ pub mod guard;
 pub mod nats_creds;
 pub mod policy;
 pub mod principal;
+pub mod resource;
 pub mod token;
 
 pub use audit::{AuditEvent, AuditKind, AuditPublisher, AuditSink, BoxFuture};
@@ -97,7 +98,8 @@ pub use authorizer::{AuthContext, Authenticated, Authorizer, Decision, Resource}
 pub use guard::{Access, Guard, ResourceSpec, RouteContract, RouteRegistry, Who};
 pub use policy::{PolicySnapshot, PolicyStore};
 pub use principal::{Actor, Principal, PrincipalKind};
-pub use token::{IssuedToken, TokenAuthority, TokenClaims, TokenRequest};
+pub use resource::{AttributeResolver, ResourceAttributes};
+pub use token::{IssuedToken, TokenAuthority, TokenClaims, TokenRequest, TokenVerifier};
 
 // One version-sensitive copy of the shared plumbing, re-exported so consumers
 // see the same types this crate uses in its signatures.

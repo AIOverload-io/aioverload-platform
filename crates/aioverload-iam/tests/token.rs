@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use aioverload_iam::apikey;
 use aioverload_iam::principal::{Actor, PrincipalKind};
-use aioverload_iam::token::{IssuedToken, TokenAuthority, TokenRequest};
+use aioverload_iam::token::{IssuedToken, TokenAuthority, TokenRequest, TokenVerifier};
 use chrono::{SecondsFormat, Utc};
 use pasetors::claims::Claims;
 use pasetors::keys::AsymmetricSecretKey;
@@ -259,5 +259,124 @@ fn debug_output_masks_the_keypair() -> TestResult<()> {
         ttl: Duration::from_secs(1),
     })?;
     assert!(!format!("{issued:?}").contains("secret"));
+    Ok(())
+}
+
+#[test]
+fn the_public_key_verifier_matches_the_authority() -> TestResult<()> {
+    let authority = TokenAuthority::generate()?;
+    let issued = authority.issue(TokenRequest {
+        subject: Uuid::now_v7(),
+        kind: PrincipalKind::Human,
+        scopes: &scopes(&["events.run"]),
+        on_behalf_of: None,
+        ttl: Duration::from_secs(60),
+    })?;
+
+    // The consumer's construction: the published public key alone, no secret
+    // anywhere in sight.
+    let verifier = TokenVerifier::from_public_key(&authority.public_key_b64())?;
+    let by_verifier = verifier.verify(&issued.token)?;
+    let by_authority = authority.verify(&issued.token)?;
+    assert_eq!(
+        by_verifier, by_authority,
+        "issuer and consumer verify identically"
+    );
+
+    // The tampered token fails on both, the same way.
+    let mut bytes = issued.token.clone().into_bytes();
+    let midpoint = bytes.len() / 2;
+    bytes[midpoint] = if bytes[midpoint] == b'A' { b'B' } else { b'A' };
+    let tampered = String::from_utf8(bytes).expect("base64 stays valid UTF-8");
+    assert!(verifier.verify(&tampered).is_err());
+    assert!(authority.verify(&tampered).is_err());
+    Ok(())
+}
+
+#[test]
+fn the_authoritys_own_half_is_the_same_verifier() -> TestResult<()> {
+    let authority = TokenAuthority::generate()?;
+    let issued = authority.issue(TokenRequest {
+        subject: Uuid::now_v7(),
+        kind: PrincipalKind::Machine,
+        scopes: &scopes(&["events.agent"]),
+        on_behalf_of: None,
+        ttl: Duration::from_secs(60),
+    })?;
+    let verifier = TokenVerifier::from_public_key(&authority.verifier().public_key_b64())?;
+    assert_eq!(
+        verifier.verify(&issued.token)?,
+        authority.verify(&issued.token)?
+    );
+    Ok(())
+}
+
+#[test]
+fn a_verifier_with_a_wrong_public_key_rejects_tokens() -> TestResult<()> {
+    let issuer = TokenAuthority::generate()?;
+    let issued = issuer.issue(TokenRequest {
+        subject: Uuid::now_v7(),
+        kind: PrincipalKind::Machine,
+        scopes: &scopes(&["events.agent"]),
+        on_behalf_of: None,
+        ttl: Duration::from_secs(60),
+    })?;
+    let foreign = TokenAuthority::generate()?;
+    let verifier = TokenVerifier::from_public_key(&foreign.public_key_b64())?;
+    let error = verifier
+        .verify(&issued.token)
+        .expect_err("a wrong public key must reject the token");
+    assert!(
+        error.to_string().contains("failed verification"),
+        "wrong key surfaces as a verification failure: {error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_verifier_rejects_expired_tokens() -> TestResult<()> {
+    let authority = TokenAuthority::generate()?;
+    let (secret, public_key) = authority.to_config();
+
+    // Craft a token whose exp is in the past, the way the library writes it.
+    let mut claims = Claims::new()?;
+    claims.subject(&Uuid::now_v7().to_string())?;
+    claims.token_identifier(&Uuid::now_v7().to_string())?;
+    claims.add_additional("kind", "human")?;
+    claims.add_additional("scopes", Vec::<String>::new())?;
+    let past =
+        (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    claims.expiration(&past)?;
+    claims.issued_at(
+        &(Utc::now() - chrono::Duration::minutes(6)).to_rfc3339_opts(SecondsFormat::Secs, true),
+    )?;
+    let token = sign_with_config_seed(&secret, &claims)?;
+
+    let verifier = TokenVerifier::from_public_key(&public_key)?;
+    let error = verifier
+        .verify(&token)
+        .expect_err("an expired token must not verify");
+    assert!(
+        error.to_string().contains("failed verification"),
+        "expiry surfaces as a verification failure: {error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn the_verifier_rejects_malformed_input_and_keys() -> TestResult<()> {
+    let authority = TokenAuthority::generate()?;
+    let verifier = TokenVerifier::from_public_key(&authority.public_key_b64())?;
+    assert!(
+        verifier.verify("").is_err(),
+        "the empty string is not a token"
+    );
+    assert!(
+        verifier.verify("v4.public.not-a-token").is_err(),
+        "garbage is not a token"
+    );
+    // Malformed key material fails at construction, not at first use.
+    assert!(TokenVerifier::from_public_key("not base64!").is_err());
+    assert!(TokenVerifier::from_bytes(&[1, 2, 3]).is_err());
     Ok(())
 }

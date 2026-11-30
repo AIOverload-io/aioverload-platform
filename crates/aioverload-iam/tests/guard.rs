@@ -133,6 +133,7 @@ fn guarded_app(audit: Arc<dyn AuditSink>) -> TestResult<(axum::Router, String)> 
         who: Who {
             roles: Vec::new(),
             self_resource: false,
+            owner: false,
         },
     };
     let guard = Arc::new(Guard::new(

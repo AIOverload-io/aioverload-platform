@@ -290,6 +290,7 @@ mod tests {
             who: Who {
                 roles: roles.iter().map(|role| role.to_string()).collect(),
                 self_resource,
+                owner: false,
             },
         }
     }
