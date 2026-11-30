@@ -121,6 +121,8 @@ async fn run(args: Args) -> SharedResult<()> {
     }
 
     let config = load_config(&args)?;
+    // Fail fast: a broken configuration must never reach the request path.
+    config.validate()?;
     let _guard = aioverload_shared::init(SERVICE_NAME, &args.common)?;
 
     tracing::info!(bind = %config.http.bind, "starting the IAM service");

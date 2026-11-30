@@ -403,7 +403,28 @@ pub async fn create_delegation(
     {
         return error_json(StatusCode::BAD_REQUEST, error.to_string());
     }
-    let expires_at = Utc::now() + chrono::Duration::from_std(ttl).expect("bounded ttl");
+    // The boot validates that the maximum is representable; a clamped
+    // request ttl then always converts. The conversion is still handled —
+    // never assumed — so a broken value surfaces as an audited error, not a
+    // panic on the request path.
+    let expires_at = match chrono::Duration::from_std(ttl) {
+        Ok(delta) => Utc::now() + delta,
+        Err(error) => {
+            audit_deny(
+                &state,
+                aioverload_iam::AuditEvent::new(AuditKind::Deny, SERVICE_NAME)
+                    .for_principal(caller.id)
+                    .with_action("iam.delegation.create")
+                    .with_resource("Delegation::rejected")
+                    .with_reason(format!("the delegation ttl is out of range: {error}")),
+            )
+            .await;
+            return error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the delegation ttl is out of range",
+            );
+        }
+    };
     if let Err(error) = state
         .store
         .create_delegation(

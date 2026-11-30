@@ -261,6 +261,27 @@ impl Config {
     pub fn nats_creds_ttl(&self) -> Duration {
         Duration::from_secs(self.nats_creds.ttl_seconds)
     }
+
+    /// Validates the configuration at boot — fail fast instead of
+    /// discovering a broken value on the request path.
+    ///
+    /// The maximum delegation ttl must convert into the chrono duration the
+    /// delegation expiry arithmetic uses; an out-of-range value would
+    /// otherwise surface per request.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the invalid setting.
+    pub fn validate(&self) -> SharedResult<()> {
+        if chrono::Duration::from_std(self.max_delegation_ttl()).is_err() {
+            return Err(format!(
+                "delegation.max_ttl_seconds = {} is out of range; the delegation expiry arithmetic cannot represent it",
+                self.delegation.max_ttl_seconds
+            )
+            .into());
+        }
+        Ok(())
+    }
 }
 
 /// The audit sink of the IAM service: durable persistence first, best-effort
@@ -413,6 +434,24 @@ mod tests {
         assert_eq!(config.nats_creds.ttl_seconds, 86_400);
         assert_eq!(config.bootstrap.admin_password, "admin-bootstrap-change-me");
         assert_eq!(config.token_ttl(), Duration::from_secs(900));
+    }
+
+    #[test]
+    fn the_delegation_ttl_validates_at_boot_not_on_the_request_path() {
+        // The default is representable.
+        assert!(Config::default().validate().is_ok());
+
+        // An out-of-range maximum cannot become a delegation expiry; the
+        // boot fails fast and names the setting.
+        let mut config = Config::default();
+        config.delegation.max_ttl_seconds = u64::MAX;
+        let error = config
+            .validate()
+            .expect_err("an out-of-range delegation ttl must fail the boot");
+        assert!(
+            error.to_string().contains("delegation.max_ttl_seconds"),
+            "the error names the setting: {error}"
+        );
     }
 
     #[test]

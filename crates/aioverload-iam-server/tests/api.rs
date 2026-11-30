@@ -111,6 +111,8 @@ async fn start_api_with(
     config.policy.reload_seconds = 3600; // no reload noise in tests
     config.exchange.rate_limit_per_minute = 100; // most tests don't rate-limit
     tune(&mut config);
+    // The same fail-fast validation the binary runs at boot.
+    config.validate()?;
 
     let pool = aioverload_iam_server::db::connect(&config.db.url).await?;
     aioverload_iam_server::db::migrate(&pool).await?;
