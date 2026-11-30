@@ -78,6 +78,20 @@ pub fn build_guard(state: &AppState) -> SharedResult<Arc<Guard>> {
 ///
 /// Returns an error when the guard cannot be assembled (contract drift).
 pub fn router(state: Arc<AppState>) -> SharedResult<axum::Router> {
+    router_with_extra(state, axum::Router::new())
+}
+
+/// [`router`] with extra routes grafted in *before* the guard layer — the
+/// test seam proving that an undeclared route is denied no matter where it
+/// was mounted. Handlers of the extra router take the same state.
+///
+/// # Errors
+///
+/// Returns an error when the guard cannot be assembled (contract drift).
+pub fn router_with_extra(
+    state: Arc<AppState>,
+    extra: axum::Router<Arc<AppState>>,
+) -> SharedResult<axum::Router> {
     let guard = build_guard(&state)?;
     let app = axum::Router::new()
         .route("/v0/tokens/exchange", axum::routing::post(http::exchange))
@@ -102,6 +116,7 @@ pub fn router(state: Arc<AppState>) -> SharedResult<axum::Router> {
         .route("/v0/api-keys", axum::routing::post(admin::create_api_key))
         .route("/v0/audit", get(admin::query_audit))
         .route("/openapi.json", get(serve_openapi))
+        .merge(extra)
         .layer(axum::middleware::from_fn_with_state(
             guard,
             aioverload_iam::guard::guard_middleware,
@@ -120,4 +135,57 @@ pub fn router(state: Arc<AppState>) -> SharedResult<axum::Router> {
 pub async fn reload_policies(state: &AppState) -> SharedResult<()> {
     let (schema, policies) = policy_gen::load_from_store(&state.store).await?;
     state.policies.reload(&schema, &policies)
+}
+
+/// Subscribes to the platform audit subjects (`iam.v0.audit.>`) and persists
+/// every published audit event, whatever the emitting service — the store
+/// behind `GET /v0/audit`. No-op when NATS is not configured: the trail then
+/// persists this service's own decisions only.
+pub fn spawn_audit_subscriber(state: std::sync::Arc<AppState>) {
+    use futures::StreamExt;
+
+    let Some(publisher) = state.audit.publisher() else {
+        aioverload_shared::tracing::info!(
+            "no NATS configured; the audit trail persists locally only"
+        );
+        return;
+    };
+    let bus = publisher.bus().clone();
+    let store = state.store.clone();
+    tokio::spawn(async move {
+        let filter = match aioverload_events::subject::SubjectFilter::new("iam.v0.audit.>") {
+            Ok(filter) => filter,
+            Err(error) => {
+                aioverload_shared::tracing::error!(error = %error, "the audit subscription filter is invalid");
+                return;
+            }
+        };
+        let mut events = match bus.subscribe::<aioverload_iam::AuditEvent>(&filter).await {
+            Ok(events) => events,
+            Err(error) => {
+                aioverload_shared::tracing::warn!(error = %error, "the audit subscription failed to start");
+                return;
+            }
+        };
+        aioverload_shared::tracing::info!(
+            "subscribed to iam.v0.audit.> to persist the platform audit trail"
+        );
+        while let Some(received) = events.next().await {
+            match received {
+                Ok(received) => {
+                    let event = received.envelope.payload;
+                    if let Err(error) = store.insert_audit(&event).await {
+                        aioverload_shared::tracing::warn!(
+                            error = %error,
+                            decision_id = %event.decision_id,
+                            "an audit event could not be persisted"
+                        );
+                    }
+                }
+                Err(error) => {
+                    aioverload_shared::tracing::warn!(error = %error, "an audit event could not be parsed");
+                }
+            }
+        }
+    });
 }

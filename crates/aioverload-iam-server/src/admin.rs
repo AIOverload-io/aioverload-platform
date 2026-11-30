@@ -446,7 +446,13 @@ pub async fn create_api_key(
         Ok(generated) => generated,
         Err(error) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };
-    let hash = match state.hasher.hash(&generated.plaintext) {
+    // Only the secret part is hashed: the id travels in the plaintext so
+    // verification can find the row without scanning.
+    let (_, secret) = match aioverload_iam::apikey::parse(&generated.plaintext) {
+        Ok(parsed) => parsed,
+        Err(error) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let hash = match state.hasher.hash(secret) {
         Ok(hash) => hash,
         Err(error) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };

@@ -96,53 +96,6 @@ fn spawn_reload_loop(state: Arc<AppState>) {
     });
 }
 
-/// Subscribes to the platform audit subjects and persists every published
-/// audit event, whatever the emitting service — the store behind
-/// `GET /v0/audit`.
-fn spawn_audit_subscriber(state: Arc<AppState>) {
-    let Some(publisher) = state.audit.publisher() else {
-        tracing::info!("no NATS configured; the audit trail persists locally only");
-        return;
-    };
-    let bus = publisher.bus().clone();
-    let store = state.store.clone();
-    tokio::spawn(async move {
-        let filter = match aioverload_events::subject::SubjectFilter::new("iam.v0.audit.>") {
-            Ok(filter) => filter,
-            Err(error) => {
-                tracing::error!(error = %error, "the audit subscription filter is invalid");
-                return;
-            }
-        };
-        let mut events = match bus.subscribe::<aioverload_iam::AuditEvent>(&filter).await {
-            Ok(events) => events,
-            Err(error) => {
-                tracing::warn!(error = %error, "the audit subscription failed to start");
-                return;
-            }
-        };
-        tracing::info!("subscribed to iam.v0.audit.> to persist the platform audit trail");
-        use futures::StreamExt;
-        while let Some(received) = events.next().await {
-            match received {
-                Ok(received) => {
-                    let event = received.envelope.payload;
-                    if let Err(error) = store.insert_audit(&event).await {
-                        tracing::warn!(
-                            error = %error,
-                            decision_id = %event.decision_id,
-                            "an audit event could not be persisted"
-                        );
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(error = %error, "an audit event could not be parsed");
-                }
-            }
-        }
-    });
-}
-
 /// The main: config, migrations, bootstrap, contracts, policies, serve.
 #[tokio::main]
 async fn main() {
@@ -211,7 +164,7 @@ async fn run(args: Args) -> SharedResult<()> {
 
     bootstrap_admin(&state).await?;
     spawn_reload_loop(state.clone());
-    spawn_audit_subscriber(state.clone());
+    aioverload_iam_server::spawn_audit_subscriber(state.clone());
 
     let app = aioverload_iam_server::router(state.clone())?;
     let bind: std::net::SocketAddr = config_bind(&state.config)?

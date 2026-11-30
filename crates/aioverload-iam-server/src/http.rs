@@ -254,11 +254,12 @@ async fn authenticate(
                 }));
             }
         };
-        let row = state
-            .store
-            .api_key(id)
-            .await?
-            .ok_or_else(|| "the api key is unknown".to_string())?;
+        let Some(row) = state.store.api_key(id).await? else {
+            return Ok(Err(Denied {
+                status: StatusCode::UNAUTHORIZED,
+                reason: "the api key is unknown".to_string(),
+            }));
+        };
         if row.revoked_at.is_some() {
             return Ok(Err(Denied {
                 status: StatusCode::UNAUTHORIZED,
@@ -287,15 +288,18 @@ async fn authenticate(
     }
 
     if let (Some(username), Some(password)) = (&request.username, &request.password) {
-        let row = state
-            .store
-            .principal_by_name(username)
-            .await?
-            .ok_or_else(|| "unknown principal or wrong password".to_string())?;
-        let stored = row
-            .password_hash
-            .as_deref()
-            .ok_or_else(|| "unknown principal or wrong password".to_string())?;
+        let Some(row) = state.store.principal_by_name(username).await? else {
+            return Ok(Err(Denied {
+                status: StatusCode::UNAUTHORIZED,
+                reason: "unknown principal or wrong password".to_string(),
+            }));
+        };
+        let Some(stored) = row.password_hash.as_deref() else {
+            return Ok(Err(Denied {
+                status: StatusCode::UNAUTHORIZED,
+                reason: "unknown principal or wrong password".to_string(),
+            }));
+        };
         if !state.hasher.verify(password, stored)? {
             return Ok(Err(Denied {
                 status: StatusCode::UNAUTHORIZED,
