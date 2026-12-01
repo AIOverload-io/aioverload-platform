@@ -1,7 +1,7 @@
 //! The platform guard wiring: how a service that is not the iam server
 //! mounts the real iam guard over its own routes — a structural mirror of
-//! `aioverload-sandbox/src/guard.rs` (round 5 of the sandbox, commit
-//! `092edaa`), the composition the launcher adopts.
+//! `aioverload-sandbox/src/guard.rs` (the sandbox's round-6 chain-verification
+//! commit, `092edaa`), the composition the launcher adopts.
 //!
 //! Everything here composes iam's pieces — its [`RouteRegistry`], its
 //! [`Authorizer`] (the Cedar decision), its [`AuditEvent`] bus sink, its

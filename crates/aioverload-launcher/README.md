@@ -39,7 +39,7 @@ Run reads, output, and stop are owner-gated: the `LauncherRun` resource resolves
 |---|---|---|
 | `POST /v0/agents` | `launcher.agents.create` | roles `[]` — any signed-in principal |
 | `GET /v0/agents/{id}` | `launcher.agents.read` | owner or `org-admin` |
-| `GET /v0/agents/{id}/output` | `launcher.agents.read` (SSE) | owner or `org-admin` |
+| `GET /v0/agents/{id}/output` | `launcher.agents.output` (SSE) | owner or `org-admin` |
 | `POST /v0/agents/{id}/stop` | `launcher.agents.stop` | owner or `org-admin` |
 | `GET /v0/harnesses` | `launcher.harnesses.list` | any signed-in principal |
 

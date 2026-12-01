@@ -27,7 +27,6 @@ pub const OUTPUT_LOG: &str = "output-log";
 pub const EVENT_LOG: &str = "event-log";
 
 /// The artifact sink: one object store, one key prefix.
-/// The artifact sink.
 #[derive(Clone)]
 pub struct Artifacts {
     store: Arc<dyn ObjectStore>,
