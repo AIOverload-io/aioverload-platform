@@ -22,9 +22,9 @@
 //!    with the caller's own token (the chain verification), Cedar decides
 //!    against the committed baseline, and the launcher's own attribute
 //!    resolver feeds the owner-gated routes (ADR-0012);
-//! 8. the API serves on the shared bootstrap — versioned `/v0` group, the
-//!    OpenAPI document at `/openapi.json` — with graceful shutdown on
-//!    Ctrl-C.
+//! 8. the API serves on the in-router `/v0` routes (the sibling pattern)
+//!    — the OpenAPI document at `/openapi.json` — with the shared graceful
+//!    shutdown signal on Ctrl-C.
 
 use std::sync::Arc;
 use std::time::Duration;

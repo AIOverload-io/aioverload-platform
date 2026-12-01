@@ -15,8 +15,8 @@
 //! recorded in Postgres so a crashed launcher resumes from the store
 //! ([`launch::Launcher::reconcile`]).
 //!
-//! The daemon binary serves the five-route launch API ([`http`]) on the
-//! shared axum bootstrap: every route behind the real iam guard
+//! The daemon binary serves the five-route launch API ([`http`]) with
+//! `/v0` declared in-router (the sibling pattern): every route behind the real iam guard
 //! ([`guard`]), every route carrying its action/resource contract
 //! ([`openapi`]), the Cedar baseline generated from those contracts
 //! committed under `contracts/cedar/`.

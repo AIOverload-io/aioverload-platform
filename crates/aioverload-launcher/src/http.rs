@@ -1,6 +1,8 @@
 //! The launcher API: five routes, every one declaring its action/resource
-//! contract, all behind the guard, served through the shared axum bootstrap
-//! (versioned `/v0` group, the OpenAPI document at `/openapi.json`).
+//! contract, all behind the guard — `/v0` declared in-router and served with
+//! `axum::serve` directly, mirroring the iam and sandbox daemons (the shared
+//! bootstrap's `nest()` strips the version prefix from the middleware-visible
+//! URI, which breaks the guard's contract lookup).
 //!
 //! # The routes (v0, unstable)
 //!
