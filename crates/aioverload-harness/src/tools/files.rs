@@ -187,7 +187,14 @@ mod tests {
     #[tokio::test]
     async fn the_containment_wall_holds() {
         let workspace = workspace();
-        let absolute = read_file(&serde_json::json!({"path": "/etc/passwd"}), &workspace).await;
+        // `temp_dir` is absolute on every supported platform and sits
+        // outside the workspace — the same refusal boundary as /etc/passwd
+        let outside_absolute = std::env::temp_dir().join("harness-absolute-refusal.txt");
+        let absolute = read_file(
+            &serde_json::json!({"path": outside_absolute.to_string_lossy()}),
+            &workspace,
+        )
+        .await;
         assert!(absolute.is_error, "{absolute:?}");
         assert!(absolute.output.contains("absolute"), "{absolute:?}");
 
@@ -204,21 +211,28 @@ mod tests {
         let outside = std::env::temp_dir().join(format!("harness-out-{}", uuid::Uuid::now_v7()));
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        let door = workspace.join("door");
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, workspace.join("door")).unwrap();
-        let through_door =
-            read_file(&serde_json::json!({"path": "door/secret.txt"}), &workspace).await;
-        assert!(through_door.is_error, "{through_door:?}");
-        assert!(
-            through_door.output.contains("escapes the workspace"),
-            "{through_door:?}"
-        );
-        let write_through = write_file(
-            &serde_json::json!({"path": "door/escape.txt", "content": "no"}),
-            &workspace,
-        )
-        .await;
-        assert!(write_through.is_error, "{write_through:?}");
+        std::os::unix::fs::symlink(&outside, &door).unwrap();
+        // directory symlinks may need elevated rights on Windows: when the
+        // door cannot be created there is no side door to refuse
+        #[cfg(windows)]
+        let _ = std::os::windows::fs::symlink_dir(&outside, &door);
+        if door.exists() {
+            let through_door =
+                read_file(&serde_json::json!({"path": "door/secret.txt"}), &workspace).await;
+            assert!(through_door.is_error, "{through_door:?}");
+            assert!(
+                through_door.output.contains("escapes the workspace"),
+                "{through_door:?}"
+            );
+            let write_through = write_file(
+                &serde_json::json!({"path": "door/escape.txt", "content": "no"}),
+                &workspace,
+            )
+            .await;
+            assert!(write_through.is_error, "{write_through:?}");
+        }
         let _ = std::fs::remove_dir_all(&workspace);
         let _ = std::fs::remove_dir_all(&outside);
     }
@@ -243,7 +257,14 @@ mod tests {
         let workspace = workspace();
         let resolved = resolve_confined("a/../b.txt", &workspace).unwrap();
         assert!(resolved.ends_with("b.txt"), "{resolved:?}");
-        assert!(resolved.starts_with(&workspace), "{resolved:?}");
+        // production resolves against the canonicalized workspace (a
+        // verbatim `\\?\...` path on Windows), so the containment claim
+        // compares against that
+        let canonical = workspace.canonicalize().unwrap();
+        assert!(
+            resolved.starts_with(&canonical),
+            "{resolved:?} stays under {canonical:?}"
+        );
         let _ = std::fs::remove_dir_all(&workspace);
     }
 }

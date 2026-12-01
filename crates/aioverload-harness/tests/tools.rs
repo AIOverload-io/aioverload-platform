@@ -205,10 +205,12 @@ async fn local_backends_run_against_a_real_workspace() -> TestResult<()> {
         escape.output.contains("escapes the workspace"),
         "{escape:?}"
     );
+    // `temp_dir` is absolute on every supported platform, unlike /tmp
+    let outside_absolute = std::env::temp_dir().join("harness-absolute.txt");
     let absolute = registry
         .call(
             &spec("write_file"),
-            &serde_json::json!({"path": "/tmp/absolute.txt", "content": "no"}),
+            &serde_json::json!({"path": outside_absolute.to_string_lossy(), "content": "no"}),
         )
         .await;
     assert!(absolute.is_error, "an absolute path refuses");
@@ -262,9 +264,12 @@ async fn local_backends_run_against_a_real_workspace() -> TestResult<()> {
 async fn the_mcp_host_bridges_a_real_child_process_server() -> TestResult<()> {
     let dir = tempfile_workspace()?;
     let server_path = write_mcp_server(&dir)?;
+    // `python3` is the Microsoft Store alias on Windows; `python` is the
+    // real interpreter there (and `python3` on the Unix platforms)
+    let command = if cfg!(windows) { "python" } else { "python3" };
     let config = McpServerConfig {
         name: "python".to_string(),
-        command: "python3".to_string(),
+        command: command.to_string(),
         args: vec![server_path.to_string_lossy().into()],
         env: Default::default(),
         tools: vec![McpToolContract {
