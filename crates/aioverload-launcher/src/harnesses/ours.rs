@@ -215,32 +215,6 @@ impl HarnessApiClient {
         })
     }
 
-    /// Stops the session's current turn, best effort — the launcher calls
-    /// it before destroying the environment on a stop request.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the daemon is unreachable. A `404` (the
-    /// session already ended) is not an error.
-    pub async fn stop_session(&self, session_id: Uuid) -> SharedResult<()> {
-        let url = self.url(&["v0", "sessions", &session_id.to_string(), "stop"])?;
-        let response = self
-            .http
-            .post(url)
-            .send()
-            .await
-            .map_err(|e| format!("the harness daemon is unreachable: {e}"))?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(());
-        }
-        let status = response.status();
-        if !status.is_success() {
-            let body = response.text().await.unwrap_or_default();
-            return Err(format!("the harness daemon refused the stop: {status} {body}").into());
-        }
-        Ok(())
-    }
-
     /// The token the client authenticates with — for the audit trail's
     /// correlation, never logged raw.
     #[must_use]
