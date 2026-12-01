@@ -277,6 +277,176 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
         "the delegated agent inherits no roles: {body}"
     );
 
+    // --- the admin-delegator case: roles stripped, pinned live --------
+    // the escalation-sensitive case: an agent whose delegator IS an
+    // org-admin. Alice's agent above proves the owner arm cannot match
+    // for a foreign run — it proves nothing about roles (alice has
+    // none). If roles leaked onto the substituted principal, the
+    // admin's agent would clear the role arm on ANY run; this case
+    // pins that they never do. The delegator is a fresh org-admin that
+    // holds the delegated scope, the way the sandbox suite builds its
+    // delegators
+    let response = stack
+        .client()
+        .post(format!("{}/v0/principals", stack.iam_base))
+        .bearer_auth(&admin)
+        .json(&json!({
+            "kind": "human",
+            "name": "guard-admin-delegator",
+            "password": "guard-test-admin-delegator",
+            "roles": ["org-admin"],
+            "scopes": ["events.agent", "events.run"],
+        }))
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::CREATED,
+        "the admin creates the org-admin delegator: {}",
+        response.text().await?
+    );
+    let delegator = stack
+        .exchange_password("guard-admin-delegator", "guard-test-admin-delegator")
+        .await?;
+    let response = stack
+        .client()
+        .post(format!("{}/v0/delegations", stack.iam_base))
+        .bearer_auth(&delegator.token)
+        .json(&json!({
+            "agent_name": "guard-test-admin-agent",
+            "scopes": ["events.agent"],
+            "ttl_seconds": 900
+        }))
+        .send()
+        .await?;
+    assert!(
+        response.status().is_success(),
+        "iam mints the org-admin's delegation"
+    );
+    let admin_delegation: Value = response.json().await?;
+    let admin_agent_token = admin_delegation["token"]
+        .as_str()
+        .expect("the admin's agent token");
+    let admin_agent_id: Uuid = admin_delegation["agent_id"]
+        .as_str()
+        .expect("the admin's agent id")
+        .parse()?;
+    let admin_delegation_id: Uuid = admin_delegation["delegation_id"]
+        .as_str()
+        .expect("the delegation id")
+        .parse()?;
+    // the delegator's own run: where the owner arm can match
+    let delegator_run = Uuid::now_v7();
+    stack
+        .store
+        .create_run(
+            delegator_run,
+            delegator.principal_id,
+            "ours",
+            "ours",
+            "the delegator's task",
+        )
+        .await?;
+
+    // alice's run is not the admin's: the owner arm cannot match, and
+    // the 403 proves the role arm is dead for the substituted principal
+    let (status, body) = request(
+        stack,
+        "GET",
+        &format!("/v0/agents/{alice_run}"),
+        Some(admin_agent_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "the org-admin's delegated agent reads no role into alice's run: {body}"
+    );
+
+    // a role-only surface — iam's own audit query, org-admin-only, no
+    // owner arm: the substitution denies there too, the admin's agent
+    // is an org-admin nowhere
+    let response = stack
+        .client()
+        .get(format!("{}/v0/audit", stack.iam_base))
+        .bearer_auth(admin_agent_token)
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::FORBIDDEN,
+        "the admin's delegated agent is denied on the role-only surface"
+    );
+
+    // the delegator's own run is where the owner arm matches: the
+    // agent passes for its delegator, and the allow row on iam's trail
+    // carries the attribution — the agent decided, the delegator is
+    // accountable
+    let (status, body) = request(
+        stack,
+        "GET",
+        &format!("/v0/agents/{delegator_run}"),
+        Some(admin_agent_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "the org-admin's delegated agent reads the delegator's own run (the owner arm): {body}"
+    );
+    let response = stack
+        .client()
+        .get(format!("{}/v0/audit", stack.iam_base))
+        .bearer_auth(&admin)
+        .send()
+        .await?;
+    assert!(response.status().is_success());
+    let audit: Value = response.json().await?;
+    let agent_id = admin_agent_id.to_string();
+    let attributed_resource = format!("LauncherRun::{delegator_run}");
+    let attributed = audit["entries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .find(|event| {
+            event["action"].as_str() == Some("launcher.agents.read")
+                && event["principal_id"].as_str() == Some(agent_id.as_str())
+                && event["resource"].as_str() == Some(attributed_resource.as_str())
+        })
+        .unwrap_or_else(|| {
+            panic!("the substituted allow is attributed to the agent on iam's trail: {audit}")
+        });
+    let delegator_id = delegator.principal_id.to_string();
+    assert_eq!(
+        attributed["context"]["actor_id"].as_str(),
+        Some(delegator_id.as_str()),
+        "the allow row names the delegator as the accountable actor"
+    );
+    let delegation_id = admin_delegation_id.to_string();
+    assert_eq!(
+        attributed["context"]["delegation_id"].as_str(),
+        Some(delegation_id.as_str()),
+        "the allow row names the delegation"
+    );
+
+    // and one line on the resolver: an unknown run denies fail-closed
+    let (status, _body) = request(
+        stack,
+        "GET",
+        &format!("/v0/agents/{}", Uuid::now_v7()),
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "an unknown run denies (the resolver's unknown posture)"
+    );
+
     // --- the broken chains (fail-closed) ------------------------------
     // (a) an agent token with no on-behalf-of chain: the test holds the
     // signing authority (it booted iam), so it can mint the one shape iam
