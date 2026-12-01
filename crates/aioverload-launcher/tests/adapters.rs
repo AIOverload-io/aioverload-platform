@@ -9,6 +9,15 @@
 //! real `HarnessApiClient` drive them); the ours-harness scenario is gated
 //! on the real harness landing (the stub speaks the contract the harness
 //! is being built against).
+//!
+//! **Unix-only, by design.** These tests execute real `sh` runner fakes on
+//! the host (marked executable through `std::os::unix::fs::PermissionsExt`),
+//! so this file is `#![cfg(unix)]` and compiles to zero tests on Windows —
+//! the lib, guard and doctests suites still run there. Local-test policy:
+//! on Windows, run this file under WSL (or in CI, Ubuntu); every other
+//! suite runs natively on Windows.
+
+#![cfg(unix)]
 
 mod common;
 

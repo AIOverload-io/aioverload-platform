@@ -102,10 +102,90 @@ async fn the_real_guard_decides_over_real_tokens() -> TestResult<()> {
         }
     };
     let decided = scenario(&mut stack).await;
+    let names: Vec<String> = stack.containers.iter().map(|c| c.name.clone()).collect();
     let torn_down = stack.teardown().await;
     decided?;
     torn_down?;
+    // the success path owes zero containers: every container this run
+    // created is gone from the engine
+    assert_containers_gone(&docker, &names).await;
     Ok(())
+}
+
+/// The panic path owes the same zero containers as the success path: a
+/// scenario that panics without an explicit teardown unwinds through
+/// the stack's Drop guard, and the containers die with it.
+#[tokio::test]
+async fn a_panicked_scenario_still_leaves_zero_containers() -> TestResult<()> {
+    // the stack boots and panics on a dedicated thread — the unwind
+    // runs the Drop guard there, exactly the way a panicking test
+    // thread does; the container names cross back before the panic so
+    // the assertion below inspects exactly this run's containers
+    let (tx, rx) = std::sync::mpsc::channel();
+    let child = std::thread::spawn(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the panic-proof runtime");
+        runtime.block_on(panic_without_teardown(tx))
+    });
+    let outcome = child.join();
+    // a boot failure before the send drops the sender and would surface
+    // here as a bare RecvError — the join outcome carries the real
+    // diagnostic, so name it instead of losing it
+    let names = match rx.recv() {
+        Ok(names) => names,
+        Err(_no_names) => match outcome {
+            Err(payload) => std::panic::resume_unwind(payload),
+            Ok(Ok(())) => panic!("the proof thread ended without the names or the panic"),
+            Ok(Err(error)) => panic!("the stack boot failed before the panic proof: {error}"),
+        },
+    };
+    assert!(
+        outcome.is_err(),
+        "the deliberate panic unwound the proof thread"
+    );
+    let docker = bollard::Docker::connect_with_defaults()
+        .map_err(|e| format!("no container engine: {e}"))?;
+    let docker = docker
+        .negotiate_version()
+        .await
+        .map_err(|e| format!("no engine version: {e}"))?;
+    assert_containers_gone(&docker, &names).await;
+    Ok(())
+}
+
+/// Boots a stack and panics mid-scenario without a teardown — the
+/// unwind through `Stack`'s Drop guard is the only cleanup.
+async fn panic_without_teardown(tx: std::sync::mpsc::Sender<Vec<String>>) -> TestResult<()> {
+    let docker = bollard::Docker::connect_with_defaults()
+        .map_err(|e| format!("no container engine: {e}"))?;
+    let docker = docker
+        .negotiate_version()
+        .await
+        .map_err(|e| format!("no engine version: {e}"))?;
+    let mut started: Vec<Container> = Vec::new();
+    let boot = boot_stack(&docker, &mut started, None).await;
+    let stack = match boot {
+        Ok(stack) => stack,
+        Err(error) => {
+            for container in &started {
+                remove_container(&docker, &container.name).await;
+            }
+            return Err(error);
+        }
+    };
+    let names: Vec<String> = stack.containers.iter().map(|c| c.name.clone()).collect();
+    for name in &names {
+        docker
+            .inspect_container(name, None)
+            .await
+            .map_err(|e| format!("the container {name} must be up before the panic: {e}"))?;
+    }
+    tx.send(names).expect("the names cross the panic");
+    // the deliberate mid-scenario panic: no teardown call, so the
+    // unwind through the stack's Drop guard is the only cleanup
+    panic!("the deliberate mid-scenario panic");
 }
 
 /// The decision matrix.

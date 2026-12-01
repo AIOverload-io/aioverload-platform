@@ -267,7 +267,6 @@ mod tests {
     use super::*;
     use crate::config::{HarnessEntry, HarnessProfile};
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
 
     fn entry(id: &str, command: &str, args: &[&str]) -> HarnessEntry {
         HarnessEntry {
@@ -347,7 +346,6 @@ mod tests {
             .expect("the session/new line");
         let new_session: serde_json::Value = serde_json::from_str(second_line)?;
         assert_eq!(new_session["params"]["cwd"], "/workspace/nested");
-        assert!(PathBuf::from("/workspace/nested").is_absolute());
         Ok(())
     }
 

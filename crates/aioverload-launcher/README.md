@@ -60,6 +60,8 @@ The OpenAPI document is served at `GET /openapi.json` and committed as the drift
 
 CI mirrors the siblings: `fmt`, `clippy --all-targets -D warnings`, the sqlx offline-cache check against a live Postgres, `test` (unit + integration booting real Postgres and NATS via bollard containers and the real iam API in-process, plus the doc gate), and `cargo audit` with the org's accepted advisory. Locally: `cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test && RUSTDOCFLAGS="-D warnings" cargo doc --no-deps && cargo sqlx prepare --check && cargo audit --ignore RUSTSEC-2026-0620`.
 
+The `adapters` integration tests are Unix-only — they execute real `sh` fakes on the host (`tests/adapters.rs` is `cfg(unix)`, zero tests on Windows; run them in WSL or CI). Every other suite, including the guard integration test, runs natively on Windows and Unix.
+
 ## License
 
 Apache-2.0.

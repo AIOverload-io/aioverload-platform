@@ -182,6 +182,21 @@ pub async fn remove_container(docker: &bollard::Docker, name: &str) {
     }
 }
 
+/// Asserts the named containers are gone from the engine — the
+/// zero-containers proof a teardown owes, after a successful teardown
+/// or a panicked scenario alike. Scoped to the caller's own names, so
+/// a parallel test's containers are neither asserted nor touched.
+pub async fn assert_containers_gone(docker: &bollard::Docker, names: &[String]) {
+    for name in names {
+        match docker.inspect_container(name, None).await {
+            Err(bollard::errors::Error::DockerResponseServerError {
+                status_code: 404, ..
+            }) => {}
+            other => panic!("the container {name} must be gone after teardown, got {other:?}"),
+        }
+    }
+}
+
 /// A platform bearer token with the principal it speaks for.
 pub struct Token {
     /// The opaque PASETO token.
@@ -216,9 +231,6 @@ pub struct Stack {
     pub authority: Arc<aioverload_iam::TokenAuthority>,
     /// The NATS URL, for bus subscriptions.
     pub nats_url: String,
-    /// Whether the explicit teardown already ran — the Drop guard skips
-    /// its own cleanup then (one cleanup path, taken from either end).
-    cleaned: bool,
     /// The daemon's server task.
     pub daemon: tokio::task::JoinHandle<TestResult<()>>,
     /// The stub sandbox's server task.
@@ -259,11 +271,10 @@ impl Stack {
             .unwrap()
     }
 
-    /// Tears the stack down, leaving nothing behind on the engine.
-    pub async fn teardown(mut self) -> TestResult<()> {
-        // the success path and the panic path share one cleanup: the
-        // Drop guard below does the work, this call only marks it
-        self.cleaned = true;
+    /// Tears the stack down, leaving nothing behind on the engine. The
+    /// cleanup itself runs in the Drop guard below, so the explicit
+    /// teardown and a panic mid-scenario take exactly one path.
+    pub async fn teardown(self) -> TestResult<()> {
         drop(self);
         Ok(())
     }
@@ -275,13 +286,14 @@ impl Drop for Stack {
         self.sandbox_task.abort();
         self.harness_task.abort();
         self.iam_server.abort();
-        if self.cleaned || self.containers.is_empty() {
+        if self.containers.is_empty() {
             return;
         }
-        // a panic in the scenario skipped the explicit teardown; the
-        // containers are still up, and this guard is the last chance to
-        // remove them. The removal needs async, but Drop cannot await —
-        // a dedicated thread runs its own runtime and this thread joins
+        // the cleanup for both ends: the explicit teardown drops the
+        // stack, a panic unwinds through it — either way the containers
+        // are still registered here, and this guard is what removes
+        // them. The removal needs async, but Drop cannot await — a
+        // dedicated thread runs its own runtime and this thread joins
         // it, so the containers are gone before the stack is.
         let names: Vec<String> = self
             .containers
@@ -589,7 +601,6 @@ pub async fn boot_stack(
         sandbox_task,
         harness_task,
         iam_server,
-        cleaned: false,
     };
     // real tokens through iam's own door
     let admin = stack.exchange_password("admin", &admin_password).await?;
