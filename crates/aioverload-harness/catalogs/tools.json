@@ -1,0 +1,82 @@
+{
+  "tools": [
+    {
+      "name": "echo",
+      "description": "Return the message unchanged. The deterministic tool: for tests, demos and checking the tool pipeline end to end.",
+      "backend": { "kind": "echo" },
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "message": { "type": "string", "description": "The text to return." }
+        },
+        "required": ["message"],
+        "additionalProperties": false
+      },
+      "contract": {
+        "action": "harness.tool.echo",
+        "access": "signed_in",
+        "resource": { "kind": "HarnessTool", "selector": { "from": "literal", "id": "echo" } },
+        "who": { "roles": [], "self_resource": false }
+      }
+    },
+    {
+      "name": "exec",
+      "description": "Run a command in the harness's own environment (the sandbox environment the harness daemon lives in) and return its combined output with the exit code.",
+      "backend": { "kind": "exec" },
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "cmd": { "type": "array", "items": { "type": "string" }, "description": "The command and its arguments, e.g. [\"ls\", \"-la\"]." },
+          "working_dir": { "type": "string", "description": "Working directory, relative to the session workspace; defaults to the workspace root." }
+        },
+        "required": ["cmd"],
+        "additionalProperties": false
+      },
+      "contract": {
+        "action": "harness.tool.exec",
+        "access": "signed_in",
+        "resource": { "kind": "HarnessTool", "selector": { "from": "literal", "id": "exec" } },
+        "who": { "roles": [], "self_resource": false }
+      }
+    },
+    {
+      "name": "read_file",
+      "description": "Read a text file from the session workspace.",
+      "backend": { "kind": "read_file" },
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "description": "The file path, relative to the session workspace root." }
+        },
+        "required": ["path"],
+        "additionalProperties": false
+      },
+      "contract": {
+        "action": "harness.tool.read_file",
+        "access": "signed_in",
+        "resource": { "kind": "HarnessTool", "selector": { "from": "literal", "id": "read_file" } },
+        "who": { "roles": [], "self_resource": false }
+      }
+    },
+    {
+      "name": "write_file",
+      "description": "Write a text file inside the session workspace (creates parent directories; refuses to escape the workspace root).",
+      "backend": { "kind": "write_file" },
+      "input_schema": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string", "description": "The file path, relative to the session workspace root." },
+          "content": { "type": "string", "description": "The file contents." }
+        },
+        "required": ["path", "content"],
+        "additionalProperties": false
+      },
+      "contract": {
+        "action": "harness.tool.write_file",
+        "access": "signed_in",
+        "resource": { "kind": "HarnessTool", "selector": { "from": "literal", "id": "write_file" } },
+        "who": { "roles": [], "self_resource": false }
+      }
+    }
+  ]
+}

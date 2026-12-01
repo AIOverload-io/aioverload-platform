@@ -1,0 +1,549 @@
+//! The MCP client host: connects the MCP servers declared in the
+//! configuration (over stdio, via rmcp) and bridges their tools into the
+//! registry under the session scopes.
+//!
+//! A configured server is data: its command, arguments, environment, and
+//! the **declared tool contracts** — only the tools an entry names become
+//! callable, each through its own Cedar action. Anything else the server
+//! offers stays outside the registry, so a call to it denies, fail
+//! closed. A server that fails to connect is skipped with a warning and
+//! contributes no tools — its calls deny the same way. The schema the
+//! model sees for a bridged tool is the server's own `input_schema`,
+//! read at connect time.
+
+use std::collections::BTreeMap;
+
+use rmcp::RoleClient;
+use rmcp::model::{CallToolRequestParams, Tool};
+use rmcp::transport::child_process::TokioChildProcess;
+
+use serde::{Deserialize, Serialize};
+use tokio::process::Command;
+
+use aioverload_iam::guard::{Access, ResourceSelector, ResourceSpec, Who};
+use aioverload_shared::SharedResult;
+
+use super::ToolBackend;
+use crate::tools::{TOOL_RESOURCE_KIND, ToolContract, ToolSpec};
+
+/// One configured external MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct McpServerConfig {
+    /// The server's name — the bridge prefix of its tools.
+    pub name: String,
+    /// The command to spawn (stdio transport).
+    pub command: String,
+    /// The command's arguments.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// The child's environment variables, added to the daemon's own.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// The tools this server contributes: only a declared entry becomes
+    /// callable, through its declared Cedar action.
+    #[serde(default)]
+    pub tools: Vec<McpToolContract>,
+}
+
+/// One declared tool of a configured MCP server: its name at the server,
+/// and the Cedar contract its calls are decided against.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpToolContract {
+    /// The tool's name at the server.
+    pub tool: String,
+    /// The Cedar action the calls are decided against, e.g.
+    /// `harness.tool.mcp.git.status`.
+    pub action: String,
+    /// The roles that grant the call; empty means any authenticated
+    /// principal.
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+impl McpToolContract {
+    /// The registry name of this bridged tool: `<server>.<tool>`.
+    #[must_use]
+    pub fn registry_name(&self, server: &str) -> String {
+        format!("{server}.{}", self.tool)
+    }
+}
+
+/// The running MCP connections: one connected peer per configured server
+/// that came up, and the tool specs it contributed. The running client
+/// service is held — dropping it would tear down the child process.
+#[derive(Debug, Default)]
+pub struct McpHost {
+    servers: Vec<ConnectedServer>,
+}
+
+/// One connected MCP server: its peer (the client half of the stdio
+/// session) and its bridged tools.
+struct ConnectedServer {
+    name: String,
+    peer: rmcp::service::Peer<RoleClient>,
+    /// Held for lifetime, never read: dropping it would tear down the
+    /// child process. The leading underscore documents the intent.
+    _service: RunningClient,
+    tools: Vec<ToolSpec>,
+}
+
+/// The running client half of one stdio session.
+type RunningClient = rmcp::service::RunningService<RoleClient, ()>;
+
+impl std::fmt::Debug for ConnectedServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectedServer")
+            .field("name", &self.name)
+            .field("tools", &self.tools.len())
+            .finish()
+    }
+}
+
+impl McpHost {
+    /// An empty host: no servers, no tools — every MCP call denies.
+    #[must_use]
+    pub fn empty() -> Self {
+        McpHost::default()
+    }
+
+    /// Connects every configured server over stdio, lists its tools, and
+    /// bridges the declared ones. A server that fails to spawn or
+    /// handshake is skipped with a warning; its calls deny — fail closed,
+    /// never fatal to the daemon.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a configured server's name is empty — a
+    /// configuration mistake caught at assembly, before any session can
+    /// lean on it.
+    pub async fn connect(configs: &[McpServerConfig]) -> SharedResult<Self> {
+        let mut servers = Vec::new();
+        for config in configs {
+            if config.name.trim().is_empty() {
+                return Err("a configured MCP server carries an empty name".into());
+            }
+            match Self::connect_one(config).await {
+                Ok((peer, service, listed)) => {
+                    let specs = bridge_specs(config, &listed);
+                    aioverload_shared::tracing::info!(
+                        server = %config.name,
+                        listed = listed.len(),
+                        bridged = specs.len(),
+                        "the MCP server is connected"
+                    );
+                    servers.push(ConnectedServer {
+                        name: config.name.clone(),
+                        peer,
+                        _service: service,
+                        tools: specs,
+                    });
+                }
+                Err(error) => {
+                    aioverload_shared::tracing::warn!(
+                        error = %error,
+                        server = %config.name,
+                        "the MCP server could not be connected; its tools are not callable (deny by default)"
+                    );
+                }
+            }
+        }
+        Ok(McpHost { servers })
+    }
+
+    /// Connects one server: spawn, handshake, list tools.
+    async fn connect_one(
+        config: &McpServerConfig,
+    ) -> SharedResult<(rmcp::service::Peer<RoleClient>, RunningClient, Vec<Tool>)> {
+        let mut command = Command::new(&config.command);
+        command.args(&config.args);
+        for (key, value) in &config.env {
+            command.env(key, value);
+        }
+        let transport =
+            TokioChildProcess::new(command).map_err(|e| format!("failed to spawn: {e}"))?;
+        use rmcp::ServiceExt;
+        let client =
+            ().serve(transport)
+                .await
+                .map_err(|e| format!("the MCP handshake failed: {e}"))?;
+        let peer = client.peer().clone();
+        let listed = peer
+            .list_tools(None)
+            .await
+            .map_err(|e| format!("listing the server's tools failed: {e}"))?
+            .tools;
+        Ok((peer, client, listed))
+    }
+
+    /// Every tool the connected servers contributed.
+    #[must_use]
+    pub fn tool_specs(&self) -> Vec<ToolSpec> {
+        self.servers
+            .iter()
+            .flat_map(|server| server.tools.iter().cloned())
+            .collect()
+    }
+
+    /// The connected server names, for logs and tests.
+    #[must_use]
+    pub fn server_names(&self) -> Vec<&str> {
+        self.servers.iter().map(|s| s.name.as_str()).collect()
+    }
+
+    /// Calls one tool of one connected server. An unknown server or tool
+    /// is an error result, not a panic — the gate has already decided the
+    /// call; this is the honest execution half.
+    ///
+    /// # Errors
+    ///
+    /// Never returns `Err`: a missing server or tool, a refused call or a
+    /// transport failure is an error [`super::ToolOutput`], fed back to
+    /// the model.
+    pub async fn call_tool(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: &serde_json::Value,
+    ) -> super::ToolOutput {
+        let Some(connected) = self.servers.iter().find(|s| s.name == server) else {
+            return super::ToolOutput::error(format!(
+                "the MCP server `{server}` is not connected; its tools are not callable"
+            ));
+        };
+        if !connected.tools.iter().any(|spec| {
+            matches!(&spec.backend, ToolBackend::Mcp { server: s, tool: t } if s == server && t == tool)
+        }) {
+            return super::ToolOutput::error(format!(
+                "the tool `{tool}` of the MCP server `{server}` is not in the registry; undeclared tools deny"
+            ));
+        }
+        let object = match arguments.as_object() {
+            Some(object) => object.clone(),
+            None => {
+                return super::ToolOutput::error("the MCP tool arguments must be a JSON object");
+            }
+        };
+        let mut params = CallToolRequestParams::default();
+        params.name = tool.to_string().into();
+        params.arguments = Some(object);
+        let result = connected.peer.call_tool(params).await;
+        match result {
+            Ok(result) => {
+                let text = result
+                    .content
+                    .iter()
+                    .map(|block| match block {
+                        rmcp::model::ContentBlock::Text(text) => text.text.clone(),
+                        _ => "(non-text content)".to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if result.is_error.unwrap_or(false) {
+                    super::ToolOutput::error(text)
+                } else {
+                    super::ToolOutput::ok(text)
+                }
+            }
+            Err(error) => super::ToolOutput::error(format!(
+                "the MCP call to `{server}.{tool}` failed: {error}"
+            )),
+        }
+    }
+}
+
+/// Bridges a server's declared contracts with what it actually lists:
+/// only a declared tool the server offers becomes a registry entry, with
+/// the server's schema and the declared Cedar contract.
+fn bridge_specs(config: &McpServerConfig, listed: &[Tool]) -> Vec<ToolSpec> {
+    let mut specs = Vec::new();
+    for contract in &config.tools {
+        let Some(listed_tool) = listed.iter().find(|tool| tool.name == contract.tool) else {
+            aioverload_shared::tracing::warn!(
+                server = %config.name,
+                tool = %contract.tool,
+                "the declared MCP tool is not offered by its server; it stays uncallable"
+            );
+            continue;
+        };
+        let registry_name = contract.registry_name(&config.name);
+        specs.push(ToolSpec {
+            name: registry_name.clone(),
+            description: listed_tool
+                .description
+                .as_deref()
+                .unwrap_or("an external MCP tool")
+                .to_string(),
+            input_schema: serde_json::to_value(&*listed_tool.input_schema)
+                .unwrap_or(serde_json::json!({"type": "object"})),
+            backend: ToolBackend::Mcp {
+                server: config.name.clone(),
+                tool: contract.tool.clone(),
+            },
+            contract: ToolContract {
+                action: contract.action.clone(),
+                access: Access::SignedIn,
+                resource: ResourceSpec {
+                    kind: TOOL_RESOURCE_KIND.to_string(),
+                    selector: ResourceSelector::Literal { id: registry_name },
+                },
+                who: Who {
+                    roles: contract.roles.clone(),
+                    self_resource: false,
+                    owner: false,
+                },
+            },
+        });
+    }
+    specs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use rmcp::RoleServer;
+    use rmcp::model::{
+        CallToolResult, ContentBlock, ListToolsResult, PaginatedRequestParams, ServerConfig,
+    };
+    use rmcp::service::{RequestContext, RunningService};
+    use rmcp::{ServerHandler, ServiceExt};
+
+    /// An in-process MCP server offering one tool: `echo`, answering
+    /// with the message it was given. The client and the server halves
+    /// run over a tokio duplex — no network, no child process, the real
+    /// rmcp wire both ways.
+    #[derive(Debug, Clone, Default)]
+    struct EchoServer;
+
+    impl ServerHandler for EchoServer {
+        fn get_info(&self) -> ServerConfig {
+            let mut info = ServerConfig::default();
+            info.capabilities.tools = Some(rmcp::model::ToolsCapability::default());
+            info
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, rmcp::ErrorData> {
+            // rmcp's `Tool` is `#[non_exhaustive]`: no struct literal, no
+            // functional update from outside the crate — Default plus field
+            // assignment is the only construction, so the lint is allowed.
+            #[allow(clippy::field_reassign_with_default)]
+            let mut echo = Tool::default();
+            echo.name = "echo".into();
+            echo.title = Some("Echo".into());
+            echo.description = Some("Echo the message back.".into());
+            echo.input_schema = Arc::new(
+                serde_json::from_value(serde_json::json!({
+                    "type": "object",
+                    "properties": {"message": {"type": "string"}},
+                    "required": ["message"]
+                }))
+                .expect("the schema parses"),
+            );
+            Ok(ListToolsResult {
+                tools: vec![echo],
+                ..ListToolsResult::default()
+            })
+        }
+
+        async fn call_tool(
+            &self,
+            request: CallToolRequestParams,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+            let message = request
+                .arguments
+                .as_ref()
+                .and_then(|args| args.get("message"))
+                .and_then(|value| value.as_str())
+                .unwrap_or_default();
+            let mut result = CallToolResult::default();
+            result.content = vec![ContentBlock::text(message.to_string())];
+            Ok(rmcp::model::CallToolResponse::Complete(result))
+        }
+    }
+
+    /// Assembles a one-server host whose halves run over a duplex: the
+    /// same handshake, list and call path as the child-process
+    /// production transport, without a child. The two halves must come
+    /// up concurrently — the client's `serve` returns only after the
+    /// handshake completes, which needs the server half already
+    /// running — so the server is spawned first. The host owns the
+    /// client half; the caller holds the server half for the test's
+    /// lifetime.
+    async fn in_process_host(
+        config: McpServerConfig,
+    ) -> SharedResult<(McpHost, RunningService<RoleServer, EchoServer>)> {
+        let (client_side, server_side) = tokio::io::duplex(64 * 1024);
+        let (server_ready, server_result) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            match EchoServer.serve(server_side).await {
+                Ok(server) => {
+                    let _ = server_ready.send(Ok(server));
+                }
+                Err(error) => {
+                    let _ = server_ready.send(Err(format!("the server half failed: {error}")));
+                }
+            }
+        });
+        let client = ()
+            .serve(client_side)
+            .await
+            .map_err(|e| format!("the client handshake failed: {e}"))?;
+        let server = server_result
+            .await
+            .map_err(|_| "the server half was dropped".to_string())?
+            .map_err(|e| e.to_string())?;
+        let peer = client.peer().clone();
+        let listed = peer
+            .list_tools(None)
+            .await
+            .map_err(|e| format!("listing failed: {e}"))?
+            .tools;
+        let specs = bridge_specs(&config, &listed);
+        let host = McpHost {
+            servers: vec![ConnectedServer {
+                name: config.name.clone(),
+                peer,
+                _service: client,
+                tools: specs,
+            }],
+        };
+        Ok((host, server))
+    }
+
+    /// A declared tool the server offers becomes a registry entry with
+    /// the server's schema and the declared Cedar contract.
+    #[test]
+    fn declared_tools_bridge_with_their_contracts() {
+        let config = McpServerConfig {
+            name: "echo-server".into(),
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            tools: vec![McpToolContract {
+                tool: "echo".into(),
+                action: "harness.tool.mcp.echo_server.echo".into(),
+                roles: vec![],
+            }],
+        };
+        let mut listed_tool = Tool::default();
+        listed_tool.name = "echo".into();
+        listed_tool.description = Some("Echo the message back.".into());
+        listed_tool.input_schema =
+            Arc::new(serde_json::from_value(serde_json::json!({"type": "object"})).unwrap());
+        let listed = vec![listed_tool];
+        let specs = bridge_specs(&config, &listed);
+        assert_eq!(specs.len(), 1);
+        let spec = &specs[0];
+        assert_eq!(spec.name, "echo-server.echo");
+        assert_eq!(spec.contract.action, "harness.tool.mcp.echo_server.echo");
+        assert_eq!(spec.contract.resource.kind, "HarnessTool");
+        assert!(matches!(
+            &spec.backend,
+            ToolBackend::Mcp { server, tool } if server == "echo-server" && tool == "echo"
+        ));
+        assert!(
+            spec.input_schema.is_object(),
+            "the server's schema is bridged"
+        );
+        // the contract's literal resource id is the registry name
+        assert_eq!(
+            spec.contract.resource.selector,
+            ResourceSelector::Literal {
+                id: "echo-server.echo".into()
+            }
+        );
+    }
+
+    /// A declared tool the server does not offer stays uncallable.
+    #[test]
+    fn unoffered_tools_stay_uncallable() {
+        let config = McpServerConfig {
+            name: "s".into(),
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            tools: vec![McpToolContract {
+                tool: "not-offered".into(),
+                action: "harness.tool.mcp.s.not_offered".into(),
+                roles: vec![],
+            }],
+        };
+        let specs = bridge_specs(&config, &[]);
+        assert!(specs.is_empty(), "nothing was offered, nothing bridges");
+    }
+
+    /// The full client-server path over a duplex: list, call, honest
+    /// errors — the rmcp integration proof without network or child
+    /// process.
+    #[tokio::test]
+    async fn the_full_mcp_path_runs_in_process() -> SharedResult<()> {
+        let (host, _server_half) = in_process_host(McpServerConfig {
+            name: "echo-server".into(),
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            tools: vec![McpToolContract {
+                tool: "echo".into(),
+                action: "harness.tool.mcp.echo_server.echo".into(),
+                roles: vec![],
+            }],
+        })
+        .await?;
+        assert_eq!(host.server_names(), vec!["echo-server"]);
+        assert_eq!(host.tool_specs().len(), 1);
+
+        let output = host
+            .call_tool(
+                "echo-server",
+                "echo",
+                &serde_json::json!({"message": "through the wire"}),
+            )
+            .await;
+        assert!(!output.is_error, "{output:?}");
+        assert_eq!(output.output, "through the wire");
+
+        // unknown server and unknown tool deny honestly
+        let unknown_server = host
+            .call_tool("no-such", "echo", &serde_json::json!({}))
+            .await;
+        assert!(unknown_server.is_error);
+        assert!(unknown_server.output.contains("not connected"));
+        let unknown_tool = host
+            .call_tool("echo-server", "undeclared", &serde_json::json!({}))
+            .await;
+        assert!(unknown_tool.is_error);
+        assert!(unknown_tool.output.contains("undeclared tools deny"));
+        Ok(())
+    }
+
+    /// A configuration with an empty name refuses to connect at all.
+    #[tokio::test]
+    async fn empty_server_names_refuse() {
+        let bad = McpServerConfig {
+            name: "  ".into(),
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            tools: Vec::new(),
+        };
+        assert!(McpHost::connect(&[bad]).await.is_err());
+    }
+
+    /// The empty host denies everything: no servers means no tools.
+    #[tokio::test]
+    async fn the_empty_host_denies_everything() {
+        let host = McpHost::empty();
+        assert!(host.server_names().is_empty());
+        assert!(host.tool_specs().is_empty());
+        let output = host.call_tool("any", "any", &serde_json::json!({})).await;
+        assert!(output.is_error);
+    }
+}
