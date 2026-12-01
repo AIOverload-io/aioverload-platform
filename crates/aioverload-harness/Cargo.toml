@@ -1,0 +1,55 @@
+[package]
+name = "aioverload-harness"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+description = "The AiOverload agent runtime: the agent loop over rig providers, MCP tools, Cedar-gated tool calls, sessions with the codex event taxonomy, rollout session logs on object storage, and the guarded session API."
+
+[dependencies]
+aioverload-shared = { version = "0.1.0", path = "../aioverload-shared", features = ["http", "objects"] }
+aioverload-events = { version = "0.1.0", path = "../aioverload-events" }
+aioverload-iam = { version = "0.1.0", path = "../aioverload-iam/iam" }
+# The policy generator is a runtime dependency: the daemon generates its
+# Cedar policies from its route and tool contracts at assembly (ADR-0003
+# — policies are generated from contracts, never hand-written), including
+# the config-declared MCP tool contracts that are not in the committed
+# baseline. Deviation noted in the round report: policy_gen lives in the
+# iam server crate; moving it into the iam lib facet is the iam follow-up.
+aioverload-iam-server = { version = "0.1.0", path = "../aioverload-iam/server" }
+axum = { version = "0.8", features = ["json"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rig-core = { version = "0.47.1", features = ["reqwest"] }
+rmcp = { version = "3.12.0", features = ["client", "server", "transport-child-process"] }
+schemars = { version = "1.2.3", features = ["uuid1", "chrono04"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "chrono",
+    "json",
+    "macros",
+    "migrate",
+    "postgres",
+    "runtime-tokio",
+    "tls-rustls",
+    "uuid",
+] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "process", "io-util"] }
+tokio-util = "0.7"
+utoipa = { version = "5", features = ["chrono", "uuid"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+
+[dev-dependencies]
+base64 = "0.22"
+# Feature-unified with the aws build only for tests, where the rollout log
+# is exercised against an on-disk store (LocalFileSystem) instead of S3.
+object_store = { version = "0.14", features = ["fs"] }
+testcontainers = "0.27"
+testcontainers-modules = { version = "0.15", features = ["nats", "postgres"] }
+
+[profile.release]
+lto = "thin"
