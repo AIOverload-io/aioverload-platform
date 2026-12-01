@@ -445,6 +445,8 @@ impl Launcher {
             let store = self.store.clone();
             let live = self.live.clone();
             async move {
+                // a launch-time failure owns its fresh run: no monitor
+                // or stop can have closed it first
                 let _ = store
                     .finish(run_id, RunStatus::Failed, None, Some(&error))
                     .await;
@@ -905,6 +907,12 @@ impl Launcher {
         started: std::time::Instant,
         raw_lines: Vec<String>,
     ) -> SharedResult<Option<RunRecord>> {
+        // the terminal transition is first-writer-wins: a stop that raced
+        // the monitor already closed the run, destroyed its environment
+        // and published — the losing finalizer does none of it again
+        if !self.store.finish(run_id, status, exit_code, error).await? {
+            return Ok(None);
+        }
         if let Some(artifacts) = &self.artifacts
             && let Err(e) = artifacts
                 .upload_run_logs(&self.store, run_id, &raw_lines)
@@ -912,7 +920,6 @@ impl Launcher {
         {
             tracing::warn!(error = %e, run = %run_id, "uploading the run logs failed");
         }
-        self.store.finish(run_id, status, exit_code, error).await?;
         let run = self.store.run(run_id).await?;
         if let Some(run) = &run {
             if let Some(env_id) = run.env_id {
@@ -937,9 +944,11 @@ impl Launcher {
         Ok(run)
     }
 
-    /// Stops a run: the ours session stops best effort, the environment is
-    /// destroyed (which kills the harness inside it), the run enters
-    /// `stopped`, the platform hears `run.v0.completed`.
+    /// Stops a run: the environment is destroyed (which kills the harness
+    /// inside it), the run enters `stopped`, the platform hears
+    /// `run.v0.completed` once. The terminal transition is
+    /// first-writer-wins: a monitor that finalized first already
+    /// destroyed and published, and this stop only reads the record back.
     ///
     /// # Errors
     ///
@@ -951,35 +960,46 @@ impl Launcher {
             .run(run_id)
             .await?
             .ok_or_else(|| format!("no run {run_id}"))?;
-        if let Some(env_id) = run.env_id {
-            let sandbox =
-                SandboxClient::with_bearer_token(&self.sandbox_url, &self.teardown_token())?;
-            if let Err(e) = sandbox.destroy_env(env_id).await {
-                tracing::warn!(
-                    error = %e,
-                    run = %run_id,
-                    env = %env_id,
-                    "destroying the stopped run's environment failed"
-                );
-            }
-        }
-        self.live.close(run_id);
-        self.store
-            .finish(run_id, RunStatus::Stopped, None, Some("stopped by request"))
-            .await?;
-        let run = self
+        if self
             .store
+            .finish(run_id, RunStatus::Stopped, None, Some("stopped by request"))
+            .await?
+        {
+            if let Some(env_id) = run.env_id {
+                let sandbox =
+                    SandboxClient::with_bearer_token(&self.sandbox_url, &self.teardown_token())?;
+                if let Err(e) = sandbox.destroy_env(env_id).await {
+                    tracing::warn!(
+                        error = %e,
+                        run = %run_id,
+                        env = %env_id,
+                        "destroying the stopped run's environment failed"
+                    );
+                }
+            }
+            self.live.close(run_id);
+            let run = self
+                .store
+                .run(run_id)
+                .await?
+                .ok_or_else(|| format!("no run {run_id}"))?;
+            self.events.completed(&run, None).await;
+            return Ok(run);
+        }
+        // the losing stop: the run was already terminal, its winner owned
+        // the cleanup — the caller reads the record as it stands
+        self.store
             .run(run_id)
             .await?
-            .ok_or_else(|| format!("no run {run_id}"))?;
-        self.events.completed(&run, None).await;
-        Ok(run)
+            .ok_or_else(|| format!("no run {run_id}").into())
     }
 
     /// The boot reconciler: the store is the source of truth a crashed
     /// launcher resumes from. Every run left non-terminal by a dead
-    /// launcher process is closed — its harness died with the launcher's
-    /// exec stream — and the environment left behind is destroyed.
+    /// launcher process is closed — its harness can no longer be driven
+    /// (an exec-spawned one died with the launcher's exec stream; an ours
+    /// session lost its driver) — and the environment left behind is
+    /// destroyed.
     ///
     /// # Errors
     ///
@@ -993,18 +1013,20 @@ impl Launcher {
                 None => "the launcher restarted mid-launch; the launch never completed".to_string(),
                 Some(env_id) => {
                     if sandbox.destroy_env(env_id).await.is_ok() {
-                        "the launcher restarted; the harness process died with its exec stream"
-                            .to_string()
+                        "the launcher restarted; the harness can no longer be driven".to_string()
                     } else {
                         "the launcher restarted and the environment was already gone".to_string()
                     }
                 }
             };
-            self.store
+            if self
+                .store
                 .finish(run.id, RunStatus::Failed, None, Some(&reason))
-                .await?;
-            self.live.close(run.id);
-            closed += 1;
+                .await?
+            {
+                self.live.close(run.id);
+                closed += 1;
+            }
         }
         Ok(closed)
     }

@@ -361,8 +361,8 @@ impl Store {
         status: RunStatus,
         exit_code: Option<i32>,
         error: Option<&str>,
-    ) -> SharedResult<()> {
-        sqlx::query_file!(
+    ) -> SharedResult<bool> {
+        let closed = sqlx::query_file!(
             "queries/run_finish.sql",
             id as Uuid,
             status.as_str() as &str,
@@ -372,7 +372,10 @@ impl Store {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| format!("finishing the run {id} failed: {e}"))?;
-        Ok(())
+        // first-writer-wins: the transition refuses a run already in a
+        // terminal state, so `false` names the losing no-op — a stop
+        // that raced the monitor, a finalizer that raced the stop
+        Ok(closed.is_some())
     }
 
     /// Every run still in flight or dangling — the boot reconciler's input.
