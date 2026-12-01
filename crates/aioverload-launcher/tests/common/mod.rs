@@ -164,7 +164,7 @@ pub async fn start_container(
 
 /// Force-removes one container, ignoring errors — the cleanup path.
 pub async fn remove_container(docker: &bollard::Docker, name: &str) {
-    let _ = docker
+    if let Err(e) = docker
         .remove_container(
             name,
             Some(
@@ -174,7 +174,12 @@ pub async fn remove_container(docker: &bollard::Docker, name: &str) {
                     .build(),
             ),
         )
-        .await;
+        .await
+    {
+        // logged, never swallowed: a failed cleanup must be visible, or
+        // the machine silts up with test containers
+        eprintln!("removing the container {name} failed: {e}");
+    }
 }
 
 /// A platform bearer token with the principal it speaks for.
@@ -211,6 +216,9 @@ pub struct Stack {
     pub authority: Arc<aioverload_iam::TokenAuthority>,
     /// The NATS URL, for bus subscriptions.
     pub nats_url: String,
+    /// Whether the explicit teardown already ran — the Drop guard skips
+    /// its own cleanup then (one cleanup path, taken from either end).
+    cleaned: bool,
     /// The daemon's server task.
     pub daemon: tokio::task::JoinHandle<TestResult<()>>,
     /// The stub sandbox's server task.
@@ -252,15 +260,71 @@ impl Stack {
     }
 
     /// Tears the stack down, leaving nothing behind on the engine.
-    pub async fn teardown(self) -> TestResult<()> {
+    pub async fn teardown(mut self) -> TestResult<()> {
+        // the success path and the panic path share one cleanup: the
+        // Drop guard below does the work, this call only marks it
+        self.cleaned = true;
+        drop(self);
+        Ok(())
+    }
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
         self.daemon.abort();
         self.sandbox_task.abort();
         self.harness_task.abort();
         self.iam_server.abort();
-        for container in &self.containers {
-            remove_container(&self.docker, &container.name).await;
+        if self.cleaned || self.containers.is_empty() {
+            return;
         }
-        Ok(())
+        // a panic in the scenario skipped the explicit teardown; the
+        // containers are still up, and this guard is the last chance to
+        // remove them. The removal needs async, but Drop cannot await —
+        // a dedicated thread runs its own runtime and this thread joins
+        // it, so the containers are gone before the stack is.
+        let names: Vec<String> = self
+            .containers
+            .iter()
+            .map(|container| container.name.clone())
+            .collect();
+        let done = std::thread::spawn(move || {
+            let docker = match bollard::Docker::connect_with_defaults() {
+                Ok(docker) => docker,
+                Err(e) => {
+                    eprintln!("reaching the container engine for the panic cleanup failed: {e}");
+                    return;
+                }
+            };
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(e) => {
+                    eprintln!("building the panic-cleanup runtime failed: {e}");
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                // bollard's negotiate_version consumes the client and
+                // returns it with the engine version pinned
+                let docker = match docker.negotiate_version().await {
+                    Ok(docker) => docker,
+                    Err(e) => {
+                        eprintln!("negotiating the container engine version failed: {e}");
+                        return;
+                    }
+                };
+                for name in &names {
+                    remove_container(&docker, name).await;
+                }
+            });
+        })
+        .join();
+        if done.is_err() {
+            eprintln!("the panic-cleanup thread failed");
+        }
     }
 }
 
@@ -525,6 +589,7 @@ pub async fn boot_stack(
         sandbox_task,
         harness_task,
         iam_server,
+        cleaned: false,
     };
     // real tokens through iam's own door
     let admin = stack.exchange_password("admin", &admin_password).await?;
