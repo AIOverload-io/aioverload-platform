@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SessionStarted",
+  "description": "`harness.v0.session.started`: the session began; the taxonomy's anchor.",
+  "type": "object",
+  "properties": {
+    "session_id": {
+      "description": "The session id.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "seq": {
+      "description": "The event's sequence number within the session, from 1.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "at": {
+      "description": "When the event happened.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "provider_profile": {
+      "description": "The provider profile the session runs.",
+      "type": "string"
+    },
+    "model": {
+      "description": "The model the session runs.",
+      "type": "string"
+    },
+    "tools": {
+      "description": "The declared tool names.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "principal_id": {
+      "description": "The owning principal.",
+      "type": "string",
+      "format": "uuid"
+    }
+  },
+  "required": [
+    "session_id",
+    "seq",
+    "at",
+    "provider_profile",
+    "model",
+    "tools",
+    "principal_id"
+  ]
+}

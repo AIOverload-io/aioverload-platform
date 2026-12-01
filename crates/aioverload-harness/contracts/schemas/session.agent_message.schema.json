@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentMessage",
+  "description": "`harness.v0.session.agent_message`: the model answered with text.",
+  "type": "object",
+  "properties": {
+    "session_id": {
+      "description": "The session id.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "seq": {
+      "description": "The event's sequence number within the session.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "at": {
+      "description": "When the event happened.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "message_id": {
+      "description": "The message id.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "content": {
+      "description": "The message text.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "session_id",
+    "seq",
+    "at",
+    "message_id",
+    "content"
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SessionError",
+  "description": "`harness.v0.session.error`: the turn failed.",
+  "type": "object",
+  "properties": {
+    "session_id": {
+      "description": "The session id.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "seq": {
+      "description": "The event's sequence number within the session.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "at": {
+      "description": "When the event happened.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "message": {
+      "description": "What went wrong.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "session_id",
+    "seq",
+    "at",
+    "message"
+  ]
+}

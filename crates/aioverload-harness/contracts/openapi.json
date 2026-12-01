@@ -1,0 +1,816 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AiOverload Harness",
+    "description": "The AiOverload agent runtime: sessions over rig providers, MCP tools, Cedar-gated tool calls, the codex session-event taxonomy, rollout session logs. v0 is unstable.",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "this service"
+    }
+  ],
+  "paths": {
+    "/v0/sessions": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Creates a session bound to a provider profile, a model and declared\ntools.",
+        "operationId": "create_session",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateSessionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The session was created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRecord"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The profile, model or tools are invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "harness.sessions.create",
+          "access": "signed_in",
+          "resource": {
+            "kind": "HarnessSession",
+            "selector": {
+              "from": "literal",
+              "id": "new"
+            }
+          },
+          "who": {
+            "roles": [],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/sessions/{id}": {
+      "get": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Reads one session.",
+        "operationId": "read_session",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The session id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRecord"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No session with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "harness.sessions.read",
+          "access": "signed_in",
+          "resource": {
+            "kind": "HarnessSession",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/sessions/{id}/events": {
+      "get": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Streams or replays session events: the stored history first, then\nthe live turn's events when one runs; the stream closes when the\nturn ends (or right after the replay when none does).",
+        "operationId": "stream_events",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The session id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The session's events, one JSON object per line (stored first, then live)",
+            "content": {
+              "application/x-ndjson": {}
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No session with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "harness.sessions.events",
+          "access": "signed_in",
+          "resource": {
+            "kind": "HarnessSession",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/sessions/{id}/messages": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Sends one message and streams the turn's events back as NDJSON (one\nsession event per line, ending with the `exit` event).",
+        "operationId": "send_message",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The session id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendMessageRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The turn's event stream: one session event JSON object per line",
+            "content": {
+              "application/x-ndjson": {}
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No session with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "harness.sessions.message",
+          "access": "signed_in",
+          "resource": {
+            "kind": "HarnessSession",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/sessions/{id}/stop": {
+      "post": {
+        "tags": [
+          "sessions"
+        ],
+        "summary": "Stops the current turn as soon as it is safe.",
+        "operationId": "stop_turn",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The session id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Whether a running turn was cancelled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StopResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No session with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "harness.sessions.stop",
+          "access": "signed_in",
+          "resource": {
+            "kind": "HarnessSession",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AgentMessage": {
+        "type": "object",
+        "description": "`harness.v0.session.agent_message`: the model answered with text.",
+        "required": [
+          "session_id",
+          "seq",
+          "at",
+          "message_id",
+          "content"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the event happened."
+          },
+          "content": {
+            "type": "string",
+            "description": "The message text."
+          },
+          "message_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The message id."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The event's sequence number within the session.",
+            "minimum": 0
+          },
+          "session_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The session id."
+          }
+        }
+      },
+      "CreateSessionRequest": {
+        "type": "object",
+        "description": "The session-create request: the provider profile and model the\nsession runs, its system prompt, the sandbox environment it is bound\nto, and its declared tools.",
+        "required": [
+          "provider_profile",
+          "model"
+        ],
+        "properties": {
+          "env_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The sandbox environment the session is bound to, when there is one."
+          },
+          "model": {
+            "type": "string",
+            "description": "The model within the profile, e.g. `mistral-small-latest`."
+          },
+          "provider_profile": {
+            "type": "string",
+            "description": "The provider profile from the model catalog, e.g. `mistral`."
+          },
+          "system_prompt": {
+            "type": "string",
+            "description": "The system prompt every turn runs with; empty means none."
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The declared tool names, resolved against the tool registry."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ErrorDto": {
+        "type": "object",
+        "description": "The shared API error body.",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "The human-readable error."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SendMessageRequest": {
+        "type": "object",
+        "description": "The send-message request: one user message, one turn.",
+        "required": [
+          "content"
+        ],
+        "properties": {
+          "content": {
+            "type": "string",
+            "description": "The message text."
+          }
+        },
+        "additionalProperties": false
+      },
+      "SessionError": {
+        "type": "object",
+        "description": "`harness.v0.session.error`: the turn failed.",
+        "required": [
+          "session_id",
+          "seq",
+          "at",
+          "message"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the event happened."
+          },
+          "message": {
+            "type": "string",
+            "description": "What went wrong."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The event's sequence number within the session.",
+            "minimum": 0
+          },
+          "session_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The session id."
+          }
+        }
+      },
+      "SessionRecord": {
+        "type": "object",
+        "description": "A session as the API reads and creates it: the principal that owns it,\nthe provider profile and model it runs, its declared tools, and the\nsandbox environment it is bound to when there is one.",
+        "required": [
+          "id",
+          "principal_id",
+          "provider_profile",
+          "model",
+          "status",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the session was created."
+          },
+          "env_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The sandbox environment the session is bound to, when there is one."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The session id."
+          },
+          "model": {
+            "type": "string",
+            "description": "The model within the profile, e.g. `mistral-small-latest`."
+          },
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The principal that created and owns the session — the principal the\nguard verified at creation, and the authority every tool call is\ndecided for."
+          },
+          "provider_profile": {
+            "type": "string",
+            "description": "The provider profile from the model catalog, e.g. `mistral`."
+          },
+          "status": {
+            "$ref": "#/components/schemas/SessionStatus",
+            "description": "The session status."
+          },
+          "system_prompt": {
+            "type": "string",
+            "description": "The system prompt every turn runs with; empty means none."
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The declared tool names, resolved against the tool registry."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the session last changed."
+          }
+        }
+      },
+      "SessionStarted": {
+        "type": "object",
+        "description": "`harness.v0.session.started`: the session began; the taxonomy's anchor.",
+        "required": [
+          "session_id",
+          "seq",
+          "at",
+          "provider_profile",
+          "model",
+          "tools",
+          "principal_id"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the event happened."
+          },
+          "model": {
+            "type": "string",
+            "description": "The model the session runs."
+          },
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The owning principal."
+          },
+          "provider_profile": {
+            "type": "string",
+            "description": "The provider profile the session runs."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The event's sequence number within the session, from 1.",
+            "minimum": 0
+          },
+          "session_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The session id."
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The declared tool names."
+          }
+        }
+      },
+      "SessionStatus": {
+        "type": "string",
+        "description": "One session's status.",
+        "enum": [
+          "active",
+          "stopped"
+        ]
+      },
+      "StopResponse": {
+        "type": "object",
+        "description": "The stop response.",
+        "required": [
+          "stopped"
+        ],
+        "properties": {
+          "stopped": {
+            "type": "boolean",
+            "description": "Whether a running turn was found and cancelled."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ToolCall": {
+        "type": "object",
+        "description": "`harness.v0.session.tool_call`: the model requested a tool call.",
+        "required": [
+          "session_id",
+          "seq",
+          "at",
+          "call_id",
+          "tool",
+          "arguments"
+        ],
+        "properties": {
+          "arguments": {
+            "description": "The requested arguments."
+          },
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the event happened."
+          },
+          "call_id": {
+            "type": "string",
+            "description": "The call id, echoed by the model and matched by the result."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The event's sequence number within the session.",
+            "minimum": 0
+          },
+          "session_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The session id."
+          },
+          "tool": {
+            "type": "string",
+            "description": "The tool's registry name."
+          }
+        }
+      },
+      "ToolResult": {
+        "type": "object",
+        "description": "`harness.v0.session.tool_result`: the tool answered — or the gate\ndenied it (`is_error`, with the denial as the output).",
+        "required": [
+          "session_id",
+          "seq",
+          "at",
+          "call_id",
+          "tool",
+          "output"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the event happened."
+          },
+          "call_id": {
+            "type": "string",
+            "description": "The call id this result answers."
+          },
+          "is_error": {
+            "type": "boolean",
+            "description": "Whether the output is an error (a failed execution or a denial)."
+          },
+          "output": {
+            "type": "string",
+            "description": "The tool's output."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The event's sequence number within the session.",
+            "minimum": 0
+          },
+          "session_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The session id."
+          },
+          "tool": {
+            "type": "string",
+            "description": "The tool's registry name."
+          }
+        }
+      },
+      "TurnExit": {
+        "type": "object",
+        "description": "`harness.v0.session.exit`: the turn ended (answered, stopped or\nfailed) — the codex `turn.completed` shape.",
+        "required": [
+          "session_id",
+          "seq",
+          "at",
+          "turn_id",
+          "reason"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the event happened."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the turn ended: `answered`, `stopped` or `error`."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The event's sequence number within the session.",
+            "minimum": 0
+          },
+          "session_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The session id."
+          },
+          "turn_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The turn id (the user message id that started the turn)."
+          }
+        }
+      },
+      "UserMessage": {
+        "type": "object",
+        "description": "`harness.v0.session.message`: a user message entered the session.",
+        "required": [
+          "session_id",
+          "seq",
+          "at",
+          "message_id",
+          "content"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the event happened."
+          },
+          "content": {
+            "type": "string",
+            "description": "The message text."
+          },
+          "message_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The message id."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The event's sequence number within the session.",
+            "minimum": 0
+          },
+          "session_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The session id."
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "sessions",
+      "description": "Create sessions, send messages with streamed events, stop turns, replay events"
+    }
+  ]
+}

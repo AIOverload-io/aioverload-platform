@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ToolCall",
+  "description": "`harness.v0.session.tool_call`: the model requested a tool call.",
+  "type": "object",
+  "properties": {
+    "session_id": {
+      "description": "The session id.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "seq": {
+      "description": "The event's sequence number within the session.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "at": {
+      "description": "When the event happened.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "call_id": {
+      "description": "The call id, echoed by the model and matched by the result.",
+      "type": "string"
+    },
+    "tool": {
+      "description": "The tool's registry name.",
+      "type": "string"
+    },
+    "arguments": {
+      "description": "The requested arguments."
+    }
+  },
+  "required": [
+    "session_id",
+    "seq",
+    "at",
+    "call_id",
+    "tool",
+    "arguments"
+  ]
+}
