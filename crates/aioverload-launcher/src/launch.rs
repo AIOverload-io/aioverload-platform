@@ -17,20 +17,41 @@
 //!   environment once it runs;
 //! - the **launcher's service token** (optional config) tears environments
 //!   down when no run credential reaches that far: teardown after the
-//!   turn, and the boot reconciler's cleanup of orphaned environments.
-//!   The sandbox's env routes are owner-gated (ADR-0012), so the practical
-//!   choice is an org-admin service identity.
+//!   turn, the graceful session stop of a stopped run, and the boot
+//!   reconciler's cleanup of orphaned environments. The sandbox's env
+//!   routes and the harness's session routes are owner-gated (ADR-0012),
+//!   so the practical choice is an org-admin service identity.
 //!
 //! # Resumable state
 //!
 //! Every phase transition persists as it happens ([`Store::mark_minted`],
-//! [`Store::mark_spawned`], [`Store::finish`]), so the store is the source
-//! of truth a crashed launcher resumes from: [`Launcher::reconcile`] closes
-//! every run left non-terminal — the harness process died with the
-//! launcher's exec stream — destroying the environment left behind. True
-//! reattachment to a still-running harness needs a sandbox exec-session
-//! API (a named follow-up); the reconciler's honest close-out is what
-//! round 1 ships.
+//! [`Store::mark_spawned`], [`Store::begin_stop`], [`Store::finish`]), so
+//! the store is the source of truth a crashed launcher resumes from:
+//! [`Launcher::reconcile`] closes every run left non-terminal — the
+//! harness process died with the launcher's exec stream — destroying the
+//! environment left behind, and sweeps the terminal runs whose environment
+//! destroy never confirmed, so a failed destroy leaks nothing and a
+//! confirmed one is never destroyed twice. True reattachment to a
+//! still-running harness needs a sandbox exec-session API (a named
+//! follow-up); the reconciler's honest close-out is what round 1 ships.
+//!
+//! # Exactly one destroy, exactly one terminal event
+//!
+//! The environment dies exactly once, and `run.v0.completed` publishes
+//! exactly once, however the stop/finalize/launch races interleave — the
+//! guards ride the SQL itself, so the decision is atomic across replicas:
+//!
+//! - the terminal transition is first-writer-wins ([`Store::finish`]);
+//!   from `stopping` only the claiming stop's `stopped` may land, so a
+//!   monitor's racing finalize is refused and does none of the cleanup;
+//! - a stop claims the run through [`Store::begin_stop`] before any
+//!   cleanup: the graceful session stop (ours) and the environment
+//!   destroy belong to that one stop;
+//! - a launch whose [`Store::mark_spawned`] is refused (a stop claimed
+//!   the run mid-launch, before the environment id was recorded) destroys
+//!   the environment it created itself — the stop saw none to destroy;
+//! - a destroy that fails leaves the run's `env_destroyed` marker unset,
+//!   and the boot reconciler's sweep retries it.
 //!
 //! # The iam client half
 //!
@@ -59,7 +80,7 @@ use uuid::Uuid;
 
 use crate::artifacts::Artifacts;
 use crate::config::LauncherConfig;
-use crate::harnesses::ours::HarnessApiClient;
+use crate::harnesses::ours::{HarnessApiClient, SessionStop};
 use crate::harnesses::{self, HarnessKind, LaunchInputs};
 use crate::state::{RunEvent, RunRecord, RunStatus, SequencedEvent, Store};
 
@@ -444,12 +465,16 @@ impl Launcher {
             let store = self.store.clone();
             let live = self.live.clone();
             async move {
-                // a launch-time failure owns its fresh run: no monitor
-                // or stop can have closed it first
-                let _ = store
+                // a launch-time failure owns its fresh run only when its
+                // finish lands: a stop that claimed the run first already
+                // closed the live channel and published
+                if store
                     .finish(run_id, RunStatus::Failed, None, Some(&error))
-                    .await;
-                live.close(run_id);
+                    .await
+                    .unwrap_or(false)
+                {
+                    live.close(run_id);
+                }
             }
         };
 
@@ -567,9 +592,49 @@ impl Launcher {
                         .into());
                     }
                 };
-                self.store
+                match self
+                    .store
                     .mark_spawned(run_id, Some(env.env_id), Some(session_id))
-                    .await?;
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // a stop claimed the run mid-launch, before the
+                        // environment id was recorded: the stop destroyed
+                        // nothing (it saw no environment), so this launch —
+                        // the environment's creator — destroys it, never
+                        // twice. The harness session never ran a turn; its
+                        // record is inert on the daemon.
+                        let _ = SandboxClient::with_bearer_token(
+                            &self.sandbox_url,
+                            &self.teardown_token(),
+                        )?
+                        .destroy_env(env.env_id)
+                        .await;
+                        return Err(format!(
+                            "the launch of `{}` was stopped while it was launching",
+                            entry.id
+                        )
+                        .into());
+                    }
+                    Err(error) => {
+                        // the store failed and the environment was never
+                        // recorded: no reconciler can find it, so destroy
+                        // it here before reporting the launch as failed
+                        let _ = SandboxClient::with_bearer_token(
+                            &self.sandbox_url,
+                            &self.teardown_token(),
+                        )?
+                        .destroy_env(env.env_id)
+                        .await;
+                        failed(error.to_string()).await;
+                        return Err(format!(
+                            "the launch of `{}` failed at the spawn record: {error}",
+                            entry.id
+                        )
+                        .into());
+                    }
+                }
                 let run = self
                     .store
                     .run(run_id)
@@ -650,9 +715,48 @@ impl Launcher {
                         .into());
                     }
                 }
-                self.store
+                match self
+                    .store
                     .mark_spawned(run_id, Some(env.env_id), None)
-                    .await?;
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // a stop claimed the run mid-launch, before the
+                        // environment id was recorded: the stop destroyed
+                        // nothing (it saw no environment), so this launch —
+                        // the environment's creator — destroys it, never
+                        // twice; the destroy kills the just-spawned harness
+                        let _ = SandboxClient::with_bearer_token(
+                            &self.sandbox_url,
+                            &self.teardown_token(),
+                        )?
+                        .destroy_env(env.env_id)
+                        .await;
+                        return Err(format!(
+                            "the launch of `{}` was stopped while it was launching",
+                            entry.id
+                        )
+                        .into());
+                    }
+                    Err(error) => {
+                        // the store failed and the environment was never
+                        // recorded: no reconciler can find it, so destroy
+                        // it here before reporting the launch as failed
+                        let _ = SandboxClient::with_bearer_token(
+                            &self.sandbox_url,
+                            &self.teardown_token(),
+                        )?
+                        .destroy_env(env.env_id)
+                        .await;
+                        failed(error.to_string()).await;
+                        return Err(format!(
+                            "the launch of `{}` failed at the spawn record: {error}",
+                            entry.id
+                        )
+                        .into());
+                    }
+                }
                 let run = self
                     .store
                     .run(run_id)
@@ -857,14 +961,17 @@ impl Launcher {
         let live = self.live.clone();
         let mut seq = start_seq;
         // the recorder drains as events arrive: durable record plus live
-        // broadcast, in order
+        // broadcast, in order — refused once the run closes underneath
         let recorder = tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
                 seq += 1;
-                if let Err(e) = store.append_event(run_id, seq, &event).await {
-                    tracing::warn!(error = %e, run = %run_id, "an event could not be recorded");
+                match store.append_event(run_id, seq, &event).await {
+                    Ok(true) => live.publish(run_id, &SequencedEvent { seq, event }),
+                    Ok(false) => {} // the run is terminal: no more content
+                    Err(e) => {
+                        tracing::warn!(error = %e, run = %run_id, "an event could not be recorded");
+                    }
                 }
-                live.publish(run_id, &SequencedEvent { seq, event });
             }
         });
         let raw = Arc::clone(&raw_lines);
@@ -894,10 +1001,13 @@ impl Launcher {
             .map(|_| ())
     }
 
-    /// Records one run event durably and on the live channel.
+    /// Records one run event durably and on the live channel — unless the
+    /// run already closed: a terminal run records no more content, and the
+    /// refusal is atomic across replicas.
     async fn record(&self, run_id: Uuid, seq: i64, event: RunEvent) -> SharedResult<()> {
-        self.store.append_event(run_id, seq, &event).await?;
-        self.live.publish(run_id, &SequencedEvent { seq, event });
+        if self.store.append_event(run_id, seq, &event).await? {
+            self.live.publish(run_id, &SequencedEvent { seq, event });
+        }
         Ok(())
     }
 
@@ -913,9 +1023,12 @@ impl Launcher {
         raw_lines: Vec<String>,
     ) -> SharedResult<Option<RunRecord>> {
         // the terminal transition is first-writer-wins: a stop that raced
-        // the monitor already closed the run, destroyed its environment
-        // and published — the losing finalizer does none of it again
+        // the monitor claimed the run already — it drives the graceful
+        // session stop, the destroy and the publish, so the losing
+        // finalizer does none of it. It still closes its own live channel:
+        // the stop's close cannot reach this replica's.
         if !self.store.finish(run_id, status, exit_code, error).await? {
+            self.live.close(run_id);
             return Ok(None);
         }
         if let Some(artifacts) = &self.artifacts
@@ -930,16 +1043,7 @@ impl Launcher {
             if let Some(env_id) = run.env_id {
                 // the environment dies with the run: nothing outlives the
                 // exit; the teardown credential is the launcher's own
-                let sandbox =
-                    SandboxClient::with_bearer_token(&self.sandbox_url, &self.teardown_token())?;
-                if let Err(e) = sandbox.destroy_env(env_id).await {
-                    tracing::warn!(
-                        error = %e,
-                        run = %run_id,
-                        env = %env_id,
-                        "destroying the run's environment failed"
-                    );
-                }
+                self.destroy_run_env(run_id, env_id).await;
             }
             self.live.close(run_id);
             self.events
@@ -949,54 +1053,175 @@ impl Launcher {
         Ok(run)
     }
 
-    /// Stops a run: the environment is destroyed (which kills the harness
-    /// inside it), the run enters `stopped`, the platform hears
-    /// `run.v0.completed` once. The terminal transition is
-    /// first-writer-wins: a monitor that finalized first already
-    /// destroyed and published, and this stop only reads the record back.
+    /// Stops a run: the claiming stop drives the graceful session stop
+    /// (ours — the harness cancels the turn, then gets a bounded grace to
+    /// wind it down), closes the run as `stopped`, destroys the
+    /// environment and emits `run.v0.completed` once. The claim is
+    /// first-writer-wins ([`Store::begin_stop`]): a stop that loses — the
+    /// run already terminal, or another stop driving — only reads the
+    /// record back. From `stopping` only this stop's `stopped` may land,
+    /// so the monitor's racing finalize is refused and does none of the
+    /// cleanup: the environment dies exactly once, the event publishes
+    /// exactly once, however the race interleaves — across replicas too,
+    /// the guards ride the SQL.
     ///
     /// # Errors
     ///
     /// Returns an error when no run has this id or the store transition
     /// fails.
     pub async fn stop(&self, run_id: Uuid) -> SharedResult<RunRecord> {
+        if !self.store.begin_stop(run_id).await? {
+            // the losing stop: no such run, already terminal, or another
+            // stop claimed it — the winner owns the cleanup, the caller
+            // reads the record as it stands (or misses it)
+            return self
+                .store
+                .run(run_id)
+                .await?
+                .ok_or_else(|| format!("no run {run_id}").into());
+        }
+        // read after the claim: a spawn that landed before the claim
+        // recorded the environment (and the session) this stop must clean
+        // up — and no spawn can land now, the claim holds the run in
+        // `stopping`
         let run = self
             .store
             .run(run_id)
             .await?
             .ok_or_else(|| format!("no run {run_id}"))?;
-        if self
+        // this stop owns the run: the graceful session stop first (only
+        // ours runs record a session), while the wind-down events still
+        // record — the run is `stopping`, not terminal
+        if let Some(session_id) = run.session_id {
+            self.stop_harness_session(session_id).await;
+        }
+        // from `stopping` only `stopped` may land: the transition is the
+        // stop's unless the store fails
+        if !self
             .store
             .finish(run_id, RunStatus::Stopped, None, Some("stopped by request"))
             .await?
         {
-            if let Some(env_id) = run.env_id {
-                let sandbox =
-                    SandboxClient::with_bearer_token(&self.sandbox_url, &self.teardown_token())?;
-                if let Err(e) = sandbox.destroy_env(env_id).await {
-                    tracing::warn!(
-                        error = %e,
-                        run = %run_id,
-                        env = %env_id,
-                        "destroying the stopped run's environment failed"
-                    );
-                }
-            }
-            self.live.close(run_id);
-            let run = self
+            return self
                 .store
                 .run(run_id)
                 .await?
-                .ok_or_else(|| format!("no run {run_id}"))?;
-            self.events.completed(&run, None).await;
-            return Ok(run);
+                .ok_or_else(|| format!("no run {run_id}").into());
         }
-        // the losing stop: the run was already terminal, its winner owned
-        // the cleanup — the caller reads the record as it stands
-        self.store
+        if let Some(env_id) = run.env_id {
+            self.destroy_run_env(run_id, env_id).await;
+        }
+        self.live.close(run_id);
+        let run = self
+            .store
             .run(run_id)
             .await?
-            .ok_or_else(|| format!("no run {run_id}").into())
+            .ok_or_else(|| format!("no run {run_id}"))?;
+        self.events.completed(&run, None).await;
+        Ok(run)
+    }
+
+    /// The graceful half of a stop for an ours run: the harness cancels
+    /// the session's turn, then gets the bounded grace to wind it down.
+    /// Best effort, honestly: no service token, an absent session, a
+    /// refused or timed-out call never block the destroy that follows —
+    /// each is named in the log.
+    async fn stop_harness_session(&self, session_id: Uuid) {
+        let Some(token) = self.config.harness_api.service_token.clone() else {
+            tracing::warn!(
+                session = %session_id,
+                "no harness service token configured: the session stop is skipped, the environment destroy is the only stop"
+            );
+            return;
+        };
+        let client = match HarnessApiClient::new(&self.harness_api_url, &token) {
+            Ok(client) => client,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    session = %session_id,
+                    "building the harness client for the session stop failed"
+                );
+                return;
+            }
+        };
+        match client
+            .stop_session(session_id, self.config.harness_api.stop_timeout())
+            .await
+        {
+            Ok(SessionStop::Stopped) => {
+                // the bounded grace: the harness winds the cancelled turn
+                // down before the destroy kills what is left
+                tokio::time::sleep(self.config.harness_api.stop_grace()).await;
+            }
+            Ok(SessionStop::NoActiveTurn) => {}
+            Ok(SessionStop::UnknownSession) => {
+                tracing::info!(
+                    session = %session_id,
+                    "the harness knows no such session: the destroy proceeds"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    session = %session_id,
+                    "the session stop failed: the destroy proceeds as the only stop"
+                );
+            }
+        }
+    }
+
+    /// Destroys one recorded environment with the launcher's teardown
+    /// credential and confirms it (`env_destroyed`), so the reconciler's
+    /// sweep never retries a confirmed destroy. A failed destroy leaves
+    /// the marker unset — the sweep retries it at the next boot; an
+    /// already-gone environment is confirmed as the goal state.
+    async fn destroy_run_env(&self, run_id: Uuid, env_id: Uuid) -> EnvDestroy {
+        let sandbox =
+            match SandboxClient::with_bearer_token(&self.sandbox_url, &self.teardown_token()) {
+                Ok(sandbox) => sandbox,
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        run = %run_id,
+                        env = %env_id,
+                        "building the teardown sandbox client failed"
+                    );
+                    return EnvDestroy::Failed;
+                }
+            };
+        match sandbox.destroy_env(env_id).await {
+            Ok(()) => {
+                self.confirm_env_destroyed(run_id, env_id).await;
+                EnvDestroy::Confirmed
+            }
+            Err(error) if env_already_gone(&error.to_string()) => {
+                self.confirm_env_destroyed(run_id, env_id).await;
+                EnvDestroy::AlreadyGone
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    run = %run_id,
+                    env = %env_id,
+                    "destroying the run's environment failed; the reconciler's sweep retries it"
+                );
+                EnvDestroy::Failed
+            }
+        }
+    }
+
+    /// The destroy confirmation, best effort: a failed confirmation leaves
+    /// the marker unset and the sweep re-asks — a 404 then confirms.
+    async fn confirm_env_destroyed(&self, run_id: Uuid, env_id: Uuid) {
+        if let Err(error) = self.store.mark_env_destroyed(run_id).await {
+            tracing::warn!(
+                error = %error,
+                run = %run_id,
+                env = %env_id,
+                "confirming the environment destroy failed; the sweep re-asks"
+            );
+        }
     }
 
     /// The boot reconciler: the store is the source of truth a crashed
@@ -1004,37 +1229,84 @@ impl Launcher {
     /// launcher process is closed — its harness can no longer be driven
     /// (an exec-spawned one died with the launcher's exec stream; an ours
     /// session lost its driver) — and the environment left behind is
-    /// destroyed.
+    /// destroyed. A run left in `stopping` closes as `stopped` (the stop
+    /// was claimed; only its terminal transition may land), every other
+    /// dangling run as `failed`. Then the sweep: terminal runs whose
+    /// environment destroy never confirmed are retried — the marker,
+    /// never a guess, decides, so a confirmed environment is never
+    /// destroyed twice and an environment the launcher's runs do not
+    /// reference is never touched.
     ///
     /// # Errors
     ///
     /// Returns an error when the store cannot answer.
     pub async fn reconcile(&self) -> SharedResult<usize> {
         let dangling = self.store.non_terminal().await?;
-        let sandbox = SandboxClient::with_bearer_token(&self.sandbox_url, &self.teardown_token())?;
         let mut closed = 0;
         for run in dangling {
-            let reason = match run.env_id {
-                None => "the launcher restarted mid-launch; the launch never completed".to_string(),
-                Some(env_id) => {
-                    if sandbox.destroy_env(env_id).await.is_ok() {
-                        "the launcher restarted; the harness can no longer be driven".to_string()
-                    } else {
-                        "the launcher restarted and the environment was already gone".to_string()
-                    }
-                }
+            let env_gone = match run.env_id {
+                None => true,
+                Some(env_id) => !matches!(
+                    self.destroy_run_env(run.id, env_id).await,
+                    EnvDestroy::Failed
+                ),
+            };
+            let (status, reason) = if run.status == RunStatus::Stopping {
+                (
+                    RunStatus::Stopped,
+                    "the launcher restarted while the run was stopping".to_string(),
+                )
+            } else if run.env_id.is_none() {
+                (
+                    RunStatus::Failed,
+                    "the launcher restarted mid-launch; the launch never completed".to_string(),
+                )
+            } else if env_gone {
+                (
+                    RunStatus::Failed,
+                    "the launcher restarted; the harness can no longer be driven".to_string(),
+                )
+            } else {
+                (
+                    RunStatus::Failed,
+                    "the launcher restarted; destroying the environment failed and is retried at the next boot"
+                        .to_string(),
+                )
             };
             if self
                 .store
-                .finish(run.id, RunStatus::Failed, None, Some(&reason))
+                .finish(run.id, status, None, Some(&reason))
                 .await?
             {
                 self.live.close(run.id);
                 closed += 1;
             }
         }
+        for pending in self.store.env_destroy_pending().await? {
+            self.destroy_run_env(pending.run_id, pending.env_id).await;
+        }
         Ok(closed)
     }
+}
+
+/// The outcome of one environment destroy, for the reconciler's reason
+/// strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EnvDestroy {
+    /// The destroy succeeded and is confirmed.
+    Confirmed,
+    /// The environment was already gone; confirmed as the goal state.
+    AlreadyGone,
+    /// The destroy failed; the reconciler's sweep retries it.
+    Failed,
+}
+
+/// Whether a destroy error means the environment is already gone — the
+/// goal state, confirmed rather than retried. The sandbox client's error
+/// carries the HTTP status in its message ("the sandbox daemon returned
+/// 404 ..."); a typed status on the client would make this structural.
+fn env_already_gone(error: &str) -> bool {
+    error.contains("returned 404")
 }
 
 /// Pumps one sandbox exec stream: opens the exec request with the agent's

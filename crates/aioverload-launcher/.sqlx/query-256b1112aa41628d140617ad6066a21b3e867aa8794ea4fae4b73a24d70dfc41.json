@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The harness spawned: the environment (and the session, for ours) persist,\n-- and the run enters `running` — only from `launching`: a stop that claimed\n-- the run underneath the spawn refuses the transition, and the launch then\n-- destroys the environment it created (the stop saw none to destroy).\nUPDATE runs\nSET env_id = $2, session_id = $3, status = 'running',\n    started_at = now(), updated_at = now()\nWHERE id = $1 AND status = 'launching'\nRETURNING id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "256b1112aa41628d140617ad6066a21b3e867aa8794ea4fae4b73a24d70dfc41"
+}

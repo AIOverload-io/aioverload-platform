@@ -6,9 +6,18 @@
 //! committed schema, the offline cache committed under `.sqlx/`. The store is
 //! the source of truth of the pipeline: every phase transition persists as it
 //! happens ([`Store::mark_minted`], [`Store::mark_spawned`],
-//! [`Store::finish`]), so a crashed launch resumes from the table — the boot
-//! reconciler ([`Store::non_terminal`]) closes dangling states instead of
-//! guessing.
+//! [`Store::begin_stop`], [`Store::finish`]), so a crashed launch resumes
+//! from the table — the boot reconciler ([`Store::non_terminal`]) closes
+//! dangling states instead of guessing, and its sweep
+//! ([`Store::env_destroy_pending`]) retries the environment destroys that
+//! never confirmed ([`Store::mark_env_destroyed`]), so a failed destroy
+//! leaks nothing and a confirmed one is never destroyed twice.
+//!
+//! Every state transition and every event append is a single conditional
+//! statement — the guards ride the SQL itself, so first-writer-wins holds
+//! across replicas: no non-terminal transition lands on a terminal run, no
+//! event records after the close, and from `stopping` only the claiming
+//! stop's `stopped` may land.
 //!
 //! The streamed output is the [`RunEvent`] taxonomy — the codex-rs JSONL
 //! vocabulary (`thread/turn/item.*` with usage) the platform adopted as its
@@ -53,6 +62,14 @@ pub async fn connect(url: &str) -> SharedResult<PgPool> {
 }
 
 /// The run's pipeline state.
+///
+/// The transitions are guarded in SQL, so the state machine holds across
+/// replicas: `launching` → `running` only from `launching`
+/// ([`Store::mark_spawned`]), `launching`/`running` → `stopping` for the
+/// one stop that claims the run ([`Store::begin_stop`]), and exactly one
+/// terminal transition ever lands ([`Store::finish`]) — from `stopping`
+/// only the claiming stop's `stopped` may land, so the stop owns the
+/// cleanup and the monitor's racing finalize is a no-op.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema,
 )]
@@ -62,6 +79,10 @@ pub enum RunStatus {
     Launching,
     /// The harness spawned and its output is streaming.
     Running,
+    /// A stop claimed the run: the harness session gets the graceful stop,
+    /// then the environment is destroyed — non-terminal, so the run stays
+    /// resumable and the wind-down events still record.
+    Stopping,
     /// The harness completed successfully.
     Succeeded,
     /// The harness or the pipeline failed.
@@ -77,6 +98,7 @@ impl RunStatus {
         match self {
             RunStatus::Launching => "launching",
             RunStatus::Running => "running",
+            RunStatus::Stopping => "stopping",
             RunStatus::Succeeded => "succeeded",
             RunStatus::Failed => "failed",
             RunStatus::Stopped => "stopped",
@@ -92,6 +114,7 @@ impl RunStatus {
         match raw {
             "launching" => Ok(RunStatus::Launching),
             "running" => Ok(RunStatus::Running),
+            "stopping" => Ok(RunStatus::Stopping),
             "succeeded" => Ok(RunStatus::Succeeded),
             "failed" => Ok(RunStatus::Failed),
             "stopped" => Ok(RunStatus::Stopped),
@@ -239,6 +262,16 @@ pub struct SequencedEvent {
     pub event: RunEvent,
 }
 
+/// One terminal run whose environment destroy never confirmed — the boot
+/// reconciler's sweep retries it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnvDestroyPending {
+    /// The run.
+    pub run_id: Uuid,
+    /// The environment to destroy.
+    pub env_id: Uuid,
+}
+
 /// The launcher store: typed functions over the committed queries.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -324,17 +357,20 @@ impl Store {
     }
 
     /// Persists the spawn: the environment (and session, for ours) and the
-    /// transition to [`RunStatus::Running`].
+    /// transition to [`RunStatus::Running`] — only from
+    /// [`RunStatus::Launching`]: a stop that claimed the run underneath the
+    /// spawn refuses the transition (`false`), and the launch then destroys
+    /// the environment it created, the one it alone knows about.
     ///
     /// # Errors
     ///
-    /// Returns an error when the update fails or matches no run.
+    /// Returns an error when the update fails.
     pub async fn mark_spawned(
         &self,
         id: Uuid,
         env_id: Option<Uuid>,
         session_id: Option<Uuid>,
-    ) -> SharedResult<()> {
+    ) -> SharedResult<bool> {
         let updated = sqlx::query_file!(
             "queries/run_mark_spawned.sql",
             id as Uuid,
@@ -344,13 +380,31 @@ impl Store {
         .fetch_optional(&self.pool)
         .await
         .map_err(|e| format!("recording the spawn of run {id} failed: {e}"))?;
-        updated
-            .map(|_| ())
-            .ok_or_else(|| format!("no run {id} to mark spawned").into())
+        Ok(updated.is_some())
+    }
+
+    /// The stop claims the run: the transition to [`RunStatus::Stopping`],
+    /// won by exactly one concurrent stop (the conditional update is the
+    /// first-writer-wins decision, atomic across replicas). The winner
+    /// drives the graceful session stop, the environment destroy and the
+    /// terminal transition; the losers read the record back.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn begin_stop(&self, id: Uuid) -> SharedResult<bool> {
+        let updated = sqlx::query_file!("queries/run_begin_stop.sql", id as Uuid)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("stopping the run {id} failed: {e}"))?;
+        Ok(updated.is_some())
     }
 
     /// A terminal transition, with the exit code and the pipeline error.
-    /// A run already terminal (a stop raced the finalizer) is a no-op.
+    /// First-writer-wins: a run already terminal is a no-op, and from
+    /// [`RunStatus::Stopping`] only the claiming stop's
+    /// [`RunStatus::Stopped`] may land — the monitor's racing finalize is
+    /// refused, so exactly one terminal transition ever happens.
     ///
     /// # Errors
     ///
@@ -391,13 +445,60 @@ impl Store {
         rows.into_iter().map(RunRow::into_record).collect()
     }
 
-    /// Appends one streamed event with its per-run sequence.
+    /// Confirms the environment destroy on a run: the reconciler's sweep
+    /// never retries a confirmed environment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn mark_env_destroyed(&self, id: Uuid) -> SharedResult<()> {
+        sqlx::query_file!("queries/run_mark_env_destroyed.sql", id as Uuid)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("confirming the environment destroy of run {id} failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Terminal runs whose environment destroy never confirmed — the boot
+    /// reconciler's sweep list. Only the launcher's own runs are listed, so
+    /// an environment the launcher's runs do not reference is never
+    /// touched.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the read fails.
+    pub async fn env_destroy_pending(&self) -> SharedResult<Vec<EnvDestroyPending>> {
+        let rows = sqlx::query_file!("queries/runs_env_destroy_pending.sql")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("listing the unconfirmed environment destroys failed: {e}"))?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(EnvDestroyPending {
+                    run_id: row.id,
+                    env_id: row
+                        .env_id
+                        .ok_or("the sweep listed a run without an environment")?,
+                })
+            })
+            .collect()
+    }
+
+    /// Appends one streamed event with its per-run sequence — refused
+    /// (`false`) once the run is terminal: a closed run records no more
+    /// content. The guard rides the insert, so the refusal is atomic
+    /// across replicas; `stopping` stays writable for the wind-down events.
     ///
     /// # Errors
     ///
     /// Returns an error when the insert fails (including a sequence clash).
-    pub async fn append_event(&self, run_id: Uuid, seq: i64, event: &RunEvent) -> SharedResult<()> {
-        sqlx::query_file!(
+    pub async fn append_event(
+        &self,
+        run_id: Uuid,
+        seq: i64,
+        event: &RunEvent,
+    ) -> SharedResult<bool> {
+        let appended = sqlx::query_file!(
             "queries/run_event_append.sql",
             run_id as Uuid,
             seq as i64,
@@ -407,7 +508,7 @@ impl Store {
         .execute(&self.pool)
         .await
         .map_err(|e| format!("appending an event to run {run_id} failed: {e}"))?;
-        Ok(())
+        Ok(appended.rows_affected() > 0)
     }
 
     /// Replays the events of one run after `after`, in order.
@@ -601,6 +702,7 @@ mod tests {
         for status in [
             RunStatus::Launching,
             RunStatus::Running,
+            RunStatus::Stopping,
             RunStatus::Succeeded,
             RunStatus::Failed,
             RunStatus::Stopped,
@@ -613,6 +715,7 @@ mod tests {
         assert!(RunStatus::Stopped.is_terminal());
         assert!(!RunStatus::Launching.is_terminal());
         assert!(!RunStatus::Running.is_terminal());
+        assert!(!RunStatus::Stopping.is_terminal());
         Ok(())
     }
 

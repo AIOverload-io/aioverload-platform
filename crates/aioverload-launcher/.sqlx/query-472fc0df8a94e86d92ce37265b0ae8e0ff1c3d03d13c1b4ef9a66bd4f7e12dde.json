@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The stop claims the run: only a non-terminal run can enter `stopping`,\n-- and exactly one concurrent stop wins the transition — the conditional\n-- update is the first-writer-wins decision, atomic across replicas.\nUPDATE runs\nSET status = 'stopping', updated_at = now()\nWHERE id = $1 AND status IN ('launching', 'running')\nRETURNING id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "472fc0df8a94e86d92ce37265b0ae8e0ff1c3d03d13c1b4ef9a66bd4f7e12dde"
+}

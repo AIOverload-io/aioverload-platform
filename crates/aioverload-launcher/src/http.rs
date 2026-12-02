@@ -405,7 +405,10 @@ impl OutputStream {
     }
 }
 
-/// Stops a run and destroys its environment.
+/// Stops a run: the claiming stop asks the harness to cancel the session's
+/// turn first (ours — a bounded grace lets the wind-down record), then
+/// closes the run as `stopped` and destroys its environment. A stop that
+/// loses the claim only reads the record back.
 #[utoipa::path(
     post,
     path = "/v0/agents/{id}/stop",
@@ -413,7 +416,7 @@ impl OutputStream {
     tag = "agents",
     params(("id" = Uuid, Path, description = "The run id")),
     responses(
-        (status = 200, description = "The stopped run", body = RunDto),
+        (status = 200, description = "The stopped run (or the run as it stands, when the stop lost the claim)", body = RunDto),
         (status = 404, description = "No run with this id", body = ErrorDto),
         (status = 403, description = "Denied by the guard", body = ErrorDto),
     ),

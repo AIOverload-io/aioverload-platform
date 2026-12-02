@@ -91,7 +91,7 @@ fn default_bind() -> String {
 }
 
 /// The Postgres connection.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct DbConfig {
     /// The connection URL, e.g. `postgres://user:pass@host:5432/launcher`.
@@ -99,8 +99,25 @@ pub struct DbConfig {
     pub url: String,
 }
 
+/// A formatted config is a log line: the URL may carry credentials and
+/// never shows; the unset state stays visible.
+impl std::fmt::Debug for DbConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DbConfig")
+            .field(
+                "url",
+                &if self.url.is_empty() {
+                    ""
+                } else {
+                    "<redacted>"
+                },
+            )
+            .finish()
+    }
+}
+
 /// The event backbone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct EventsConfig {
     /// NATS URL, e.g. `nats://127.0.0.1:4222`; `None` disables lifecycle
@@ -108,6 +125,16 @@ pub struct EventsConfig {
     /// optional).
     #[serde(default)]
     pub nats_url: Option<String>,
+}
+
+/// A formatted config is a log line: the URL may carry credentials and
+/// never shows; the unset state stays visible.
+impl std::fmt::Debug for EventsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventsConfig")
+            .field("nats_url", &self.nats_url.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 /// The iam service section.
@@ -161,7 +188,7 @@ fn default_delegation_ttl_secs() -> u64 {
 }
 
 /// The sandbox service section.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxSection {
     /// The sandbox daemon base URL, e.g. `http://127.0.0.1:8900`.
@@ -174,6 +201,20 @@ pub struct SandboxSection {
     /// choice is an org-admin service identity.
     #[serde(default)]
     pub service_token: Option<String>,
+}
+
+/// A formatted config is a log line: the service token never shows, the
+/// other fields stay readable.
+impl std::fmt::Debug for SandboxSection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxSection")
+            .field("url", &self.url)
+            .field(
+                "service_token",
+                &self.service_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// The sandbox manifest for one launch: the profile's manifest (toolsets,
@@ -202,12 +243,79 @@ pub fn profile_manifest(
 }
 
 /// The ours-harness session API section.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessApiConfig {
     /// The harness daemon base URL, e.g. `http://127.0.0.1:8960`.
     #[serde(default)]
     pub url: String,
+    /// The launcher's own credential against the harness daemon, used
+    /// where no run credential reaches: the graceful session stop of a
+    /// stopped run. The session routes are owner-gated (ADR-0012), so the
+    /// practical choice is an org-admin service identity — the same shape
+    /// as the sandbox's service token. Unset skips the graceful stop: the
+    /// environment destroy stays the only stop, named in the log.
+    #[serde(default)]
+    pub service_token: Option<String>,
+    /// How long the session-stop call may take before the stop falls back
+    /// to the destroy, in milliseconds.
+    #[serde(default = "default_stop_timeout_ms")]
+    pub stop_timeout_ms: u64,
+    /// The bounded grace the harness gets to wind a cancelled turn down
+    /// before the environment is destroyed, in milliseconds.
+    #[serde(default = "default_stop_grace_ms")]
+    pub stop_grace_ms: u64,
+}
+
+/// Field default: five seconds.
+fn default_stop_timeout_ms() -> u64 {
+    5_000
+}
+
+/// Field default: two seconds.
+fn default_stop_grace_ms() -> u64 {
+    2_000
+}
+
+impl Default for HarnessApiConfig {
+    fn default() -> Self {
+        HarnessApiConfig {
+            url: String::new(),
+            service_token: None,
+            stop_timeout_ms: default_stop_timeout_ms(),
+            stop_grace_ms: default_stop_grace_ms(),
+        }
+    }
+}
+
+/// A formatted config is a log line: the service token never shows, the
+/// other fields stay readable.
+impl std::fmt::Debug for HarnessApiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HarnessApiConfig")
+            .field("url", &self.url)
+            .field(
+                "service_token",
+                &self.service_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("stop_timeout_ms", &self.stop_timeout_ms)
+            .field("stop_grace_ms", &self.stop_grace_ms)
+            .finish()
+    }
+}
+
+impl HarnessApiConfig {
+    /// The session-stop call's bound.
+    #[must_use]
+    pub fn stop_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.stop_timeout_ms)
+    }
+
+    /// The bounded wind-down grace after a cancelled turn.
+    #[must_use]
+    pub fn stop_grace(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.stop_grace_ms)
+    }
 }
 
 /// The guard section: the platform's token verification key.
@@ -275,7 +383,7 @@ impl HarnessEntry {
 
 /// One launch profile: the per-harness settings a launch composes with its
 /// catalog entry. Keyed by harness id in the config's `profiles` map.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HarnessProfile {
     /// Extra arguments appended to the catalog entry's command (model,
@@ -310,6 +418,24 @@ pub struct HarnessProfile {
     /// services, limits, network — `name` and `owner` are set per launch.
     #[serde(default)]
     pub manifest: ProfileManifest,
+}
+
+/// A formatted config is a log line: the environment values may carry
+/// provider credentials and never show — the keys stay readable.
+impl std::fmt::Debug for HarnessProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env: BTreeMap<&String, &str> = self.env.keys().map(|key| (key, "<redacted>")).collect();
+        f.debug_struct("HarnessProfile")
+            .field("extra_args", &self.extra_args)
+            .field("env", &env)
+            .field("setup_commands", &self.setup_commands)
+            .field("delegation_scopes", &self.delegation_scopes)
+            .field("provider_profile", &self.provider_profile)
+            .field("model", &self.model)
+            .field("tools", &self.tools)
+            .field("manifest", &self.manifest)
+            .finish()
+    }
 }
 
 /// The environment half of a profile: the manifest's toolsets, attached
@@ -772,5 +898,92 @@ toolsets = ["shell"]
             .profiles
             .insert("default".to_string(), HarnessProfile::default());
         config.validate().expect("complete now");
+    }
+
+    /// The service tokens never show in a Debug dump — a formatted config
+    /// is a log line, and secrets never ride logs — while the non-secret
+    /// fields stay readable and the unset state stays visible.
+    #[test]
+    fn the_service_tokens_are_redacted_in_debug() {
+        let sandbox = SandboxSection {
+            url: "http://127.0.0.1:8900".to_string(),
+            service_token: Some("sentinel-sandbox-secret".to_string()),
+        };
+        let debug = format!("{sandbox:?}");
+        assert!(!debug.contains("sentinel-sandbox-secret"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(debug.contains("http://127.0.0.1:8900"), "{debug}");
+
+        let harness = HarnessApiConfig {
+            url: "http://127.0.0.1:8960".to_string(),
+            service_token: Some("sentinel-harness-secret".to_string()),
+            stop_timeout_ms: 1_500,
+            stop_grace_ms: 700,
+        };
+        let debug = format!("{harness:?}");
+        assert!(!debug.contains("sentinel-harness-secret"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(debug.contains("http://127.0.0.1:8960"), "{debug}");
+        assert!(debug.contains("1500"), "{debug}");
+        assert!(debug.contains("700"), "{debug}");
+
+        // unset stays visibly unset: the redaction hides the value, not
+        // the configuration state
+        let unset = format!("{:?}", HarnessApiConfig::default());
+        assert!(unset.contains("service_token: None"), "{unset}");
+
+        // the URLs that may carry credentials are masked the same way
+        let db = DbConfig {
+            url: "postgres://user:sentinel-db-secret@127.0.0.1:5432/launcher".to_string(),
+        };
+        let debug = format!("{db:?}");
+        assert!(!debug.contains("sentinel-db-secret"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        let events = EventsConfig {
+            nats_url: Some("nats://user:sentinel-nats-secret@127.0.0.1:4222".to_string()),
+        };
+        let debug = format!("{events:?}");
+        assert!(!debug.contains("sentinel-nats-secret"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+
+        // the unset states stay visible
+        assert!(
+            format!("{:?}", DbConfig::default()).contains("url: \"\""),
+            "{:?}",
+            DbConfig::default()
+        );
+        assert!(
+            format!("{:?}", EventsConfig::default()).contains("nats_url: None"),
+            "{:?}",
+            EventsConfig::default()
+        );
+
+        // the profile environment's values are masked, its keys and the
+        // other fields stay readable
+        let mut profile = HarnessProfile::default();
+        profile.env.insert(
+            "ANTHROPIC_API_KEY".to_string(),
+            "sentinel-provider-secret".to_string(),
+        );
+        profile.extra_args = vec!["--model".to_string(), "sonnet".to_string()];
+        let debug = format!("{profile:?}");
+        assert!(!debug.contains("sentinel-provider-secret"), "{debug}");
+        assert!(debug.contains("ANTHROPIC_API_KEY"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(debug.contains("sonnet"), "{debug}");
+
+        // the parent config inherits the redaction through its own derive
+        let mut config = LauncherConfig::default();
+        config.sandbox.service_token = Some("sentinel-parent-secret".to_string());
+        config.db.url = "postgres://user:sentinel-db-secret@127.0.0.1:5432/launcher".to_string();
+        config.events.nats_url =
+            Some("nats://user:sentinel-nats-secret@127.0.0.1:4222".to_string());
+        config.profiles.insert("claude-code".to_string(), profile);
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("sentinel-parent-secret"), "{debug}");
+        assert!(!debug.contains("sentinel-db-secret"), "{debug}");
+        assert!(!debug.contains("sentinel-nats-secret"), "{debug}");
+        assert!(!debug.contains("sentinel-provider-secret"), "{debug}");
+        assert!(debug.contains("ANTHROPIC_API_KEY"), "{debug}");
     }
 }

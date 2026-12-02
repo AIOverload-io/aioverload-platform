@@ -25,7 +25,11 @@ Adding a harness is a catalog entry, not a release. Adding an output *protocol* 
 5. **stream** — the harness's output parses into the platform's run-event taxonomy (ADR-0011), recorded durably, broadcast live on the SSE output route, published as `agent.launched` on the bus;
 6. **finalize** — the exit closes the run, uploads the event and output logs to the object store (ADR-0008), destroys the environment, and emits the lifecycle event.
 
-Every transition is a row in Postgres: a crashed launcher resumes from the store, and its boot reconciler closes what a previous process left dangling.
+Every transition is a row in Postgres, and every transition is guarded in the SQL itself, so first-writer-wins holds across replicas: a non-terminal transition never lands on a closed run, no event records after the close, and exactly one terminal transition ever happens. A crashed launcher resumes from the store, and its boot reconciler closes what a previous process left dangling — then sweeps the terminal runs whose environment destroy never confirmed, so a failed destroy leaks nothing and a confirmed one is never destroyed twice.
+
+## Stopping a run
+
+`POST /v0/agents/{id}/stop` claims the run through the non-terminal `stopping` state: for `ours`, the launcher first calls the harness's own stop surface (`POST /v0/sessions/{id}/stop`, with the launcher's service token) and gives the cancelled turn a bounded grace to wind down — its wind-down events still record. Then the run closes as `stopped` and the environment is destroyed. An absent session, a missing service token or a failed stop call never block the destroy — each is named in the log. A stop that loses the claim (the run already terminal, or another stop driving) only reads the record back, and a monitor whose finalize races the stop is refused by the SQL guard: the environment dies exactly once, `run.v0.completed` publishes exactly once.
 
 ## The guard
 
@@ -51,7 +55,7 @@ The OpenAPI document is served at `GET /openapi.json` and committed as the drift
 
 ## Integration surfaces (honest)
 
-- The **guard suite** stubs the two service legs at the HTTP boundary: a stub sandbox serves the manifest/exec/files routes with real local execution instead of containers, and a stub harness serves the session API's contract. The client boundaries are the real `SandboxClient` and the real session-API client.
+- The **guard suite** stubs the two service legs at the HTTP boundary: a stub sandbox serves the manifest/exec/files routes with real local execution instead of containers, and a stub harness serves the session API's contract. The client boundaries are the real `SandboxClient` and the real session-API client. **`tests/stop.rs` drives the same stubs' race knobs** — held creates, held turns, failing destroys — to prove the stop paths deterministically: stop during launch, the session stop before the destroy, the finalize/stop race (zero environment left), the post-terminal write refusals, and the reconciler's destroy sweep.
 - **`tests/integrated.rs` runs the whole platform for real**: the real sandbox daemon over the container engine (real environments, real exec, real file copies), the real harness daemon behind its guard with its rig provider streaming against a local fake OpenAI-compatible SSE endpoint — no external model is ever called — plus real iam, real NATS audit and lifecycle events, and the run/rollout artifacts on in-memory/local object stores. Wire S3/SeaweedFS and bucket ACLs stay untested there: the `ObjectStore` trait is the same seam the backend configuration plugs into, but the configuration itself is not exercised.
 - The ACP adapter is a **one-shot pipe**: it drives initialize → session/new → session/prompt over stdio and replays the transcript, but cannot answer the agent's reverse requests (client-side fs, elicitation) — the documented limitation of spawning a long-lived agent through a single exec.
 - The `pi --mode rpc` envelope (JSONL) is the researched assumption; if pi's rpc differs, the adapter is the single place to change.

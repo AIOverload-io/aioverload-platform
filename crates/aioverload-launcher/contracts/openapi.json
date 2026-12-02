@@ -235,7 +235,7 @@
         "tags": [
           "agents"
         ],
-        "summary": "Stops a run and destroys its environment.",
+        "summary": "Stops a run: the claiming stop asks the harness to cancel the session's\nturn first (ours — a bounded grace lets the wind-down record), then\ncloses the run as `stopped` and destroys its environment. A stop that\nloses the claim only reads the record back.",
         "operationId": "stop_run",
         "parameters": [
           {
@@ -251,7 +251,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The stopped run",
+            "description": "The stopped run (or the run as it stands, when the stop lost the claim)",
             "content": {
               "application/json": {
                 "schema": {
@@ -651,10 +651,11 @@
       },
       "RunStatus": {
         "type": "string",
-        "description": "The run's pipeline state.",
+        "description": "The run's pipeline state.\n\nThe transitions are guarded in SQL, so the state machine holds across\nreplicas: `launching` → `running` only from `launching`\n([`Store::mark_spawned`]), `launching`/`running` → `stopping` for the\none stop that claims the run ([`Store::begin_stop`]), and exactly one\nterminal transition ever lands ([`Store::finish`]) — from `stopping`\nonly the claiming stop's `stopped` may land, so the stop owns the\ncleanup and the monitor's racing finalize is a no-op.",
         "enum": [
           "launching",
           "running",
+          "stopping",
           "succeeded",
           "failed",
           "stopped"

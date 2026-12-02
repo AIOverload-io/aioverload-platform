@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Terminal runs whose environment destroy never confirmed — the boot\n-- reconciler's sweep list: a destroy that failed at finalize/stop, or a\n-- crash between the terminal transition and the destroy. Only the\n-- launcher's own runs are listed, so an environment the launcher's runs\n-- do not reference is never touched. Non-terminal runs are the close-out's\n-- work, not the sweep's.\nSELECT id, env_id\nFROM runs\nWHERE status IN ('succeeded', 'failed', 'stopped')\n  AND env_id IS NOT NULL\n  AND NOT env_destroyed\nORDER BY created_at\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "env_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "env_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "a71c561e28fb5e5f8bf02d33b24e1597a91970f0a1024d9865e0891817c6d41e"
+}

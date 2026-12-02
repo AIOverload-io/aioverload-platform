@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- Every run still in flight (or dangling), for the boot reconciler: the store\n-- is the source of truth a crashed launcher resumes from.\nSELECT id, owner_id, harness, harness_kind, prompt, status, env_id, session_id,\n       agent_id, delegation_id, exit_code, error, created_at, updated_at,\n       started_at, finished_at\nFROM runs\nWHERE status IN ('launching', 'running')\nORDER BY created_at\n",
+  "query": "-- Every run still in flight (or dangling), for the boot reconciler: the store\n-- is the source of truth a crashed launcher resumes from. `stopping` is\n-- non-terminal: a stop the crashed launcher left mid-way closes here.\nSELECT id, owner_id, harness, harness_kind, prompt, status, env_id, session_id,\n       agent_id, delegation_id, exit_code, error, created_at, updated_at,\n       started_at, finished_at\nFROM runs\nWHERE status IN ('launching', 'running', 'stopping')\nORDER BY created_at\n",
   "describe": {
     "columns": [
       {
@@ -202,5 +202,5 @@
       true
     ]
   },
-  "hash": "3d715ae7ab95449631c514a99df670434fd0f1eb3630a6afe15bcb06212dca60"
+  "hash": "8bc7811a3ee5e1aa71252cbac8d2ce073da1d36b911154ce1710b12c055777b5"
 }

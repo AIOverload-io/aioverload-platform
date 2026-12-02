@@ -219,6 +219,34 @@ pub struct Token {
     pub principal_id: Uuid,
 }
 
+/// The test knobs and observations of the two HTTP-boundary stubs: the
+/// ordered cross-stub call log, the destroy attempts, and the gates that
+/// hold a launch mid-pipeline or a turn mid-stream for the race tests.
+#[derive(Debug, Default, Clone)]
+pub struct StubControls {
+    /// The ordered cross-stub call log: `session-stop:<id>` and
+    /// `env-destroy:<id>` entries, in the order the stubs served them.
+    pub calls: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Every destroy attempt the stub sandbox served, by env id —
+    /// successes, failures and 404s alike, so a test counts attempts.
+    pub destroys: Arc<std::sync::Mutex<Vec<Uuid>>>,
+    /// When set, the stub sandbox fails every destroy with a 500.
+    pub fail_destroy: Arc<std::sync::atomic::AtomicBool>,
+    /// When set, the stub sandbox holds every create response until
+    /// `create_release` fires — the launch parks mid-pipeline.
+    pub hold_creates: Arc<std::sync::atomic::AtomicBool>,
+    /// Notified when a held create arrived.
+    pub create_seen: Arc<tokio::sync::Notify>,
+    /// Releases the held create.
+    pub create_release: Arc<tokio::sync::Notify>,
+    /// When set, the stub harness holds every turn's stream open until
+    /// the stop route (or the test, through `turn_gates`) releases it.
+    pub hold_turns: Arc<std::sync::atomic::AtomicBool>,
+    /// The held turns, by session id.
+    pub turn_gates:
+        Arc<std::sync::Mutex<std::collections::HashMap<Uuid, Arc<tokio::sync::Notify>>>>,
+}
+
 /// The whole stack under test.
 pub struct Stack {
     /// The iam API base URL (the real iam, in process).
@@ -249,6 +277,9 @@ pub struct Stack {
     pub rollout_dir: Option<std::path::PathBuf>,
     /// The stub sandbox's workspaces, for teardown assertions.
     pub workspaces: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, std::path::PathBuf>>>,
+    /// The stubs' knobs and observations (the race tests drive them; the
+    /// integrated stack leaves them at their defaults).
+    pub stubs: StubControls,
     /// The iam database pool, for the record-side expiry probe.
     pub iam_pool: sqlx::PgPool,
     /// The platform signing authority, for locally minted broken chains.
@@ -681,12 +712,13 @@ pub async fn boot_stack(
     let nats_url = datastores.nats_url.clone();
 
     // --- the stub sandbox: the sandbox API's contract, local execution --
-    let sandbox = StubSandbox::start().await?;
+    let stubs = StubControls::default();
+    let sandbox = StubSandbox::start(&stubs).await?;
     let sandbox_base = sandbox.base.clone();
     let sandbox_task = sandbox.task;
 
     // --- the stub harness: the ours-harness session API's contract ------
-    let harness = StubHarness::start().await?;
+    let harness = StubHarness::start(&stubs).await?;
     let harness_base = harness.base.clone();
     let harness_task = harness.task;
 
@@ -728,6 +760,7 @@ pub async fn boot_stack(
         harness_store: None,
         rollout_dir: None,
         workspaces: sandbox.workspaces,
+        stubs,
         iam_pool: iam.iam_pool,
         authority: iam.authority,
         nats_url,
@@ -760,6 +793,12 @@ pub fn test_config(
     config.db.url = db_url.to_string();
     config.sandbox.url = sandbox_base.to_string();
     config.harness_api.url = harness_base.to_string();
+    // the graceful session stop rides the launcher's own service token;
+    // the stub harness authenticates nothing, and the race tests want the
+    // bounded grace short
+    config.harness_api.service_token = Some("launcher-test-service-token".to_string());
+    config.harness_api.stop_timeout_ms = 2_000;
+    config.harness_api.stop_grace_ms = 50;
     // the committed catalog plus the fake harnesses the tests execute
     let mut catalog = CatalogConfig::default();
     if let Some(fake_dir) = bin_dir {
@@ -837,7 +876,7 @@ pub struct StubSandbox {
 
 impl StubSandbox {
     /// Boots the stub on an ephemeral port.
-    pub async fn start() -> TestResult<Self> {
+    pub async fn start(controls: &StubControls) -> TestResult<Self> {
         use axum::extract::{Path, State};
         use axum::response::IntoResponse;
         use axum::routing::{get, post};
@@ -861,14 +900,26 @@ impl StubSandbox {
         }
 
         let ws = state_for_routes.clone();
+        let controls_for_create = controls.clone();
         let create = post(move |State(_s): State<Arc<std::sync::Mutex<std::collections::HashMap<Uuid, std::path::PathBuf>>>>, axum::Json(manifest): axum::Json<aioverload_sandbox::manifest::Manifest>| {
             let ws = ws.clone();
+            let controls = controls_for_create.clone();
             async move {
                 manifest.validate()?;
                 let env_id = Uuid::now_v7();
                 let root = std::env::temp_dir().join(format!("launcher-stub-env-{env_id}"));
                 std::fs::create_dir_all(&root)?;
                 ws.lock().unwrap().insert(env_id, root.clone());
+                // the held create: the launch parks mid-pipeline, after
+                // the environment exists but before the response reaches
+                // it — the race tests stop the run in that window
+                if controls
+                    .hold_creates
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    controls.create_seen.notify_one();
+                    controls.create_release.notified().await;
+                }
                 let record = serde_json::json!({
                     "env_id": env_id,
                     "name": manifest.name,
@@ -1073,18 +1124,47 @@ impl StubSandbox {
             );
 
         let ws = state_for_routes.clone();
+        let controls_for_destroy = controls.clone();
         let destroy = axum::routing::delete(
             move |State(_s): State<
                 Arc<std::sync::Mutex<std::collections::HashMap<Uuid, std::path::PathBuf>>>,
             >,
                   Path(id): Path<Uuid>| {
                 let ws = ws.clone();
+                let controls = controls_for_destroy.clone();
                 async move {
-                    let root = ws.lock().unwrap().remove(&id);
-                    if let Some(root) = root {
-                        let _ = std::fs::remove_dir_all(root);
+                    // every attempt is logged before the outcome, so a
+                    // test counts exactly what the launcher tried
+                    controls
+                        .calls
+                        .lock()
+                        .unwrap()
+                        .push(format!("env-destroy:{id}"));
+                    controls.destroys.lock().unwrap().push(id);
+                    if controls
+                        .fail_destroy
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Err(StubError(
+                            "the stub sandbox's destroy is failing on purpose".to_string(),
+                        ));
                     }
-                    Ok::<_, StubError>(axum::http::StatusCode::NO_CONTENT)
+                    let root = ws.lock().unwrap().remove(&id);
+                    match root {
+                        Some(root) => {
+                            let _ = std::fs::remove_dir_all(root);
+                            Ok(axum::http::StatusCode::NO_CONTENT.into_response())
+                        }
+                        // the real daemon 404s an unknown environment —
+                        // the reconciler's "already gone" confirmation
+                        None => Ok((
+                            axum::http::StatusCode::NOT_FOUND,
+                            axum::Json(
+                                serde_json::json!({ "error": format!("no such environment: {id}") }),
+                            ),
+                        )
+                            .into_response()),
+                    }
                 }
             },
         );
@@ -1122,13 +1202,14 @@ pub struct StubHarness {
 
 impl StubHarness {
     /// Boots the stub on an ephemeral port.
-    pub async fn start() -> TestResult<Self> {
+    pub async fn start(controls: &StubControls) -> TestResult<Self> {
         use axum::extract::Path;
         use axum::response::IntoResponse;
         use axum::routing::post;
         let sessions: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, ()>>> = Arc::default();
         let sessions_for_create = sessions.clone();
         let sessions_for_messages = sessions.clone();
+        let sessions_for_stop = sessions.clone();
 
         let create = post(move |axum::Json(request): axum::Json<Value>| {
             let sessions = sessions_for_create.clone();
@@ -1144,9 +1225,11 @@ impl StubHarness {
             }
         });
 
+        let controls_for_messages = controls.clone();
         let messages = post(
             move |Path(id): Path<Uuid>, axum::Json(request): axum::Json<Value>| {
                 let sessions = sessions_for_messages.clone();
+                let controls = controls_for_messages.clone();
                 async move {
                     let known = sessions.lock().unwrap().contains_key(&id);
                     if !known {
@@ -1183,23 +1266,88 @@ impl StubHarness {
                             }},
                         }),
                     ];
-                    let body: String = events.iter().map(|event| format!("{event}\n")).collect();
+                    let lines: Vec<String> =
+                        events.iter().map(|event| format!("{event}\n")).collect();
+                    // the held turn: the stream stays open after the
+                    // canned events until the stop route (or the test,
+                    // through the controls) releases the gate — the way
+                    // the real daemon's turn runs until it ends or is
+                    // cancelled
+                    let gate = if controls
+                        .hold_turns
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let gate = Arc::new(tokio::sync::Notify::new());
+                        controls.turn_gates.lock().unwrap().insert(id, gate.clone());
+                        Some(gate)
+                    } else {
+                        None
+                    };
+                    let stream = futures::stream::unfold(
+                        (lines.into_iter(), gate, controls.clone(), id),
+                        |(mut lines, gate, controls, id)| async move {
+                            if let Some(line) = lines.next() {
+                                return Some((
+                                    Ok::<Vec<u8>, std::io::Error>(line.into_bytes()),
+                                    (lines, gate, controls, id),
+                                ));
+                            }
+                            if let Some(gate) = gate {
+                                gate.notified().await;
+                                controls.turn_gates.lock().unwrap().remove(&id);
+                            }
+                            None
+                        },
+                    );
                     (
                         axum::http::StatusCode::OK,
                         [(
                             axum::http::header::CONTENT_TYPE,
                             axum::http::HeaderValue::from_static("application/x-ndjson"),
                         )],
-                        body,
+                        axum::body::Body::from_stream(stream),
                     )
                         .into_response()
                 }
             },
         );
 
-        let stop = post(move |Path(id): Path<Uuid>| async move {
-            let _ = id;
-            axum::http::StatusCode::NO_CONTENT
+        // the real daemon's stop wire: 404 for an unknown session, 200
+        // with `{"stopped": bool}` — and the stop cancels the held turn,
+        // releasing its stream the way the real cancellation ends it
+        let controls_for_stop = controls.clone();
+        let stop = post(move |Path(id): Path<Uuid>| {
+            let sessions = sessions_for_stop.clone();
+            let controls = controls_for_stop.clone();
+            async move {
+                // every attempt is logged before the outcome, so a test
+                // counts exactly what the launcher tried
+                controls
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .push(format!("session-stop:{id}"));
+                let known = sessions.lock().unwrap().contains_key(&id);
+                if !known {
+                    return (
+                        axum::http::StatusCode::NOT_FOUND,
+                        axum::Json(serde_json::json!({ "error": "no such session" })),
+                    )
+                        .into_response();
+                }
+                let gate = controls.turn_gates.lock().unwrap().remove(&id);
+                let stopped = if let Some(gate) = gate {
+                    gate.notify_one();
+                    true
+                } else {
+                    false
+                };
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({ "stopped": stopped })),
+                )
+                    .into_response()
+            }
         });
 
         let app = axum::Router::new()
@@ -1496,6 +1644,7 @@ pub async fn boot_integrated_stack(
         harness_store: Some(harness_store),
         rollout_dir: Some(rollout_dir),
         workspaces: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        stubs: StubControls::default(),
         iam_pool: iam.iam_pool,
         authority: iam.authority,
         nats_url: datastores.nats_url,

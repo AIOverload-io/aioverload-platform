@@ -36,6 +36,17 @@ url = "http://127.0.0.1:8920"
 # The ours-harness session API (POST /v0/sessions).
 [harness_api]
 url = "http://127.0.0.1:8930"
+# Optional: the launcher's own credential against the harness daemon, for
+# the graceful session stop of a stopped run (the session routes are
+# owner-gated — an org-admin service identity, like the sandbox's service
+# token). Unset skips the graceful stop: the environment destroy stays the
+# only stop.
+# service_token = "v4.public...."
+# How long the session-stop call may take before the stop falls back to
+# the destroy, and the bounded grace the harness gets to wind a cancelled
+# turn down before the environment is destroyed (milliseconds).
+# stop_timeout_ms = 5000
+# stop_grace_ms = 2000
 
 # The harness registry as data: the committed catalog is always loaded;
 # `file` adds another catalog on top (merged by id), and inline `[[harness]]`

@@ -9,7 +9,10 @@
 //!   environment, a provider profile, a model and declared tools; the
 //!   answer is the session record, its `id` is the session;
 //! - `POST /v0/sessions/{id}/messages` — runs one turn over one user
-//!   message (`content`) and streams its events back.
+//!   message (`content`) and streams its events back;
+//! - `POST /v0/sessions/{id}/stop` — cancels the session's running turn;
+//!   the stop surface belongs to the harness, the launcher only calls it
+//!   (the graceful half of a run stop, before the environment destroy).
 //!
 //! The events stream is the platform's run event taxonomy (ADR-0011): one
 //! JSON object per line — `message`, `tool_call`/`tool_result`,
@@ -64,6 +67,24 @@ struct CreateSessionResponse {
 #[derive(Debug, serde::Serialize)]
 struct SendMessageRequest {
     content: String,
+}
+
+/// The `POST /v0/sessions/{id}/stop` response — the harness daemon's
+/// `StopResponse`, mirrored field for field.
+#[derive(Debug, serde::Deserialize)]
+struct StopResponse {
+    stopped: bool,
+}
+
+/// The harness's answer to a session stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStop {
+    /// A running turn was found and cancelled.
+    Stopped,
+    /// The session exists but no turn runs.
+    NoActiveTurn,
+    /// The harness knows no such session.
+    UnknownSession,
 }
 
 /// One streamed session-event line in the harness daemon's envelope: the
@@ -232,6 +253,51 @@ impl HarnessApiClient {
         Ok(TurnOutcome {
             events,
             error: None,
+        })
+    }
+
+    /// Asks the daemon to stop the session's running turn — the graceful
+    /// half of a run stop, called before the environment destroy. The call
+    /// is bounded by `timeout`: a stop that cannot answer in time is an
+    /// error, and the caller falls back to the destroy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the daemon is unreachable, answers too late
+    /// or refuses the stop; an unknown session is not an error but
+    /// [`SessionStop::UnknownSession`].
+    pub async fn stop_session(
+        &self,
+        session_id: Uuid,
+        timeout: std::time::Duration,
+    ) -> SharedResult<SessionStop> {
+        let url = self.url(&["v0", "sessions", &session_id.to_string(), "stop"])?;
+        let response = self
+            .http
+            .post(url)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| format!("the harness daemon is unreachable: {e}"))?;
+        let status = response.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(SessionStop::UnknownSession);
+        }
+        let body = response
+            .text()
+            .await
+            .map_err(|e| format!("reading the harness daemon's answer failed: {e}"))?;
+        if !status.is_success() {
+            return Err(
+                format!("the harness daemon refused the session stop: {status} {body}").into(),
+            );
+        }
+        let parsed: StopResponse = serde_json::from_str(&body)
+            .map_err(|e| format!("the harness daemon answered a malformed session stop: {e}"))?;
+        Ok(if parsed.stopped {
+            SessionStop::Stopped
+        } else {
+            SessionStop::NoActiveTurn
         })
     }
 
