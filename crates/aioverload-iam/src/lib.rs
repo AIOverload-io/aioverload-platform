@@ -13,6 +13,9 @@
 //!   constant-time verification.
 //! - [`policy`]: the Cedar policy store — schema and policies as data,
 //!   hot-reloadable, deny by default.
+//! - [`policy_gen`]: the generator turning every service's route contracts
+//!   into the Cedar schema and the baseline policies — the committed,
+//!   drift-gated artifacts, one vocabulary for routes and tools alike.
 //! - [`authorizer`]: the single decision function
 //!   [`authorize(principal, action, resource, context)`](authorizer::Authorizer::authorize)
 //!   plus the axum extractor handing handlers the guard-verified principal —
@@ -89,6 +92,7 @@ pub mod authorizer;
 pub mod guard;
 pub mod nats_creds;
 pub mod policy;
+pub mod policy_gen;
 pub mod principal;
 pub mod resource;
 pub mod token;
