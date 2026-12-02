@@ -2,25 +2,24 @@
 //! agent runtime — no process is spawned, the harness daemon holds the
 //! loop.
 //!
-//! The contract is the floorplan's (`aioverload-harness/src/http.rs`, being
-//! built in parallel against the same `floorplan/plan.json`):
+//! The contract is the harness repo's landed session API
+//! (`aioverload-harness/src/http.rs`):
 //!
 //! - `POST /v0/sessions` — creates a session bound to a sandbox
-//!   environment, a provider profile and declared tools;
-//! - `POST /v0/sessions/{id}/messages` — runs one turn and streams its
-//!   events back.
+//!   environment, a provider profile, a model and declared tools; the
+//!   answer is the session record, its `id` is the session;
+//! - `POST /v0/sessions/{id}/messages` — runs one turn over one user
+//!   message (`content`) and streams its events back.
 //!
 //! The events stream is the platform's run event taxonomy (ADR-0011): one
-//! JSON object per line, `thread/turn/item.*` with usage — the same
-//! vocabulary the adapters map onto, so the pipeline treats ours and
-//! external harnesses identically after the spawn.
+//! JSON object per line — `message`, `tool_call`/`tool_result`,
+//! `agent_message`, the closing `exit` — the same vocabulary the
+//! adapters map onto, so the pipeline treats ours and external harnesses
+//! identically after the spawn.
 //!
-//! **Round 1 honesty:** the harness daemon does not exist yet; this client
-//! codes against the plan's contract and the integration tests stub it at
-//! the HTTP boundary (an axum server speaking these shapes). The
-//! end-to-end scenario with the real harness is gated on its landing; if
-//! the harness round refines the wire, this client and its stub are the
-//! two files that follow.
+//! The integration test drives the real harness daemon in process behind
+//! this client (`tests/integrated.rs`); the round-1 stub of the session
+//! API still serves the guard suite at the HTTP boundary.
 
 use uuid::Uuid;
 
@@ -39,26 +38,47 @@ pub struct HarnessApiClient {
     bearer: String,
 }
 
-/// The `POST /v0/sessions` request.
+/// The `POST /v0/sessions` request — the harness daemon's
+/// `CreateSessionRequest`, field for field.
 #[derive(Debug, serde::Serialize)]
 struct CreateSessionRequest {
-    env_id: Option<Uuid>,
-    provider: String,
+    provider_profile: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    system_prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    env_id: Option<Uuid>,
+    #[serde(default)]
     tools: Vec<String>,
-    prompt: String,
 }
 
-/// The `POST /v0/sessions` response.
+/// The `POST /v0/sessions` response: the created session record; its `id`
+/// is the session.
 #[derive(Debug, serde::Deserialize)]
 struct CreateSessionResponse {
-    session_id: Uuid,
+    id: Uuid,
 }
 
 /// The `POST /v0/sessions/{id}/messages` request.
 #[derive(Debug, serde::Serialize)]
 struct SendMessageRequest {
-    prompt: String,
+    content: String,
+}
+
+/// One streamed session-event line in the harness daemon's envelope: the
+/// event id with the kind-tagged payload inside `data` (the taxonomy
+/// carries the kind with its payload, the envelope wraps both).
+#[derive(Debug, serde::Deserialize)]
+struct SessionEventWire {
+    data: SessionEventDataWire,
+}
+
+/// The kind-tagged payload of one session event.
+#[derive(Debug, serde::Deserialize)]
+struct SessionEventDataWire {
+    kind: String,
+    data: serde_json::Value,
 }
 
 /// One turn the session API ran, collected.
@@ -113,8 +133,9 @@ impl HarnessApiClient {
         Ok(url)
     }
 
-    /// Creates a session bound to an environment, a provider profile, the
-    /// declared tools and the opening prompt.
+    /// Creates a session bound to an environment, a provider profile, a
+    /// model and the declared tools. The prompt does not ride this
+    /// request — it opens the turn, on the messages route.
     ///
     /// # Errors
     ///
@@ -123,21 +144,20 @@ impl HarnessApiClient {
     pub async fn create_session(
         &self,
         env_id: Option<Uuid>,
-        provider: &str,
+        provider_profile: &str,
         model: Option<&str>,
         tools: &[String],
-        prompt: &str,
     ) -> SharedResult<Uuid> {
         let url = self.url(&["v0", "sessions"])?;
         let response = self
             .http
             .post(url)
             .json(&CreateSessionRequest {
-                env_id,
-                provider: provider.to_string(),
+                provider_profile: provider_profile.to_string(),
                 model: model.map(str::to_string),
+                system_prompt: String::new(),
+                env_id,
                 tools: tools.to_vec(),
-                prompt: prompt.to_string(),
             })
             .send()
             .await
@@ -152,7 +172,7 @@ impl HarnessApiClient {
         }
         let parsed: CreateSessionResponse = serde_json::from_str(&body)
             .map_err(|e| format!("the harness daemon answered a malformed session: {e}"))?;
-        Ok(parsed.session_id)
+        Ok(parsed.id)
     }
 
     /// Sends the turn's prompt and streams its events back — the streaming
@@ -173,7 +193,7 @@ impl HarnessApiClient {
             .http
             .post(url)
             .json(&SendMessageRequest {
-                prompt: prompt.to_string(),
+                content: prompt.to_string(),
             })
             .send()
             .await
@@ -188,8 +208,8 @@ impl HarnessApiClient {
             .await
             .map_err(|e| format!("reading the turn's event stream failed: {e}"))?;
         for line in body.lines().filter(|line| !line.trim().is_empty()) {
-            match serde_json::from_str::<RunEvent>(line) {
-                Ok(event) => on_line(event),
+            match serde_json::from_str::<SessionEventWire>(line) {
+                Ok(wire) => on_line(RunEvent::new(&wire.data.kind, wire.data.data)),
                 Err(_) => on_line(RunEvent::new(
                     RunEvent::LOG,
                     serde_json::json!({ "line": line }),

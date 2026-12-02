@@ -49,10 +49,10 @@ The OpenAPI document is served at `GET /openapi.json` and committed as the drift
 
 [`config.example.toml`](config.example.toml) documents the whole surface: the API bind, the Postgres store (SQL-first: the queries live in [`queries/`](queries) with the offline cache committed under `.sqlx/`, the migrations in [`migrations/`](migrations) — immutable once committed), the NATS bus, the iam/sandbox/harness-api URLs, the catalog and the launch profiles, the object store for artifacts, and the platform token public key the guard verifies with. Every field also arrives from the environment with the `LAUNCHER_` prefix; secrets never live in committed files.
 
-## Round 1 boundaries (honest)
+## Integration surfaces (honest)
 
-- The **sandbox leg** is stubbed at the HTTP boundary in the integration tests: a stub sandbox serves the manifest/exec/files routes with real local execution instead of containers. The client boundary is the real `SandboxClient`; swapping in the real sandbox daemon is a thin follow-up. (The real sandbox's env routes are org-admin-only on an interim basis pending its own owner-gating round — a non-admin caller's launch against the *real* sandbox is blocked there today.)
-- The **ours-harness session API** is stubbed the same way, against the same `plan.json` contract the harness repo is building in parallel; the end-to-end scenario lands when that repo does.
+- The **guard suite** stubs the two service legs at the HTTP boundary: a stub sandbox serves the manifest/exec/files routes with real local execution instead of containers, and a stub harness serves the session API's contract. The client boundaries are the real `SandboxClient` and the real session-API client.
+- **`tests/integrated.rs` runs the whole platform for real**: the real sandbox daemon over the container engine (real environments, real exec, real file copies), the real harness daemon behind its guard with its rig provider streaming against a local fake OpenAI-compatible SSE endpoint — no external model is ever called — plus real iam, real NATS audit and lifecycle events, and the run/rollout artifacts on in-memory/local object stores. Wire S3/SeaweedFS and bucket ACLs stay untested there: the `ObjectStore` trait is the same seam the backend configuration plugs into, but the configuration itself is not exercised.
 - The ACP adapter is a **one-shot pipe**: it drives initialize → session/new → session/prompt over stdio and replays the transcript, but cannot answer the agent's reverse requests (client-side fs, elicitation) — the documented limitation of spawning a long-lived agent through a single exec.
 - The `pi --mode rpc` envelope (JSONL) is the researched assumption; if pi's rpc differs, the adapter is the single place to change.
 

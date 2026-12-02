@@ -17,10 +17,9 @@
 //!   environment once it runs;
 //! - the **launcher's service token** (optional config) tears environments
 //!   down when no run credential reaches that far: teardown after the
-//!   turn, and the boot reconciler's cleanup of orphaned environments. The
-//!   sandbox's env routes are org-admins-only in its current interim
-//!   (ADR-0012's owner-gating follow-up), so a service token with that
-//!   reach is the practical choice until it lands.
+//!   turn, and the boot reconciler's cleanup of orphaned environments.
+//!   The sandbox's env routes are owner-gated (ADR-0012), so the practical
+//!   choice is an org-admin service identity.
 //!
 //! # Resumable state
 //!
@@ -542,8 +541,14 @@ impl Launcher {
         let run = match entry.kind {
             HarnessKind::Ours => {
                 let client = HarnessApiClient::new(&self.harness_api_url, &delegation.token)?;
+                let provider_profile = profile.provider_profile.as_deref().unwrap_or(&entry.id);
                 let session_id = match client
-                    .create_session(Some(env.env_id), &entry.id, None, &[], &request.prompt)
+                    .create_session(
+                        Some(env.env_id),
+                        provider_profile,
+                        profile.model.as_deref(),
+                        &profile.tools,
+                    )
                     .await
                 {
                     Ok(session_id) => session_id,

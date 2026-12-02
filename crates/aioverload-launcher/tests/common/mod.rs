@@ -2,21 +2,25 @@
 //! NATS containers (through bollard — the org's precedent from the
 //! sandbox's full-stack test, because testcontainers pins an older bollard
 //! than the sandbox crate), the real iam server in process exactly the way
-//! its own API tests boot it, and the two HTTP-boundary stubs round 1 is
-//! honest about:
+//! its own API tests boot it, and — depending on the suite — either the
+//! two HTTP-boundary stubs round 1 was honest about, or the real services:
 //!
-//! - the **stub sandbox**: the sandbox API's contract (create, inspect,
-//!   exec, copy, destroy) implemented over a local workspace directory and
-//!   real local process execution — the client boundary is the real
-//!   `SandboxClient` code; only the daemon behind it is a test double. The
-//!   real sandbox puts the same commands inside containers.
-//! - the **stub harness**: the ours-harness session API's contract per
-//!   the floorplan (`POST /v0/sessions`, `POST /v0/sessions/{id}/messages`,
-//!   stop), streaming the platform's run event vocabulary. The real
-//!   harness is being built in parallel against the same plan; the
-//!   end-to-end scenario with it is gated on its landing.
+//! - the **stub sandbox** (`boot_stack`): the sandbox API's contract
+//!   (create, inspect, exec, copy, destroy) implemented over a local
+//!   workspace directory and real local process execution — the client
+//!   boundary is the real `SandboxClient` code; only the daemon behind it
+//!   is a test double. The real sandbox puts the same commands inside
+//!   containers.
+//! - the **stub harness** (`boot_stack`): the ours-harness session API's
+//!   contract, streaming the platform's run event vocabulary — the real
+//!   harness daemon exists now and `boot_integrated_stack` boots it.
+//! - the **real sandbox and harness** (`boot_integrated_stack`): the true
+//!   routers behind their true guards — the sandbox over the container
+//!   engine (real environments, real exec, real copies) and the harness
+//!   with its rig provider, tool gate and rollout log — wired to the same
+//!   real iam. `tests/integrated.rs` runs the whole user journey on that.
 //!
-//! No dev bypass exists anywhere: every request through the guarded router
+//! No dev bypass exists anywhere: every request through a guarded router
 //! carries a real token minted by the real iam.
 
 #![allow(dead_code)]
@@ -29,6 +33,16 @@ use uuid::Uuid;
 
 /// Everything a test can fail with.
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// The bootstrap admin's exchange password (created by [`boot_iam`]).
+pub const ADMIN_PASSWORD: &str = "launcher-test-admin";
+/// The plain human owner principal's name and exchange password.
+pub const ALICE_NAME: &str = "alice";
+pub const ALICE_PASSWORD: &str = "launcher-test-alice";
+/// The second plain human's name and exchange password — the foreign
+/// principal the ownership deny matrix needs.
+pub const BOB_NAME: &str = "bob";
+pub const BOB_PASSWORD: &str = "launcher-test-bob";
 
 /// The stubs' error type: any failure becomes a `500` naming it.
 pub struct StubError(pub String);
@@ -223,6 +237,16 @@ pub struct Stack {
     pub containers: Vec<Container>,
     /// The launcher's store, for seeding and asserting.
     pub store: aioverload_launcher::state::Store,
+    /// The launcher artifacts' in-memory object store — the same instance
+    /// the pipeline uploads through, so tests can read what landed.
+    pub object_store: Arc<aioverload_shared::object_store::memory::InMemory>,
+    /// The real harness's session store, when the integrated stack booted
+    /// it — the turn's durable events are read from here while the run's
+    /// stream is still open.
+    pub harness_store: Option<aioverload_harness::session::SessionStore>,
+    /// The harness rollout log's on-disk directory, when the real
+    /// harness is booted (`boot_integrated_stack`).
+    pub rollout_dir: Option<std::path::PathBuf>,
     /// The stub sandbox's workspaces, for teardown assertions.
     pub workspaces: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, std::path::PathBuf>>>,
     /// The iam database pool, for the record-side expiry probe.
@@ -340,13 +364,24 @@ impl Drop for Stack {
     }
 }
 
-/// Boots the whole stack. Every started container is pushed into `started`
-/// first, so a boot failure lets the caller clean up.
-pub async fn boot_stack(
+/// The three databases and the bus URL every stack shares: one Postgres
+/// container holds one database per service (sqlx keeps one migration
+/// history table per database), one NATS carries the audit trail and the
+/// lifecycle events.
+struct Datastores {
+    iam_db_url: String,
+    launcher_db_url: String,
+    harness_db_url: String,
+    nats_url: String,
+}
+
+/// Boots the Postgres and NATS containers and creates the per-service
+/// databases. Every started container is pushed into `started` first, so
+/// a boot failure lets the caller clean up.
+async fn boot_datastores(
     docker: &bollard::Docker,
     started: &mut Vec<Container>,
-    bin_dir: Option<&std::path::Path>,
-) -> TestResult<Stack> {
+) -> TestResult<Datastores> {
     let run = format!("{}-{}", std::process::id(), Uuid::now_v7().simple());
     let postgres = start_container(
         docker,
@@ -367,13 +402,9 @@ pub async fn boot_stack(
     .await?;
     started.push(nats);
     let pg_port = &started[0].port;
-    let nats_port = &started[1].port;
-    let _base_db_url = format!("postgres://postgres:postgres@127.0.0.1:{pg_port}/postgres");
-    let nats_url = format!("nats://127.0.0.1:{nats_port}");
 
-    // two databases on the one Postgres: iam's store and the launcher's
-    // store, each with its own migration history (sqlx keeps one history
-    // table per database)
+    // the engine reports started before Postgres accepts connections:
+    // poll a real connect, the way the harness's boot does
     let postgres_pool = {
         let mut attempt = 0;
         loop {
@@ -402,37 +433,61 @@ pub async fn boot_stack(
         .execute(&postgres_pool)
         .await
         .ok();
-    let iam_db_url = format!("postgres://postgres:postgres@127.0.0.1:{pg_port}/iam");
-    let launcher_db_url = format!("postgres://postgres:postgres@127.0.0.1:{pg_port}/launcher");
+    sqlx::query("CREATE DATABASE \"harness\"")
+        .execute(&postgres_pool)
+        .await
+        .ok();
+    let base = format!("postgres://postgres:postgres@127.0.0.1:{pg_port}");
+    Ok(Datastores {
+        iam_db_url: format!("{base}/iam"),
+        launcher_db_url: format!("{base}/launcher"),
+        harness_db_url: format!("{base}/harness"),
+        nats_url: format!("nats://127.0.0.1:{}", started[1].port),
+    })
+}
 
-    // --- the iam server, exactly the way its own api tests boot it -----
+/// The real iam server in process, booted exactly the way its own API
+/// tests boot it: the bootstrap admin, a plain human owner (alice) and a
+/// second plain human (bob), plus the admin's real token exchanged
+/// through iam's own served door.
+struct IamParts {
+    iam_base: String,
+    iam_server: tokio::task::JoinHandle<TestResult<()>>,
+    iam_pool: sqlx::PgPool,
+    authority: Arc<aioverload_iam::TokenAuthority>,
+    signing_public: String,
+    admin: Token,
+}
+
+/// Boots iam and its database; see [`IamParts`].
+async fn boot_iam(datastores: &Datastores) -> TestResult<IamParts> {
     use aioverload_iam_server::policy_gen;
     use aioverload_iam_server::state::{AppState as IamState, Config, SERVICE_NAME, ServerAudit};
 
-    let pool = aioverload_iam_server::db::connect(&iam_db_url).await?;
+    let pool = aioverload_iam_server::db::connect(&datastores.iam_db_url).await?;
     aioverload_iam_server::db::migrate(&pool).await?;
-    let iam_pool_for_stack = pool.clone();
+    let iam_pool = pool.clone();
     let store = aioverload_iam_server::db::Store::new(pool);
 
     let authority = aioverload_iam::TokenAuthority::generate()?;
     let (signing_secret, signing_public) = authority.to_config();
 
     let mut config = Config::default();
-    config.db.url = iam_db_url.clone();
+    config.db.url = datastores.iam_db_url.clone();
     config.token.ttl_seconds = 900;
     config.token.signing_key = Some(signing_secret);
     config.token.signing_public_key = Some(signing_public.clone());
     config.policy.reload_seconds = 3600;
     config.exchange.rate_limit_per_minute = 1000;
-    config.nats.url = Some(nats_url.clone());
+    config.nats.url = Some(datastores.nats_url.clone());
     config.validate()?;
 
-    let authority_for_stack = Arc::new(authority);
+    let authority = Arc::new(authority);
     let publisher = aioverload_iam::audit::AuditPublisher::new(
-        aioverload_events::EventBus::connect(nats_url.as_str()).await?,
+        aioverload_events::EventBus::connect(datastores.nats_url.as_str()).await?,
         SERVICE_NAME,
     );
-    let tokens = authority_for_stack.clone();
+    let tokens = authority.clone();
     let policies = Arc::new(aioverload_iam::policy::PolicyStore::new());
     let audit = Arc::new(ServerAudit::new(store.clone(), Some(publisher)));
     let state = Arc::new(IamState::new(
@@ -449,9 +504,8 @@ pub async fn boot_stack(
     aioverload_iam_server::reload_policies(&state).await?;
 
     // the day-one bootstrap admin
-    let admin_password = "launcher-test-admin".to_string();
     if !state.store.has_org_admin().await? {
-        let hash = state.hasher.hash(&admin_password)?;
+        let hash = state.hasher.hash(ADMIN_PASSWORD)?;
         let id = Uuid::now_v7();
         state
             .store
@@ -462,20 +516,21 @@ pub async fn boot_stack(
             .grant_roles(id, &["org-admin".to_string()])
             .await?;
     }
-    // a plain human principal, for the ownership matrix
-    let alice_password = "launcher-test-alice".to_string();
-    if state.store.principal_by_name("alice").await?.is_none() {
-        let hash = state.hasher.hash(&alice_password)?;
-        let id = Uuid::now_v7();
-        state
-            .store
-            .create_principal(id, "human", "alice", false, Some(&hash), None)
-            .await?;
-        // two scopes so the delegation can be a strictly smaller subset
-        state
-            .store
-            .grant_scopes(id, &["events.agent".to_string(), "events.run".to_string()])
-            .await?;
+    // plain human principals, for the ownership matrix — two scopes each,
+    // so a delegation can be a strictly smaller subset
+    for (name, password) in [(ALICE_NAME, ALICE_PASSWORD), (BOB_NAME, BOB_PASSWORD)] {
+        if state.store.principal_by_name(name).await?.is_none() {
+            let hash = state.hasher.hash(password)?;
+            let id = Uuid::now_v7();
+            state
+                .store
+                .create_principal(id, "human", name, false, Some(&hash), None)
+                .await?;
+            state
+                .store
+                .grant_scopes(id, &["events.agent".to_string(), "events.run".to_string()])
+                .await?;
+        }
     }
     // iam persists every OTHER service's audit events off the bus
     aioverload_iam_server::spawn_audit_subscriber(state.clone());
@@ -493,6 +548,138 @@ pub async fn boot_stack(
     });
     let iam_base = format!("http://{iam_addr}");
 
+    // the admin's real token, through iam's own served door
+    let response = reqwest::Client::new()
+        .post(format!("{iam_base}/v0/tokens/exchange"))
+        .json(&json!({ "username": "admin", "password": ADMIN_PASSWORD }))
+        .send()
+        .await?;
+    let status = response.status();
+    let body: Value = response.json().await?;
+    if !status.is_success() {
+        return Err(format!("the admin token exchange failed: {status} {body}").into());
+    }
+    let admin = Token {
+        token: body["token"].as_str().expect("the admin token").to_string(),
+        principal_id: body["principal_id"]
+            .as_str()
+            .expect("the admin principal id")
+            .parse()?,
+    };
+
+    Ok(IamParts {
+        iam_base,
+        iam_server,
+        iam_pool,
+        authority,
+        signing_public,
+        admin,
+    })
+}
+
+/// Assembles the launcher's consumer-side guard over the real iam: the
+/// committed Cedar baseline from this service's contracts, fresh
+/// principal and delegation reads, the run-ownership resolver over the
+/// launcher's own store, every decision published on the bus.
+fn launcher_guard(
+    iam_base: &str,
+    signing_public: &str,
+    launcher_store: &aioverload_launcher::state::Store,
+    bus: &aioverload_events::EventBus,
+) -> TestResult<Arc<aioverload_launcher::guard::GuardState>> {
+    let (schema, policies) = aioverload_launcher::guard::committed_cedar()?;
+    let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
+    policy_store.reload(&schema, &policies)?;
+    let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
+    let audit: Arc<dyn aioverload_iam::audit::AuditSink> =
+        Arc::new(aioverload_iam::audit::AuditPublisher::new(
+            bus.clone(),
+            aioverload_launcher::guard::SERVICE,
+        ));
+    let read_timeouts = (Duration::from_secs(2), Duration::from_secs(5));
+    Ok(Arc::new(
+        aioverload_launcher::guard::GuardState::new(
+            aioverload_launcher::openapi::contracts()?,
+            aioverload_launcher::guard::TokenVerifier::from_public_key(signing_public)?,
+            aioverload_launcher::guard::IamPrincipalSource::new(
+                iam_base,
+                read_timeouts.0,
+                read_timeouts.1,
+            )?,
+            aioverload_launcher::guard::IamDelegationSource::new(
+                iam_base,
+                read_timeouts.0,
+                read_timeouts.1,
+            )?,
+            authorizer,
+            audit,
+            aioverload_launcher::guard::public_routes(),
+        )
+        .attributes(Some(Arc::new(
+            aioverload_launcher::guard::RunAttributeResolver::new(launcher_store.clone()),
+        ))),
+    ))
+}
+
+/// Builds the launcher daemon over its configuration and serves the
+/// guarded router on an ephemeral localhost port.
+async fn boot_launcher(
+    launcher_config: aioverload_launcher::config::LauncherConfig,
+    launcher_store: aioverload_launcher::state::Store,
+    iam_base: &str,
+    signing_public: &str,
+    nats_url: &str,
+    object_store: Arc<aioverload_shared::object_store::memory::InMemory>,
+) -> TestResult<(String, tokio::task::JoinHandle<TestResult<()>>)> {
+    let registry =
+        aioverload_launcher::config::HarnessRegistry::assemble(&launcher_config.catalog)?;
+    let bus = aioverload_events::EventBus::connect(nats_url).await?;
+    let guard_state = launcher_guard(iam_base, signing_public, &launcher_store, &bus)?;
+    let read_timeouts = (Duration::from_secs(2), Duration::from_secs(5));
+    let iam_client =
+        aioverload_launcher::IamClient::new(iam_base, read_timeouts.0, read_timeouts.1)?;
+    let launcher = aioverload_launcher::launch::Launcher::new(
+        launcher_store,
+        iam_client,
+        registry,
+        Arc::new(launcher_config),
+        aioverload_launcher::launch::LauncherEvents::connected(bus),
+        Some(aioverload_launcher::artifacts::Artifacts::new(
+            object_store,
+            "test",
+        )),
+    );
+    let app_state = Arc::new(aioverload_launcher::http::AppState { launcher });
+    let router = aioverload_launcher::http::router(app_state, guard_state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let daemon = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .map_err(|e| format!("the launcher daemon failed: {e}"))?;
+        Ok(())
+    });
+    Ok((format!("http://{addr}"), daemon))
+}
+
+/// Boots the whole stack behind the two HTTP-boundary stubs. Every
+/// started container is pushed into `started` first, so a boot failure
+/// lets the caller clean up.
+pub async fn boot_stack(
+    docker: &bollard::Docker,
+    started: &mut Vec<Container>,
+    bin_dir: Option<&std::path::Path>,
+) -> TestResult<Stack> {
+    let datastores = boot_datastores(docker, started).await?;
+    let iam = boot_iam(&datastores).await?;
+    let iam_base = iam.iam_base.clone();
+    let signing_public = iam.signing_public.clone();
+    let launcher_db_url = datastores.launcher_db_url.clone();
+    let nats_url = datastores.nats_url.clone();
+
     // --- the stub sandbox: the sandbox API's contract, local execution --
     let sandbox = StubSandbox::start().await?;
     let sandbox_base = sandbox.base.clone();
@@ -507,8 +694,8 @@ pub async fn boot_stack(
     let launcher_pool = aioverload_launcher::state::connect(&launcher_db_url).await?;
     aioverload_launcher::state::migrate(&launcher_pool).await?;
     let launcher_store = aioverload_launcher::state::Store::new(launcher_pool);
+    let object_store = Arc::new(aioverload_shared::object_store::memory::InMemory::new());
 
-    let bus = aioverload_events::EventBus::connect(nats_url.as_str()).await?;
     let launcher_config = test_config(
         &iam_base,
         &nats_url,
@@ -518,93 +705,37 @@ pub async fn boot_stack(
         &launcher_db_url,
         bin_dir,
     );
-    let registry =
-        aioverload_launcher::config::HarnessRegistry::assemble(&launcher_config.catalog)?;
-    let (schema, policies) = aioverload_launcher::guard::committed_cedar()?;
-    let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
-    policy_store.reload(&schema, &policies)?;
-    let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
-    let audit: Arc<dyn aioverload_iam::audit::AuditSink> =
-        Arc::new(aioverload_iam::audit::AuditPublisher::new(
-            bus.clone(),
-            aioverload_launcher::guard::SERVICE,
-        ));
-    let read_timeouts = (Duration::from_secs(2), Duration::from_secs(5));
-    let guard_state = Arc::new(
-        aioverload_launcher::guard::GuardState::new(
-            aioverload_launcher::openapi::contracts()?,
-            aioverload_launcher::guard::TokenVerifier::from_public_key(&signing_public)?,
-            aioverload_launcher::guard::IamPrincipalSource::new(
-                &iam_base,
-                read_timeouts.0,
-                read_timeouts.1,
-            )?,
-            aioverload_launcher::guard::IamDelegationSource::new(
-                &iam_base,
-                read_timeouts.0,
-                read_timeouts.1,
-            )?,
-            authorizer,
-            audit,
-            aioverload_launcher::guard::public_routes(),
-        )
-        .attributes(Some(Arc::new(
-            aioverload_launcher::guard::RunAttributeResolver::new(launcher_store.clone()),
-        ))),
-    );
-
-    let iam_client =
-        aioverload_launcher::IamClient::new(&iam_base, read_timeouts.0, read_timeouts.1)?;
-    let launcher = aioverload_launcher::launch::Launcher::new(
+    let (launcher_base, daemon) = boot_launcher(
+        launcher_config,
         launcher_store.clone(),
-        iam_client,
-        registry,
-        Arc::new(launcher_config),
-        aioverload_launcher::launch::LauncherEvents::connected(bus),
-        Some(aioverload_launcher::artifacts::Artifacts::new(
-            Arc::new(aioverload_shared::object_store::memory::InMemory::new()),
-            "test",
-        )),
-    );
-    let app_state = Arc::new(aioverload_launcher::http::AppState { launcher });
-    let router = aioverload_launcher::http::router(app_state, guard_state);
-    let daemon_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let daemon_addr = daemon_listener.local_addr()?;
-    let daemon = tokio::spawn(async move {
-        axum::serve(
-            daemon_listener,
-            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .map_err(|e| format!("the launcher daemon failed: {e}"))?;
-        Ok(())
-    });
+        &iam_base,
+        &signing_public,
+        &nats_url,
+        object_store.clone(),
+    )
+    .await?;
 
-    let admin = Token {
-        token: String::new(),
-        principal_id: Uuid::now_v7(),
-    };
-    let mut stack = Stack {
+    let stack = Stack {
         iam_base,
-        admin,
-        launcher_base: format!("http://{daemon_addr}"),
+        admin: iam.admin,
+        launcher_base,
         sandbox_base,
         harness_base,
         docker: docker.clone(),
         containers: std::mem::take(started),
         store: launcher_store,
+        object_store,
+        harness_store: None,
+        rollout_dir: None,
         workspaces: sandbox.workspaces,
-        iam_pool: iam_pool_for_stack,
-        authority: authority_for_stack,
+        iam_pool: iam.iam_pool,
+        authority: iam.authority,
         nats_url,
         daemon,
         sandbox_task,
         harness_task,
-        iam_server,
+        iam_server: iam.iam_server,
     };
-    // real tokens through iam's own door
-    let admin = stack.exchange_password("admin", &admin_password).await?;
-    stack.admin = admin;
     Ok(stack)
 }
 
@@ -979,7 +1110,9 @@ impl StubSandbox {
 }
 
 /// The stub harness: the ours-harness session API's contract, one canned
-/// turn in the platform's run event vocabulary.
+/// turn in the platform's run event vocabulary. The wire is the real
+/// daemon's: the session record answers the create, the message turn
+/// streams one event per line.
 pub struct StubHarness {
     /// The base URL.
     pub base: String,
@@ -993,20 +1126,20 @@ impl StubHarness {
         use axum::extract::Path;
         use axum::response::IntoResponse;
         use axum::routing::post;
-        let sessions: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, String>>> =
-            Arc::default();
+        let sessions: Arc<std::sync::Mutex<std::collections::HashMap<Uuid, ()>>> = Arc::default();
         let sessions_for_create = sessions.clone();
         let sessions_for_messages = sessions.clone();
 
         let create = post(move |axum::Json(request): axum::Json<Value>| {
             let sessions = sessions_for_create.clone();
             async move {
+                let _ = request;
                 let session_id = Uuid::now_v7();
-                let prompt = request["prompt"].as_str().unwrap_or_default().to_string();
-                sessions.lock().unwrap().insert(session_id, prompt);
+                sessions.lock().unwrap().insert(session_id, ());
+                // the real daemon answers with the created session record
                 (
                     axum::http::StatusCode::CREATED,
-                    axum::Json(serde_json::json!({ "session_id": session_id })),
+                    axum::Json(serde_json::json!({ "id": session_id })),
                 )
             }
         });
@@ -1024,15 +1157,31 @@ impl StubHarness {
                             .into_response();
                     }
                     let _ = request;
-                    // one canned turn in the platform's vocabulary (ADR-0011)
+                    // one canned turn in the real envelope and the
+                    // platform's vocabulary (ADR-0011): the event id with
+                    // the kind-tagged payload inside `data`
                     let events = [
-                        json!({ "kind": "turn.started", "data": {} }),
                         json!({
-                            "kind": "item.completed",
-                            "data": { "item_type": "agent_message", "text": "the stub harness answers" }
+                            "id": Uuid::now_v7(),
+                            "data": { "kind": "message", "data": {
+                                "session_id": id, "seq": 1, "at": chrono::Utc::now().to_rfc3339(),
+                                "message_id": Uuid::now_v7(), "content": "the stub harness answers",
+                            }},
                         }),
-                        json!({ "kind": "usage", "data": { "input_tokens": 3, "output_tokens": 5 } }),
-                        json!({ "kind": "turn.completed", "data": { "reason": "end_turn" } }),
+                        json!({
+                            "id": Uuid::now_v7(),
+                            "data": { "kind": "agent_message", "data": {
+                                "session_id": id, "seq": 2, "at": chrono::Utc::now().to_rfc3339(),
+                                "message_id": Uuid::now_v7(), "content": "the stub harness answers",
+                            }},
+                        }),
+                        json!({
+                            "id": Uuid::now_v7(),
+                            "data": { "kind": "exit", "data": {
+                                "session_id": id, "seq": 3, "at": chrono::Utc::now().to_rfc3339(),
+                                "turn_id": Uuid::now_v7(), "reason": "completed",
+                            }},
+                        }),
                     ];
                     let body: String = events.iter().map(|event| format!("{event}\n")).collect();
                     (
@@ -1068,4 +1217,291 @@ impl StubHarness {
             task,
         })
     }
+}
+
+/// One assembled router served on an ephemeral localhost port, the way
+/// the daemons serve theirs.
+struct ServedRouter {
+    /// The base URL.
+    base: String,
+    /// The server task.
+    task: tokio::task::JoinHandle<TestResult<()>>,
+}
+
+/// Serves one assembled router with `ConnectInfo`, like the daemons.
+async fn serve_router(router: axum::Router) -> TestResult<ServedRouter> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await?;
+        Ok(())
+    });
+    Ok(ServedRouter {
+        base: format!("http://{addr}"),
+        task,
+    })
+}
+
+/// Boots the REAL sandbox daemon in process: the true router over the
+/// true guard, the Docker orchestrator as the attribute resolver — real
+/// environments on the engine, real exec, real copies.
+async fn boot_real_sandbox(iam: &IamParts, nats_url: &str) -> TestResult<ServedRouter> {
+    let bus = aioverload_events::EventBus::connect(nats_url).await?;
+    let events = aioverload_sandbox::events::EnvEvents::connected(bus.clone());
+    let orchestrator = aioverload_sandbox::orchestrator::Orchestrator::connect(
+        aioverload_sandbox::toolsets::ToolsetCatalog::with_extras(Vec::new())?,
+        aioverload_sandbox::services::ServiceCatalog::with_extras(Vec::new())?,
+    )
+    .await?;
+
+    let (schema, policies) = aioverload_sandbox::guard::committed_cedar()?;
+    let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
+    policy_store.reload(&schema, &policies)?;
+    let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
+    let audit: Arc<dyn aioverload_iam::audit::AuditSink> = Arc::new(
+        aioverload_iam::audit::AuditPublisher::new(bus, aioverload_sandbox::guard::SERVICE),
+    );
+    let timeouts = (Duration::from_secs(2), Duration::from_secs(5));
+    let guard_state = Arc::new(
+        aioverload_sandbox::guard::GuardState::new(
+            aioverload_sandbox::openapi::contracts()?,
+            aioverload_sandbox::guard::TokenVerifier::from_public_key(&iam.signing_public)?,
+            aioverload_sandbox::guard::IamPrincipalSource::new(
+                &iam.iam_base,
+                timeouts.0,
+                timeouts.1,
+            )?,
+            aioverload_sandbox::guard::IamDelegationSource::new(
+                &iam.iam_base,
+                timeouts.0,
+                timeouts.1,
+            )?,
+            authorizer,
+            audit,
+            aioverload_sandbox::guard::public_routes(),
+        )
+        .attributes(Some(Arc::new(orchestrator.clone()))),
+    );
+    let app_state = Arc::new(aioverload_sandbox::http::AppState::new(
+        orchestrator,
+        events,
+    ));
+    serve_router(aioverload_sandbox::http::router(app_state, guard_state)).await
+}
+
+/// The local model endpoint the integrated scenario points the harness
+/// at: which base URL, which model profile id, which model name.
+pub struct IntegratedModel {
+    /// The fake OpenAI-compatible endpoint's base URL.
+    pub base_url: String,
+    /// The model profile id configured into the harness's model registry.
+    pub profile_id: String,
+    /// The model name the session names.
+    pub model: String,
+}
+
+/// The environment variable the fake model profile reads its (dummy)
+/// credential from: rig's openai dialect refuses to connect without a
+/// key, and the harness's registry only reads keys from the environment.
+pub const MODEL_KEY_ENV: &str = "LAUNCHER_ITEST_MODEL_KEY";
+
+/// Boots the REAL harness daemon in process: the true session router
+/// behind its FF1 guard, the committed tool catalog with the sandbox-backed
+/// built-ins pointed at the real sandbox, the rig model registry with the
+/// test's local model profile, and the rollout log on an on-disk store.
+/// Returns the served router and the rollout log's directory.
+async fn boot_real_harness(
+    iam: &IamParts,
+    nats_url: &str,
+    db_url: &str,
+    sandbox_base: &str,
+    model: &IntegratedModel,
+) -> TestResult<(
+    ServedRouter,
+    std::path::PathBuf,
+    aioverload_harness::session::SessionStore,
+)> {
+    // The fake endpoint authenticates nothing, but rig's openai dialect
+    // demands a credential and the registry only reads one from the
+    // environment. Safety: this test binary runs a single scenario test,
+    // which calls this boot before any session connects and while no
+    // other thread of this process reads the environment.
+    unsafe { std::env::set_var(MODEL_KEY_ENV, "integrated-test-key") };
+
+    let pool = aioverload_harness::session::connect(db_url).await?;
+    aioverload_harness::session::migrate(&pool).await?;
+    let store = aioverload_harness::session::SessionStore::new(pool);
+
+    let bus = aioverload_events::EventBus::connect(nats_url).await?;
+    let rollout_dir =
+        std::env::temp_dir().join(format!("launcher-itest-rollout-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&rollout_dir)?;
+    let local = object_store::local::LocalFileSystem::new_with_prefix(&rollout_dir)?;
+    let events = Arc::new(aioverload_harness::session::SessionEvents::connected(
+        store.clone(),
+        bus.clone(),
+        Some(aioverload_harness::session::RolloutLog::new(local)),
+    ));
+
+    let catalog = aioverload_harness::tools::ToolCatalog::load_committed()?;
+    let mcp = Arc::new(aioverload_harness::tools::mcp::McpHost::empty());
+    let registry = Arc::new(aioverload_harness::tools::ToolRegistry::new(
+        catalog,
+        mcp,
+        Some(sandbox_base.to_string()),
+        60,
+    ));
+    let routes = aioverload_harness::openapi::contracts()?;
+    let contracts = aioverload_harness::permissions::cedar_contracts(routes, registry.catalog());
+    let policy_store = aioverload_harness::permissions::policy_store(&contracts)?;
+    let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
+    let audit: Arc<dyn aioverload_iam::audit::AuditSink> = Arc::new(
+        aioverload_iam::audit::AuditPublisher::new(bus.clone(), aioverload_harness::guard::SERVICE),
+    );
+    let gate = aioverload_harness::permissions::ToolGate::new(authorizer.clone(), audit.clone());
+
+    // the adopted FF1 guard: fresh delegation reads, evaluate-on-behalf-of,
+    // the session-ownership resolver over this service's own store
+    let timeouts = (Duration::from_secs(2), Duration::from_secs(5));
+    let guard_state = Arc::new(
+        aioverload_harness::guard::GuardState::new(
+            aioverload_harness::openapi::contracts()?,
+            aioverload_harness::guard::TokenVerifier::from_public_key(&iam.signing_public)?,
+            aioverload_harness::guard::IamPrincipalSource::new(
+                &iam.iam_base,
+                timeouts.0,
+                timeouts.1,
+            )?,
+            aioverload_harness::guard::IamDelegationSource::new(
+                &iam.iam_base,
+                timeouts.0,
+                timeouts.1,
+            )?,
+            authorizer,
+            audit,
+            aioverload_harness::guard::public_routes(),
+        )
+        .attributes(Some(Arc::new(
+            aioverload_harness::guard::SessionAttributeResolver::new(store.clone()),
+        ))),
+    );
+
+    let profile = aioverload_harness::providers::ModelProfile {
+        id: model.profile_id.clone(),
+        description: "the integrated test's local OpenAI-compatible fake".to_string(),
+        reference_prefix: "openai".to_string(),
+        api_key_env: Some(MODEL_KEY_ENV.to_string()),
+        base_url: Some(model.base_url.clone()),
+        base_url_required: true,
+    };
+    let models = Arc::new(aioverload_harness::providers::ModelRegistry::new(
+        aioverload_harness::providers::ModelCatalog::load_committed()?
+            .with_extras(vec![profile])?,
+    ));
+    let state = Arc::new(aioverload_harness::http::AppState::new(
+        store.clone(),
+        events,
+        registry,
+        gate,
+        models,
+        aioverload_harness::agent_loop::TurnLimits {
+            max_turn_steps: 4,
+            max_context_tokens: 8_000,
+        },
+    ));
+    let served = serve_router(aioverload_harness::http::router(state, guard_state)).await?;
+    Ok((served, rollout_dir, store))
+}
+
+/// Boots the whole REAL stack for `tests/integrated.rs`: the datastores
+/// and the real iam (like [`boot_stack`]), then the real sandbox daemon
+/// over the container engine, the real harness daemon behind its guard,
+/// and the launcher — configured to tear environments down with the
+/// admin-minted service token, its artifacts landing in the shared
+/// in-memory store the returned stack exposes.
+///
+/// Every started container is pushed into `started` first, so a boot
+/// failure lets the caller clean up.
+pub async fn boot_integrated_stack(
+    docker: &bollard::Docker,
+    started: &mut Vec<Container>,
+    model: &IntegratedModel,
+) -> TestResult<Stack> {
+    let datastores = boot_datastores(docker, started).await?;
+    let iam = boot_iam(&datastores).await?;
+    let sandbox = boot_real_sandbox(&iam, &datastores.nats_url).await?;
+    let (harness, rollout_dir, harness_store) = boot_real_harness(
+        &iam,
+        &datastores.nats_url,
+        &datastores.harness_db_url,
+        &sandbox.base,
+        model,
+    )
+    .await?;
+
+    // --- the launcher over the same bus and the real services ---------
+    let launcher_pool = aioverload_launcher::state::connect(&datastores.launcher_db_url).await?;
+    aioverload_launcher::state::migrate(&launcher_pool).await?;
+    let launcher_store = aioverload_launcher::state::Store::new(launcher_pool);
+    let object_store = Arc::new(aioverload_shared::object_store::memory::InMemory::new());
+
+    let mut launcher_config = test_config(
+        &iam.iam_base,
+        &datastores.nats_url,
+        &sandbox.base,
+        &harness.base,
+        &iam.signing_public,
+        &datastores.launcher_db_url,
+        None,
+    );
+    // teardown and the boot reconciler destroy environments with the
+    // launcher's own credential: a service token minted by the platform
+    // admin (the env routes are owner-gated; org-admin reaches them)
+    launcher_config.sandbox.service_token = Some(iam.admin.token.clone());
+    // the ours profile drives the real harness: the fake model profile,
+    // its model, the exec tool that writes the proof — and the smallest
+    // real environment (busybox, the same image the bootstrap uses)
+    let ours = launcher_config
+        .profiles
+        .get_mut("ours")
+        .expect("the ours profile");
+    ours.provider_profile = Some(model.profile_id.clone());
+    ours.model = Some(model.model.clone());
+    ours.tools = vec!["exec".to_string()];
+    ours.manifest.toolsets = vec!["shell".to_string()];
+    let (launcher_base, daemon) = boot_launcher(
+        launcher_config,
+        launcher_store.clone(),
+        &iam.iam_base,
+        &iam.signing_public,
+        &datastores.nats_url,
+        object_store.clone(),
+    )
+    .await?;
+
+    Ok(Stack {
+        iam_base: iam.iam_base.clone(),
+        admin: iam.admin,
+        launcher_base,
+        sandbox_base: sandbox.base,
+        harness_base: harness.base,
+        docker: docker.clone(),
+        containers: std::mem::take(started),
+        store: launcher_store,
+        object_store,
+        harness_store: Some(harness_store),
+        rollout_dir: Some(rollout_dir),
+        workspaces: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        iam_pool: iam.iam_pool,
+        authority: iam.authority,
+        nats_url: datastores.nats_url,
+        daemon,
+        sandbox_task: sandbox.task,
+        harness_task: harness.task,
+        iam_server: iam.iam_server,
+    })
 }

@@ -7,10 +7,10 @@ license = "Apache-2.0"
 description = "Agent launcher for AiOverload: harness adapters as a committed catalog (universal ACP plus curated CLIs), the launch pipeline over iam, sandbox and the events backbone, run state in Postgres, artifacts in S3-compatible storage."
 
 [dependencies]
-aioverload-shared = { version = "0.1.0", path = "../aioverload-shared", features = ["http", "objects"] }
-aioverload-events = { version = "0.1.0", path = "../aioverload-events" }
-aioverload-iam = { version = "0.1.0", path = "../aioverload-iam/iam" }
-aioverload-sandbox = { version = "0.1.0", path = "../aioverload-sandbox" }
+aioverload-shared = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-shared.git", features = ["http", "objects"] }
+aioverload-events = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-events.git" }
+aioverload-iam = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
+aioverload-sandbox = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-sandbox.git" }
 agent-client-protocol = "5.6.1"
 axum = { version = "0.8", features = ["json"] }
 base64 = "0.22"
@@ -36,12 +36,17 @@ utoipa = { version = "5", features = ["chrono", "uuid"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
-aioverload-iam-server = { version = "0.1.0", path = "../aioverload-iam/server" }
+aioverload-harness = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-harness.git" }
+aioverload-iam-server = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
 # The integration tests start real Postgres and NATS containers through
 # bollard itself — the org's precedent (the sandbox's full-stack test) —
 # because testcontainers 0.27/0.28 pins an older bollard than the sandbox
 # crate (0.22) and cargo cannot resolve the two bollard-stubs pins.
 bollard = "0.22"
+# Feature-unified with the aws build only for tests, where the harness's
+# rollout log is exercised against an on-disk store (LocalFileSystem)
+# instead of S3 — the same pattern the harness repo's tests use.
+object_store = { version = "0.14", features = ["fs"] }
 tower = { version = "0.5", features = ["util"] }
 
 [profile.release]

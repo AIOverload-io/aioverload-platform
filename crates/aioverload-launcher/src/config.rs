@@ -170,9 +170,8 @@ pub struct SandboxSection {
     /// The launcher's own credential against the sandbox, used where the
     /// caller's token cannot reach: environment teardown after a run ends
     /// and the boot reconciler's cleanup of orphaned environments. The
-    /// environment routes are org-admins-only in the sandbox's current
-    /// interim (ADR-0012's owner-gating follow-up), so a service token
-    /// with that reach is the practical choice until it lands.
+    /// environment routes are owner-gated (ADR-0012), so the practical
+    /// choice is an org-admin service identity.
     #[serde(default)]
     pub service_token: Option<String>,
 }
@@ -295,6 +294,18 @@ pub struct HarnessProfile {
     /// narrows the global `iam.delegation_scopes`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation_scopes: Option<Vec<String>>,
+    /// The model provider profile the session names (an id of the
+    /// harness's model catalog), e.g. `mistral`; defaults to the harness
+    /// catalog id when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_profile: Option<String>,
+    /// The model within the provider profile, e.g. `mistral-small-latest`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The tool names the session declares; the harness resolves them
+    /// against its tool catalog and gates every call.
+    #[serde(default)]
+    pub tools: Vec<String>,
     /// The sandbox environment the harness runs in: toolsets, attached
     /// services, limits, network — `name` and `owner` are set per launch.
     #[serde(default)]
@@ -476,6 +487,28 @@ impl LauncherConfig {
                 "profiles is required: every launch needs at least one harness profile".into(),
             );
         }
+        // the ours harness requires a model at session creation (its
+        // session API names `model` a required field) — refuse the profile
+        // here, at config time, instead of failing the first launch late
+        let registry = HarnessRegistry::assemble(&self.catalog)?;
+        for (key, profile) in &self.profiles {
+            let Some(entry) = registry.get(key) else {
+                continue;
+            };
+            if entry.kind == crate::harnesses::HarnessKind::Ours
+                && profile
+                    .model
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+            {
+                return Err(format!(
+                    "the launch profile `{key}` drives the ours harness, whose session API requires a model at creation — set `model` on the profile (e.g. model = \"mistral-small-latest\")"
+                )
+                    .into());
+            }
+        }
         Ok(())
     }
 }
@@ -642,6 +675,71 @@ toolsets = ["node"]
             profile.env.get("ANTHROPIC_API_KEY").map(String::as_str),
             Some("sk-test")
         );
+        std::fs::remove_file(&file).ok();
+        Ok(())
+    }
+
+    /// An ours profile without a model refuses at config time: the
+    /// harness session API requires `model` at creation, and failing the
+    /// validation here beats failing the first launch at the session.
+    #[test]
+    fn an_ours_profile_without_a_model_refuses_early() -> SharedResult<()> {
+        let file =
+            std::env::temp_dir().join(format!("launcher-ours-{}.toml", uuid::Uuid::now_v7()));
+        std::fs::write(
+            &file,
+            r#"
+[events]
+nats_url = "nats://127.0.0.1:4222"
+[db]
+url = "postgres://postgres:postgres@127.0.0.1:5432/launcher"
+[iam]
+url = "http://127.0.0.1:8080"
+delegation_scopes = ["events.harness"]
+[guard]
+token_public_key = "a2V5"
+[sandbox]
+url = "http://127.0.0.1:8900"
+
+[profiles.ours]
+[profiles.ours.manifest]
+toolsets = ["shell"]
+"#,
+        )?;
+        let mut config = LauncherConfig::load(Some(&file), &[])?;
+
+        let error = config.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("`ours`") && error.contains("model"),
+            "the error names the profile and the fix: {error}"
+        );
+
+        // a model satisfies the check
+        config
+            .profiles
+            .get_mut("ours")
+            .expect("the ours profile")
+            .model = Some("mistral-small-latest".to_string());
+        config.validate().expect("the model satisfies the check");
+
+        // profiles for other harness kinds need no model
+        config.catalog.harnesses.push(HarnessEntry {
+            id: "fake-acp".to_string(),
+            name: "a fake acp harness".to_string(),
+            description: "for the validation matrix".to_string(),
+            kind: HarnessKind::Acp,
+            protocol: "acp".to_string(),
+            command: "/bin/fake-acp".to_string(),
+            args: Vec::new(),
+            env: Default::default(),
+            capabilities: Vec::new(),
+        });
+        let mut fake_profile = HarnessProfile::default();
+        fake_profile.manifest.toolsets = vec!["shell".to_string()];
+        config.profiles.insert("fake-acp".to_string(), fake_profile);
+        config
+            .validate()
+            .expect("only the ours harness needs a model");
         std::fs::remove_file(&file).ok();
         Ok(())
     }

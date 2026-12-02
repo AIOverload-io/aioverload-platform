@@ -44,10 +44,14 @@ url = "http://127.0.0.1:8930"
 # file = "/etc/aioverload/harnesses.extra.toml"
 
 # Launch profiles, keyed by harness id: extra argv, environment, setup
-# commands, toolsets and limits for the sandbox manifest.
+# commands, the session's provider profile / model / declared tools (the
+# ours harness), toolsets and limits for the sandbox manifest.
 [profiles.ours]
 extra_args = []
 setup_commands = []
+# provider_profile = "mistral"      # the harness model catalog id
+# model = "mistral-small-latest"
+# tools = ["exec", "read_file", "write_file"]
 
 # Run artifacts (S3-compatible object storage); artifacts are skipped when
 # the section is unset.
