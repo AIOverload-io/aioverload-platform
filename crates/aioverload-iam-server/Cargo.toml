@@ -1,6 +1,6 @@
 [package]
 name = "aioverload-iam-server"
-description = "The deployable IAM API: token exchange, delegations, NATS credentials, principal, role and API-key administration, the audit query, and the Cedar policy generator fed by route contracts."
+description = "The deployable IAM API: token exchange, delegations, NATS credentials, command proofs, principal, role and API-key administration, the audit query, and the Cedar policy generator fed by route contracts."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -23,8 +23,10 @@ utoipa = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+base64 = { workspace = true }
 cedar-policy = { workspace = true }
 reqwest = { workspace = true }
+sha2 = "0.10"
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true }
 tokio = { workspace = true }

@@ -1,12 +1,14 @@
-//! The authentication routes — token exchange, delegations and NATS
-//! credential minting — each declaring its action contract with its OpenAPI
-//! annotation and passing through the IAM guard.
+//! The authentication routes — token exchange, delegations, NATS
+//! credential minting and command proofs — each declaring its action
+//! contract with its OpenAPI annotation and passing through the IAM guard.
 //!
 //! The exchange is the only public door, and it honors its `publicBecause`:
 //! argon2id proofs, per-origin rate limiting, tokens that expire within
 //! minutes, and every attempt audited. Delegations mint an agent principal
 //! with a *strictly smaller* scope subset of the caller. NATS credentials
 //! derive their subject permissions from the target principal's scopes.
+//! Command proofs bind the caller — never another principal — to one exact
+//! command subject and one exact payload hash for at most sixty seconds.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -136,6 +138,42 @@ pub struct NatsCredentialsResponse {
     pub expires_at: DateTime<Utc>,
 }
 
+/// A command proof request: bind a short-lived PASETO proof to one exact
+/// command subject and one exact payload hash (ADR-0016).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommandProofRequest {
+    /// The exact NATS command subject the proof is bound to
+    /// (`<domain>.v0.<kind>.<resource_id>.cmd.<verb>`, ADR-0016); becomes
+    /// the `aud` claim. Validated as a versioned platform subject with the
+    /// `.cmd.` infix — no wildcards, no plain event subjects.
+    pub subject: String,
+    /// The lowercase hex sha256 of the exact payload bytes to be published;
+    /// becomes the `payload_hash` claim. The consumer recomputes it over the
+    /// received bytes, so a proof never transfers to another payload.
+    pub payload_hash: String,
+    /// How long the proof lives, in seconds; defaults to the configured
+    /// maximum and is clamped to it (60 seconds by default — the replay
+    /// window of a proof is its ttl).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+}
+
+/// A minted command proof. The proof is a credential until expiry: it is
+/// returned here and never logged or persisted anywhere.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CommandProofResponse {
+    /// The opaque PASETO v4 public proof token.
+    pub proof: String,
+    /// Unique proof id (the `jti` claim) — the consumer's replay-cache key.
+    pub token_id: Uuid,
+    /// When the proof expires.
+    pub expires_at: DateTime<Utc>,
+    /// The exact subject the proof is bound to (the `aud` claim).
+    pub subject: String,
+    /// The payload hash the proof is bound to (the `payload_hash` claim).
+    pub payload_hash: String,
+}
+
 /// Exchanges an API key or a password for a short-lived token.
 ///
 /// Public because it must work before anyone is authenticated; keys are
@@ -192,6 +230,8 @@ pub async fn exchange(
                 kind: record.kind,
                 scopes: &record.scopes,
                 on_behalf_of: None,
+                audience: None,
+                payload_hash: None,
                 ttl: state.config.token_ttl(),
             }) {
                 Ok(issued) => issued,
@@ -472,6 +512,8 @@ pub async fn create_delegation(
             kind: caller.kind,
             delegation_id: Some(delegation_id),
         }),
+        audience: None,
+        payload_hash: None,
         ttl,
     }) {
         Ok(issued) => issued,
@@ -669,6 +711,176 @@ pub async fn mint_nats_credentials(
             account_jwt: credentials.account_jwt,
             credentials_file: credentials.credentials_file,
             expires_at: credentials.expires_at,
+        }),
+    )
+        .into_response()
+}
+
+/// Mints a command proof: a short-lived PASETO token binding the caller to
+/// one exact command subject and one exact payload hash (ADR-0016).
+///
+/// The proof is an ordinary platform token — same authority, same identity,
+/// same delegation chain — plus the `aud` and `payload_hash` claims. The
+/// caller can only ever prove *itself*: the subject of the proof is the
+/// guard-verified principal, the delegation chain (`act`) is the one the
+/// guard verified against the store, and there is no request field to name
+/// another principal. The proof is a credential until expiry: it is returned
+/// once and never logged or persisted.
+#[utoipa::path(
+    post,
+    path = "/v0/command-proofs",
+    operation_id = "mint_command_proof",
+    tag = "auth",
+    request_body = CommandProofRequest,
+    responses(
+        (status = 200, description = "The command proof", body = CommandProofResponse),
+        (status = 400, description = "The subject, the payload hash or the ttl is invalid"),
+        (status = 401, description = "No or invalid bearer token"),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "iam.command_proof.mint",
+            "access": "signed_in",
+            "resource": {"kind": "CommandProof", "selector": {"from": "caller"}},
+            "who": {"roles": [], "self_resource": true}
+        }))
+    )
+)]
+pub async fn mint_command_proof(
+    State(state): State<Arc<AppState>>,
+    Authenticated(caller): Authenticated,
+    Json(request): Json<CommandProofRequest>,
+) -> Response {
+    // The proof binds to exactly one subject: a valid versioned platform
+    // subject — wildcards and empty segments never parse, so a proof can
+    // never name a subtree.
+    let subject = match aioverload_events::subject::Subject::parse(&request.subject) {
+        Ok(subject) => subject,
+        Err(error) => {
+            audit_deny(
+                &state,
+                aioverload_iam::AuditEvent::new(AuditKind::Deny, SERVICE_NAME)
+                    .for_principal(caller.id)
+                    .with_action("iam.command_proof.mint")
+                    .with_resource("CommandProof::rejected")
+                    .with_reason(error.to_string()),
+            )
+            .await;
+            return error_json(StatusCode::BAD_REQUEST, error.to_string());
+        }
+    };
+    // ADR-0016: command subjects are `<domain>.v0.<kind>.<resource_id>.cmd.<verb>`;
+    // a proof binds to a command subject, never to a plain event subject.
+    let is_command = subject
+        .event()
+        .split_once(".cmd.")
+        .is_some_and(|(before, verb)| !before.is_empty() && !verb.is_empty());
+    if !is_command {
+        let reason = format!(
+            "the subject `{}` is not a command subject (`<domain>.v0.<kind>.<resource_id>.cmd.<verb>`)",
+            request.subject
+        );
+        audit_deny(
+            &state,
+            aioverload_iam::AuditEvent::new(AuditKind::Deny, SERVICE_NAME)
+                .for_principal(caller.id)
+                .with_action("iam.command_proof.mint")
+                .with_resource("CommandProof::rejected")
+                .with_reason(reason.clone()),
+        )
+        .await;
+        return error_json(StatusCode::BAD_REQUEST, reason);
+    }
+    if request.payload_hash.len() != 64
+        || !request
+            .payload_hash
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+    {
+        let reason =
+            "the payload hash must be the lowercase hex sha256 of the payload (64 characters)";
+        audit_deny(
+            &state,
+            aioverload_iam::AuditEvent::new(AuditKind::Deny, SERVICE_NAME)
+                .for_principal(caller.id)
+                .with_action("iam.command_proof.mint")
+                .with_resource("CommandProof::rejected")
+                .with_reason(reason),
+        )
+        .await;
+        return error_json(StatusCode::BAD_REQUEST, reason);
+    }
+    let max_ttl = state.config.command_proof_max_ttl();
+    let ttl = request
+        .ttl_seconds
+        .map(Duration::from_secs)
+        .unwrap_or(max_ttl)
+        .min(max_ttl);
+    if ttl.is_zero() {
+        let reason = "the proof ttl must be at least one second";
+        audit_deny(
+            &state,
+            aioverload_iam::AuditEvent::new(AuditKind::Deny, SERVICE_NAME)
+                .for_principal(caller.id)
+                .with_action("iam.command_proof.mint")
+                .with_resource("CommandProof::rejected")
+                .with_reason(reason),
+        )
+        .await;
+        return error_json(StatusCode::BAD_REQUEST, reason);
+    }
+
+    let scopes: Vec<String> = caller.scopes.iter().cloned().collect();
+    let issued = match state.tokens.issue(TokenRequest {
+        subject: caller.id,
+        kind: caller.kind,
+        scopes: &scopes,
+        on_behalf_of: caller.on_behalf_of.clone(),
+        audience: Some(&request.subject),
+        payload_hash: Some(&request.payload_hash),
+        ttl,
+    }) {
+        Ok(issued) => issued,
+        Err(error) => {
+            tracing::error!(error = %error, "the command proof could not be minted");
+            return error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the command proof could not be minted",
+            );
+        }
+    };
+
+    // The mint is audited with its binding — never with the proof itself.
+    let mut event = aioverload_iam::AuditEvent::new(AuditKind::Allow, SERVICE_NAME)
+        .for_principal(caller.id)
+        .with_action("iam.command_proof.mint")
+        .with_resource(format!("CommandProof::{}", caller.id))
+        .with_reason(format!(
+            "bound to subject `{}` for {}s",
+            request.subject,
+            ttl.as_secs()
+        ));
+    if let Some(actor) = &caller.on_behalf_of {
+        event = event.with_context("actor_id", actor.id.to_string());
+    }
+    if let Err(error) = state.audit.audit(&event).await {
+        // Fail closed: a mint that cannot be audited does not hand out the
+        // proof.
+        tracing::error!(error = %error, "the command proof mint could not be audited");
+        return error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the command proof could not be minted",
+        );
+    }
+
+    (
+        StatusCode::OK,
+        Json(CommandProofResponse {
+            proof: issued.token,
+            token_id: issued.token_id,
+            expires_at: issued.expires_at,
+            subject: request.subject,
+            payload_hash: request.payload_hash,
         }),
     )
         .into_response()

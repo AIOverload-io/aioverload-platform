@@ -14,8 +14,16 @@
 //! | `kind` | the principal kind: `human`, `machine` or `agent` |
 //! | `scopes` | the scopes the token grants (a delegated subset for agents) |
 //! | `act` | the on-behalf-of actor: `{delegator_id, delegation_id}`, present for agents |
+//! | `aud` | the exact audience the token is bound to — the command subject of a command proof; absent on ordinary tokens |
+//! | `payload_hash` | the lowercase hex sha256 of the exact payload bytes the token is bound to; absent on ordinary tokens |
 //! | `jti` | unique token id, for the audit trail |
 //! | `iat` / `exp` | issued-at and expiry (RFC 3339) |
+//!
+//! `aud` and `payload_hash` are the command-proof binding of ADR-0016: a
+//! proof is an ordinary platform token — same authority, same identity, same
+//! delegation chain — additionally bound to one exact NATS command subject
+//! and one exact payload. They are additive and optional: tokens issued
+//! without them are byte-for-byte the tokens this crate has always issued.
 //!
 //! A verification failure is always a single error — wrong key, tampered
 //! payload, expired — and the caller treats every failure the same way: deny.
@@ -48,6 +56,12 @@ pub struct TokenClaims {
     pub scopes: Vec<String>,
     /// The on-behalf-of actor, present for agent tokens.
     pub on_behalf_of: Option<Actor>,
+    /// The exact audience the token is bound to (the `aud` claim) — the
+    /// exact command subject of a command proof; `None` on ordinary tokens.
+    pub audience: Option<String>,
+    /// The lowercase hex sha256 of the exact payload bytes the token is
+    /// bound to (the `payload_hash` claim); `None` on ordinary tokens.
+    pub payload_hash: Option<String>,
     /// Unique token id (the `jti` claim).
     pub token_id: Uuid,
     /// When the token was issued.
@@ -67,6 +81,12 @@ pub struct TokenRequest<'a> {
     pub scopes: &'a [String],
     /// The on-behalf-of actor, set when minting a delegated agent token.
     pub on_behalf_of: Option<Actor>,
+    /// The exact audience to bind the token to (the `aud` claim) — the exact
+    /// command subject of a command proof. `None` issues an ordinary token.
+    pub audience: Option<&'a str>,
+    /// The lowercase hex sha256 of the exact payload bytes to bind the token
+    /// to (the `payload_hash` claim). `None` issues an ordinary token.
+    pub payload_hash: Option<&'a str>,
     /// How long the token lives; tokens are short-lived by design.
     pub ttl: Duration,
 }
@@ -141,6 +161,8 @@ impl TokenAuthority {
             kind: PrincipalKind::Machine,
             scopes: &[],
             on_behalf_of: None,
+            audience: None,
+            payload_hash: None,
             ttl: Duration::from_secs(1),
         })?;
         authority.verify(&probe.token)?;
@@ -209,6 +231,18 @@ impl TokenAuthority {
                     }),
                 )
                 .map_err(|e| format!("failed to set the token act claim: {e}"))?;
+        }
+        // The command-proof binding (ADR-0016): additive claims, written only
+        // when the issuance asks for them, so ordinary tokens stay ordinary.
+        if let Some(audience) = request.audience {
+            claims
+                .audience(audience)
+                .map_err(|e| format!("failed to set the token audience claim: {e}"))?;
+        }
+        if let Some(payload_hash) = request.payload_hash {
+            claims
+                .add_additional("payload_hash", payload_hash)
+                .map_err(|e| format!("failed to set the token payload hash claim: {e}"))?;
         }
         claims
             .issued_at(&issued_at_at(now))
@@ -350,6 +384,15 @@ fn parse_claims(claims: &Claims) -> SharedResult<TokenClaims> {
         .ok_or_else(|| "the token misses its scopes claim".to_string())?;
     let issued_at = parse_time(&string_claim(claims, "iat")?)?;
     let expires_at = parse_time(&string_claim(claims, "exp")?)?;
+    // The proof binding claims are optional: absent on ordinary tokens.
+    let audience = claims
+        .get_claim("aud")
+        .and_then(|value| value.as_str())
+        .map(|value| value.to_string());
+    let payload_hash = claims
+        .get_claim("payload_hash")
+        .and_then(|value| value.as_str())
+        .map(|value| value.to_string());
     let on_behalf_of = match claims.get_claim("act") {
         None => None,
         Some(value) => {
@@ -384,6 +427,8 @@ fn parse_claims(claims: &Claims) -> SharedResult<TokenClaims> {
         kind,
         scopes,
         on_behalf_of,
+        audience,
+        payload_hash,
         token_id,
         issued_at,
         expires_at,
@@ -433,6 +478,8 @@ mod tests {
             kind: PrincipalKind::Agent,
             scopes: &scopes(&["events.sandbox"]),
             on_behalf_of: Some(actor.clone()),
+            audience: None,
+            payload_hash: None,
             ttl: Duration::from_secs(60),
         })?;
         assert!(issued.token.starts_with("v4.public."));
@@ -459,6 +506,8 @@ mod tests {
             kind: PrincipalKind::Human,
             scopes: &scopes(&["events.run"]),
             on_behalf_of: None,
+            audience: None,
+            payload_hash: None,
             ttl: Duration::from_secs(60),
         })?;
         let claims = restored.verify(&issued.token)?;
@@ -490,6 +539,8 @@ mod tests {
             kind: PrincipalKind::Machine,
             scopes: &scopes(&["events.agent"]),
             on_behalf_of: None,
+            audience: None,
+            payload_hash: None,
             ttl: Duration::from_secs(60),
         })?;
         assert!(
@@ -507,6 +558,8 @@ mod tests {
             kind: PrincipalKind::Human,
             scopes: &scopes(&["events.session"]),
             on_behalf_of: None,
+            audience: None,
+            payload_hash: None,
             ttl: Duration::from_secs(60),
         })?;
         let mut bytes = issued.token.clone().into_bytes();
@@ -546,6 +599,8 @@ mod tests {
                 kind: PrincipalKind::Human,
                 delegation_id: Some(Uuid::now_v7()),
             }),
+            audience: None,
+            payload_hash: None,
             ttl: Duration::from_secs(60),
         })?;
         let claims = authority.verify(&issued.token)?;

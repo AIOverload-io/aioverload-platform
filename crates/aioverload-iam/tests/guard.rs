@@ -156,6 +156,8 @@ fn guarded_app(audit: Arc<dyn AuditSink>) -> TestResult<(axum::Router, String)> 
         kind: PrincipalKind::Human,
         scopes: &[],
         on_behalf_of: None,
+        audience: None,
+        payload_hash: None,
         ttl: Duration::from_secs(60),
     })?;
     Ok((app, issued.token))
@@ -416,6 +418,8 @@ fn owner_guarded_app(
         kind: PrincipalKind::Human,
         scopes: &[],
         on_behalf_of: None,
+        audience: None,
+        payload_hash: None,
         ttl: Duration::from_secs(60),
     })?;
     Ok((app, issued.token))

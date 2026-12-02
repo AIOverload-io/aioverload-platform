@@ -12,6 +12,13 @@ permit(principal,
     resource is AiOverload::Audit)
 when { principal.roles.contains("org-admin") };
 
+// iam.command_proof.mint
+@id("iam.command_proof.mint")
+permit(principal,
+    action == AiOverload::Action::"iam.command_proof.mint",
+    resource is AiOverload::CommandProof)
+when { resource.id == principal.id };
+
 // iam.delegation.create
 @id("iam.delegation.create")
 permit(principal,

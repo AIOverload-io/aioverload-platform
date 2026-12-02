@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "AiOverload IAM",
-    "description": "Identity and access: token exchange, delegations, NATS credentials, principal, role and API-key administration, and the audit query. v0 is unstable.",
+    "description": "Identity and access: token exchange, delegations, NATS credentials, command proofs, principal, role and API-key administration, and the audit query. v0 is unstable.",
     "license": {
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
@@ -179,6 +179,58 @@
               "org-admin"
             ],
             "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/command-proofs": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Mints a command proof: a short-lived PASETO token binding the caller to\none exact command subject and one exact payload hash (ADR-0016).",
+        "description": "The proof is an ordinary platform token — same authority, same identity,\nsame delegation chain — plus the `aud` and `payload_hash` claims. The\ncaller can only ever prove *itself*: the subject of the proof is the\nguard-verified principal, the delegation chain (`act`) is the one the\nguard verified against the store, and there is no request field to name\nanother principal. The proof is a credential until expiry: it is returned\nonce and never logged or persisted.",
+        "operationId": "mint_command_proof",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommandProofRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The command proof",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandProofResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The subject, the payload hash or the ttl is invalid"
+          },
+          "401": {
+            "description": "No or invalid bearer token"
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.command_proof.mint",
+          "access": "signed_in",
+          "resource": {
+            "kind": "CommandProof",
+            "selector": {
+              "from": "caller"
+            }
+          },
+          "who": {
+            "roles": [],
+            "self_resource": true
           }
         }
       }
@@ -724,6 +776,68 @@
           }
         }
       },
+      "CommandProofRequest": {
+        "type": "object",
+        "description": "A command proof request: bind a short-lived PASETO proof to one exact\ncommand subject and one exact payload hash (ADR-0016).",
+        "required": [
+          "subject",
+          "payload_hash"
+        ],
+        "properties": {
+          "payload_hash": {
+            "type": "string",
+            "description": "The lowercase hex sha256 of the exact payload bytes to be published;\nbecomes the `payload_hash` claim. The consumer recomputes it over the\nreceived bytes, so a proof never transfers to another payload."
+          },
+          "subject": {
+            "type": "string",
+            "description": "The exact NATS command subject the proof is bound to\n(`<domain>.v0.<kind>.<resource_id>.cmd.<verb>`, ADR-0016); becomes\nthe `aud` claim. Validated as a versioned platform subject with the\n`.cmd.` infix — no wildcards, no plain event subjects."
+          },
+          "ttl_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How long the proof lives, in seconds; defaults to the configured\nmaximum and is clamped to it (60 seconds by default — the replay\nwindow of a proof is its ttl).",
+            "minimum": 0
+          }
+        }
+      },
+      "CommandProofResponse": {
+        "type": "object",
+        "description": "A minted command proof. The proof is a credential until expiry: it is\nreturned here and never logged or persisted anywhere.",
+        "required": [
+          "proof",
+          "token_id",
+          "expires_at",
+          "subject",
+          "payload_hash"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the proof expires."
+          },
+          "payload_hash": {
+            "type": "string",
+            "description": "The payload hash the proof is bound to (the `payload_hash` claim)."
+          },
+          "proof": {
+            "type": "string",
+            "description": "The opaque PASETO v4 public proof token."
+          },
+          "subject": {
+            "type": "string",
+            "description": "The exact subject the proof is bound to (the `aud` claim)."
+          },
+          "token_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Unique proof id (the `jti` claim) — the consumer's replay-cache key."
+          }
+        }
+      },
       "CreateApiKeyRequest": {
         "type": "object",
         "description": "An API key creation request.",
@@ -1208,7 +1322,7 @@
   "tags": [
     {
       "name": "auth",
-      "description": "The doors in: exchange, delegations, NATS credentials"
+      "description": "The doors in: exchange, delegations, NATS credentials, command proofs"
     },
     {
       "name": "admin",

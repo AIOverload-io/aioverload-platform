@@ -79,15 +79,15 @@ mod tests {
     }
 
     #[test]
-    fn the_document_generates_a_schema_and_ten_policies() -> SharedResult<()> {
+    fn the_document_generates_a_schema_and_eleven_policies() -> SharedResult<()> {
         let contracts = crate::openapi::contracts()?;
         let generated = generate(&contracts)?;
         // one action per contract, one policy per signed-in contract
         let actions = generated.schema[NAMESPACE]["actions"]
             .as_object()
             .expect("the actions section is an object");
-        assert_eq!(actions.len(), 10);
-        assert_eq!(generated.policies.len(), 9, "the exchange is public");
+        assert_eq!(actions.len(), 11);
+        assert_eq!(generated.policies.len(), 10, "the exchange is public");
 
         // The delegation read is owner-gated: its kind declares the owner
         // attribute and its policy carries the owner clause.
@@ -143,7 +143,7 @@ mod tests {
         let generated = generate(&contracts)?;
         let store = aioverload_iam::policy::PolicyStore::new();
         store.reload(&generated.schema, &generated.policies)?;
-        assert_eq!(store.snapshot().policy_count(), 9);
+        assert_eq!(store.snapshot().policy_count(), 10);
         Ok(())
     }
 

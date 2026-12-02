@@ -188,6 +188,28 @@ fn default_creds_ttl() -> u64 {
     86_400
 }
 
+/// Command proof configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandProofConfig {
+    /// The longest a command proof may live, in seconds. The replay window
+    /// of a proof is its ttl, so it stays seconds (ADR-0016: at most sixty).
+    #[serde(default = "default_command_proof_ttl")]
+    pub max_ttl_seconds: u64,
+}
+
+impl Default for CommandProofConfig {
+    fn default() -> Self {
+        CommandProofConfig {
+            max_ttl_seconds: default_command_proof_ttl(),
+        }
+    }
+}
+
+/// The default maximum command proof ttl: sixty seconds.
+fn default_command_proof_ttl() -> u64 {
+    60
+}
+
 /// Day-one bootstrap configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapConfig {
@@ -238,6 +260,9 @@ pub struct Config {
     /// NATS credentials minting.
     #[serde(default)]
     pub nats_creds: NatsCredsConfig,
+    /// Command proofs.
+    #[serde(default)]
+    pub command_proof: CommandProofConfig,
     /// Day-one bootstrap.
     #[serde(default)]
     pub bootstrap: BootstrapConfig,
@@ -262,6 +287,12 @@ impl Config {
         Duration::from_secs(self.nats_creds.ttl_seconds)
     }
 
+    /// The longest a command proof may live.
+    #[must_use]
+    pub fn command_proof_max_ttl(&self) -> Duration {
+        Duration::from_secs(self.command_proof.max_ttl_seconds)
+    }
+
     /// Validates the configuration at boot — fail fast instead of
     /// discovering a broken value on the request path.
     ///
@@ -277,6 +308,22 @@ impl Config {
             return Err(format!(
                 "delegation.max_ttl_seconds = {} is out of range; the delegation expiry arithmetic cannot represent it",
                 self.delegation.max_ttl_seconds
+            )
+            .into());
+        }
+        if chrono::Duration::from_std(self.command_proof_max_ttl()).is_err() {
+            return Err(format!(
+                "command_proof.max_ttl_seconds = {} is out of range; the proof expiry arithmetic cannot represent it",
+                self.command_proof.max_ttl_seconds
+            )
+            .into());
+        }
+        // ADR-0016: a proof's replay window is its ttl, so the configured
+        // maximum itself must stay within 1..=60 seconds.
+        if !(1..=60).contains(&self.command_proof.max_ttl_seconds) {
+            return Err(format!(
+                "command_proof.max_ttl_seconds = {} is out of range; a command proof lives between 1 and 60 seconds (ADR-0016)",
+                self.command_proof.max_ttl_seconds
             )
             .into());
         }
@@ -432,6 +479,7 @@ mod tests {
         assert!(config.nats.url.is_none());
         assert_eq!(config.delegation.max_ttl_seconds, 3600);
         assert_eq!(config.nats_creds.ttl_seconds, 86_400);
+        assert_eq!(config.command_proof.max_ttl_seconds, 60);
         assert_eq!(config.bootstrap.admin_password, "admin-bootstrap-change-me");
         assert_eq!(config.token_ttl(), Duration::from_secs(900));
     }
@@ -452,6 +500,29 @@ mod tests {
             error.to_string().contains("delegation.max_ttl_seconds"),
             "the error names the setting: {error}"
         );
+    }
+
+    #[test]
+    fn the_command_proof_ttl_validates_at_boot() {
+        // 1..=60 seconds are valid (ADR-0016: the replay window is the ttl).
+        for ttl in [1, 30, 60] {
+            let mut config = Config::default();
+            config.command_proof.max_ttl_seconds = ttl;
+            assert!(config.validate().is_ok(), "a ttl of {ttl}s is valid");
+        }
+
+        // Zero and anything above sixty fail the boot, naming the setting.
+        for ttl in [0, 61, u64::MAX] {
+            let mut config = Config::default();
+            config.command_proof.max_ttl_seconds = ttl;
+            let error = config
+                .validate()
+                .expect_err("an out-of-range command proof ttl must fail the boot");
+            assert!(
+                error.to_string().contains("command_proof.max_ttl_seconds"),
+                "the error names the setting: {error}"
+            );
+        }
     }
 
     #[test]

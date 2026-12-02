@@ -32,7 +32,7 @@ pub const CONTRACT_EXTENSION: &str = "x-aioverload-contract";
     info(
         title = "AiOverload IAM",
         version = "0.1.0",
-        description = "Identity and access: token exchange, delegations, NATS credentials, principal, role and API-key administration, and the audit query. v0 is unstable."
+        description = "Identity and access: token exchange, delegations, NATS credentials, command proofs, principal, role and API-key administration, and the audit query. v0 is unstable."
     ),
     servers((url = "/", description = "this service")),
     paths(
@@ -40,6 +40,7 @@ pub const CONTRACT_EXTENSION: &str = "x-aioverload-contract";
         http::create_delegation,
         http::read_delegation,
         http::mint_nats_credentials,
+        http::mint_command_proof,
         admin::list_principals,
         admin::create_principal,
         admin::read_principal,
@@ -54,6 +55,8 @@ pub const CONTRACT_EXTENSION: &str = "x-aioverload-contract";
         http::DelegationResponse,
         http::DelegationIntrospection,
         http::NatsCredentialsResponse,
+        http::CommandProofRequest,
+        http::CommandProofResponse,
         admin::PrincipalSummary,
         admin::CreatePrincipalRequest,
         admin::PrincipalDetail,
@@ -66,7 +69,7 @@ pub const CONTRACT_EXTENSION: &str = "x-aioverload-contract";
         admin::AuditPage,
     )),
     tags(
-        (name = "auth", description = "The doors in: exchange, delegations, NATS credentials"),
+        (name = "auth", description = "The doors in: exchange, delegations, NATS credentials, command proofs"),
         (name = "admin", description = "Principal, role and API-key administration, the audit query"),
     )
 )]
@@ -180,8 +183,8 @@ mod tests {
         let contracts = contracts()?;
         assert_eq!(
             contracts.len(),
-            10,
-            "the ten planned endpoints carry ten contracts"
+            11,
+            "the eleven planned endpoints carry eleven contracts"
         );
         for contract in &contracts {
             assert!(!contract.action.is_empty(), "{:?}", contract.path);
@@ -206,6 +209,7 @@ mod tests {
                 "GET /v0/principals",
                 "GET /v0/principals/{id}",
                 "POST /v0/api-keys",
+                "POST /v0/command-proofs",
                 "POST /v0/delegations",
                 "POST /v0/nats-credentials",
                 "POST /v0/principals",

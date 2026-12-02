@@ -1,8 +1,8 @@
 //! The deployable IAM API: token exchange, delegations, NATS credentials,
-//! principal, role and API-key administration, the audit query — all behind
-//! the guard, deny by default — plus the committed OpenAPI contract and the
-//! Cedar policy generator that turns route contracts into the authorization
-//! data.
+//! command proofs, principal, role and API-key administration, the audit
+//! query — all behind the guard, deny by default — plus the committed
+//! OpenAPI contract and the Cedar policy generator that turns route
+//! contracts into the authorization data.
 //!
 //! The binary is a thin shell around this library: it loads the layered
 //! configuration, connects the store, syncs the generated contracts, reloads
@@ -78,7 +78,7 @@ pub fn build_guard(state: &AppState) -> SharedResult<Arc<Guard>> {
     ))
 }
 
-/// The whole API behind the guard: the ten planned routes plus the public
+/// The whole API behind the guard: the eleven planned routes plus the public
 /// OpenAPI document. A route mounted here without a declared contract is
 /// denied by the guard before any handler logic runs.
 ///
@@ -111,6 +111,10 @@ pub fn router_with_extra(
         .route(
             "/v0/nats-credentials",
             axum::routing::post(http::mint_nats_credentials),
+        )
+        .route(
+            "/v0/command-proofs",
+            axum::routing::post(http::mint_command_proof),
         )
         .route("/v0/principals", get(admin::list_principals))
         .route(

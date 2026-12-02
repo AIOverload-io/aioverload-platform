@@ -32,6 +32,8 @@ fn tokens_roundtrip_the_whole_identity() -> TestResult<()> {
         kind: PrincipalKind::Machine,
         scopes: &scopes(&["events.audit", "events.sandbox"]),
         on_behalf_of: None,
+        audience: None,
+        payload_hash: None,
         ttl: Duration::from_secs(120),
     })?;
     assert!(issued.token.starts_with("v4.public."));
@@ -60,6 +62,8 @@ fn tokens_die_with_the_configured_ttl() -> TestResult<()> {
         kind: PrincipalKind::Human,
         scopes: &scopes(&[]),
         on_behalf_of: None,
+        audience: None,
+        payload_hash: None,
         ttl: Duration::from_secs(1),
     })?;
     assert!(
@@ -118,6 +122,8 @@ fn tampered_tokens_are_rejected() -> TestResult<()> {
         kind: PrincipalKind::Human,
         scopes: &scopes(&["events.run"]),
         on_behalf_of: None,
+        audience: None,
+        payload_hash: None,
         ttl: Duration::from_secs(60),
     })?;
 
@@ -145,6 +151,8 @@ fn a_foreign_authority_rejects_the_token() -> TestResult<()> {
         kind: PrincipalKind::Machine,
         scopes: &scopes(&["events.agent"]),
         on_behalf_of: None,
+        audience: None,
+        payload_hash: None,
         ttl: Duration::from_secs(60),
     })?;
     let error = other
@@ -167,6 +175,8 @@ fn the_config_roundtrip_restores_the_same_authority() -> TestResult<()> {
         kind: PrincipalKind::Human,
         scopes: &scopes(&["events.session"]),
         on_behalf_of: None,
+        audience: None,
+        payload_hash: None,
         ttl: Duration::from_secs(60),
     })?;
     let claims = restored.verify(&issued.token)?;
@@ -188,6 +198,8 @@ fn delegated_tokens_carry_the_on_behalf_of_chain() -> TestResult<()> {
             kind: PrincipalKind::Human,
             delegation_id: Some(delegation_id),
         }),
+        audience: None,
+        payload_hash: None,
         ttl: Duration::from_secs(600),
     })?;
     let claims = authority.verify(&issued.token)?;
@@ -256,6 +268,8 @@ fn debug_output_masks_the_keypair() -> TestResult<()> {
         kind: PrincipalKind::Human,
         scopes: &[],
         on_behalf_of: None,
+        audience: None,
+        payload_hash: None,
         ttl: Duration::from_secs(1),
     })?;
     assert!(!format!("{issued:?}").contains("secret"));
@@ -270,6 +284,8 @@ fn the_public_key_verifier_matches_the_authority() -> TestResult<()> {
         kind: PrincipalKind::Human,
         scopes: &scopes(&["events.run"]),
         on_behalf_of: None,
+        audience: None,
+        payload_hash: None,
         ttl: Duration::from_secs(60),
     })?;
 
@@ -301,6 +317,8 @@ fn the_authoritys_own_half_is_the_same_verifier() -> TestResult<()> {
         kind: PrincipalKind::Machine,
         scopes: &scopes(&["events.agent"]),
         on_behalf_of: None,
+        audience: None,
+        payload_hash: None,
         ttl: Duration::from_secs(60),
     })?;
     let verifier = TokenVerifier::from_public_key(&authority.verifier().public_key_b64())?;
@@ -319,6 +337,8 @@ fn a_verifier_with_a_wrong_public_key_rejects_tokens() -> TestResult<()> {
         kind: PrincipalKind::Machine,
         scopes: &scopes(&["events.agent"]),
         on_behalf_of: None,
+        audience: None,
+        payload_hash: None,
         ttl: Duration::from_secs(60),
     })?;
     let foreign = TokenAuthority::generate()?;
@@ -378,5 +398,175 @@ fn the_verifier_rejects_malformed_input_and_keys() -> TestResult<()> {
     // Malformed key material fails at construction, not at first use.
     assert!(TokenVerifier::from_public_key("not base64!").is_err());
     assert!(TokenVerifier::from_bytes(&[1, 2, 3]).is_err());
+    Ok(())
+}
+
+/// A realistic lowercase hex sha256, as command proofs carry it.
+const PAYLOAD_HASH: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+
+/// Decodes the JSON claims payload of a `v4.public.` token: the body is the
+/// base64url of the payload bytes followed by the 64-byte signature.
+fn decode_payload(token: &str) -> TestResult<serde_json::Value> {
+    use base64::Engine;
+    let body = token
+        .strip_prefix("v4.public.")
+        .expect("a v4 public token")
+        .split('.')
+        .next()
+        .expect("the payload segment");
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body)?;
+    let (payload, _signature) = bytes.split_at(bytes.len() - 64);
+    Ok(serde_json::from_slice(payload)?)
+}
+
+#[test]
+fn command_proof_claims_roundtrip() -> TestResult<()> {
+    let authority = TokenAuthority::generate()?;
+    let subject = Uuid::now_v7();
+    let issued = authority.issue(TokenRequest {
+        subject,
+        kind: PrincipalKind::Machine,
+        scopes: &scopes(&["events.sandbox"]),
+        on_behalf_of: None,
+        audience: Some("sandbox.v0.env.0192abcd-0000-7000-8000-000000000000.cmd.exec"),
+        payload_hash: Some(PAYLOAD_HASH),
+        ttl: Duration::from_secs(60),
+    })?;
+    assert!(issued.token.starts_with("v4.public."));
+
+    let claims = authority.verify(&issued.token)?;
+    assert_eq!(claims.subject, subject);
+    assert_eq!(
+        claims.audience.as_deref(),
+        Some("sandbox.v0.env.0192abcd-0000-7000-8000-000000000000.cmd.exec"),
+        "the proof is bound to its exact subject"
+    );
+    assert_eq!(
+        claims.payload_hash.as_deref(),
+        Some(PAYLOAD_HASH),
+        "the proof is bound to its exact payload hash"
+    );
+    assert_eq!(claims.token_id, issued.token_id);
+    assert_eq!(claims.expires_at, issued.expires_at);
+    let lifetime = claims.expires_at - claims.issued_at;
+    assert!(
+        lifetime <= chrono::Duration::seconds(60),
+        "a proof lives at most sixty seconds: {lifetime}"
+    );
+    Ok(())
+}
+
+#[test]
+fn ordinary_tokens_carry_no_proof_claims() -> TestResult<()> {
+    let authority = TokenAuthority::generate()?;
+    let issued = authority.issue(TokenRequest {
+        subject: Uuid::now_v7(),
+        kind: PrincipalKind::Human,
+        scopes: &scopes(&["events.run"]),
+        on_behalf_of: None,
+        audience: None,
+        payload_hash: None,
+        ttl: Duration::from_secs(60),
+    })?;
+
+    // The parsed claims report the binding absent...
+    let claims = authority.verify(&issued.token)?;
+    assert_eq!(claims.audience, None);
+    assert_eq!(claims.payload_hash, None);
+
+    // ...and the signed payload really carries no such keys: the additive
+    // claims never leak into ordinary tokens, so existing tokens are
+    // byte-for-byte what this crate has always issued.
+    let payload = decode_payload(&issued.token)?;
+    assert!(payload.get("aud").is_none(), "no aud claim: {payload}");
+    assert!(
+        payload.get("payload_hash").is_none(),
+        "no payload_hash claim: {payload}"
+    );
+    Ok(())
+}
+
+#[test]
+fn proofs_carry_the_delegation_chain() -> TestResult<()> {
+    let authority = TokenAuthority::generate()?;
+    let delegator_id = Uuid::now_v7();
+    let delegation_id = Uuid::now_v7();
+    let agent_id = Uuid::now_v7();
+    let issued = authority.issue(TokenRequest {
+        subject: agent_id,
+        kind: PrincipalKind::Agent,
+        scopes: &scopes(&["events.sandbox"]),
+        on_behalf_of: Some(Actor {
+            id: delegator_id,
+            kind: PrincipalKind::Human,
+            delegation_id: Some(delegation_id),
+        }),
+        audience: Some("harness.v0.session.0192abcd-0000-7000-8000-000000000000.cmd.message"),
+        payload_hash: Some(PAYLOAD_HASH),
+        ttl: Duration::from_secs(45),
+    })?;
+    let claims = authority.verify(&issued.token)?;
+    assert_eq!(claims.subject, agent_id);
+    assert_eq!(claims.kind, PrincipalKind::Agent);
+    assert_eq!(claims.scopes, scopes(&["events.sandbox"]));
+    let actor = claims.on_behalf_of.expect("the act chain rides the proof");
+    assert_eq!(actor.id, delegator_id);
+    assert_eq!(actor.delegation_id, Some(delegation_id));
+    assert_eq!(
+        claims.audience.as_deref(),
+        Some("harness.v0.session.0192abcd-0000-7000-8000-000000000000.cmd.message")
+    );
+    assert_eq!(claims.payload_hash.as_deref(), Some(PAYLOAD_HASH));
+    Ok(())
+}
+
+#[tokio::test]
+async fn command_proofs_expire_within_their_ttl() -> TestResult<()> {
+    let authority = TokenAuthority::generate()?;
+    let issued = authority.issue(TokenRequest {
+        subject: Uuid::now_v7(),
+        kind: PrincipalKind::Machine,
+        scopes: &[],
+        on_behalf_of: None,
+        audience: Some("sandbox.v0.env.0192abcd-0000-7000-8000-000000000000.cmd.exec"),
+        payload_hash: Some(PAYLOAD_HASH),
+        ttl: Duration::from_secs(1),
+    })?;
+    assert!(
+        authority.verify(&issued.token).is_ok(),
+        "a fresh proof verifies"
+    );
+
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    let error = authority
+        .verify(&issued.token)
+        .expect_err("an expired proof must not verify");
+    assert!(
+        error.to_string().contains("failed verification"),
+        "expiry surfaces as a verification failure: {error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn proof_jtis_are_unique() -> TestResult<()> {
+    let authority = TokenAuthority::generate()?;
+    let mint = || {
+        authority.issue(TokenRequest {
+            subject: Uuid::now_v7(),
+            kind: PrincipalKind::Machine,
+            scopes: &[],
+            on_behalf_of: None,
+            audience: Some("sandbox.v0.env.0192abcd-0000-7000-8000-000000000000.cmd.exec"),
+            payload_hash: Some(PAYLOAD_HASH),
+            ttl: Duration::from_secs(60),
+        })
+    };
+    let first = mint()?;
+    let second = mint()?;
+    assert_ne!(
+        first.token_id, second.token_id,
+        "every proof carries a fresh jti for the consumer's replay cache"
+    );
     Ok(())
 }

@@ -148,6 +148,16 @@
           }
         }
       },
+      "CommandProof": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            }
+          }
+        }
+      },
       "Delegation": {
         "shape": {
           "type": "Record",
@@ -221,6 +231,21 @@
           ],
           "resourceTypes": [
             "Audit"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.command_proof.mint": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "CommandProof"
           ],
           "context": {
             "type": "RequestContext"
