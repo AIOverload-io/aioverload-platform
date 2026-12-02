@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CommandReply",
+  "description": "The response to a guarded command: the command envelope id it correlates to, and the tagged outcome.",
+  "type": "object",
+  "properties": {
+    "command_id": {
+      "description": "The id of the command envelope this responds to.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "outcome": {
+      "description": "The tagged outcome.",
+      "$ref": "#/$defs/CommandOutcome"
+    }
+  },
+  "required": [
+    "command_id",
+    "outcome"
+  ],
+  "$defs": {
+    "CommandOutcome": {
+      "description": "The tagged outcome of a handled command — the same `{\"Ok\": …}` /\n`{\"Err\": \"…\"}` shape the platform's request-reply wire uses, so a caller\nalways tells an application error apart from a transport failure.",
+      "oneOf": [
+        {
+          "description": "The handler succeeded; carries the response value.",
+          "type": "object",
+          "properties": {
+            "Ok": true
+          },
+          "required": [
+            "Ok"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "description": "The command was denied or the handler failed; carries the reason.",
+          "type": "object",
+          "properties": {
+            "Err": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "Err"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  }
+}

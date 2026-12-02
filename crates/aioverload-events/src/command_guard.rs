@@ -1,0 +1,1029 @@
+//! The consumer-side command guard: every command becomes a verified,
+//! authorized, audited, idempotent decision — or a denial (ADR-0016).
+//!
+//! [`CommandGuard`] is the messaging twin of the HTTP guard. Where the HTTP
+//! guard turns a request into a Cedar decision, the command guard turns a
+//! received message into one, in this order — every failure fails closed:
+//!
+//! 1. the subject and the envelope parse (an unparsable command is denied,
+//!    never executed);
+//! 2. the [`PROOF_HEADER`] proof verifies
+//!    through the [`ProofVerifier`] port (IAM's public-key verifier in
+//!    production): the `aud` claim must equal the subject the message
+//!    arrived on, the `payload_hash` claim must equal the sha256 of the
+//!    received bytes, and the proof must be unexpired — an ordinary token
+//!    without these bindings is not a command proof and is denied;
+//! 3. the best-effort jti replay cache short-circuits a proof this instance
+//!    already completed (it replays the recorded outcome; it is never the
+//!    authority — see step 7);
+//! 4. the subject resolves against the declared
+//!    [`CommandRegistry`] — a command with
+//!    no contract is denied before anything runs;
+//! 5. an agent's ADR-0012 delegation chain verifies through the
+//!    [`DelegationSource`] port: the delegation exists, is unrevoked and
+//!    unexpired, agent and delegator match the proof, and the proof's scopes
+//!    are a subset of the delegation's. A chain-valid agent then evaluates
+//!    **on behalf of its delegator** — roles stripped (roles are never
+//!    delegated), the delegation's fresh scopes on the principal — exactly
+//!    the platform's reference pattern;
+//! 6. the Cedar decision over the command contract runs through the
+//!    [`CommandAuthorizer`] port, and the allow is audited through the
+//!    [`CommandAuditSink`] port — an allow that cannot be audited is
+//!    withdrawn and the handler never runs;
+//! 7. the service's [`IdempotencyStore`] decides: a completed command
+//!    replays its recorded outcome, a reserved one is retried later, and
+//!    only a `Fresh` reservation runs the handler — the decision to execute
+//!    is atomic with the outcome record at the service, which is the only
+//!    authority (the jti cache above and the transport's `Nats-Msg-Id` are
+//!    bounded shortcuts, never the mechanism);
+//! 8. the handler runs with the *verified* principal — never a payload
+//!    identity — and the outcome is recorded and answered.
+//!
+//! # Serving: one queue group, two transports
+//!
+//! [`CommandGuard::serve`] consumes core NATS through a **queue group**:
+//! every instance of the owning service joins the *same* group on the
+//! command filter, so the server delivers each command to exactly one
+//! instance. A second, distinct group would process every command twice —
+//! queue groups are for commands, duplicate groups are for events. Responses
+//! travel on the request's `_INBOX` reply subject (see the
+//! [`command`](crate::command) module documentation: an unguessable
+//! capability, not a confidentiality boundary).
+//!
+//! [`CommandGuard::serve_stream`] consumes a JetStream durable pull consumer
+//! on a **WorkQueue**-retention command stream — again one durable name
+//! shared by every instance. A final outcome (executed, replayed, denied)
+//! acknowledges the message; a transient failure (a source the decision
+//! needed could not answer, an allow that could not be audited, a store that
+//! could not record) negatively acknowledges it for redelivery after the
+//! guard's nak delay. Facts and lifecycle events stay on Limits-retention
+//! streams — commands never share their streams (see
+//! [`crate::command`]).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use aioverload_shared::tracing;
+use async_nats::HeaderMap;
+use futures::StreamExt;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use uuid::Uuid;
+
+use crate::SharedResult;
+use crate::bus::EventBus;
+use crate::command::{
+    CommandAuditEvent, CommandAuditKind, CommandAuditSink, CommandAuthorizer, CommandBegin,
+    CommandDecision, CommandRegistry, DelegationSource, EffectivePrincipal, IdempotencyStore,
+    PROOF_HEADER, ProofVerifier, PublisherClaims, payload_hash,
+};
+use crate::events::EventEnvelope;
+use crate::stream::Consumer;
+use crate::subject::{Subject, SubjectFilter};
+
+/// The default lifetime of a jti cache entry: the proof TTL. Beyond it the
+/// proof itself is dead, so the entry can never match again.
+const DEFAULT_JTI_TTL: Duration = Duration::from_secs(60);
+
+/// The default redelivery delay for a transiently failed durable command.
+const DEFAULT_NAK_DELAY: Duration = Duration::from_secs(5);
+
+/// The cap on jti cache entries; beyond it new entries are simply not
+/// cached — the cache is best-effort by contract.
+const JTI_CACHE_CAP: usize = 10_000;
+
+/// A command handed to the handler: everything the guard verified, nothing
+/// it did not.
+#[derive(Debug)]
+pub struct CommandRequest<T> {
+    /// The command envelope id — the idempotence and correlation key.
+    pub command_id: Uuid,
+    /// The concrete subject the command arrived on.
+    pub subject: Subject,
+    /// The resource id from the subject (the decision's resource, never a
+    /// payload value).
+    pub resource_id: String,
+    /// The command envelope with its typed payload.
+    pub envelope: EventEnvelope<T>,
+    /// The verified effective principal (the delegator for a chain-verified
+    /// agent, with roles stripped and the delegation's scopes).
+    pub principal: EffectivePrincipal,
+}
+
+/// The consumer-side command guard; see the [module documentation](self)
+/// for the pipeline and the serving topology.
+///
+/// The guard is transport-facing and storage-free: identity, authorization,
+/// audit and idempotence plug in through the ports of [`crate::command`], so
+/// the owning service composes its own IAM wiring and its own store.
+pub struct CommandGuard {
+    /// The declared command contracts.
+    registry: CommandRegistry,
+    /// The proof verifier (IAM's public-key verifier in production).
+    verifier: Arc<dyn ProofVerifier>,
+    /// The delegation loader for the chain verification.
+    delegations: Arc<dyn DelegationSource>,
+    /// The Cedar decision engine.
+    authorizer: Arc<dyn CommandAuthorizer>,
+    /// The audit sink.
+    audit: Arc<dyn CommandAuditSink>,
+    /// The idempotence store of the owning service — the only authority on
+    /// whether a command executes.
+    store: Arc<dyn IdempotencyStore>,
+    /// The service name audit events are attributed to.
+    service: String,
+    /// The best-effort replay cache: proof jti → the recorded outcome bytes
+    /// and when they were cached. Only ever a shortcut — the store decides.
+    jti: Mutex<HashMap<Uuid, (Vec<u8>, Instant)>>,
+    /// How long a jti entry lives (the proof TTL).
+    jti_ttl: Duration,
+    /// The redelivery delay for a transiently failed durable command.
+    nak_delay: Duration,
+}
+
+/// What one processed command leaves behind: the reply bytes, and whether
+/// the outcome is final or transiently failed.
+enum CommandFlow {
+    /// Executed, replayed or denied for good: reply (core) or ack (stream).
+    Final(Vec<u8>),
+    /// A source the decision needed failed: reply with the error (core) or
+    /// nak for redelivery (stream). The handler never ran.
+    Transient(Vec<u8>),
+}
+
+impl CommandGuard {
+    /// Assembles the guard over its ports; `service` names the guarding
+    /// service in audit events.
+    #[must_use]
+    pub fn new(
+        registry: CommandRegistry,
+        verifier: Arc<dyn ProofVerifier>,
+        delegations: Arc<dyn DelegationSource>,
+        authorizer: Arc<dyn CommandAuthorizer>,
+        audit: Arc<dyn CommandAuditSink>,
+        store: Arc<dyn IdempotencyStore>,
+        service: impl Into<String>,
+    ) -> Self {
+        CommandGuard {
+            registry,
+            verifier,
+            delegations,
+            authorizer,
+            audit,
+            store,
+            service: service.into(),
+            jti: Mutex::new(HashMap::new()),
+            jti_ttl: DEFAULT_JTI_TTL,
+            nak_delay: DEFAULT_NAK_DELAY,
+        }
+    }
+
+    /// Overrides the jti cache entry lifetime (default: 60 s, the proof
+    /// TTL).
+    #[must_use]
+    pub fn with_jti_ttl(mut self, ttl: Duration) -> Self {
+        self.jti_ttl = ttl;
+        self
+    }
+
+    /// Overrides the redelivery delay of a transiently failed durable
+    /// command (default: 5 s).
+    #[must_use]
+    pub fn with_nak_delay(mut self, delay: Duration) -> Self {
+        self.nak_delay = delay;
+        self
+    }
+
+    /// The declared command contracts.
+    #[must_use]
+    pub fn registry(&self) -> &CommandRegistry {
+        &self.registry
+    }
+
+    /// Serves commands over core NATS through a queue group: every instance
+    /// of the service joins the *same* `queue_group` on `filter`, so each
+    /// command is delivered to exactly one instance. Responses travel on the
+    /// request's `_INBOX` reply subject; a command published without a reply
+    /// subject is still processed, its response dropped.
+    ///
+    /// This future runs until the subscription ends; run it inside a spawned
+    /// task.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the subscription cannot be established — the
+    /// only way `serve` stops. Individual command failures are answered to
+    /// the caller, and a response that cannot be sent is logged and skipped
+    /// while the loop keeps serving.
+    pub async fn serve<T, R, F, Fut>(
+        &self,
+        bus: &EventBus,
+        filter: &SubjectFilter,
+        queue_group: &str,
+        handler: F,
+    ) -> SharedResult<()>
+    where
+        T: DeserializeOwned,
+        R: Serialize,
+        F: Fn(CommandRequest<T>) -> Fut,
+        Fut: std::future::Future<Output = SharedResult<R>>,
+    {
+        let mut subscriber = bus
+            .client()
+            .queue_subscribe(filter.to_string(), queue_group.to_string())
+            .await
+            .map_err(|e| format!("failed to subscribe to `{filter}`: {e}"))?;
+        tracing::info!(filter = %filter, queue_group, "serving commands");
+        while let Some(message) = subscriber.next().await {
+            let flow = self
+                .process(
+                    &message.subject,
+                    message.headers.as_ref(),
+                    &message.payload,
+                    &handler,
+                )
+                .await;
+            let bytes = match flow {
+                CommandFlow::Final(bytes) | CommandFlow::Transient(bytes) => bytes,
+            };
+            let Some(reply) = message.reply else {
+                tracing::debug!(
+                    subject = %message.subject,
+                    "the command carried no reply subject; its response is dropped"
+                );
+                continue;
+            };
+            if let Err(error) = bus.client().publish(reply, bytes.into()).await {
+                tracing::warn!(
+                    subject = %message.subject,
+                    error = %error,
+                    "the command response could not be sent; continuing to serve"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Serves commands from a JetStream durable pull consumer on a
+    /// WorkQueue-retention command stream: every instance of the service
+    /// shares the *same* durable name, so each command is processed by
+    /// exactly one instance. A final outcome acknowledges the message; a
+    /// transient failure negatively acknowledges it for redelivery after
+    /// the guard's nak delay.
+    ///
+    /// This future runs until the consumer's message stream ends; run it
+    /// inside a spawned task.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the pull cannot be established; individual
+    /// command failures are acknowledged or negatively acknowledged, never
+    /// fatal to the loop.
+    pub async fn serve_stream<T, R, F, Fut>(
+        &self,
+        consumer: &Consumer,
+        handler: F,
+    ) -> SharedResult<()>
+    where
+        T: DeserializeOwned,
+        R: Serialize,
+        F: Fn(CommandRequest<T>) -> Fut,
+        Fut: std::future::Future<Output = SharedResult<R>>,
+    {
+        let mut messages = consumer.raw_messages().await?;
+        tracing::info!("serving durable commands");
+        while let Some(message) = messages.next().await {
+            let message = match message {
+                Ok(message) => message,
+                Err(error) => {
+                    tracing::warn!(error = %error, "the command pull failed; continuing");
+                    continue;
+                }
+            };
+            let flow = self
+                .process(
+                    &message.subject,
+                    message.headers.as_ref(),
+                    &message.payload,
+                    &handler,
+                )
+                .await;
+            match flow {
+                CommandFlow::Final(_) => {
+                    if let Err(error) = message.ack().await {
+                        // The redelivery this causes replays the recorded
+                        // outcome — the store is the authority.
+                        tracing::warn!(error = %error, "a command ack could not be delivered");
+                    }
+                }
+                CommandFlow::Transient(_) => {
+                    if let Err(error) = message
+                        .ack_with(async_nats::jetstream::AckKind::Nak(Some(self.nak_delay)))
+                        .await
+                    {
+                        tracing::warn!(error = %error, "a command nak could not be delivered");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The full pipeline of one received command; see the [module
+    /// documentation](self). Every path is fail-closed, and the proof is
+    /// never logged.
+    async fn process<T, R, F, Fut>(
+        &self,
+        raw_subject: &str,
+        headers: Option<&HeaderMap>,
+        payload: &[u8],
+        handler: &F,
+    ) -> CommandFlow
+    where
+        T: DeserializeOwned,
+        R: Serialize,
+        F: Fn(CommandRequest<T>) -> Fut,
+        Fut: std::future::Future<Output = SharedResult<R>>,
+    {
+        // 1. the subject parses.
+        let subject = match Subject::parse(raw_subject) {
+            Ok(subject) => subject,
+            Err(error) => {
+                return self
+                    .deny_final(
+                        "events.command.malformed",
+                        raw_subject,
+                        None,
+                        None,
+                        format!("the command subject does not parse: {error}"),
+                        Uuid::nil(),
+                    )
+                    .await;
+            }
+        };
+        // 2. the envelope parses (its id is the idempotence/correlation key;
+        // its identity fields are never trusted).
+        let envelope: EventEnvelope<T> = match serde_json::from_slice(payload) {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                return self
+                    .deny_final(
+                        "events.command.malformed",
+                        raw_subject,
+                        None,
+                        None,
+                        format!("the command envelope does not parse: {error}"),
+                        Uuid::nil(),
+                    )
+                    .await;
+            }
+        };
+        let command_id = envelope.id;
+        // 3. the proof header is present.
+        let proof = match headers.and_then(|headers| headers.get(PROOF_HEADER)) {
+            Some(proof) => proof.to_string(),
+            None => {
+                return self
+                    .deny_final(
+                        "events.command.authentication",
+                        raw_subject,
+                        None,
+                        None,
+                        "the command carries no publisher proof".to_string(),
+                        command_id,
+                    )
+                    .await;
+            }
+        };
+        // 4. the proof verifies (signature and expiry, at the port).
+        let claims = match self.verifier.verify(&proof).await {
+            Ok(claims) => claims,
+            Err(error) => {
+                return self
+                    .deny_final(
+                        "events.command.authentication",
+                        raw_subject,
+                        None,
+                        None,
+                        format!("the publisher proof failed verification: {error}"),
+                        command_id,
+                    )
+                    .await;
+            }
+        };
+        // 5. the bindings match the received message: exact subject, exact
+        // payload bytes, unexpired. A token without the bindings is an
+        // ordinary token, not a command proof.
+        if let Some(denial) = Self::check_bindings(&claims, raw_subject, payload) {
+            return self
+                .deny_final(
+                    "events.command.authentication",
+                    raw_subject,
+                    Some(&claims),
+                    None,
+                    denial,
+                    command_id,
+                )
+                .await;
+        }
+        // 6. the best-effort jti fast path: this instance already completed
+        // this exact proof — replay the recorded outcome.
+        if let Some(outcome) = self.jti_lookup(&claims.token_id) {
+            self.audit_replay(&claims, &subject, command_id).await;
+            return CommandFlow::Final(outcome);
+        }
+        // 7. the subject resolves against the declared contracts.
+        let Some(resolved) = self.registry.resolve(&subject) else {
+            return self
+                .deny_final(
+                    "events.command.undeclared",
+                    raw_subject,
+                    Some(&claims),
+                    None,
+                    format!("no action/resource contract is declared for `{raw_subject}`"),
+                    command_id,
+                )
+                .await;
+        };
+        let contract = resolved.contract;
+        let resource = format!("{}::{}", contract.resource_kind, resolved.resource_id);
+        // 8. the delegation chain verifies (ADR-0012), and a chain-valid
+        // agent evaluates on behalf of its delegator.
+        let principal = match self.verify_chain(&claims, &proof).await {
+            Ok(principal) => principal,
+            Err(ChainFailure::Denied(reason)) => {
+                return self
+                    .deny_final(
+                        &contract.action,
+                        raw_subject,
+                        Some(&claims),
+                        Some(&resource),
+                        reason,
+                        command_id,
+                    )
+                    .await;
+            }
+            Err(ChainFailure::Source(error)) => {
+                return self
+                    .transient(
+                        &contract.action,
+                        raw_subject,
+                        Some(&claims),
+                        Some(&resource),
+                        error,
+                        command_id,
+                    )
+                    .await;
+            }
+        };
+        // 9. the Cedar decision over the command contract.
+        let decision = CommandDecision {
+            principal: &principal,
+            action: &contract.action,
+            resource_kind: &contract.resource_kind,
+            resource_id: &resolved.resource_id,
+            subject: &subject,
+        };
+        let authorization = match self.authorizer.authorize(&decision).await {
+            Ok(authorization) => authorization,
+            Err(error) => {
+                return self
+                    .transient(
+                        &contract.action,
+                        raw_subject,
+                        Some(&claims),
+                        Some(&resource),
+                        format!("the authorization could not be evaluated: {error}"),
+                        command_id,
+                    )
+                    .await;
+            }
+        };
+        if !authorization.allowed {
+            return self
+                .deny_final(
+                    &contract.action,
+                    raw_subject,
+                    Some(&claims),
+                    Some(&resource),
+                    authorization.reason,
+                    command_id,
+                )
+                .await;
+        }
+        // 10. the allow is audited — or withdrawn.
+        let allow = with_chain(
+            self.event(
+                CommandAuditKind::Allow,
+                &contract.action,
+                raw_subject,
+                Some(&resource),
+            )
+            .for_principal(claims.subject)
+            .for_command(command_id)
+            .with_reason(authorization.reason),
+            &claims,
+        );
+        if let Err(error) = self.audit.audit(&allow).await {
+            tracing::error!(error = %error, "a command allow could not be audited");
+            return self
+                .transient(
+                    &contract.action,
+                    raw_subject,
+                    Some(&claims),
+                    Some(&resource),
+                    "the allow could not be audited, so it was withdrawn".to_string(),
+                    command_id,
+                )
+                .await;
+        }
+        // 11. the store decides: replay, wait, or execute.
+        let outcome = match self.store.begin(command_id).await {
+            Ok(CommandBegin::Replay(outcome)) => {
+                self.jti_learn(&claims.token_id, &outcome);
+                self.audit_replay(&claims, &subject, command_id).await;
+                return CommandFlow::Final(outcome);
+            }
+            Ok(CommandBegin::InProgress) => {
+                return self
+                    .transient(
+                        &contract.action,
+                        raw_subject,
+                        Some(&claims),
+                        Some(&resource),
+                        "the command is being processed; retry later".to_string(),
+                        command_id,
+                    )
+                    .await;
+            }
+            Ok(CommandBegin::Fresh) => {
+                let request = CommandRequest {
+                    command_id,
+                    subject: subject.clone(),
+                    resource_id: resolved.resource_id.clone(),
+                    envelope,
+                    principal,
+                };
+                match handler(request).await {
+                    Ok(response) => match serde_json::to_vec(&crate::command::CommandReply::ok(
+                        command_id, response,
+                    )) {
+                        Ok(bytes) => bytes,
+                        Err(error) => serde_json::to_vec(&crate::command::CommandReply::<
+                            serde_json::Value,
+                        >::err(
+                            command_id,
+                            format!("the command response could not be serialized: {error}"),
+                        ))
+                        .expect("a string error reply always serializes"),
+                    },
+                    Err(error) => serde_json::to_vec(&crate::command::CommandReply::<
+                        serde_json::Value,
+                    >::err(
+                        command_id, error.to_string()
+                    ))
+                    .expect("a string error reply always serializes"),
+                }
+            }
+            Err(error) => {
+                return self
+                    .transient(
+                        &contract.action,
+                        raw_subject,
+                        Some(&claims),
+                        Some(&resource),
+                        format!("the idempotence store could not decide: {error}"),
+                        command_id,
+                    )
+                    .await;
+            }
+        };
+        // 12. the outcome is recorded — atomically with the service's state
+        // change where the service has one (see the port's contract).
+        if let Err(error) = self.store.complete(command_id, &outcome).await {
+            tracing::error!(error = %error, command_id = %command_id, "a command outcome could not be recorded");
+            return self
+                .transient(
+                    &contract.action,
+                    raw_subject,
+                    Some(&claims),
+                    Some(&resource),
+                    "the command outcome could not be recorded; a redelivery replays or safely re-executes it"
+                        .to_string(),
+                    command_id,
+                )
+                .await;
+        }
+        self.jti_learn(&claims.token_id, &outcome);
+        CommandFlow::Final(outcome)
+    }
+
+    /// The proof bindings: exact subject, exact payload bytes, unexpired.
+    /// `None` means the bindings hold.
+    fn check_bindings(
+        claims: &PublisherClaims,
+        raw_subject: &str,
+        payload: &[u8],
+    ) -> Option<String> {
+        match &claims.audience {
+            None => {
+                return Some(
+                    "the token carries no audience binding; an ordinary token is not a command proof"
+                        .to_string(),
+                );
+            }
+            Some(audience) if audience != raw_subject => {
+                return Some(format!(
+                    "the proof names another audience, not `{raw_subject}`"
+                ));
+            }
+            Some(_) => {}
+        }
+        let expected = payload_hash(payload);
+        match &claims.payload_hash {
+            None => {
+                return Some(
+                    "the token carries no payload binding; an ordinary token is not a command proof"
+                        .to_string(),
+                );
+            }
+            Some(bound) if bound != &expected => {
+                return Some("the proof does not cover these payload bytes".to_string());
+            }
+            Some(_) => {}
+        }
+        if claims.expires_at <= chrono::Utc::now() {
+            return Some("the proof expired".to_string());
+        }
+        None
+    }
+
+    /// The ADR-0012 chain verification: an agent always acts through a
+    /// delegation, the record must exist, be unrevoked and unexpired, agent
+    /// and delegator must match the proof, and the proof's scopes must stay
+    /// within the delegation's. A valid chain evaluates on behalf of the
+    /// delegator — roles stripped, the delegation's fresh scopes.
+    async fn verify_chain(
+        &self,
+        claims: &PublisherClaims,
+        proof: &str,
+    ) -> Result<EffectivePrincipal, ChainFailure> {
+        let direct = || EffectivePrincipal {
+            id: claims.subject,
+            kind: claims.kind,
+            roles: Vec::new(),
+            scopes: claims.scopes.clone(),
+            on_behalf_of: None,
+        };
+        let Some(actor) = &claims.on_behalf_of else {
+            if claims.kind == crate::command::PublisherKind::Agent {
+                return Err(ChainFailure::Denied(
+                    "an agent always acts through a delegation; the proof names none".to_string(),
+                ));
+            }
+            return Ok(direct());
+        };
+        let Some(delegation_id) = actor.delegation_id else {
+            return Err(ChainFailure::Denied(
+                "the proof names an actor without a delegation record id — the chain cannot be verified"
+                    .to_string(),
+            ));
+        };
+        let delegation = match self.delegations.delegation(delegation_id, proof).await {
+            Ok(Some(delegation)) => delegation,
+            Ok(None) => {
+                return Err(ChainFailure::Denied(
+                    "the delegation no longer exists".to_string(),
+                ));
+            }
+            Err(error) => {
+                return Err(ChainFailure::Source(format!(
+                    "the delegation could not be loaded; the guard fails closed: {error}"
+                )));
+            }
+        };
+        if delegation.revoked {
+            return Err(ChainFailure::Denied(
+                "the delegation was revoked".to_string(),
+            ));
+        }
+        if delegation.expires_at <= chrono::Utc::now() {
+            return Err(ChainFailure::Denied("the delegation expired".to_string()));
+        }
+        if delegation.agent_id != claims.subject {
+            return Err(ChainFailure::Denied(
+                "the proof's agent does not match its delegation — the chain is broken".to_string(),
+            ));
+        }
+        if delegation.delegator_id != actor.id {
+            return Err(ChainFailure::Denied(
+                "the proof's delegator does not match its delegation — the chain is broken"
+                    .to_string(),
+            ));
+        }
+        if !claims
+            .scopes
+            .iter()
+            .all(|scope| delegation.scopes.contains(scope))
+        {
+            return Err(ChainFailure::Denied(
+                "the proof's scopes exceed its delegation".to_string(),
+            ));
+        }
+        // Evaluate on behalf of: the delegator is the authority being
+        // exercised — roles are never delegated (stripped, so no chain
+        // escalates to admin), and the delegation's fresh scopes ride the
+        // principal (the record is the source of truth over the claims).
+        Ok(EffectivePrincipal {
+            id: delegation.delegator_id,
+            kind: actor.kind,
+            roles: Vec::new(),
+            scopes: delegation.scopes.clone(),
+            on_behalf_of: Some(crate::command::DelegationActor {
+                id: delegation.delegator_id,
+                kind: actor.kind,
+                delegation_id: Some(delegation.id),
+            }),
+        })
+    }
+
+    /// The jti fast path: the outcome this instance recorded for the proof,
+    /// when it is still fresh.
+    fn jti_lookup(&self, token_id: &Uuid) -> Option<Vec<u8>> {
+        let mut cache = self
+            .jti
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let ttl = self.jti_ttl;
+        cache.retain(|_, (_, at)| at.elapsed() < ttl);
+        cache.get(token_id).map(|(outcome, _)| outcome.clone())
+    }
+
+    /// Learns a completed proof into the jti cache (best-effort: capped,
+    /// expiring, never authoritative).
+    fn jti_learn(&self, token_id: &Uuid, outcome: &[u8]) {
+        let mut cache = self
+            .jti
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if cache.len() >= JTI_CACHE_CAP && !cache.contains_key(token_id) {
+            return;
+        }
+        cache.insert(*token_id, (outcome.to_vec(), Instant::now()));
+    }
+
+    /// Builds an audit event attributed to this service, on this subject.
+    fn event(
+        &self,
+        kind: CommandAuditKind,
+        action: &str,
+        raw_subject: &str,
+        resource: Option<&str>,
+    ) -> CommandAuditEvent {
+        let event = CommandAuditEvent::new(kind, &self.service)
+            .with_action(action)
+            .on_subject(raw_subject);
+        match resource {
+            Some(resource) => event.with_resource(resource),
+            None => event.with_resource(raw_subject),
+        }
+    }
+
+    /// Audits an idempotent replay: allowed, and the reason says why no
+    /// handler ran.
+    async fn audit_replay(&self, claims: &PublisherClaims, subject: &Subject, command_id: Uuid) {
+        let event = with_chain(
+            self.event(
+                CommandAuditKind::Allow,
+                "events.command.replay",
+                &subject.to_string(),
+                None,
+            )
+            .for_principal(claims.subject)
+            .for_command(command_id)
+            .with_reason("idempotent replay: the recorded outcome stands, the handler did not run"),
+            claims,
+        );
+        if let Err(error) = self.audit.audit(&event).await {
+            tracing::warn!(error = %error, "a replay could not be audited");
+        }
+    }
+
+    /// Audits a denial and returns the final flow carrying the error reply.
+    /// An audit failure is logged — the decision was deny either way.
+    async fn deny_final(
+        &self,
+        action: &str,
+        raw_subject: &str,
+        claims: Option<&PublisherClaims>,
+        resource: Option<&str>,
+        reason: String,
+        command_id: Uuid,
+    ) -> CommandFlow {
+        let mut event = self
+            .event(CommandAuditKind::Deny, action, raw_subject, resource)
+            .with_reason(reason.clone());
+        if command_id != Uuid::nil() {
+            event = event.for_command(command_id);
+        }
+        if let Some(claims) = claims {
+            event = with_chain(event.for_principal(claims.subject), claims);
+        }
+        if let Err(error) = self.audit.audit(&event).await {
+            tracing::warn!(error = %error, "a command deny could not be audited");
+        }
+        CommandFlow::Final(reply_err(command_id, reason))
+    }
+
+    /// Builds the error reply bytes for a transient failure and audits the
+    /// denial-of-service (a failure to audit it is logged — the safe
+    /// outcome already stands: the handler did not run).
+    async fn transient(
+        &self,
+        action: &str,
+        raw_subject: &str,
+        claims: Option<&PublisherClaims>,
+        resource: Option<&str>,
+        reason: String,
+        command_id: Uuid,
+    ) -> CommandFlow {
+        let mut event = self
+            .event(CommandAuditKind::Deny, action, raw_subject, resource)
+            .with_reason(format!(
+                "transient failure, the command was not executed: {reason}"
+            ));
+        if command_id != Uuid::nil() {
+            event = event.for_command(command_id);
+        }
+        if let Some(claims) = claims {
+            event = with_chain(event.for_principal(claims.subject), claims);
+        }
+        if let Err(error) = self.audit.audit(&event).await {
+            tracing::warn!(error = %error, "a transient command failure could not be audited");
+        }
+        CommandFlow::Transient(reply_err(command_id, reason))
+    }
+}
+
+/// A chain verification failure: a denial (the chain is broken) or a source
+/// error (the delegation could not be loaded — fail closed, retry later).
+enum ChainFailure {
+    /// The chain is broken; the reason names the break.
+    Denied(String),
+    /// The delegation source could not answer.
+    Source(String),
+}
+
+/// The error reply bytes for a command that never produced a handler
+/// outcome.
+fn reply_err(command_id: Uuid, reason: String) -> Vec<u8> {
+    serde_json::to_vec(&crate::command::CommandReply::<serde_json::Value>::err(
+        command_id, reason,
+    ))
+    .expect("a string error reply always serializes")
+}
+
+/// Sets the on-behalf-of chain fields of an audit event from the verified
+/// claims: the delegator as the actor, the delegation record id.
+fn with_chain(mut event: CommandAuditEvent, claims: &PublisherClaims) -> CommandAuditEvent {
+    if let Some(actor) = &claims.on_behalf_of {
+        event.actor_id = Some(actor.id);
+        event.delegation_id = actor.delegation_id;
+    }
+    event
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::{CommandContract, CommandWho, PublisherKind};
+    use crate::subject::Version;
+
+    /// A registry with one exec contract, for the unit tests below.
+    fn registry() -> CommandRegistry {
+        CommandRegistry::new(vec![CommandContract {
+            domain: "sandbox".to_string(),
+            version: Version::V0,
+            kind: "env".to_string(),
+            verb: "exec".to_string(),
+            action: "sandbox.env.exec".to_string(),
+            resource_kind: "Environment".to_string(),
+            who: CommandWho::default(),
+        }])
+        .expect("the test registry builds")
+    }
+
+    #[test]
+    fn bindings_require_a_command_proof() {
+        let subject = "sandbox.v0.env.abc.cmd.exec";
+        let payload = b"{}";
+        let mut claims = PublisherClaims {
+            subject: Uuid::now_v7(),
+            kind: PublisherKind::Machine,
+            scopes: Vec::new(),
+            on_behalf_of: None,
+            audience: None,
+            payload_hash: None,
+            token_id: Uuid::now_v7(),
+            expires_at: chrono::Utc::now() + chrono::Duration::seconds(30),
+        };
+        // An ordinary token (no bindings) is not a command proof.
+        assert!(CommandGuard::check_bindings(&claims, subject, payload).is_some());
+        claims.audience = Some(subject.to_string());
+        assert!(CommandGuard::check_bindings(&claims, subject, payload).is_some());
+        claims.payload_hash = Some(payload_hash(payload));
+        assert!(CommandGuard::check_bindings(&claims, subject, payload).is_none());
+        // Wrong subject, wrong payload, expired: every binding bites.
+        assert!(
+            CommandGuard::check_bindings(&claims, "sandbox.v0.env.abc.cmd.destroy", payload)
+                .is_some()
+        );
+        assert!(CommandGuard::check_bindings(&claims, subject, b"{\"other\":true}").is_some());
+        claims.expires_at = chrono::Utc::now() - chrono::Duration::seconds(1);
+        assert!(CommandGuard::check_bindings(&claims, subject, payload).is_some());
+    }
+
+    #[test]
+    fn the_jti_cache_is_bounded_and_expiring() {
+        let guard = CommandGuard::new(
+            registry(),
+            Arc::new(Unreachable),
+            Arc::new(Unreachable),
+            Arc::new(Unreachable),
+            Arc::new(Unreachable),
+            Arc::new(Unreachable),
+            "test",
+        )
+        .with_jti_ttl(Duration::from_millis(20));
+        let jti = Uuid::now_v7();
+        assert!(guard.jti_lookup(&jti).is_none());
+        guard.jti_learn(&jti, b"outcome");
+        assert_eq!(guard.jti_lookup(&jti), Some(b"outcome".to_vec()));
+        std::thread::sleep(Duration::from_millis(30));
+        assert!(
+            guard.jti_lookup(&jti).is_none(),
+            "entries expire with the proof TTL"
+        );
+    }
+
+    /// A port that panics when reached — the unit tests never touch the
+    /// network-facing ports.
+    struct Unreachable;
+
+    impl crate::command::ProofVerifier for Unreachable {
+        fn verify<'a>(
+            &'a self,
+            _proof: &'a str,
+        ) -> crate::command::BoxFuture<'a, SharedResult<PublisherClaims>> {
+            Box::pin(async { unreachable!("the unit tests never verify") })
+        }
+    }
+
+    impl DelegationSource for Unreachable {
+        fn delegation<'a>(
+            &'a self,
+            _delegation_id: Uuid,
+            _proof: &'a str,
+        ) -> crate::command::BoxFuture<'a, SharedResult<Option<crate::command::CommandDelegation>>>
+        {
+            Box::pin(async { unreachable!("the unit tests never load delegations") })
+        }
+    }
+
+    impl CommandAuthorizer for Unreachable {
+        fn authorize<'a>(
+            &'a self,
+            _decision: &'a CommandDecision<'a>,
+        ) -> crate::command::BoxFuture<'a, SharedResult<crate::command::CommandAuthorization>>
+        {
+            Box::pin(async { unreachable!("the unit tests never authorize") })
+        }
+    }
+
+    impl crate::command::CommandAuditSink for Unreachable {
+        fn audit<'a>(
+            &'a self,
+            _event: &'a CommandAuditEvent,
+        ) -> crate::command::BoxFuture<'a, SharedResult<()>> {
+            Box::pin(async { unreachable!("the unit tests never audit") })
+        }
+    }
+
+    impl IdempotencyStore for Unreachable {
+        fn begin<'a>(
+            &'a self,
+            _command_id: Uuid,
+        ) -> crate::command::BoxFuture<'a, SharedResult<CommandBegin>> {
+            Box::pin(async { unreachable!("the unit tests never begin") })
+        }
+
+        fn complete<'a>(
+            &'a self,
+            _command_id: Uuid,
+            _outcome: &'a [u8],
+        ) -> crate::command::BoxFuture<'a, SharedResult<()>> {
+            Box::pin(async { unreachable!("the unit tests never complete") })
+        }
+    }
+}

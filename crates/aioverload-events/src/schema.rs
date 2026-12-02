@@ -7,7 +7,9 @@
 //! module generates one JSON Schema (via schemars) for
 //!
 //! - the envelope, with its payload treated as opaque JSON
-//!   (`contracts/schemas/envelope.schema.json`), and
+//!   (`contracts/schemas/envelope.schema.json`),
+//! - the command reply, with its outcome treated as opaque JSON
+//!   (`contracts/schemas/command.reply.schema.json`), and
 //! - every lifecycle event payload, named after its subject
 //!   (`contracts/schemas/sandbox.v0.env.created.schema.json`, ...).
 //!
@@ -76,15 +78,32 @@ pub fn lifecycle_contracts() -> SharedResult<Vec<EventContract>> {
         .collect()
 }
 
-/// All the event contracts of the crate: the envelope first, then the lifecycle
-/// events in registry order. This is exactly the set of files that must be committed
-/// under [`CONTRACTS_DIR`].
+/// The contract of the command reply: the correlated response every guarded
+/// command answers on its `_INBOX` reply subject, with the outcome treated
+/// as opaque JSON (its shape is the response contract of each command).
 ///
 /// # Errors
 ///
-/// Same as [`envelope_contract`] and [`lifecycle_contracts`].
+/// Returns an error if the schema cannot be serialized (cannot happen with
+/// JSON schemas, but the boundary stays honest).
+pub fn command_reply_contract() -> SharedResult<EventContract> {
+    let schema = schemars::schema_for!(crate::command::CommandReply<Value>);
+    Ok(EventContract {
+        file_name: "command.reply.schema.json".to_owned(),
+        schema_json: render(&schema)?,
+    })
+}
+
+/// All the event contracts of the crate: the envelope first, then the
+/// command reply, then the lifecycle events in registry order. This is
+/// exactly the set of files that must be committed under [`CONTRACTS_DIR`].
+///
+/// # Errors
+///
+/// Same as [`envelope_contract`], [`command_reply_contract`] and
+/// [`lifecycle_contracts`].
 pub fn contracts() -> SharedResult<Vec<EventContract>> {
-    let mut all = vec![envelope_contract()?];
+    let mut all = vec![envelope_contract()?, command_reply_contract()?];
     all.extend(lifecycle_contracts()?);
     Ok(all)
 }
@@ -129,6 +148,7 @@ mod tests {
             names,
             [
                 "envelope.schema.json",
+                "command.reply.schema.json",
                 "sandbox.v0.env.created.schema.json",
                 "sandbox.v0.env.ready.schema.json",
                 "sandbox.v0.env.destroyed.schema.json",

@@ -4,43 +4,6 @@
   "description": "Payload of the `run.v0.completed` lifecycle event.",
   "type": "object",
   "properties": {
-    "agent_id": {
-      "description": "Agent that ran, when there is one.",
-      "type": [
-        "string",
-        "null"
-      ],
-      "format": "uuid"
-    },
-    "duration_ms": {
-      "description": "Wall-clock duration of the run in milliseconds.",
-      "type": [
-        "integer",
-        "null"
-      ],
-      "format": "uint64",
-      "minimum": 0
-    },
-    "exit_code": {
-      "description": "Harness exit code, when the harness provides one.",
-      "type": [
-        "integer",
-        "null"
-      ],
-      "format": "int32"
-    },
-    "metadata": {
-      "description": "Free-form extension data.",
-      "type": "object",
-      "additionalProperties": {
-        "type": "string"
-      },
-      "default": {}
-    },
-    "outcome": {
-      "description": "How the run ended.",
-      "$ref": "#/$defs/RunOutcome"
-    },
     "run_id": {
       "description": "Id of the finished run.",
       "type": "string",
@@ -53,6 +16,43 @@
         "null"
       ],
       "format": "uuid"
+    },
+    "agent_id": {
+      "description": "Agent that ran, when there is one.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    },
+    "outcome": {
+      "description": "How the run ended.",
+      "$ref": "#/$defs/RunOutcome"
+    },
+    "exit_code": {
+      "description": "Harness exit code, when the harness provides one.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "int32"
+    },
+    "duration_ms": {
+      "description": "Wall-clock duration of the run in milliseconds.",
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0
+    },
+    "metadata": {
+      "description": "Free-form extension data.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
     }
   },
   "required": [

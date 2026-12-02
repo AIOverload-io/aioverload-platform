@@ -14,6 +14,11 @@
 //! - [`stream`]: a JetStream wrapper — streams, durable consumers, publish with ack,
 //!   replay from the beginning.
 //! - [`lifecycle`]: the canonical lifecycle events every platform service shares.
+//! - [`command`]: guarded commands on resource-scoped subjects — the
+//!   `<domain>.v0.<kind>.<id>.cmd.<verb>` scheme, the action/resource/who
+//!   contracts, the publisher proof publication (ADR-0016).
+//! - [`command_guard`]: the consumer-side command guard — proof verification,
+//!   delegation chain, Cedar decision, audit and idempotence, fail closed.
 //! - [`schema`]: the JSON Schema contracts between producers and consumers, committed
 //!   under `contracts/schemas/` and diffed in CI.
 //!
@@ -66,6 +71,8 @@
 #![deny(missing_docs)]
 
 pub mod bus;
+pub mod command;
+pub mod command_guard;
 pub mod events;
 pub mod lifecycle;
 pub mod rpc;
@@ -74,6 +81,8 @@ pub mod stream;
 pub mod subject;
 
 pub use bus::{BusOptions, EventBus, Received};
+pub use command::{CommandContract, CommandRegistry, CommandReply, CommandWho};
+pub use command_guard::{CommandGuard, CommandRequest};
 pub use events::{EventEnvelope, SCHEMA_VERSION};
 pub use subject::{Subject, SubjectBuilder, SubjectFilter, Version};
 

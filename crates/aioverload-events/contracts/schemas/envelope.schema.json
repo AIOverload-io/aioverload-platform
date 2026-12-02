@@ -4,13 +4,14 @@
   "description": "The envelope every event travels in: id, source, correlation and causation ids, timestamp, schema version and the typed payload.",
   "type": "object",
   "properties": {
-    "causation_id": {
-      "description": "Id of the event that directly caused this one, when known.",
-      "type": [
-        "string",
-        "null"
-      ],
+    "id": {
+      "description": "Unique id of this event (UUID v7, time-ordered).",
+      "type": "string",
       "format": "uuid"
+    },
+    "source": {
+      "description": "Identity of the emitting service or principal, e.g. `sandbox-service`.",
+      "type": "string"
     },
     "correlation_id": {
       "description": "Id of the root event of the chain this event belongs to, when known.",
@@ -20,13 +21,18 @@
       ],
       "format": "uuid"
     },
-    "id": {
-      "description": "Unique id of this event (UUID v7, time-ordered).",
-      "type": "string",
+    "causation_id": {
+      "description": "Id of the event that directly caused this one, when known.",
+      "type": [
+        "string",
+        "null"
+      ],
       "format": "uuid"
     },
-    "payload": {
-      "description": "The typed event payload."
+    "timestamp": {
+      "description": "When the event was emitted (RFC 3339, UTC).",
+      "type": "string",
+      "format": "date-time"
     },
     "schema_version": {
       "description": "Version of the envelope schema on the wire.",
@@ -34,14 +40,8 @@
       "format": "uint32",
       "minimum": 0
     },
-    "source": {
-      "description": "Identity of the emitting service or principal, e.g. `sandbox-service`.",
-      "type": "string"
-    },
-    "timestamp": {
-      "description": "When the event was emitted (RFC 3339, UTC).",
-      "type": "string",
-      "format": "date-time"
+    "payload": {
+      "description": "The typed event payload."
     }
   },
   "required": [

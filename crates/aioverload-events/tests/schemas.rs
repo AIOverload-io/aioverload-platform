@@ -4,6 +4,12 @@
 //! files committed under `contracts/schemas/`. Drift fails the build: a producer that
 //! changes a payload without regenerating, or a schema edited by hand, cannot pass CI.
 //!
+//! The comparison is semantic, not byte-level: object key order is not part of the
+//! contract. `serde_json`'s `preserve_order` feature — enabled transitively by some
+//! dependency trees (e.g. cedar-policy, pulled by a dev-dependency) — changes the byte
+//! order of the generated keys without changing the schema, and the gate must not
+//! depend on the dependency graph's feature unification.
+//!
 //! After an intentional change, regenerate and commit:
 //!
 //! ```text
@@ -18,6 +24,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use aioverload_events::schema;
+use serde_json::Value;
 
 /// The committed contracts directory of this checkout.
 fn contracts_dir() -> PathBuf {
@@ -27,6 +34,31 @@ fn contracts_dir() -> PathBuf {
 /// The one-line workflow to fix drift, printed with every failure.
 const REGENERATE_HINT: &str =
     "regenerate with `UPDATE_SCHEMAS=1 cargo test --test schemas` and commit the result";
+
+/// Parses a contract rendering and sorts every object's keys recursively, so two
+/// renderings of the same schema compare equal whatever map ordering the active
+/// feature set produced.
+fn canonical(json: &str) -> Value {
+    let mut value: Value = serde_json::from_str(json).expect("a generated contract is valid JSON");
+    sort_keys(&mut value);
+    value
+}
+
+/// Sorts every object's keys recursively.
+fn sort_keys(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            let sorted: std::collections::BTreeMap<String, Value> =
+                std::mem::take(map).into_iter().collect();
+            for (key, mut nested) in sorted {
+                sort_keys(&mut nested);
+                map.insert(key, nested);
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(sort_keys),
+        _ => {}
+    }
+}
 
 #[test]
 fn committed_schemas_match_the_generated_contracts() {
@@ -55,7 +87,7 @@ fn committed_schemas_match_the_generated_contracts() {
                 REGENERATE_HINT,
             ),
         };
-        if committed != contract.schema_json {
+        if canonical(&committed) != canonical(&contract.schema_json) {
             panic!(
                 "event contract drift: {}\n\n\
                 The JSON Schema generated from the Rust types no longer matches the\n\

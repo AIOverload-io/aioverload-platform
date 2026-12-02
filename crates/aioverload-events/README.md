@@ -102,11 +102,45 @@ attach extension data without inventing a new event type.
   `ConsumeError::Malformed` carrying the raw JetStream message, so poison messages can be
   skipped or terminated instead of redelivering forever.
 
+## Guarded commands (ADR-0016)
+
+Commands — one service asking another to *do* something — ride resource-scoped subjects of
+the form `<domain>.v0.<kind>.<resource_id>.cmd.<verb>` (`sandbox.v0.env.<id>.cmd.exec`),
+declared per verb as action/resource/who contracts ([`command`](src/command.rs)). A
+received command is a Cedar decision before it is anything else, and its publisher is
+*proven*, never asserted:
+
+- **Publication** (`EventBus::publish_command`, `EventBus::request_command`): the exact
+  payload bytes are hashed (SHA-256), a short-lived (≤ 60 s) proof is minted by IAM
+  (`POST /v0/command-proofs`) bound to the exact subject (`aud`) and payload hash, and the
+  proof travels in the `x-aioverload-publisher-proof` header with `Nats-Msg-Id` set to the
+  envelope id (the stream deduplicates transport retries — a bounded shortcut, never the
+  mechanism). The proof is a credential until expiry: never logged, never persisted.
+- **Consumption** ([`command_guard::CommandGuard`](src/command_guard.rs)): verify the proof
+  through the `ProofVerifier` port (IAM's public-key `TokenVerifier` in production),
+  recompute the bindings against the received subject and bytes, verify an agent's
+  ADR-0012 delegation chain through the `DelegationSource` port (a chain-valid agent
+  evaluates on behalf of its delegator, roles stripped), run the Cedar decision over the
+  command contract, audit — an allow that cannot be audited is withdrawn — and only then
+  let the service's `IdempotencyStore` decide: replay a recorded outcome, wait, or execute.
+  The store is the only idempotence authority; the guard's jti cache is best-effort.
+- **Topology**: commands ride WorkQueue-retention streams (facts ride Limits streams —
+  never the same stream), and every instance of the owning service joins the *same* queue
+  group (core) or durable name (JetStream), so each command is processed exactly once.
+- **Responses** are exactly two patterns: request-reply on the `_INBOX` reply subject with
+  `command_id` as the correlation id, or a correlated lifecycle event. `_INBOX.>` is an
+  unguessable capability, not a confidentiality boundary.
+
+The ports keep the crate IAM-free (IAM already depends on this crate): services compose
+IAM's verifier, introspection, authorizer and audit publisher behind them — the
+integration tests wire exactly that, against the real IAM.
+
 ## The schema contract gate
 
-The JSON Schemas of the envelope and of every lifecycle payload are generated from the
-Rust types (schemars) and committed under [contracts/schemas/](contracts/schemas/).
-`tests/schemas.rs` regenerates them and fails on any drift:
+The JSON Schemas of the envelope, of the command reply and of every lifecycle payload are
+generated from the Rust types (schemars) and committed under
+[contracts/schemas/](contracts/schemas/). `tests/schemas.rs` regenerates them and fails on
+any drift:
 
 ```
 UPDATE_SCHEMAS=1 cargo test --test schemas   # regenerate after an intentional change

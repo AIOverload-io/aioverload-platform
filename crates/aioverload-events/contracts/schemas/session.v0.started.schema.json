@@ -4,8 +4,18 @@
   "description": "Payload of the `session.v0.started` lifecycle event.",
   "type": "object",
   "properties": {
+    "session_id": {
+      "description": "Id of the started session.",
+      "type": "string",
+      "format": "uuid"
+    },
     "agent_id": {
       "description": "Agent the session runs against.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "principal_id": {
+      "description": "Principal the session belongs to; an agent always acts on behalf of one.",
       "type": "string",
       "format": "uuid"
     },
@@ -16,16 +26,6 @@
         "type": "string"
       },
       "default": {}
-    },
-    "principal_id": {
-      "description": "Principal the session belongs to; an agent always acts on behalf of one.",
-      "type": "string",
-      "format": "uuid"
-    },
-    "session_id": {
-      "description": "Id of the started session.",
-      "type": "string",
-      "format": "uuid"
     }
   },
   "required": [

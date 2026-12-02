@@ -204,6 +204,38 @@ impl JetStream {
         .instrument(span)
         .await
     }
+
+    /// Publishes raw payload bytes on a validated subject with the given
+    /// headers and returns the server's acknowledgment.
+    ///
+    /// This is the command path ([`crate::command`]): the publisher hashes
+    /// the exact bytes before publishing, so the payload travels as bytes
+    /// (never re-serialized here), and the publisher proof and the
+    /// deduplication id travel as headers.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`JetStream::publish`].
+    pub async fn publish_with_headers(
+        &self,
+        subject: &Subject,
+        headers: nats::HeaderMap,
+        payload: Vec<u8>,
+    ) -> SharedResult<PublishAck> {
+        let span = tracing::debug_span!("events.jetstream.publish", subject = %subject);
+        async {
+            let ack = self
+                .context
+                .publish_with_headers(subject.to_string(), headers, payload.into())
+                .await
+                .map_err(|e| format!("failed to publish on `{subject}`: {e}"))?
+                .await
+                .map_err(|e| format!("no JetStream acknowledgment for `{subject}`: {e}"))?;
+            Ok(ack)
+        }
+        .instrument(span)
+        .await
+    }
 }
 
 /// Declarative JetStream configuration: which subjects a stream captures and how it
@@ -473,6 +505,21 @@ impl Consumer {
         }
         .instrument(span)
         .await
+    }
+
+    /// Starts consuming raw JetStream messages — the command guard's path
+    /// ([`crate::command_guard`]): it hashes the exact received bytes, so it
+    /// parses envelopes itself instead of consuming typed messages.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the server rejects the pull requests.
+    pub(crate) async fn raw_messages(&self) -> SharedResult<jetstream::consumer::pull::Stream> {
+        Ok(self
+            .inner
+            .messages()
+            .await
+            .map_err(|e| format!("failed to start consuming: {e}"))?)
     }
 }
 
