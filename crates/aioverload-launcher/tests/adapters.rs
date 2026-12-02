@@ -385,14 +385,14 @@ async fn ours_and_claude_scenario(stack: &mut Stack) -> TestResult<()> {
     let events = stack.store.replay(ours_id, 0).await?;
     let kinds: Vec<&str> = events.iter().map(|e| e.event.kind.as_str()).collect();
     assert!(
-        kinds.contains(&"turn.started"),
-        "the stub's turn: {kinds:?}"
+        kinds.contains(&"message"),
+        "the stub's user message: {kinds:?}"
     );
-    assert!(kinds.contains(&"usage"), "the stub's usage: {kinds:?}");
     assert!(
-        kinds.contains(&"turn.completed"),
-        "the stub's completion: {kinds:?}"
+        kinds.contains(&"agent_message"),
+        "the stub's answer: {kinds:?}"
     );
+    assert!(kinds.contains(&"exit"), "the stub's completion: {kinds:?}");
 
     // --- claude: the curated stream-json adapter ----------------------
     let (status, body) = request(
