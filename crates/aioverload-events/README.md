@@ -148,10 +148,10 @@ Errors follow the shared convention: `SharedResult<T>` — plain
 
 ## Builds
 
-The crate depends on its sibling `aioverload-shared` through a path dependency
-(`../aioverload-shared`), so both repositories must sit side by side locally — CI
-fetches the sibling and places it next to the checkout. Git dependencies replace the
-path once the repositories are pushed.
+The crate consumes its sibling `aioverload-shared` as a git dependency
+(`https://github.com/AIOverload-io/aioverload-shared.git`), so no side-by-side
+checkout layout is needed — cargo fetches the public remote like any other
+dependency.
 
 Releases are automated by release-plz (git-only: git tags + GitHub Releases, no crates.io
 publishing); the crate is consumed as a git dependency, never from crates.io.

@@ -7,7 +7,7 @@ license = "Apache-2.0"
 description = "Event-driven library for AiOverload, NATS first: typed versioned subjects, a common event envelope, request-reply, JetStream, and the canonical lifecycle events shared by all services."
 
 [dependencies]
-aioverload-shared = { version = "0.1.0", path = "../aioverload-shared" }
+aioverload-shared = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-shared.git" }
 async-nats = "0.50.0"
 chrono = { version = "0.4.45", features = ["serde"] }
 futures = "0.3.34"
