@@ -462,6 +462,9 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         .expect("the held turn");
     gate.notify_one();
     await_status(stack, &alice.token, run_id, "succeeded").await?;
+    // the finalize finishes the run first and tears down second: wait for
+    // the destroy instead of assuming it landed with the status
+    await_destroy_attempts(stack, env_id, 1).await;
     assert_eq!(destroy_attempts(stack, env_id), 1);
     let (status, body) = request(
         stack,
@@ -578,6 +581,9 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let (run_id, env_id, _session_id) = launch(stack, &alice.token).await?;
     await_status(stack, &alice.token, run_id, "succeeded").await?;
+    // the failed destroy is attempted after the status flips: wait for
+    // the attempt, then assert what it left
+    await_destroy_attempts(stack, env_id, 1).await;
     assert!(
         stack.workspaces.lock().unwrap().contains_key(&env_id),
         "the failed destroy left the environment"

@@ -265,8 +265,17 @@ async fn acp_scenario(stack: &mut Stack) -> TestResult<()> {
         "the SSE frames carry the events: {body}"
     );
 
-    // the artifacts landed in the object store and are recorded
-    let artifacts = stack.store.artifacts(run_id).await?;
+    // the artifacts landed in the object store and are recorded — they
+    // upload after the terminal transition (the finalize uploads, then
+    // tears down), so poll for them instead of assuming the ordering
+    let mut artifacts = Vec::new();
+    for _ in 0..100 {
+        artifacts = stack.store.artifacts(run_id).await?;
+        if artifacts.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
     let kinds: Vec<&str> = artifacts.iter().map(|a| a.kind.as_str()).collect();
     assert!(
         kinds.contains(&"output-log"),
@@ -277,12 +286,10 @@ async fn acp_scenario(stack: &mut Stack) -> TestResult<()> {
         "the normalized event log: {kinds:?}"
     );
 
-    // the environment was destroyed on exit: the stub workspace is gone
+    // the environment was destroyed on exit: the stub workspace is gone —
+    // the teardown lands after the status flips, so wait for it
     let env_id: Uuid = final_run["env_id"].as_str().expect("the env id").parse()?;
-    assert!(
-        stack.workspaces.lock().unwrap().get(&env_id).is_none(),
-        "the environment died with the run"
-    );
+    await_workspace_gone(stack, env_id).await;
 
     // the bus heard both lifecycle events
     let launched_event = tokio::time::timeout(std::time::Duration::from_secs(10), launched.next())

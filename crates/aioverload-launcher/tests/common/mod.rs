@@ -211,6 +211,43 @@ pub async fn assert_containers_gone(docker: &bollard::Docker, names: &[String]) 
     }
 }
 
+/// Polls until one environment saw at least `want` destroy attempts at
+/// the stub sandbox. The finalize's order is terminal transition first,
+/// teardown second — the run reads `succeeded` strictly before its
+/// environment's destroy is served — so a test waits for the teardown
+/// instead of assuming the ordering (the CI flake this fixes: the assert
+/// fired in the window between the two).
+pub async fn await_destroy_attempts(stack: &Stack, env_id: Uuid, want: usize) {
+    for _ in 0..100 {
+        let attempts = stack
+            .stubs
+            .destroys
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|id| **id == env_id)
+            .count();
+        if attempts >= want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the environment {env_id} never saw {want} destroy attempt(s)");
+}
+
+/// Polls until the stub sandbox's workspace for one environment is gone —
+/// the same finalize ordering as [`await_destroy_attempts`], observed at
+/// the workspace instead of the call log.
+pub async fn await_workspace_gone(stack: &Stack, env_id: Uuid) {
+    for _ in 0..100 {
+        if stack.workspaces.lock().unwrap().get(&env_id).is_none() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the environment {env_id}'s workspace is still there after the run closed");
+}
+
 /// A platform bearer token with the principal it speaks for.
 pub struct Token {
     /// The opaque PASETO token.
