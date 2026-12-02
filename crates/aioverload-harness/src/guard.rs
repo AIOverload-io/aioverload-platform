@@ -1197,6 +1197,8 @@ mod tests {
             kind: PrincipalKind::Human,
             scopes: &["events.harness".into()],
             on_behalf_of: None,
+            audience: None,
+            payload_hash: None,
             ttl: Duration::from_secs(60),
         })?;
         let claims = verifier.verify(&issued.token)?;
@@ -1229,6 +1231,9 @@ mod tests {
                 delegation_id: Some(delegation),
             }),
             ttl: Duration::from_secs(60),
+
+            audience: None,
+            payload_hash: None,
         })?;
         let claims = verifier.verify(&issued.token)?;
         let actor = claims.on_behalf_of.expect("the act claim");
@@ -1253,6 +1258,8 @@ mod tests {
             kind: PrincipalKind::Machine,
             scopes: &[],
             on_behalf_of: None,
+            audience: None,
+            payload_hash: None,
             ttl: Duration::from_secs(60),
         })?;
         assert!(verifier.verify(&issued.token).is_err());
@@ -1738,6 +1745,8 @@ mod tests {
                     kind: aioverload_iam::principal::PrincipalKind::Human,
                     scopes: &[],
                     on_behalf_of: None,
+                    audience: None,
+                    payload_hash: None,
                     ttl: Duration::from_secs(60),
                 })?
                 .token)
@@ -1829,6 +1838,9 @@ mod tests {
                     delegation_id: Some(Uuid::now_v7()),
                 }),
                 ttl: Duration::from_secs(60),
+
+                audience: None,
+                payload_hash: None,
             })?
             .token;
         let response = http
@@ -1850,6 +1862,8 @@ mod tests {
                 kind: aioverload_iam::principal::PrincipalKind::Human,
                 scopes: &[],
                 on_behalf_of: None,
+                audience: None,
+                payload_hash: None,
                 ttl: Duration::from_secs(60),
             })?
             .token;
@@ -1924,6 +1938,8 @@ mod tests {
                 kind: aioverload_iam::principal::PrincipalKind::Human,
                 scopes: &[],
                 on_behalf_of: None,
+                audience: None,
+                payload_hash: None,
                 ttl: Duration::from_secs(60),
             })?
             .token;
@@ -2050,6 +2066,8 @@ mod tests {
                     kind: PrincipalKind::Human,
                     scopes: &[],
                     on_behalf_of: None,
+                    audience: None,
+                    payload_hash: None,
                     ttl: Duration::from_secs(60),
                 })?
                 .token;

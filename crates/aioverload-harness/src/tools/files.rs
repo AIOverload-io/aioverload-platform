@@ -20,7 +20,7 @@ use super::ToolOutput;
 /// Never returns `Err`: a malformed path or a failed copy is an error
 /// [`ToolOutput`], honestly fed back to the model.
 pub async fn read_file(
-    client: &aioverload_sandbox::SandboxClient,
+    conn: &super::SandboxConn,
     env_id: uuid::Uuid,
     arguments: &serde_json::Value,
 ) -> ToolOutput {
@@ -30,14 +30,35 @@ pub async fn read_file(
     if path.trim().is_empty() {
         return ToolOutput::error("the read_file tool needs a non-empty `path` argument");
     }
-    let files = match client.copy_out(env_id, vec![path.to_string()]).await {
+    // both transports answer the same (path, content_base64) shape
+    let files: Result<Vec<(String, String)>, _> = match conn {
+        super::SandboxConn::Nats(client) => client
+            .copy_out(env_id, uuid::Uuid::now_v7(), vec![path.to_string()])
+            .await
+            .map(|files| {
+                files
+                    .into_iter()
+                    .map(|file| (file.path, file.content_base64))
+                    .collect()
+            }),
+        crate::tools::SandboxConn::Http(client) => client
+            .copy_out(env_id, vec![path.to_string()])
+            .await
+            .map(|files| {
+                files
+                    .into_iter()
+                    .map(|file| (file.path, file.content_base64))
+                    .collect()
+            }),
+    };
+    let files = match files {
         Ok(files) => files,
         Err(error) => return ToolOutput::error(format!("failed to read `{path}`: {error}")),
     };
-    let Some(file) = files.iter().find(|file| file.path == path) else {
+    let Some((_, content_base64)) = files.iter().find(|(file_path, _)| file_path == path) else {
         return ToolOutput::error(format!("the sandbox returned no file for `{path}`"));
     };
-    let bytes = match base64::engine::general_purpose::STANDARD.decode(&file.content_base64) {
+    let bytes = match base64::engine::general_purpose::STANDARD.decode(content_base64) {
         Ok(bytes) => bytes,
         Err(error) => {
             return ToolOutput::error(format!(
@@ -59,7 +80,7 @@ pub async fn read_file(
 /// Never returns `Err`: a malformed path or a failed copy is an error
 /// [`ToolOutput`], honestly fed back to the model.
 pub async fn write_file(
-    client: &aioverload_sandbox::SandboxClient,
+    conn: &super::SandboxConn,
     env_id: uuid::Uuid,
     arguments: &serde_json::Value,
 ) -> ToolOutput {
@@ -74,11 +95,33 @@ pub async fn write_file(
     if path.trim().is_empty() {
         return ToolOutput::error("the write_file tool needs a non-empty `path` argument");
     }
-    let payload = aioverload_sandbox::http::FilePayload {
-        path: path.to_string(),
-        content_base64: base64::engine::general_purpose::STANDARD.encode(content.as_bytes()),
+    let content_base64 = base64::engine::general_purpose::STANDARD.encode(content.as_bytes());
+    let copied = match conn {
+        super::SandboxConn::Nats(client) => {
+            client
+                .copy_in(
+                    env_id,
+                    uuid::Uuid::now_v7(),
+                    vec![aioverload_sandbox::commands::CommandFile {
+                        path: path.to_string(),
+                        content_base64,
+                    }],
+                )
+                .await
+        }
+        crate::tools::SandboxConn::Http(client) => {
+            client
+                .copy_in(
+                    env_id,
+                    vec![aioverload_sandbox::http::FilePayload {
+                        path: path.to_string(),
+                        content_base64,
+                    }],
+                )
+                .await
+        }
     };
-    match client.copy_in(env_id, vec![payload]).await {
+    match copied {
         Ok(_) => ToolOutput::ok(format!("wrote {} bytes to `{path}`", content.len())),
         Err(error) => ToolOutput::error(format!("failed to write `{path}`: {error}")),
     }
@@ -166,8 +209,10 @@ mod tests {
         format!("http://{addr}")
     }
 
-    fn client(base: &str, token: &str) -> aioverload_sandbox::SandboxClient {
-        aioverload_sandbox::SandboxClient::with_bearer_token(base, token).unwrap()
+    fn client(base: &str, token: &str) -> crate::tools::SandboxConn {
+        crate::tools::SandboxConn::Http(
+            aioverload_sandbox::SandboxClient::with_bearer_token(base, token).unwrap(),
+        )
     }
 
     /// Files round-trip through the copy API: the daemon sees the

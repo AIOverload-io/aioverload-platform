@@ -331,6 +331,7 @@ impl Stack {
                 system_prompt: "you are under test".to_string(),
                 env_id: None,
                 tools: tools.iter().map(|tool| tool.to_string()).collect(),
+                session_id: None,
             })
             .send()
             .await?;
@@ -521,6 +522,7 @@ async fn the_session_api_serves_the_full_stack() -> TestResult<()> {
         .bearer_auth(token)
         .json(&SendMessageRequest {
             content: "use the echo tool".to_string(),
+            command_id: None,
         })
         .send()
         .await?;
@@ -704,6 +706,7 @@ async fn a_running_turn_refuses_a_second_message_with_a_conflict() -> TestResult
         .bearer_auth(token)
         .json(&SendMessageRequest {
             content: "let me run too".to_string(),
+            command_id: None,
         })
         .send()
         .await?;
@@ -736,6 +739,7 @@ async fn a_running_turn_refuses_a_second_message_with_a_conflict() -> TestResult
         .bearer_auth(token)
         .json(&SendMessageRequest {
             content: "now it runs".to_string(),
+            command_id: None,
         })
         .send()
         .await?;
@@ -1052,6 +1056,8 @@ async fn the_adopted_guard_decides_over_real_tokens() -> TestResult<()> {
         kind: PrincipalKind::Agent,
         scopes: &["events.session".to_string()],
         on_behalf_of: None,
+        audience: None,
+        payload_hash: None,
         ttl: Duration::from_secs(600),
     })?;
     let response = http
@@ -1174,6 +1180,9 @@ async fn the_adopted_guard_decides_over_real_tokens() -> TestResult<()> {
                         delegation_id: Some(delegation_id),
                     }),
                     ttl: Duration::from_secs(600),
+
+                    audience: None,
+                    payload_hash: None,
                 })?
                 .token,
         ),
@@ -1191,6 +1200,9 @@ async fn the_adopted_guard_decides_over_real_tokens() -> TestResult<()> {
                         delegation_id: Some(delegation_id),
                     }),
                     ttl: Duration::from_secs(600),
+
+                    audience: None,
+                    payload_hash: None,
                 })?
                 .token,
         ),
@@ -1208,6 +1220,9 @@ async fn the_adopted_guard_decides_over_real_tokens() -> TestResult<()> {
                         delegation_id: Some(delegation_id),
                     }),
                     ttl: Duration::from_secs(600),
+
+                    audience: None,
+                    payload_hash: None,
                 })?
                 .token,
         ),
@@ -1279,5 +1294,301 @@ async fn the_adopted_guard_decides_over_real_tokens() -> TestResult<()> {
         .await?;
     assert_eq!(response.status(), 200);
 
+    Ok(())
+}
+
+/// The session commands are idempotent over HTTP (ADR-0016): a double
+/// create replays the created session (201 then 200, same record), a
+/// double message replays the turn's stored events byte for byte (one
+/// turn, never two), a double stop replays the recorded flag — and
+/// different content under the same id is a 409.
+#[tokio::test]
+async fn idempotent_commands_replay_over_http() -> TestResult<()> {
+    let stack = stack().await?;
+    let http = reqwest::Client::new();
+    let token = &stack.admin.token;
+
+    // double create: the same client-generated id and content
+    let session_id = Uuid::now_v7();
+    let body = serde_json::json!({
+        "provider_profile": "ollama",
+        "model": "llama3",
+        "system_prompt": "you are under test",
+        "tools": ["echo"],
+        "session_id": session_id,
+    });
+    let response = http
+        .post(format!("{}/v0/sessions", stack.base))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 201, "the first create executes");
+    let created: serde_json::Value = response.json().await?;
+    assert_eq!(created["id"], session_id.to_string());
+
+    let response = http
+        .post(format!("{}/v0/sessions", stack.base))
+        .bearer_auth(token)
+        .json(&body)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200, "the redelivery replays");
+    let replayed: serde_json::Value = response.json().await?;
+    assert_eq!(replayed, created, "the stored record, verbatim");
+
+    // different content under the same id: an honest conflict
+    let mut different = body.clone();
+    different["model"] = serde_json::json!("mistral-small");
+    let response = http
+        .post(format!("{}/v0/sessions", stack.base))
+        .bearer_auth(token)
+        .json(&different)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 409, "different content conflicts");
+
+    // double message: one turn, the stored events replayed byte for byte
+    let scripted = Arc::new(ScriptedProvider::new(vec![
+        ScriptedStep::reply(vec![
+            ModelItem::ToolCall(aioverload_harness::providers::ModelToolCall {
+                id: "call_idem".into(),
+                name: "echo".into(),
+                arguments: serde_json::json!({"message": "once only"}),
+            }),
+            ModelItem::Done(TokenUsage::default()),
+        ]),
+        ScriptedStep::reply(vec![
+            ModelItem::Text("the tool said: once only".into()),
+            ModelItem::Done(TokenUsage::default()),
+        ]),
+    ]));
+    stack
+        .state
+        .providers
+        .lock()
+        .expect("the provider registry lock")
+        .insert(session_id, scripted);
+    let command_id = Uuid::now_v7();
+    let message = serde_json::json!({"content": "run once", "command_id": command_id});
+    let response = http
+        .post(format!("{}/v0/sessions/{session_id}/messages", stack.base))
+        .bearer_auth(token)
+        .json(&message)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200, "the first message runs the turn");
+    let first_stream = response.text().await?;
+    assert!(first_stream.contains("\"exit\""), "{first_stream}");
+
+    let response = http
+        .post(format!("{}/v0/sessions/{session_id}/messages", stack.base))
+        .bearer_auth(token)
+        .json(&message)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200, "the redelivery replays the turn");
+    let replayed_stream = response.text().await?;
+    assert_eq!(
+        replayed_stream, first_stream,
+        "the replay is the stored turn, byte for byte"
+    );
+
+    // exactly one turn ran: one user message in the stored history
+    let response = http
+        .get(format!("{}/v0/sessions/{session_id}/events", stack.base))
+        .bearer_auth(token)
+        .send()
+        .await?;
+    let history = response.text().await?;
+    let user_messages = history
+        .lines()
+        .filter(|line| line.contains("\"message\"") && line.contains("run once"))
+        .count();
+    assert_eq!(user_messages, 1, "one turn, never two: {history}");
+
+    // double stop: the recorded flag replays
+    let stop_id = Uuid::now_v7();
+    let stop = serde_json::json!({"command_id": stop_id});
+    let response = http
+        .post(format!("{}/v0/sessions/{session_id}/stop", stack.base))
+        .bearer_auth(token)
+        .json(&stop)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let first_stop: serde_json::Value = response.json().await?;
+    assert_eq!(first_stop["stopped"], false, "no turn was running");
+    let response = http
+        .post(format!("{}/v0/sessions/{session_id}/stop", stack.base))
+        .bearer_auth(token)
+        .json(&stop)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200, "the double stop replays");
+    let second_stop: serde_json::Value = response.json().await?;
+    assert_eq!(second_stop, first_stop, "the recorded outcome, verbatim");
+    Ok(())
+}
+
+/// A journaled message that meets a running turn (another command's)
+/// gets the 409 and stays retryable: once the session frees, the same
+/// command id takes over and runs — the journal never strands it.
+#[tokio::test]
+async fn a_journaled_message_conflicts_with_a_running_turn_then_retries() -> TestResult<()> {
+    let stack = stack().await?;
+    let http = reqwest::Client::new();
+    let token = &stack.admin.token;
+
+    let session = stack.create_session(token, &["echo"]).await?;
+    let session_id = session["id"].as_str().expect("the session id");
+    let id = Uuid::parse_str(session_id)?;
+    let scripted = Arc::new(ScriptedProvider::new(vec![ScriptedStep::reply(vec![
+        ModelItem::Text("the retried turn".into()),
+        ModelItem::Done(TokenUsage::default()),
+    ])]));
+    stack
+        .state
+        .providers
+        .lock()
+        .expect("the provider registry lock")
+        .insert(id, scripted);
+
+    // occupy the session with a turn another command owns
+    let (live, _receiver) = tokio::sync::broadcast::channel(16);
+    stack
+        .state
+        .turns
+        .try_register(
+            id,
+            aioverload_harness::agent_loop::TurnHandle {
+                cancel: tokio_util::sync::CancellationToken::new(),
+                live,
+            },
+        )
+        .expect("the occupying turn registers");
+
+    let command_id = Uuid::now_v7();
+    let message = serde_json::json!({"content": "wait for the session", "command_id": command_id});
+    let response = http
+        .post(format!("{}/v0/sessions/{session_id}/messages", stack.base))
+        .bearer_auth(token)
+        .json(&message)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 409, "the running turn refuses the race");
+
+    // the occupying turn ends; the same command id is retried and runs
+    stack.state.turns.remove(id);
+    let response = http
+        .post(format!("{}/v0/sessions/{session_id}/messages", stack.base))
+        .bearer_auth(token)
+        .json(&message)
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        200,
+        "the transient refusal is taken over and re-run: {}",
+        response.status()
+    );
+    let body = response.text().await?;
+    assert!(
+        body.contains("the retried turn"),
+        "the retried command ran its turn: {body}"
+    );
+    Ok(())
+}
+
+/// A journaled message whose provider cannot connect fails 400 (the
+/// mapping is unchanged) but leaves the command transiently failed — the
+/// turn never started — so once the provider is corrected the same
+/// command id retries immediately, without waiting out the lease.
+#[tokio::test]
+async fn a_provider_failure_leaves_the_command_retryable() -> TestResult<()> {
+    let stack = stack().await?;
+    let http = reqwest::Client::new();
+    let token = &stack.admin.token;
+
+    // a session whose profile no longer resolves — the restart shape:
+    // the catalog or the credential changed while the daemon was down,
+    // so the lazy reconnect fails at message time
+    let session_id = Uuid::now_v7();
+    stack
+        .state
+        .store
+        .insert_session(&aioverload_harness::session::SessionRecord {
+            id: session_id,
+            principal_id: stack.admin.principal_id,
+            provider_profile: "no-such-profile".to_string(),
+            model: "gone".to_string(),
+            system_prompt: String::new(),
+            env_id: None,
+            tools: vec!["echo".to_string()],
+            status: aioverload_harness::session::SessionStatus::Active,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        })
+        .await?;
+
+    let command_id = Uuid::now_v7();
+    let message = serde_json::json!({"content": "run when fixable", "command_id": command_id});
+    let response = http
+        .post(format!("{}/v0/sessions/{session_id}/messages", stack.base))
+        .bearer_auth(token)
+        .json(&message)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 400, "the provider failure maps to 400");
+    let refused: serde_json::Value = response.json().await?;
+    assert!(
+        refused["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("no model profile")),
+        "the failure names the profile: {refused}"
+    );
+
+    // the correction: a provider is available again (the test's scripted
+    // stand-in, the way every turn test swaps one in)
+    let scripted = Arc::new(ScriptedProvider::new(vec![ScriptedStep::reply(vec![
+        ModelItem::Text("fixed and ran".into()),
+        ModelItem::Done(TokenUsage::default()),
+    ])]));
+    stack
+        .state
+        .providers
+        .lock()
+        .expect("the provider registry lock")
+        .insert(session_id, scripted);
+
+    // the same command id retries immediately — no lease wait, no 409
+    let response = http
+        .post(format!("{}/v0/sessions/{session_id}/messages", stack.base))
+        .bearer_auth(token)
+        .json(&message)
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        200,
+        "the transient failure is taken over at once: {}",
+        response.status()
+    );
+    let body = response.text().await?;
+    assert!(
+        body.contains("fixed and ran") && body.contains("\"exit\""),
+        "the retried command ran its turn: {body}"
+    );
+
+    // and the completed command replays from then on
+    let response = http
+        .post(format!("{}/v0/sessions/{session_id}/messages", stack.base))
+        .bearer_auth(token)
+        .json(&message)
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200, "the completed command replays");
+    let replayed = response.text().await?;
+    assert_eq!(replayed, body, "the stored turn, byte for byte");
     Ok(())
 }

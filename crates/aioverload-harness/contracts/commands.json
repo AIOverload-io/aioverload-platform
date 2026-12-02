@@ -1,0 +1,120 @@
+{
+  "service": "harness",
+  "domain": "harness",
+  "version": "v0",
+  "kind": "session",
+  "stream": {
+    "name": "HARNESS_CMD",
+    "retention": "workqueue",
+    "subjects": [
+      "harness.v0.session.*.cmd.>"
+    ],
+    "duplicate_window_seconds": 900
+  },
+  "reply_channel": {
+    "subject_pattern": "harness.v0.session.<session_id>.evt.reply",
+    "description": "The correlated reply of every processed command (ok, replayed or honestly failed), as an envelope whose correlation_id is the command id and whose payload is the recorded command reply. Deliberately neither an _INBOX (the JetStream publish acknowledgement would race it on stream-captured subjects) nor a lifecycle subject (those carry effects, Executed only): a client subscribes here before publishing and matches its own command id. Best-effort: the store stays the authority, and redelivering the same envelope republishes the recorded reply."
+  },
+  "commands": [
+    {
+      "subject_filter": "harness.v0.session.*.cmd.create",
+      "verb": "create",
+      "action": "harness.sessions.create",
+      "resource_kind": "HarnessSession",
+      "who": {
+        "roles": [],
+        "owner": false
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "CreateSessionCommand",
+        "description": "The `create` command payload: the session's content, nothing else —\nthe session id is the subject's, the owner is the verified principal's.",
+        "type": "object",
+        "properties": {
+          "provider_profile": {
+            "description": "The provider profile from the model catalog, e.g. `mistral`.",
+            "type": "string"
+          },
+          "model": {
+            "description": "The model within the profile, e.g. `mistral-small-latest`.",
+            "type": "string"
+          },
+          "system_prompt": {
+            "description": "The system prompt every turn runs with; empty means none.",
+            "type": "string",
+            "default": ""
+          },
+          "env_id": {
+            "description": "The sandbox environment the session is bound to, when there is one.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "default": null
+          },
+          "tools": {
+            "description": "The declared tool names, resolved against the tool registry.",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": []
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "provider_profile",
+          "model"
+        ]
+      }
+    },
+    {
+      "subject_filter": "harness.v0.session.*.cmd.message",
+      "verb": "message",
+      "action": "harness.sessions.message",
+      "resource_kind": "HarnessSession",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "MessageCommand",
+        "description": "The `message` command payload: one user message, one turn. The command\nid is the envelope id; the session id is the subject's.",
+        "type": "object",
+        "properties": {
+          "content": {
+            "description": "The message text.",
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "content"
+        ]
+      }
+    },
+    {
+      "subject_filter": "harness.v0.session.*.cmd.stop",
+      "verb": "stop",
+      "action": "harness.sessions.stop",
+      "resource_kind": "HarnessSession",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "StopCommand",
+        "description": "The `stop` command payload: empty — the subject names everything, the\nenvelope id is the command id.",
+        "type": "object",
+        "additionalProperties": false
+      }
+    }
+  ]
+}

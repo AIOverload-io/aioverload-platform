@@ -34,6 +34,16 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "description": "The session already existed with this id and content: the stored record, replayed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionRecord"
+                }
+              }
+            }
+          },
           "201": {
             "description": "The session was created",
             "content": {
@@ -56,6 +66,16 @@
           },
           "403": {
             "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The session id exists with different content, or its creation is in flight elsewhere",
             "content": {
               "application/json": {
                 "schema": {
@@ -326,6 +346,16 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StopRequest"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "description": "Whether a running turn was cancelled",
@@ -349,6 +379,16 @@
           },
           "404": {
             "description": "No session with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The stop command is executing elsewhere; retry",
             "content": {
               "application/json": {
                 "schema": {
@@ -443,6 +483,14 @@
             "type": "string",
             "description": "The provider profile from the model catalog, e.g. `mistral`."
           },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The client-generated session id (ADR-0016): the idempotency key of\nthe creation — the same id with the same content replays the\ncreated session, different content is a `409`. Absent, the daemon\ngenerates the id and the call is a plain creation."
+          },
           "system_prompt": {
             "type": "string",
             "description": "The system prompt every turn runs with; empty means none."
@@ -478,6 +526,14 @@
           "content"
         ],
         "properties": {
+          "command_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The caller-supplied command id (ADR-0016): the idempotency key of\nthe message — a redelivery replays the turn's stored events, never\na second turn. Absent, the turn is not journaled."
+          },
           "content": {
             "type": "string",
             "description": "The message text."
@@ -641,6 +697,21 @@
           "active",
           "stopped"
         ]
+      },
+      "StopRequest": {
+        "type": "object",
+        "description": "The stop request: the caller-supplied command id, when the stop must\nbe idempotent (ADR-0016). The body is optional as a whole.",
+        "properties": {
+          "command_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The idempotency key of the stop: a redelivery replays the recorded\noutcome, never a second effect. Absent, the stop is not journaled."
+          }
+        },
+        "additionalProperties": false
       },
       "StopResponse": {
         "type": "object",

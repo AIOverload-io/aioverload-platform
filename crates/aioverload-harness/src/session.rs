@@ -357,6 +357,48 @@ pub async fn migrate(pool: &PgPool) -> SharedResult<()> {
     Ok(())
 }
 
+/// The stored error a crash-reconciled command replays: the outcome is
+/// unknown, and re-running could double the effect, so the caller retries
+/// under a new command id.
+pub const CRASHED_COMMAND: &str = "the executor crashed or lost the command before completing \
+                                   it; the outcome is unknown — retry with a new command id";
+
+/// How many times a begin re-reads after losing a takeover race before
+/// giving up honestly.
+const BEGIN_ATTEMPTS: usize = 4;
+
+/// How a crashed executor's in-flight command is recovered — per kind,
+/// because the kinds differ in whether re-running is safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashRecovery {
+    /// The effect must never silently re-run (create, message): an
+    /// expired in-flight row becomes a terminal failure, replayed as-is.
+    Terminal,
+    /// The effect is idempotent by nature (stop): the redelivery takes
+    /// the command over and re-runs it.
+    Retry,
+}
+
+/// The outcome of [`SessionStore::begin_command`].
+#[derive(Debug)]
+pub enum BeginCommand {
+    /// This caller won the claim and executes now.
+    Fresh,
+    /// This caller won the takeover of an in-flight command whose
+    /// executor crashed (`CrashRecovery::Retry` kinds only): re-run it —
+    /// for create, reconcile against the sessions table first.
+    FreshAfterCrash,
+    /// The command ran already: the stored result, replayed verbatim.
+    Replay(serde_json::Value),
+    /// The command failed terminally: the stored error, replayed as-is —
+    /// terminal failures are never re-run.
+    ReplayFailure(String),
+    /// Another instance is executing this command right now.
+    InProgress,
+    /// The id exists with a different kind, session or payload.
+    Conflict,
+}
+
 /// Connects the session store's pool with the platform's sane defaults.
 ///
 /// # Errors
@@ -369,6 +411,30 @@ pub async fn connect(url: &str) -> SharedResult<PgPool> {
         .await
         .map_err(|e| format!("failed to connect to the harness database: {e}"))?;
     Ok(pool)
+}
+
+/// The face-level verdict for one envelope delivery
+/// ([`SessionStore::envelope_begin`]) — the messaging twin of
+/// [`BeginCommand`], keyed by the envelope id alone: the guard resolves
+/// the contract and the resource, the service's operation layer owns kind
+/// and payload identity.
+#[derive(Debug)]
+pub enum EnvelopeBegin {
+    /// No completed outcome stands: the handler runs (its operation layer
+    /// performs the atomic reservation and execution).
+    Fresh,
+    /// A reply stands for this envelope: the recorded command reply, or a
+    /// semantically equal reconstruction from the stored result when the
+    /// reply itself was never recorded (the crash window, or a command the
+    /// HTTP face executed).
+    Replay {
+        /// The session the command targeted.
+        session_id: Uuid,
+        /// The reply to republish, correlated by the envelope id.
+        reply: serde_json::Value,
+    },
+    /// A live execution holds the envelope: redeliver later.
+    InProgress,
 }
 
 /// The session store, SQL-first: the queries live in `queries/*.sql`,
@@ -432,6 +498,21 @@ impl SessionStore {
         stored.into_record()
     }
 
+    /// Reads one session, when it exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails or the stored row is
+    /// malformed.
+    pub async fn find_session(&self, id: Uuid) -> SharedResult<Option<SessionRecord>> {
+        let stored: Option<SessionRow> =
+            sqlx::query_file_as!(SessionRow, "queries/session_get.sql", id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| format!("failed to read the session `{id}`: {e}"))?;
+        stored.map(SessionRow::into_record).transpose()
+    }
+
     /// Resolves the owners of one resource kind and id, for the guard's
     /// attribute resolver (ADR-0012): `HarnessSession::<id>` resolves to
     /// the session's owner — its creating principal; every other kind
@@ -464,6 +545,248 @@ impl SessionStore {
         Ok(Some(
             aioverload_iam::resource::ResourceAttributes::owned_by([record.principal_id]),
         ))
+    }
+
+    /// Claims `command_id` for `(session_id, kind, request_hash)`; see
+    /// [`BeginCommand`] for the outcomes. `lease` bounds how long a crashed
+    /// executor blocks the id before the command is reconciled — per
+    /// `crash`, terminally (the outcome is honestly unknown) or by
+    /// takeover (the effect is safe to re-run).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the database fails, or when the begin cannot
+    /// settle after losing takeover races repeatedly.
+    pub async fn begin_command(
+        &self,
+        command_id: Uuid,
+        session_id: Uuid,
+        kind: &str,
+        request_hash: &str,
+        lease: std::time::Duration,
+        crash: CrashRecovery,
+    ) -> SharedResult<BeginCommand> {
+        for _ in 0..BEGIN_ATTEMPTS {
+            let inserted = sqlx::query_file!(
+                "queries/cmd_begin.sql",
+                command_id,
+                session_id,
+                kind,
+                request_hash,
+                lease.as_secs_f64()
+            )
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to begin the command {command_id}: {e}"))?;
+            if inserted.is_some() {
+                return Ok(BeginCommand::Fresh);
+            }
+            let Some(row) = sqlx::query_file!("queries/cmd_get.sql", command_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| format!("failed to read the command {command_id}: {e}"))?
+            else {
+                continue;
+            };
+            if row.session_id != session_id || row.kind != kind || row.request_hash != request_hash
+            {
+                return Ok(BeginCommand::Conflict);
+            }
+            match row.status.as_str() {
+                "completed" => {
+                    let result = row.result.ok_or_else(|| {
+                        format!("the command {command_id} completed without a stored result")
+                    })?;
+                    return Ok(BeginCommand::Replay(result));
+                }
+                "failed_terminal" => {
+                    return Ok(BeginCommand::ReplayFailure(
+                        row.error
+                            .unwrap_or_else(|| "the command failed terminally".to_string()),
+                    ));
+                }
+                "failed_transient" => {
+                    let taken = sqlx::query_file!(
+                        "queries/cmd_takeover_retry.sql",
+                        command_id,
+                        lease.as_secs_f64()
+                    )
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|e| format!("failed to retry the command {command_id}: {e}"))?;
+                    if taken.is_some() {
+                        return Ok(BeginCommand::Fresh);
+                    }
+                }
+                _ => {
+                    if row.lease_fresh.unwrap_or(false) {
+                        return Ok(BeginCommand::InProgress);
+                    }
+                    match crash {
+                        CrashRecovery::Terminal => {
+                            let reconciled = sqlx::query_file!(
+                                "queries/cmd_reconcile_expired.sql",
+                                command_id,
+                                CRASHED_COMMAND
+                            )
+                            .fetch_optional(&self.pool)
+                            .await
+                            .map_err(|e| {
+                                format!("failed to reconcile the command {command_id}: {e}")
+                            })?;
+                            if reconciled.is_some() {
+                                return Ok(BeginCommand::ReplayFailure(
+                                    CRASHED_COMMAND.to_string(),
+                                ));
+                            }
+                        }
+                        CrashRecovery::Retry => {
+                            let taken = sqlx::query_file!(
+                                "queries/cmd_takeover_expired.sql",
+                                command_id,
+                                lease.as_secs_f64()
+                            )
+                            .fetch_optional(&self.pool)
+                            .await
+                            .map_err(|e| {
+                                format!("failed to take over the command {command_id}: {e}")
+                            })?;
+                            if taken.is_some() {
+                                return Ok(BeginCommand::FreshAfterCrash);
+                            }
+                        }
+                    }
+                }
+            }
+            // a concurrent redelivery won the takeover: re-read and settle
+        }
+        Err(
+            format!("the command {command_id} did not settle after {BEGIN_ATTEMPTS} attempts")
+                .into(),
+        )
+    }
+
+    /// Records the command's result: replayed verbatim on every redelivery.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the command is no longer the caller's
+    /// in-flight row — reconciled while the executor was still running, so
+    /// the executor must report its outcome as lost rather than overwrite
+    /// the honest terminal failure — or when the database fails.
+    pub async fn complete_command(
+        &self,
+        command_id: Uuid,
+        result: &serde_json::Value,
+    ) -> SharedResult<()> {
+        let updated = sqlx::query_file!("queries/cmd_complete.sql", command_id, result)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to complete the command {command_id}: {e}"))?;
+        if updated.is_none() {
+            return Err(format!(
+                "the command {command_id} was reconciled while it executed; \
+                 its outcome could not be recorded"
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Records a failure of an in-flight command: transient (the next
+    /// redelivery retries) or terminal (replayed as-is, never re-run).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the database fails; a row that is no longer
+    /// in flight is ignored (the failure is moot).
+    pub async fn fail_command(
+        &self,
+        command_id: Uuid,
+        transient: bool,
+        error: &str,
+    ) -> SharedResult<()> {
+        sqlx::query_file!("queries/cmd_fail.sql", command_id, transient, error)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to record the failure of {command_id}: {e}"))?;
+        Ok(())
+    }
+
+    /// The envelope-level verdict for the messaging face: what a redelivery
+    /// of the envelope `command_id` should see. Read-only by design — the
+    /// atomic reservation stays in [`SessionStore::begin_command`], which
+    /// the handler's operation layer performs, so there is exactly one
+    /// idempotence mechanism and one executor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the database cannot answer; the caller fails
+    /// closed.
+    pub async fn envelope_begin(&self, command_id: Uuid) -> SharedResult<EnvelopeBegin> {
+        let Some(row) = sqlx::query_file!("queries/cmd_envelope_get.sql", command_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to read the envelope {command_id}: {e}"))?
+        else {
+            return Ok(EnvelopeBegin::Fresh);
+        };
+        let reply_of = |outcome: serde_json::Value| serde_json::json!({ "command_id": command_id, "outcome": outcome });
+        match row.status.as_str() {
+            "completed" => {
+                let reply = match row.reply {
+                    Some(reply) => reply,
+                    // the crash window (or an HTTP-executed command): the
+                    // stored result reconstructs a semantically equal reply
+                    None => reply_of(serde_json::json!({
+                        "Ok": row.result.unwrap_or(serde_json::Value::Null),
+                    })),
+                };
+                Ok(EnvelopeBegin::Replay {
+                    session_id: row.session_id,
+                    reply,
+                })
+            }
+            "failed_terminal" => {
+                let reason = row
+                    .error
+                    .unwrap_or_else(|| "the command failed terminally".to_string());
+                Ok(EnvelopeBegin::Replay {
+                    session_id: row.session_id,
+                    reply: reply_of(serde_json::json!({
+                        "Err": reason,
+                    })),
+                })
+            }
+            "failed_transient" => Ok(EnvelopeBegin::Fresh),
+            _ => {
+                if row.lease_fresh.unwrap_or(false) {
+                    Ok(EnvelopeBegin::InProgress)
+                } else {
+                    // expired: the operation layer reconciles it honestly
+                    Ok(EnvelopeBegin::Fresh)
+                }
+            }
+        }
+    }
+
+    /// Records the exact reply a command face answered, for verbatim replay
+    /// of the envelope. Bookkeeping, not a state transition; zero rows
+    /// updated is valid (a row no longer present makes the record moot).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the database fails.
+    pub async fn record_reply(
+        &self,
+        command_id: Uuid,
+        reply: &serde_json::Value,
+    ) -> SharedResult<()> {
+        sqlx::query_file!("queries/cmd_record_reply.sql", command_id, reply)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to record the reply of {command_id}: {e}"))?;
+        Ok(())
     }
 
     /// Sets a session's status. Reserved today: no route transitions a

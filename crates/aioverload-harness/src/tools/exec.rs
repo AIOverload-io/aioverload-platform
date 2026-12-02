@@ -13,7 +13,9 @@
 use super::ToolOutput;
 
 /// Runs one command from a tool call's arguments: `{"cmd": ["ls",
-/// "-la"]}`. The command runs in the session's environment; output is
+/// "-la"]}`. The command runs in the session's environment — over the
+/// sandbox's NATS command face (a fresh proof minted from the caller's
+/// bearer) or its HTTP API, per the configured transport; output is
 /// `stdout` and `stderr` combined, followed by the exit line. A nonzero
 /// exit is honest output carrying its code — the tool ran; the command
 /// failed — never a tool error.
@@ -23,7 +25,7 @@ use super::ToolOutput;
 /// Never returns `Err`: a malformed command or a failed call is an
 /// error [`ToolOutput`], honestly fed back to the model.
 pub async fn run_command(
-    client: &aioverload_sandbox::SandboxClient,
+    conn: &super::SandboxConn,
     env_id: uuid::Uuid,
     arguments: &serde_json::Value,
 ) -> ToolOutput {
@@ -40,10 +42,16 @@ pub async fn run_command(
     if argv.len() != cmd.len() {
         return ToolOutput::error("the exec tool's `cmd` must be an array of strings");
     }
-    let outcome = match client
-        .exec(env_id, argv.iter().map(|s| s.to_string()).collect())
-        .await
-    {
+    let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+    let outcome = match conn {
+        super::SandboxConn::Nats(client) => {
+            client
+                .exec(env_id, uuid::Uuid::now_v7(), argv.clone(), None)
+                .await
+        }
+        crate::tools::SandboxConn::Http(client) => client.exec(env_id, argv.clone()).await,
+    };
+    let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
             return ToolOutput::error(format!("the sandbox exec of `{argv:?}` failed: {error}"));
@@ -129,8 +137,10 @@ mod tests {
         format!("http://{addr}")
     }
 
-    fn client(base: &str, token: &str) -> aioverload_sandbox::SandboxClient {
-        aioverload_sandbox::SandboxClient::with_bearer_token(base, token).unwrap()
+    fn client(base: &str, token: &str) -> crate::tools::SandboxConn {
+        crate::tools::SandboxConn::Http(
+            aioverload_sandbox::SandboxClient::with_bearer_token(base, token).unwrap(),
+        )
     }
 
     /// A command runs through the collected exec API: the daemon sees

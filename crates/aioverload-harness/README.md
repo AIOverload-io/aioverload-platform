@@ -18,6 +18,8 @@ Five guarded routes under `/v0`, assembled from the route annotations (utoipa), 
 
 A message turn streams back as NDJSON (`application/x-ndjson`): one session event per line, the stored history first on `events`, then the live turn's events until it exits. `UPDATE_CONTRACTS=1 cargo test` regenerates the committed contracts — the OpenAPI document, the Cedar schema and baseline, and the per-subject event schemas.
 
+**Idempotent commands (ADOPTED — ADR-0016):** the mutating routes take an optional caller-supplied id — `session_id` on create (the get-or-create key), `command_id` on message and stop — journaled durably in the session store (`session_commands`, migration 0002): a redelivery replays the stored result verbatim (the created record, the turn's stored events, the stop's flag), different content under the same id is a `409`, a transient failure is taken over and re-run, and a crashed create/message is never silently re-run (a crashed create is adopted from the sessions table; a crashed message replays its terminal "outcome unknown" — retry under a new id). A stop is idempotent by nature, so a crashed stop is taken over and re-run. Absent the id, the routes behave exactly as before. The seam the future NATS command face calls is `src/ops.rs`.
+
 **The `who` (ADOPTED — ADR-0012):** the plan's end-state grants the session routes to the launcher and bridge holding the session's *delegated agent token*. Delegated tokens now verify through iam's introspection route — the chain checked against the fresh record per request — and evaluate on behalf of the delegator, roles always stripped; ownership resolves from this service's own store at decision time, so a session an agent creates for its delegator belongs to the delegator. The adoption is the sandbox's and launcher's landed pattern, taken as-is.
 
 ## The agent loop
@@ -80,6 +82,10 @@ The tool contracts feed the same policy generator as the route contracts (`aiove
 
 Every turn publishes the codex taxonomy (ADR-0011) on the NATS bus with versioned subjects — `harness.v0.session.started|message|agent_message|tool_call|tool_result|error|exit` — plus the platform lifecycle `session.v0.started`, and persists every event in the session store (Postgres, SQL-first: `migrations/`, `queries/*.sql`, the offline cache committed under `.sqlx/`). The **rollout session log** appends the same history to the S3-compatible object store, one JSON object per event under `sessions/<id>/rollout/` (codex-style, resumable, never rewritten); `sessions.ephemeral = true` turns it off per ADR-0011's option. Schemas per subject are committed under `contracts/schemas/`.
 
+## The NATS command face
+
+The messaging twin of the session routes (ADR-0013, ADR-0016): guarded, idempotent commands on resource-scoped subjects — `harness.v0.session.<id>.cmd.{create,message,stop}` — served as a JetStream durable pull consumer on the `HARNESS_CMD` WorkQueue stream (every instance shares the one durable; two pull loops run concurrently so a long turn never starves the stop that ends it). The contracts (`contracts/commands.json`, drift-gated) repeat the HTTP vocabulary — same actions, same `HarnessSession` kind, same `who` (owner or org-admin; the org-admin arm is inert on this face because proofs carry no roles) — so the one Cedar baseline governs both faces. Publisher identity is proven, never asserted: every command carries iam's `x-aioverload-publisher-proof` bound to the exact subject and payload hash; delegated agents evaluate on behalf of their delegator with roles stripped. Idempotence is the R4A journal's, unchanged — the guard's store port is an envelope-level view of the same `session_commands` table, so a redelivered envelope replays its recorded reply verbatim (a replayed `message` re-streams the turn's stored events, never a second turn). Replies travel on `harness.v0.session.<id>.evt.reply`, correlated by the envelope's `correlation_id`; lifecycle events (`session.v0.started`, the taxonomy) fire on real effects only.
+
 ## The guard
 
 The consumer-side guard mirrors the platform pattern (ADR-0003, sandbox's accepted round; ADR-0012, the launcher/sandbox adoption): every route passes the iam guard — public-key-only token verification, fresh principals read from the iam API with the caller's own token, Cedar over the committed baseline, audit on the bus, fail-closed. Delegated agent tokens verify through iam's introspection route (`GET /v0/delegations/{id}`, chain checked against the fresh record per request) and evaluate on behalf of the delegator — roles always stripped, no admin escalation through a chain. The per-session routes are owner-or-org-admin: `HarnessSession` ownership resolves from this service's own store at decision time, so a session an agent creates for its delegator belongs to the delegator. Undeclared routes deny; an unauditable allow is withdrawn.
@@ -105,7 +111,8 @@ max_turn_steps = 32
 max_context_tokens = 32000
 ephemeral = false
 [tools]
-sandbox_url = "http://127.0.0.1:8900"   # unset: the sandbox tools refuse honestly
+sandbox_transport = "nats"            # "http" (needs sandbox_url) or "none" (tools refuse honestly)
+sandbox_timeout_secs = 120
 mcp_timeout_secs = 60
 ```
 

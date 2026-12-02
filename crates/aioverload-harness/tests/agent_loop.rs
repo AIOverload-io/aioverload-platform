@@ -656,7 +656,9 @@ async fn a_sandbox_tool_call_runs_with_the_callers_token() -> TestResult<()> {
     harness.registry = Arc::new(ToolRegistry::new(
         catalog,
         Arc::new(aioverload_harness::tools::mcp::McpHost::empty()),
-        Some(format!("http://{addr}")),
+        Some(aioverload_harness::tools::SandboxBackend::Http(format!(
+            "http://{addr}"
+        ))),
         60,
     ));
 

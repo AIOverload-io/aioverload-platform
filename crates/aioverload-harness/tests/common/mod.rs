@@ -33,6 +33,12 @@ pub struct Containers {
     containers: Vec<Container>,
 }
 
+/// How many containers one test binary starts at once: Docker Desktop's
+/// port proxy on Windows resets early connections when a whole suite's
+/// containers start in the same second — two at a time keeps every
+/// forwarded port answerable.
+static START_PERMITS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 impl Containers {
     /// Connects to the engine and arms the guard.
     pub async fn connect() -> TestResult<Self> {
@@ -55,7 +61,26 @@ impl Containers {
         container_port: &str,
         env: Vec<String>,
     ) -> TestResult<Container> {
-        let container = start_container(&self.docker, name, image, container_port, env).await?;
+        self.start_cmd(name, image, container_port, env, Vec::new())
+            .await
+    }
+
+    /// Starts one container with a command override (the NATS server
+    /// needs `-js` for JetStream) and registers it.
+    pub async fn start_cmd(
+        &mut self,
+        name: &str,
+        image: &str,
+        container_port: &str,
+        env: Vec<String>,
+        cmd: Vec<String>,
+    ) -> TestResult<Container> {
+        let _permit = START_PERMITS
+            .acquire()
+            .await
+            .map_err(|e| format!("the container start permits closed: {e}"))?;
+        let container =
+            start_container(&self.docker, name, image, container_port, env, cmd).await?;
         self.containers.push(Container {
             name: container.name.clone(),
             port: container.port.clone(),
@@ -149,6 +174,7 @@ pub async fn start_container(
     image: &str,
     container_port: &str,
     env: Vec<String>,
+    cmd: Vec<String>,
 ) -> TestResult<Container> {
     use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
     use futures::StreamExt;
@@ -174,6 +200,7 @@ pub async fn start_container(
             ContainerCreateBody {
                 image: Some(image.into()),
                 env: Some(env),
+                cmd: (!cmd.is_empty()).then_some(cmd),
                 labels: Some(
                     [(
                         aioverload_sandbox::isolation::LABEL_MANAGED.to_string(),
@@ -262,7 +289,9 @@ pub async fn start_postgres(guard: &mut Containers, run: &str) -> TestResult<(St
         container.port
     );
     // the engine reports started before Postgres accepts connections:
-    // poll a real connect, the way the launcher's boot does
+    // poll a real connect, the way the launcher's boot does — patiently,
+    // because a suite's worth of containers starting at once can keep the
+    // port proxy resetting for a while
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -271,7 +300,7 @@ pub async fn start_postgres(guard: &mut Containers, run: &str) -> TestResult<(St
                 pool.close().await;
                 break;
             }
-            Err(_not_ready_yet) if attempt < 30 => {
+            Err(_not_ready_yet) if attempt < 60 => {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
             Err(e) => return Err(format!("connecting to the test Postgres failed: {e}").into()),
@@ -283,11 +312,14 @@ pub async fn start_postgres(guard: &mut Containers, run: &str) -> TestResult<(St
 /// Starts one real NATS (JetStream-capable).
 pub async fn start_nats(guard: &mut Containers, run: &str) -> TestResult<(String, String)> {
     let container = guard
-        .start(
+        .start_cmd(
             &format!("harness-test-nats-{run}"),
             "nats:2.12.4",
             "4222/tcp",
             vec![],
+            // JetStream: the durable command face and the event streams
+            // need it; core pub/sub is unaffected
+            vec!["-js".to_string()],
         )
         .await?;
     Ok((

@@ -211,6 +211,12 @@ pub struct CreateSessionRequest {
     /// The declared tool names, resolved against the tool registry.
     #[serde(default)]
     pub tools: Vec<String>,
+    /// The client-generated session id (ADR-0016): the idempotency key of
+    /// the creation — the same id with the same content replays the
+    /// created session, different content is a `409`. Absent, the daemon
+    /// generates the id and the call is a plain creation.
+    #[serde(default)]
+    pub session_id: Option<Uuid>,
 }
 
 /// The send-message request: one user message, one turn.
@@ -219,6 +225,22 @@ pub struct CreateSessionRequest {
 pub struct SendMessageRequest {
     /// The message text.
     pub content: String,
+    /// The caller-supplied command id (ADR-0016): the idempotency key of
+    /// the message — a redelivery replays the turn's stored events, never
+    /// a second turn. Absent, the turn is not journaled.
+    #[serde(default)]
+    pub command_id: Option<Uuid>,
+}
+
+/// The stop request: the caller-supplied command id, when the stop must
+/// be idempotent (ADR-0016). The body is optional as a whole.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StopRequest {
+    /// The idempotency key of the stop: a redelivery replays the recorded
+    /// outcome, never a second effect. Absent, the stop is not journaled.
+    #[serde(default)]
+    pub command_id: Option<Uuid>,
 }
 
 /// The stop response.
@@ -277,7 +299,9 @@ fn session_id(raw: String) -> Result<Uuid, ApiError> {
     request_body = CreateSessionRequest,
     responses(
         (status = 201, description = "The session was created", body = SessionRecord),
+        (status = 200, description = "The session already existed with this id and content: the stored record, replayed", body = SessionRecord),
         (status = 400, description = "The profile, model or tools are invalid", body = ErrorDto),
+        (status = 409, description = "The session id exists with different content, or its creation is in flight elsewhere", body = ErrorDto),
         (status = 403, description = "Denied by the guard", body = ErrorDto),
     ),
     extensions(
@@ -323,7 +347,7 @@ async fn create_session(
         .map_err(|e| ApiError::BadRequest(e.to_string()))?;
 
     let session = SessionRecord {
-        id: Uuid::now_v7(),
+        id: request.session_id.unwrap_or_else(Uuid::now_v7),
         principal_id: principal.id,
         provider_profile: request.provider_profile,
         model: request.model,
@@ -334,12 +358,51 @@ async fn create_session(
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };
+
+    // The journaled path (ADR-0016): a client-generated id makes the
+    // creation idempotent — the replay returns the stored record without
+    // re-registering the provider, re-anchoring the taxonomy or
+    // re-publishing the lifecycle.
+    if request.session_id.is_some() {
+        let content = crate::ops::CreateContent {
+            session_id: session.id,
+            provider_profile: session.provider_profile.clone(),
+            model: session.model.clone(),
+            system_prompt: session.system_prompt.clone(),
+            env_id: session.env_id,
+            tools: session.tools.clone(),
+            principal_id: session.principal_id,
+        };
+        return match crate::ops::create_session(&state.store, &content).await {
+            Ok(outcome) => {
+                let executed = outcome.was_executed();
+                finish_create(&state, outcome.into_inner(), provider, executed).await
+            }
+            Err(error) => Err(match_ops_error(error)),
+        };
+    }
+
     let stored = state
         .store
         .insert_session(&session)
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
+    finish_create(&state, stored, provider, true).await
+}
 
+/// The shared tail of a creation: the provider registration, the taxonomy
+/// anchor and the lifecycle publish — only when this call executed the
+/// creation (a replay must not double any of them), with the honest
+/// status code (`201` created, `200` replayed).
+async fn finish_create(
+    state: &Arc<AppState>,
+    stored: SessionRecord,
+    provider: Arc<dyn crate::providers::CompletionProvider>,
+    executed: bool,
+) -> Result<(StatusCode, Json<SessionRecord>), ApiError> {
+    if !executed {
+        return Ok((StatusCode::OK, Json(stored)));
+    }
     state
         .providers
         .lock()
@@ -365,6 +428,17 @@ async fn create_session(
     publish_lifecycle(&state.events, &stored).await;
 
     Ok((StatusCode::CREATED, Json(stored)))
+}
+
+/// Maps one operation error to the API's shape.
+fn match_ops_error(error: crate::ops::OpsError) -> ApiError {
+    match error {
+        crate::ops::OpsError::NotFound(message) => ApiError::NotFound(message),
+        crate::ops::OpsError::Conflict(message) | crate::ops::OpsError::InProgress(message) => {
+            ApiError::Conflict(message)
+        }
+        crate::ops::OpsError::Failed(message) => ApiError::Internal(message),
+    }
 }
 
 /// The canonical `session.v0.started` lifecycle publish — best effort,
@@ -475,7 +549,49 @@ async fn send_message(
             "the session `{id}` is stopped and accepts no more messages"
         )));
     }
-    let provider = state.provider(&session).await?;
+
+    // The journaled path (ADR-0016): a caller-supplied command id makes
+    // the message idempotent — a redelivery replays the turn's stored
+    // events, never a second turn.
+    let command_id = request.command_id;
+    if let Some(command_id) = command_id {
+        match crate::ops::begin_message(&state.store, id, command_id, &request.content).await {
+            Ok(crate::ops::MessagePlan::Replay(events)) => {
+                return Ok(event_replay_response(events).await);
+            }
+            Ok(crate::ops::MessagePlan::Fresh) => {}
+            Err(error) => return Err(match_ops_error(error)),
+        }
+    }
+
+    let message = TurnMessage {
+        message_id: Uuid::now_v7(),
+        content: request.content,
+    };
+    // A provider that cannot connect fails the request before the turn
+    // starts: on the journaled path the command is transiently failed —
+    // the turn provably never ran, so a redelivery takes it over
+    // immediately instead of waiting out the lease.
+    let provider = match state.provider(&session).await {
+        Ok(provider) => provider,
+        Err(error) => {
+            if let Some(command_id) = command_id {
+                let reason = match &error {
+                    ApiError::BadRequest(message) => message.clone(),
+                    _ => "the session's provider could not be connected".to_string(),
+                };
+                let _ = crate::ops::fail_message(
+                    &state.store,
+                    command_id,
+                    id,
+                    message.message_id,
+                    &reason,
+                )
+                .await;
+            }
+            return Err(error);
+        }
+    };
 
     let (live, receiver) = tokio::sync::broadcast::channel::<Arc<SessionEvent>>(64);
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -487,6 +603,18 @@ async fn send_message(
     // session cannot both register — the loser gets the running turn's
     // `409`, never a silently overwritten turn.
     if state.turns.try_register(id, handle).is_err() {
+        // the command stays retryable: the running turn is another
+        // command's, and a redelivery takes over once the session frees
+        if let Some(command_id) = command_id {
+            let _ = crate::ops::fail_message(
+                &state.store,
+                command_id,
+                id,
+                message.message_id,
+                "the session already runs a turn",
+            )
+            .await;
+        }
         return Err(ApiError::Conflict(format!(
             "the session `{id}` already runs a turn; stop it first"
         )));
@@ -503,15 +631,46 @@ async fn send_message(
         limits: state.limits,
         live,
     };
-    let message = TurnMessage {
-        message_id: Uuid::now_v7(),
-        content: request.content,
-    };
 
     let turns = state.turns.clone();
+    let store = state.store.clone();
     let session_id = session.id;
+    let turn_id = message.message_id;
     tokio::spawn(async move {
-        let _ = run_turn(context, message, cancel).await;
+        let outcome = run_turn(context, message, cancel).await;
+        if let Some(command_id) = command_id {
+            // the journal's bookkeeping: the turn's events are the truth,
+            // the command row points at them for verbatim replay
+            let recorded = match &outcome {
+                Ok(outcome) => {
+                    crate::ops::complete_message(
+                        &store,
+                        command_id,
+                        session_id,
+                        turn_id,
+                        outcome.reason(),
+                    )
+                    .await
+                }
+                Err(error) => {
+                    crate::ops::fail_message(
+                        &store,
+                        command_id,
+                        session_id,
+                        turn_id,
+                        &error.to_string(),
+                    )
+                    .await
+                }
+            };
+            if let Err(error) = recorded {
+                aioverload_shared::tracing::error!(
+                    error = %error,
+                    %command_id,
+                    "the message command's outcome could not be recorded"
+                );
+            }
+        }
         turns.remove(session_id);
     });
 
@@ -525,9 +684,11 @@ async fn send_message(
     operation_id = "stop_turn",
     tag = "sessions",
     params(("id" = Uuid, Path, description = "The session id")),
+    request_body = StopRequest,
     responses(
         (status = 200, description = "Whether a running turn was cancelled", body = StopResponse),
         (status = 404, description = "No session with this id", body = ErrorDto),
+        (status = 409, description = "The stop command is executing elsewhere; retry", body = ErrorDto),
         (status = 403, description = "Denied by the guard", body = ErrorDto),
     ),
     extensions(
@@ -545,6 +706,7 @@ async fn send_message(
 async fn stop_turn(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    body: Option<Json<StopRequest>>,
 ) -> Result<Json<StopResponse>, ApiError> {
     let id = session_id(id)?;
     // the session must exist, so the stop is not a probe
@@ -553,6 +715,19 @@ async fn stop_turn(
         .get_session(id)
         .await
         .map_err(match_store_error)?;
+    // The journaled path (ADR-0016): a caller-supplied command id makes
+    // the stop idempotent — a redelivery replays the recorded outcome,
+    // and a crashed stop is taken over and re-run (re-stopping never
+    // doubles an effect).
+    let command_id = body.and_then(|Json(request)| request.command_id);
+    if let Some(command_id) = command_id {
+        return match crate::ops::stop_session(&state.store, &state.turns, id, command_id).await {
+            Ok(outcome) => Ok(Json(StopResponse {
+                stopped: outcome.into_inner(),
+            })),
+            Err(error) => Err(match_ops_error(error)),
+        };
+    }
     let stopped = state.turns.stop(id);
     Ok(Json(StopResponse { stopped }))
 }
@@ -651,6 +826,22 @@ fn event_line(event: &SessionEvent) -> Vec<u8> {
     let mut line = serde_json::to_vec(event).unwrap_or_default();
     line.push(b'\n');
     line
+}
+
+/// The NDJSON response for a replayed message: the turn's stored events,
+/// in order — the same wire shape a fresh turn streams.
+async fn event_replay_response(events: Vec<SessionEvent>) -> Response {
+    let lines: Vec<Result<Vec<u8>, std::io::Error>> =
+        events.iter().map(|event| Ok(event_line(event))).collect();
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/x-ndjson"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        axum::body::Body::from_stream(futures::stream::iter(lines)),
+    )
+        .into_response()
 }
 
 /// The NDJSON response for a turn's live stream: the receiver's events

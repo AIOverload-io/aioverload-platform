@@ -122,10 +122,28 @@ async fn run(args: Args) -> SharedResult<()> {
     catalog.merge(config.catalogs.tools.clone())?;
     let mcp = Arc::new(tools::mcp::McpHost::connect(&config.tools.mcp_servers).await?);
     catalog.merge(mcp.tool_specs())?;
+    // how the built-in exec/file tools reach the sandbox: the NATS
+    // command face over the daemon's own bus (the primary, ADR-0013), the
+    // HTTP API (the documented alternative), or none
+    let sandbox = match config.tools.sandbox_transport {
+        aioverload_harness::SandboxTransport::Nats => Some(tools::SandboxBackend::Nats {
+            bus: bus.clone(),
+            iam_url: config.guard.iam_url.clone(),
+            timeout: Duration::from_secs(config.tools.sandbox_timeout_secs),
+        }),
+        aioverload_harness::SandboxTransport::Http => {
+            let url =
+                config.tools.sandbox_url.clone().ok_or(
+                    "tools.sandbox_url is required when tools.sandbox_transport = \"http\"",
+                )?;
+            Some(tools::SandboxBackend::Http(url))
+        }
+        aioverload_harness::SandboxTransport::None => None,
+    };
     let registry = Arc::new(ToolRegistry::new(
         catalog,
         mcp,
-        config.tools.sandbox_url.clone(),
+        sandbox,
         config.tools.mcp_timeout_secs,
     ));
 
@@ -138,7 +156,7 @@ async fn run(args: Args) -> SharedResult<()> {
     let policy_store = aioverload_harness::permissions::policy_store(&contracts)?;
     let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
     let audit: Arc<dyn aioverload_iam::audit::AuditSink> = Arc::new(
-        aioverload_iam::audit::AuditPublisher::new(bus, guard::SERVICE),
+        aioverload_iam::audit::AuditPublisher::new(bus.clone(), guard::SERVICE),
     );
     let gate = ToolGate::new(authorizer.clone(), audit.clone());
     tracing::info!(
@@ -173,7 +191,7 @@ async fn run(args: Args) -> SharedResult<()> {
             verifier,
             principals,
             delegations,
-            authorizer,
+            authorizer.clone(),
             audit,
             guard::public_routes(),
         )
@@ -192,7 +210,7 @@ async fn run(args: Args) -> SharedResult<()> {
     let models = Arc::new(ModelRegistry::new(model_catalog));
 
     let state = Arc::new(AppState::new(
-        store,
+        store.clone(),
         events,
         registry,
         gate,
@@ -207,7 +225,37 @@ async fn run(args: Args) -> SharedResult<()> {
     // paths live in the routes, matching the committed contracts the
     // guard decides against (a nested version mount would strip the
     // prefix first — the accepted siblings mount this way too)
-    let service = aioverload_harness::http::router(state, guard_state);
+    let service = aioverload_harness::http::router(state.clone(), guard_state);
+
+    // the NATS command face (ADR-0013, ADR-0016): the durable WorkQueue
+    // consumer over the same operation layer — every instance shares the
+    // one durable name, so each command is processed once
+    let replies = aioverload_harness::commands::ReplyPublisher::new(bus.clone(), guard::SERVICE);
+    let command_guard = Arc::new(aioverload_harness::commands::assemble_guard(
+        guard::TokenVerifier::from_public_key(&config.guard.token_public_key)?,
+        guard::IamDelegationSource::new(
+            &config.guard.iam_url,
+            Duration::from_millis(config.guard.iam_connect_timeout_ms),
+            Duration::from_millis(config.guard.iam_timeout_ms),
+        )?,
+        authorizer.clone(),
+        aioverload_iam::audit::AuditPublisher::new(bus.clone(), guard::SERVICE),
+        store.clone(),
+        replies.clone(),
+        guard::SERVICE,
+    ));
+    let command_handler = Arc::new(aioverload_harness::commands::CommandHandler::new(
+        state, replies,
+    ));
+    let _command_face = aioverload_harness::commands::serve_durable(
+        command_guard,
+        command_handler,
+        bus,
+        aioverload_harness::commands::DEFAULT_STREAM,
+        aioverload_harness::commands::DEFAULT_GROUP,
+    )
+    .await?;
+    tracing::info!("serving the NATS command face");
 
     let listener = tokio::net::TcpListener::bind(&config.http.bind)
         .await

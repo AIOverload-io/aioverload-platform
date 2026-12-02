@@ -291,7 +291,9 @@ async fn sandbox_backends_run_against_the_daemon_contract() -> TestResult<()> {
     let registry = ToolRegistry::new(
         ToolCatalog::load_committed()?,
         Arc::new(aioverload_harness::tools::mcp::McpHost::empty()),
-        Some(base.clone()),
+        Some(aioverload_harness::tools::SandboxBackend::Http(
+            base.clone(),
+        )),
         60,
     );
     let cancel = CancellationToken::new();

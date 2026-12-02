@@ -253,33 +253,61 @@ struct ToolCatalogFile {
     tools: Vec<ToolSpec>,
 }
 
+/// How the registry reaches the sandbox daemon for the built-in
+/// exec/file tools — the NATS command face (primary, ADR-0013) or the
+/// HTTP API (the documented alternative).
+#[derive(Clone)]
+pub enum SandboxBackend {
+    /// The sandbox's durable command face over the daemon's own bus; the
+    /// caller's bearer mints the per-command proofs through iam.
+    Nats {
+        /// The daemon's bus.
+        bus: aioverload_events::EventBus,
+        /// The iam API base URL, for `POST /v0/command-proofs`.
+        iam_url: String,
+        /// The bounded wait for one command's reply.
+        timeout: std::time::Duration,
+    },
+    /// The sandbox's HTTP API at this base URL.
+    Http(String),
+}
+
+/// A per-call sandbox connection: built on the fly with the caller's own
+/// verified bearer, never persisted, never logged.
+pub enum SandboxConn {
+    /// The NATS command client (a fresh proof per command).
+    Nats(aioverload_sandbox::client::CommandClient),
+    /// The HTTP client (the bearer rides every request).
+    Http(aioverload_sandbox::SandboxClient),
+}
+
 /// The resolved execution side of the registry: the catalog plus the
-/// running MCP connections and the sandbox daemon address, one `call`
-/// for every gated tool call.
+/// running MCP connections and the sandbox backend, one `call` for every
+/// gated tool call.
 #[derive(Clone)]
 pub struct ToolRegistry {
     catalog: ToolCatalog,
     mcp: std::sync::Arc<mcp::McpHost>,
-    sandbox_url: Option<String>,
+    sandbox: Option<SandboxBackend>,
     mcp_timeout_secs: u64,
 }
 
 impl ToolRegistry {
     /// Assembles the registry from the catalog, the connected MCP host
-    /// and the backends' knobs. `sandbox_url` unset makes the built-in
+    /// and the backends' knobs. `sandbox` unset makes the built-in
     /// `exec`/`read_file`/`write_file` tools answer an honest error — a
     /// catalog without them needs no sandbox at all.
     #[must_use]
     pub fn new(
         catalog: ToolCatalog,
         mcp: std::sync::Arc<mcp::McpHost>,
-        sandbox_url: Option<String>,
+        sandbox: Option<SandboxBackend>,
         mcp_timeout_secs: u64,
     ) -> Self {
         ToolRegistry {
             catalog,
             mcp,
-            sandbox_url,
+            sandbox,
             mcp_timeout_secs,
         }
     }
@@ -296,28 +324,22 @@ impl ToolRegistry {
         &self.mcp
     }
 
-    /// The sandbox daemon the built-in exec/file tools talk to, when
-    /// configured.
-    #[must_use]
-    pub fn sandbox_url(&self) -> Option<&str> {
-        self.sandbox_url.as_deref()
-    }
-
-    /// Assembles the per-call sandbox client, or the honest error: the
-    /// sandbox daemon must be configured, the session must be bound to
-    /// one of its environments (`env_id`), and the turn must carry the
-    /// caller's verified bearer — the sandbox daemon's guard decides
-    /// with that credential, so a delegated agent's token verifies
-    /// against the delegator's ownership there (ADR-0012) and nothing
-    /// here widens it.
-    fn sandbox_client(
+    /// Assembles the per-call sandbox connection, or the honest error:
+    /// the sandbox must be configured, the session must be bound to one
+    /// of its environments (`env_id`), and the turn must carry the
+    /// caller's verified bearer — the sandbox decides with that
+    /// credential (a delegated agent's token mints proofs that verify
+    /// against the delegator's ownership there, ADR-0012), and nothing
+    /// here widens it. The bearer lives only in this call: never
+    /// persisted, never logged.
+    fn sandbox_conn(
         &self,
         env_id: Option<uuid::Uuid>,
         bearer: Option<&crate::guard::VerifiedBearer>,
-    ) -> Result<(aioverload_sandbox::SandboxClient, uuid::Uuid), ToolOutput> {
-        let Some(base) = self.sandbox_url.as_deref() else {
+    ) -> Result<(SandboxConn, uuid::Uuid), ToolOutput> {
+        let Some(backend) = self.sandbox.as_ref() else {
             return Err(ToolOutput::error(
-                "the sandbox daemon is not configured (tools.sandbox_url); the sandbox tools are not usable in this deployment",
+                "the sandbox is not configured (tools.sandbox_transport = \"none\"); the sandbox tools are not usable in this deployment",
             ));
         };
         let Some(env_id) = env_id else {
@@ -330,11 +352,39 @@ impl ToolRegistry {
                 "the turn carries no verified caller token; the sandbox tools cannot act without the caller's credential",
             ));
         };
-        match aioverload_sandbox::SandboxClient::with_bearer_token(base, bearer.token()) {
-            Ok(client) => Ok((client, env_id)),
-            Err(error) => Err(ToolOutput::error(format!(
-                "the sandbox client could not be built: {error}"
-            ))),
+        match backend {
+            SandboxBackend::Nats {
+                bus,
+                iam_url,
+                timeout,
+            } => {
+                let minter = match aioverload_sandbox::client::IamProofMinter::new(
+                    iam_url,
+                    bearer.token(),
+                ) {
+                    Ok(minter) => minter,
+                    Err(error) => {
+                        return Err(ToolOutput::error(format!(
+                            "the sandbox proof minter could not be built: {error}"
+                        )));
+                    }
+                };
+                let client = aioverload_sandbox::client::CommandClient::new(
+                    bus.clone(),
+                    std::sync::Arc::new(minter),
+                )
+                .with_source(crate::session::SOURCE)
+                .with_timeout(*timeout);
+                Ok((SandboxConn::Nats(client), env_id))
+            }
+            SandboxBackend::Http(base) => {
+                match aioverload_sandbox::SandboxClient::with_bearer_token(base, bearer.token()) {
+                    Ok(client) => Ok((SandboxConn::Http(client), env_id)),
+                    Err(error) => Err(ToolOutput::error(format!(
+                        "the sandbox client could not be built: {error}"
+                    ))),
+                }
+            }
         }
     }
 
@@ -389,16 +439,16 @@ impl ToolRegistry {
                 Some(message) => ToolOutput::ok(message.to_string()),
                 None => ToolOutput::error("the echo tool needs a string `message` argument"),
             },
-            ToolBackend::Exec => match self.sandbox_client(env_id, bearer) {
-                Ok((client, env_id)) => exec::run_command(&client, env_id, arguments).await,
+            ToolBackend::Exec => match self.sandbox_conn(env_id, bearer) {
+                Ok((conn, env_id)) => exec::run_command(&conn, env_id, arguments).await,
                 Err(output) => output,
             },
-            ToolBackend::ReadFile => match self.sandbox_client(env_id, bearer) {
-                Ok((client, env_id)) => files::read_file(&client, env_id, arguments).await,
+            ToolBackend::ReadFile => match self.sandbox_conn(env_id, bearer) {
+                Ok((conn, env_id)) => files::read_file(&conn, env_id, arguments).await,
                 Err(output) => output,
             },
-            ToolBackend::WriteFile => match self.sandbox_client(env_id, bearer) {
-                Ok((client, env_id)) => files::write_file(&client, env_id, arguments).await,
+            ToolBackend::WriteFile => match self.sandbox_conn(env_id, bearer) {
+                Ok((conn, env_id)) => files::write_file(&conn, env_id, arguments).await,
                 Err(output) => output,
             },
             ToolBackend::Mcp { server, tool } => {

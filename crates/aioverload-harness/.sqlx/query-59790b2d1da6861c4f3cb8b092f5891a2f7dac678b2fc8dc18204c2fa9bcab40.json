@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Crash recovery for commands whose effect is safe to re-run (stop): an\n-- in_progress row past its lease lost its executor, and re-running never\n-- doubles the effect, so the redelivery takes it over. Exactly one\n-- concurrent redelivery wins.\nUPDATE session_commands\nSET status = 'in_progress', error = NULL, updated_at = now(),\n    lease_until = now() + make_interval(secs => $2)\nWHERE command_id = $1 AND status = 'in_progress' AND lease_until < now()\nRETURNING command_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "command_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "session_commands",
+            "name": "command_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "59790b2d1da6861c4f3cb8b092f5891a2f7dac678b2fc8dc18204c2fa9bcab40"
+}

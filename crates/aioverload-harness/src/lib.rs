@@ -49,10 +49,12 @@
 #![deny(missing_docs)]
 
 pub mod agent_loop;
+pub mod commands;
 pub mod context;
 pub mod guard;
 pub mod http;
 pub mod openapi;
+pub mod ops;
 pub mod permissions;
 pub mod providers;
 pub mod session;
@@ -79,6 +81,9 @@ pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 32_000;
 /// abandoned in flight — the harness stops waiting; the external server
 /// is not killed and may still be processing the request.
 pub const DEFAULT_MCP_TIMEOUT_SECS: u64 = 60;
+/// Default bounded wait for one sandbox command's reply over the NATS
+/// face, in seconds — generous, because a real command may run long.
+pub const DEFAULT_SANDBOX_TIMEOUT_SECS: u64 = 120;
 
 /// The daemon's full configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -269,19 +274,48 @@ pub struct ToolsConfig {
     /// server is not killed and may still be processing the request.
     #[serde(default = "default_mcp_timeout_secs")]
     pub mcp_timeout_secs: u64,
-    /// The sandbox daemon's base URL, e.g. `http://127.0.0.1:8900` —
-    /// where the built-in `exec`/`read_file`/`write_file` tools run,
-    /// inside the environment the session is bound to (`env_id`), with
-    /// the caller's own bearer token. Unset makes those tools answer an
-    /// honest error; a catalog without them (e.g. `echo` only) needs no
-    /// sandbox at all.
+    /// How the built-in `exec`/`read_file`/`write_file` tools reach the
+    /// sandbox: `nats` (the default — the sandbox's durable command face
+    /// over the daemon's own bus, the caller's bearer minting the command
+    /// proofs), `http` (the documented alternative — the sandbox's HTTP
+    /// API at `sandbox_url`), or `none` (the tools refuse honestly; a
+    /// catalog without them needs no sandbox at all).
+    #[serde(default)]
+    pub sandbox_transport: SandboxTransport,
+    /// The sandbox daemon's HTTP base URL, e.g. `http://127.0.0.1:8900` —
+    /// required when `sandbox_transport = "http"`, unused otherwise.
     #[serde(default)]
     pub sandbox_url: Option<String>,
+    /// The bounded wait for one sandbox command's reply over the NATS
+    /// face, in seconds — generous, because a real command may run long;
+    /// an elapsed wait is an honest error (the command may still complete,
+    /// and redelivering its envelope replays the recorded reply).
+    #[serde(default = "default_sandbox_timeout_secs")]
+    pub sandbox_timeout_secs: u64,
+}
+
+/// How the built-in sandbox tools reach the sandbox daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxTransport {
+    /// The sandbox's NATS command face over the daemon's bus (the
+    /// primary, ADR-0013).
+    #[default]
+    Nats,
+    /// The sandbox's HTTP API (the documented alternative).
+    Http,
+    /// No sandbox: the sandbox tools refuse honestly.
+    None,
 }
 
 /// Field default: [`DEFAULT_MCP_TIMEOUT_SECS`].
 fn default_mcp_timeout_secs() -> u64 {
     DEFAULT_MCP_TIMEOUT_SECS
+}
+
+/// Field default: [`DEFAULT_SANDBOX_TIMEOUT_SECS`].
+fn default_sandbox_timeout_secs() -> u64 {
+    DEFAULT_SANDBOX_TIMEOUT_SECS
 }
 
 /// The struct default matches the serde field defaults — see
@@ -291,7 +325,9 @@ impl Default for ToolsConfig {
         ToolsConfig {
             mcp_servers: Vec::new(),
             mcp_timeout_secs: DEFAULT_MCP_TIMEOUT_SECS,
+            sandbox_transport: SandboxTransport::default(),
             sandbox_url: None,
+            sandbox_timeout_secs: DEFAULT_SANDBOX_TIMEOUT_SECS,
         }
     }
 }
@@ -348,6 +384,19 @@ impl HarnessConfig {
             self.s3
                 .client()
                 .map_err(|e| format!("s3 is required for the rollout session log (or set sessions.ephemeral = true): {e}"))?;
+        }
+        if self.tools.sandbox_transport == SandboxTransport::Http
+            && self
+                .tools
+                .sandbox_url
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .is_empty()
+        {
+            return Err(
+                "tools.sandbox_url is required when tools.sandbox_transport = \"http\"".into(),
+            );
         }
         Ok(())
     }

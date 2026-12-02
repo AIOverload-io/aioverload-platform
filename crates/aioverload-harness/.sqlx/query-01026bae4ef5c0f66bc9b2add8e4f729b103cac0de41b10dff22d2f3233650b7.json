@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Crash reconciliation for commands whose effect must never silently\n-- re-run (create, message): an in_progress row past its lease lost its\n-- executor and the outcome is honestly unknown, so it becomes a terminal\n-- failure — the caller retries under a new command id.\nUPDATE session_commands\nSET status = 'failed_terminal', error = $2, updated_at = now()\nWHERE command_id = $1 AND status = 'in_progress' AND lease_until < now()\nRETURNING command_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "command_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "session_commands",
+            "name": "command_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "01026bae4ef5c0f66bc9b2add8e4f729b103cac0de41b10dff22d2f3233650b7"
+}

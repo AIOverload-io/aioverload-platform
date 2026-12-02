@@ -26,6 +26,9 @@ rmcp = { version = "3.12.0", features = ["client", "server", "transport-child-pr
 schemars = { version = "1.2.3", features = ["uuid1", "chrono04"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# The command journal's request hashes (ADR-0016): the same crate the
+# sandbox's idempotence store uses.
+sha2 = "0.10"
 sqlx = { version = "0.9.1", default-features = false, features = [
     "chrono",
     "json",
@@ -43,6 +46,10 @@ uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
 aioverload-iam-server = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
+# The command-face tests publish envelopes with a fresh Nats-Msg-Id per
+# republication (the honest-retry shape); the version matches the events
+# crate's own async-nats.
+async-nats = "0.50"
 base64 = "0.22"
 # The integration tests drive real Postgres and NATS containers through
 # bollard directly — the org's precedent (the sandbox's full-stack test,
