@@ -1,121 +1,67 @@
-//! The built-in file tools: read and write, restricted to the session
-//! sandbox workspace.
+//! The built-in file tools: read and write inside the session's sandbox
+//! environment workspace, through the sandbox daemon's file-copy API
+//! and with the caller's own bearer token.
 //!
-//! Both tools resolve their path against the session workspace root and
-//! refuse anything that escapes it — `..` segments, absolute paths and
-//! symlink side doors alike (the canonicalized path must stay under the
-//! canonicalized workspace). The plan's end-state — the sandbox daemon's
-//! `POST /v0/envs/:id/files` API over HTTP — is the fast-follow with the
-//! launcher's sandbox client; the deviation is documented in the round
-//! report.
+//! Both tools target the workspace of the environment the session is
+//! bound to (`env_id`) at the sandbox daemon (`tools.sandbox_url`); path
+//! confinement is the daemon's boundary — it refuses escapes, and the
+//! refusal rides back as the tool's honest error. The local
+//! `resolve_confined` path these tools served before FF2 is gone.
+
+use base64::Engine as _;
 
 use super::ToolOutput;
 
-/// Resolves one workspace-relative path and proves it stays inside the
-/// workspace: `..` segments, absolute paths and symlink escapes all
-/// refuse. Parent directories may not exist yet (write creates them),
-/// so the containment proof canonicalizes what exists and reasons about
-/// the rest lexically.
-///
-/// # Errors
-///
-/// Returns an error when the path is absolute, empty, or escapes the
+/// Reads one text file from the session's sandbox environment
 /// workspace.
-pub fn resolve_confined(
-    relative: &str,
-    workspace_root: &std::path::Path,
-) -> aioverload_shared::SharedResult<std::path::PathBuf> {
-    if relative.trim().is_empty() {
-        return Err("the path is empty".into());
-    }
-    let candidate = std::path::Path::new(relative);
-    if candidate.is_absolute() {
-        return Err(
-            format!("the path `{relative}` is absolute; workspace-relative paths only").into(),
-        );
-    }
-    let workspace = workspace_root
-        .canonicalize()
-        .unwrap_or_else(|_| workspace_root.to_path_buf());
-    let joined = workspace.join(candidate);
-    // Lexical containment first — no parent may climb out.
-    let mut resolved = std::path::PathBuf::new();
-    for component in joined.components() {
-        match component {
-            std::path::Component::ParentDir => {
-                if !resolved.pop() {
-                    return Err(format!(
-                        "the path `{relative}` escapes the workspace: paths outside it are refused"
-                    )
-                    .into());
-                }
-            }
-            std::path::Component::CurDir => {}
-            other => resolved.push(other),
-        }
-    }
-    // Symlink containment: whatever exists on disk must stay under the
-    // canonicalized workspace.
-    if let Ok(existing_prefix) = resolved
-        .ancestors()
-        .find(|path| path.exists())
-        .unwrap_or(&resolved)
-        .canonicalize()
-        && !existing_prefix.starts_with(&workspace)
-    {
-        return Err(format!(
-            "the path `{relative}` escapes the workspace: paths outside it are refused"
-        )
-        .into());
-    }
-    Ok(resolved)
-}
-
-/// Reads one text file from the session workspace.
 ///
 /// # Errors
 ///
-/// Never returns `Err`: a refused path or a failed read is an error
+/// Never returns `Err`: a malformed path or a failed copy is an error
 /// [`ToolOutput`], honestly fed back to the model.
 pub async fn read_file(
+    client: &aioverload_sandbox::SandboxClient,
+    env_id: uuid::Uuid,
     arguments: &serde_json::Value,
-    workspace_root: &std::path::Path,
 ) -> ToolOutput {
     let Some(path) = arguments.get("path").and_then(|p| p.as_str()) else {
         return ToolOutput::error("the read_file tool needs a string `path` argument");
     };
-    let confined = match resolve_confined(path, workspace_root) {
-        Ok(path) => path,
-        Err(error) => return ToolOutput::error(error.to_string()),
+    if path.trim().is_empty() {
+        return ToolOutput::error("the read_file tool needs a non-empty `path` argument");
+    }
+    let files = match client.copy_out(env_id, vec![path.to_string()]).await {
+        Ok(files) => files,
+        Err(error) => return ToolOutput::error(format!("failed to read `{path}`: {error}")),
     };
-    // `spawn_blocking` over `std::fs`: the call completes only when the
-    // read syscall has, so a writer just before it (the loop's write
-    // tool, a shell command) is honestly visible — tokio's `File`
-    // buffers reads and writes behind its own background tasks, which
-    // would let a tool report success before the OS ever saw the bytes.
-    let read = tokio::task::spawn_blocking(move || std::fs::read(&confined)).await;
-    match read {
-        Ok(Ok(bytes)) => match String::from_utf8(bytes) {
-            Ok(text) => ToolOutput::ok(text),
-            Err(error) => {
-                ToolOutput::error(format!("the file `{path}` is not valid UTF-8: {error}"))
-            }
-        },
-        Ok(Err(error)) => ToolOutput::error(format!("failed to read `{path}`: {error}")),
-        Err(error) => ToolOutput::error(format!("the read of `{path}` was abandoned: {error}")),
+    let Some(file) = files.iter().find(|file| file.path == path) else {
+        return ToolOutput::error(format!("the sandbox returned no file for `{path}`"));
+    };
+    let bytes = match base64::engine::general_purpose::STANDARD.decode(&file.content_base64) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return ToolOutput::error(format!(
+                "the sandbox returned a malformed `{path}`: {error}"
+            ));
+        }
+    };
+    match String::from_utf8(bytes) {
+        Ok(text) => ToolOutput::ok(text),
+        Err(error) => ToolOutput::error(format!("the file `{path}` is not valid UTF-8: {error}")),
     }
 }
 
-/// Writes one text file inside the session workspace, creating parent
-/// directories.
+/// Writes one text file inside the session's sandbox environment
+/// workspace.
 ///
 /// # Errors
 ///
-/// Never returns `Err`: a refused path or a failed write is an error
+/// Never returns `Err`: a malformed path or a failed copy is an error
 /// [`ToolOutput`], honestly fed back to the model.
 pub async fn write_file(
+    client: &aioverload_sandbox::SandboxClient,
+    env_id: uuid::Uuid,
     arguments: &serde_json::Value,
-    workspace_root: &std::path::Path,
 ) -> ToolOutput {
     let (Some(path), Some(content)) = (
         arguments.get("path").and_then(|p| p.as_str()),
@@ -125,29 +71,16 @@ pub async fn write_file(
             "the write_file tool needs string `path` and `content` arguments",
         );
     };
-    let confined = match resolve_confined(path, workspace_root) {
-        Ok(path) => path,
-        Err(error) => return ToolOutput::error(error.to_string()),
+    if path.trim().is_empty() {
+        return ToolOutput::error("the write_file tool needs a non-empty `path` argument");
+    }
+    let payload = aioverload_sandbox::http::FilePayload {
+        path: path.to_string(),
+        content_base64: base64::engine::general_purpose::STANDARD.encode(content.as_bytes()),
     };
-    // `spawn_blocking` over `std::fs`: the write completes — visible to
-    // every later reader — before the tool answers. tokio's `File`
-    // buffers writes behind a background task, so its `write_all` can
-    // resolve while the bytes are still only in memory: a model writing
-    // then reading back would race its own file. The content is owned
-    // for the `'static` closure; the size is reported from the source.
-    let bytes = content.to_string();
-    let wrote = bytes.len();
-    let write = tokio::task::spawn_blocking(move || {
-        if let Some(parent) = confined.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&confined, bytes)
-    })
-    .await;
-    match write {
-        Ok(Ok(())) => ToolOutput::ok(format!("wrote {wrote} bytes to `{path}`")),
-        Ok(Err(error)) => ToolOutput::error(format!("failed to write `{path}`: {error}")),
-        Err(error) => ToolOutput::error(format!("the write of `{path}` was abandoned: {error}")),
+    match client.copy_in(env_id, vec![payload]).await {
+        Ok(_) => ToolOutput::ok(format!("wrote {} bytes to `{path}`", content.len())),
+        Err(error) => ToolOutput::error(format!("failed to write `{path}`: {error}")),
     }
 }
 
@@ -155,116 +88,156 @@ pub async fn write_file(
 mod tests {
     use super::*;
 
-    /// A scratch workspace per test.
-    fn workspace() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("harness-files-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// One recorded file request, for the assertions.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        auth: String,
+        path: String,
+        body: serde_json::Value,
     }
 
-    /// Files write, read back, and nest — the happy path.
+    type Log = std::sync::Arc<std::sync::Mutex<Vec<Seen>>>;
+
+    /// A stub sandbox daemon speaking exactly the file-copy contract:
+    /// `POST /v0/envs/:id/files` with a direction, answering the copy
+    /// response; `out` serves one programmed file.
+    async fn stub(log: Log, out_file: Option<aioverload_sandbox::http::FilePayload>) -> String {
+        use axum::extract::Path;
+        use axum::response::IntoResponse;
+        let app = axum::Router::new().route(
+            "/v0/envs/{id}/files",
+            axum::routing::post(
+                move |Path(_): Path<String>, request: axum::extract::Request| {
+                    let log = log.clone();
+                    let out_file = out_file.clone();
+                    async move {
+                        let auth = request
+                            .headers()
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string();
+                        let path = request.uri().path().to_string();
+                        let body: serde_json::Value =
+                            match axum::body::to_bytes(request.into_body(), usize::MAX).await {
+                                Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+                                Err(_) => serde_json::Value::Null,
+                            };
+                        let direction = body["direction"].as_str().map(str::to_string);
+                        log.lock().expect("the log").push(Seen { auth, path, body });
+                        match direction.as_deref() {
+                            Some("in") => (
+                                reqwest::StatusCode::OK,
+                                axum::Json(serde_json::json!({"copied": 1})),
+                            )
+                                .into_response(),
+                            Some("out") => match &out_file {
+                                Some(file) => (
+                                    reqwest::StatusCode::OK,
+                                    axum::Json(serde_json::json!({
+                                        "files": [{
+                                            "path": file.path,
+                                            "content_base64": file.content_base64,
+                                        }],
+                                    })),
+                                )
+                                    .into_response(),
+                                None => (
+                                    reqwest::StatusCode::NOT_FOUND,
+                                    axum::Json(serde_json::json!({"error": "no such file"})),
+                                )
+                                    .into_response(),
+                            },
+                            _ => (
+                                reqwest::StatusCode::BAD_REQUEST,
+                                axum::Json(serde_json::json!({"error": "bad direction"})),
+                            )
+                                .into_response(),
+                        }
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn client(base: &str, token: &str) -> aioverload_sandbox::SandboxClient {
+        aioverload_sandbox::SandboxClient::with_bearer_token(base, token).unwrap()
+    }
+
+    /// Files round-trip through the copy API: the daemon sees the
+    /// caller's bearer, the environment id and the base64 payload; the
+    /// read decodes back to the written text.
     #[tokio::test]
     async fn files_write_and_read_back() {
-        let workspace = workspace();
+        let log: Log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let env_id = uuid::Uuid::now_v7();
+        let token = format!("v4.public.test-token-{}", uuid::Uuid::now_v7());
+        let file = aioverload_sandbox::http::FilePayload {
+            path: "notes.txt".to_string(),
+            content_base64: base64::engine::general_purpose::STANDARD.encode("hello files"),
+        };
+        let base = stub(log.clone(), Some(file)).await;
+        let client = client(&base, &token);
+
         let written = write_file(
-            &serde_json::json!({"path": "notes/deep/file.txt", "content": "hello files"}),
-            &workspace,
+            &client,
+            env_id,
+            &serde_json::json!({"path": "notes.txt", "content": "hello files"}),
         )
         .await;
         assert!(!written.is_error, "{written:?}");
-        let read = read_file(
-            &serde_json::json!({"path": "notes/deep/file.txt"}),
-            &workspace,
-        )
-        .await;
+        assert!(written.output.contains("wrote 11 bytes"), "{written:?}");
+
+        let read = read_file(&client, env_id, &serde_json::json!({"path": "notes.txt"})).await;
         assert!(!read.is_error, "{read:?}");
         assert_eq!(read.output, "hello files");
-        let _ = std::fs::remove_dir_all(&workspace);
-    }
 
-    /// The containment wall: absolute paths, `..` climbs and symlink
-    /// side doors all refuse — the tools never leave the workspace.
-    #[tokio::test]
-    async fn the_containment_wall_holds() {
-        let workspace = workspace();
-        // `temp_dir` is absolute on every supported platform and sits
-        // outside the workspace — the same refusal boundary as /etc/passwd
-        let outside_absolute = std::env::temp_dir().join("harness-absolute-refusal.txt");
-        let absolute = read_file(
-            &serde_json::json!({"path": outside_absolute.to_string_lossy()}),
-            &workspace,
-        )
-        .await;
-        assert!(absolute.is_error, "{absolute:?}");
-        assert!(absolute.output.contains("absolute"), "{absolute:?}");
-
-        let climbing =
-            read_file(&serde_json::json!({"path": "../../etc/passwd"}), &workspace).await;
-        assert!(climbing.is_error, "{climbing:?}");
-        assert!(
-            climbing.output.contains("escapes the workspace"),
-            "{climbing:?}"
-        );
-
-        // a symlink pointing out of the workspace is a side door: the
-        // canonicalized prefix must stay inside
-        let outside = std::env::temp_dir().join(format!("harness-out-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
-        let door = workspace.join("door");
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&outside, &door).unwrap();
-        // directory symlinks may need elevated rights on Windows: when the
-        // door cannot be created there is no side door to refuse
-        #[cfg(windows)]
-        let _ = std::os::windows::fs::symlink_dir(&outside, &door);
-        if door.exists() {
-            let through_door =
-                read_file(&serde_json::json!({"path": "door/secret.txt"}), &workspace).await;
-            assert!(through_door.is_error, "{through_door:?}");
+        let seen = log.lock().expect("the log");
+        assert_eq!(seen.len(), 2);
+        for seen in seen.iter() {
+            assert_eq!(seen.auth, format!("Bearer {token}"));
             assert!(
-                through_door.output.contains("escapes the workspace"),
-                "{through_door:?}"
+                seen.path.ends_with(&format!("/v0/envs/{env_id}/files")),
+                "the call targets the session's environment: {}",
+                seen.path
             );
-            let write_through = write_file(
-                &serde_json::json!({"path": "door/escape.txt", "content": "no"}),
-                &workspace,
-            )
-            .await;
-            assert!(write_through.is_error, "{write_through:?}");
         }
-        let _ = std::fs::remove_dir_all(&workspace);
-        let _ = std::fs::remove_dir_all(&outside);
-    }
-
-    /// The argument contract bites: missing path, missing content,
-    /// non-UTF-8 reads.
-    #[tokio::test]
-    async fn the_argument_contract_bites() {
-        let workspace = workspace();
-        let no_path = read_file(&serde_json::json!({}), &workspace).await;
-        assert!(no_path.is_error && no_path.output.contains("`path`"));
-        let no_content = write_file(&serde_json::json!({"path": "x.txt"}), &workspace).await;
-        assert!(no_content.is_error && no_content.output.contains("`content`"));
-        let missing = read_file(&serde_json::json!({"path": "missing.txt"}), &workspace).await;
-        assert!(missing.is_error && missing.output.contains("failed to read"));
-        let _ = std::fs::remove_dir_all(&workspace);
-    }
-
-    /// The lexical resolution: inner `..` pairs stay inside.
-    #[test]
-    fn inner_dotdots_resolve_inside() {
-        let workspace = workspace();
-        let resolved = resolve_confined("a/../b.txt", &workspace).unwrap();
-        assert!(resolved.ends_with("b.txt"), "{resolved:?}");
-        // production resolves against the canonicalized workspace (a
-        // verbatim `\\?\...` path on Windows), so the containment claim
-        // compares against that
-        let canonical = workspace.canonicalize().unwrap();
-        assert!(
-            resolved.starts_with(&canonical),
-            "{resolved:?} stays under {canonical:?}"
+        assert_eq!(seen[0].body["direction"], "in");
+        assert_eq!(seen[0].body["files"][0]["path"], "notes.txt");
+        assert_eq!(
+            seen[0].body["files"][0]["content_base64"],
+            base64::engine::general_purpose::STANDARD.encode("hello files")
         );
-        let _ = std::fs::remove_dir_all(&workspace);
+        assert_eq!(seen[1].body["direction"], "out");
+        assert_eq!(seen[1].body["paths"], serde_json::json!(["notes.txt"]));
+        // confidentiality: the answers never carry the token
+        assert!(!written.output.contains(&token) && !read.output.contains(&token));
+    }
+
+    /// Failures are honest tool errors naming what failed.
+    #[tokio::test]
+    async fn failures_are_honest() {
+        let log: Log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = stub(log, None).await;
+        let client = client(&base, "any-token");
+        let env_id = uuid::Uuid::now_v7();
+
+        let missing = read_file(&client, env_id, &serde_json::json!({"path": "gone.txt"})).await;
+        assert!(missing.is_error, "{missing:?}");
+        assert!(
+            missing.output.contains("no such file"),
+            "the daemon's message rides through: {missing:?}"
+        );
+
+        let no_path = read_file(&client, env_id, &serde_json::json!({})).await;
+        assert!(no_path.is_error && no_path.output.contains("`path`"));
+        let no_content = write_file(&client, env_id, &serde_json::json!({"path": "x.txt"})).await;
+        assert!(no_content.is_error && no_content.output.contains("`content`"));
     }
 }

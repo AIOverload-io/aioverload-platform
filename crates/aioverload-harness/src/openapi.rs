@@ -256,8 +256,8 @@ pub fn write_cedar_baseline(crate_root: &Path) -> SharedResult<()> {
     let routes = contracts()?;
     let catalog = crate::tools::ToolCatalog::load_committed()?;
     let contracts = crate::permissions::cedar_contracts(routes, &catalog);
-    let generated = aioverload_iam_server::policy_gen::generate(&contracts)?;
-    aioverload_iam_server::policy_gen::write_contracts(crate_root, &generated)?;
+    let generated = aioverload_iam::policy_gen::generate(&contracts)?;
+    aioverload_iam::policy_gen::write_contracts(crate_root, &generated)?;
     Ok(())
 }
 
@@ -288,10 +288,10 @@ mod tests {
     }
 
     /// The contracts carry the plan's actions and resources, with the
-    /// documented interim `who`: create is any authenticated (owning
-    /// what it creates, the sandbox's accepted posture), the
-    /// per-session routes are org-admin until the ownership resolver and
-    /// the delegation chain land in the fast-follow.
+    /// adopted `who` (ADR-0012): create is any authenticated (owning what
+    /// it creates — an agent creates for its delegator, the substituted
+    /// principal), the per-session routes are the session's owner or an
+    /// org-admin, the owner arm resolved from this service's own store.
     #[test]
     fn contracts_carry_the_expected_actions_and_resources() -> SharedResult<()> {
         let contracts = contracts()?;
@@ -324,6 +324,7 @@ mod tests {
             find("harness.sessions.create").who.roles,
             Vec::<String>::new()
         );
+        assert!(!find("harness.sessions.create").who.owner);
         for action in [
             "harness.sessions.read",
             "harness.sessions.message",
@@ -333,7 +334,11 @@ mod tests {
             assert_eq!(
                 find(action).who.roles,
                 vec!["org-admin".to_string()],
-                "the interim org-admin posture on {action}"
+                "the org-admin arm on {action}"
+            );
+            assert!(
+                find(action).who.owner,
+                "the owner arm on {action} — the adopted who (ADR-0012)"
             );
         }
         Ok(())

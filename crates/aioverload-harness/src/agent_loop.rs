@@ -25,8 +25,9 @@
 //! `exit` — recorded once through [`SessionEvents`]
 //! (store, bus, rollout log) and broadcast live to the turn's
 //! subscribers. Cancellation is honored at the loop's safe points —
-//! during the model stream and between tool executions — and lands as
-//! `exit("stopped")`, so a stopped turn replays honestly.
+//! during the model stream, between tool executions, and while an MCP
+//! tool call waits on its server — and lands as `exit("stopped")`, so a
+//! stopped turn replays honestly.
 
 use std::sync::Arc;
 
@@ -64,6 +65,10 @@ pub struct TurnContext {
     pub principal: Principal,
     /// The session's connected provider.
     pub provider: Arc<dyn CompletionProvider>,
+    /// The caller's verified bearer token, in memory only: the sandbox
+    /// tools present it to the sandbox daemon, which decides with the
+    /// caller's own authority. `None` outside the guarded HTTP face.
+    pub bearer: Option<crate::guard::VerifiedBearer>,
     /// The tool registry (catalog plus MCP bridges).
     pub registry: Arc<ToolRegistry>,
     /// The Cedar gate over every tool call.
@@ -275,7 +280,16 @@ async fn turn_cycle(
                         .check(&context.principal, spec, context.session.id)
                         .await;
                     if verdict.allowed {
-                        context.registry.call(spec, &call.arguments).await
+                        context
+                            .registry
+                            .call(
+                                spec,
+                                &call.arguments,
+                                cancel,
+                                context.session.env_id,
+                                context.bearer.as_ref(),
+                            )
+                            .await
                     } else {
                         crate::tools::ToolOutput::error(format!(
                             "the tool call was denied: {reason}",
@@ -387,7 +401,7 @@ pub struct TurnHub {
 }
 
 /// One active turn's handles.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct TurnHandle {
     /// Cancels the turn at its next safe point.
     pub cancel: CancellationToken,
@@ -402,12 +416,23 @@ impl TurnHub {
         Self::default()
     }
 
-    /// Registers one running turn.
-    pub fn register(&self, session_id: Uuid, handle: TurnHandle) {
-        self.turns
-            .lock()
-            .expect("the turn registry lock")
-            .insert(session_id, handle);
+    /// Registers one running turn — the check-and-insert under one
+    /// lock, so two senders racing one session cannot both register:
+    /// exactly one wins, the loser's `Err` carries the running turn's
+    /// handle, and no running turn is overwritten or stranded.
+    ///
+    /// # Errors
+    ///
+    /// Returns the running turn's handle when the session already has
+    /// one — the caller answers `409 Conflict` and the running turn
+    /// keeps its handles.
+    pub fn try_register(&self, session_id: Uuid, handle: TurnHandle) -> Result<(), TurnHandle> {
+        let mut turns = self.turns.lock().expect("the turn registry lock");
+        if let Some(existing) = turns.get(&session_id) {
+            return Err(existing.clone());
+        }
+        turns.insert(session_id, handle);
+        Ok(())
     }
 
     /// Removes one finished turn.
@@ -469,18 +494,83 @@ mod tests {
 
         let (live, _receiver) = tokio::sync::broadcast::channel(16);
         let cancel = CancellationToken::new();
-        hub.register(
+        hub.try_register(
             session,
             TurnHandle {
                 cancel: cancel.clone(),
                 live: live.clone(),
             },
-        );
+        )
+        .expect("the first registration wins");
         assert!(hub.active(session).is_some());
         assert!(hub.stop(session));
         assert!(cancel.is_cancelled(), "the stop reached the token");
 
         hub.remove(session);
         assert!(hub.active(session).is_none());
+    }
+
+    /// The message route's registration race, provoked directly: two
+    /// senders race one session under a barrier — exactly one turn
+    /// registers, the loser hears whose turn is running (and can point
+    /// its 409 at the live turn), the stop request still reaches the
+    /// winner, and the hub takes the next turn once it finished: no turn
+    /// is overwritten, none is stranded.
+    #[tokio::test]
+    async fn racing_turn_registrations_keep_every_turn() {
+        let hub = TurnHub::new();
+        let session = Uuid::now_v7();
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        let race = {
+            let hub = hub.clone();
+            move || {
+                let hub = hub.clone();
+                let barrier = barrier.clone();
+                tokio::spawn(async move {
+                    let (live, _receiver) = tokio::sync::broadcast::channel(16);
+                    let handle = TurnHandle {
+                        cancel: CancellationToken::new(),
+                        live,
+                    };
+                    barrier.wait().await;
+                    hub.try_register(session, handle)
+                })
+            }
+        };
+        let first = race();
+        let second = race();
+        let results = [first.await.unwrap(), second.await.unwrap()];
+        let wins = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(
+            wins, 1,
+            "exactly one of the two racing turns registers: {results:?}"
+        );
+
+        // the loser learned the winner's handles: the live turn survives
+        // the race, and the stop request reaches the very token the
+        // loser's refusal named — before the fix the second registration
+        // silently evicted the first turn's handles
+        let refused = results
+            .iter()
+            .find_map(|result| result.as_ref().err())
+            .expect("one sender was refused with the running handle");
+        assert!(hub.stop(session), "the winning turn answers to stop");
+        assert!(
+            refused.cancel.is_cancelled(),
+            "the refused sender held the running turn's token"
+        );
+
+        // the winner's removal frees the session: the next turn
+        // registers, so no turn is stranded by the race either
+        hub.remove(session);
+        let (live, _receiver) = tokio::sync::broadcast::channel(16);
+        hub.try_register(
+            session,
+            TurnHandle {
+                cancel: CancellationToken::new(),
+                live,
+            },
+        )
+        .expect("the session takes its next turn once the winner finished");
     }
 }

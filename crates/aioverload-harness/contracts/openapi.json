@@ -147,7 +147,8 @@
             "roles": [
               "org-admin"
             ],
-            "self_resource": false
+            "self_resource": false,
+            "owner": true
           }
         }
       }
@@ -213,7 +214,8 @@
             "roles": [
               "org-admin"
             ],
-            "self_resource": false
+            "self_resource": false,
+            "owner": true
           }
         }
       }
@@ -273,6 +275,16 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "The session already runs a turn; stop it first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
           }
         },
         "x-aioverload-contract": {
@@ -289,7 +301,8 @@
             "roles": [
               "org-admin"
             ],
-            "self_resource": false
+            "self_resource": false,
+            "owner": true
           }
         }
       }
@@ -359,7 +372,8 @@
             "roles": [
               "org-admin"
             ],
-            "self_resource": false
+            "self_resource": false,
+            "owner": true
           }
         }
       }

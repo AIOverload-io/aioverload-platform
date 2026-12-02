@@ -11,14 +11,14 @@ Five guarded routes under `/v0`, assembled from the route annotations (utoipa), 
 | Route | Action | Who (committed baseline) |
 |---|---|---|
 | `POST /v0/sessions` | `harness.sessions.create` | any authenticated principal |
-| `GET /v0/sessions/:id` | `harness.sessions.read` | org-admin (interim — see below) |
-| `POST /v0/sessions/:id/messages` | `harness.sessions.message` | org-admin (interim — see below) |
-| `POST /v0/sessions/:id/stop` | `harness.sessions.stop` | org-admin (interim — see below) |
-| `GET /v0/sessions/:id/events` | `harness.sessions.events` | org-admin (interim — see below) |
+| `GET /v0/sessions/:id` | `harness.sessions.read` | the session's owner or an org-admin |
+| `POST /v0/sessions/:id/messages` | `harness.sessions.message` | the session's owner or an org-admin |
+| `POST /v0/sessions/:id/stop` | `harness.sessions.stop` | the session's owner or an org-admin |
+| `GET /v0/sessions/:id/events` | `harness.sessions.events` | the session's owner or an org-admin |
 
 A message turn streams back as NDJSON (`application/x-ndjson`): one session event per line, the stored history first on `events`, then the live turn's events until it exits. `UPDATE_CONTRACTS=1 cargo test` regenerates the committed contracts — the OpenAPI document, the Cedar schema and baseline, and the per-subject event schemas.
 
-**The interim on `who`:** the plan's end-state grants session routes to the launcher and bridge holding the session's *delegated agent token*. Delegated tokens are denied fail-closed everywhere in this round — a sandbox adoption round in flight is adjudicating the chain-verification pattern, and this repo deliberately does not invent its own (ADR-0011: adopt the proven pattern in a fast-follow). Until then the committed baseline grants the routes to org-admin, mirroring the sandbox's accepted posture, and the routes themselves are the committed contract the fast-follow re-whos.
+**The `who` (ADOPTED — ADR-0012):** the plan's end-state grants the session routes to the launcher and bridge holding the session's *delegated agent token*. Delegated tokens now verify through iam's introspection route — the chain checked against the fresh record per request — and evaluate on behalf of the delegator, roles always stripped; ownership resolves from this service's own store at decision time, so a session an agent creates for its delegator belongs to the delegator. The adoption is the sandbox's and launcher's landed pattern, taken as-is.
 
 ## The agent loop
 
@@ -34,18 +34,35 @@ Providers and models come from the committed catalog (`catalogs/models.json`) pl
 - `openai-compatible` — any OpenAI-compatible endpoint (`base_url` required, key optional)
 - `ollama` — a local Ollama server (unauthenticated by default)
 
-All of them through one integration: rig-core 0.47.1 (ADR-0011). Adding a backend is a config entry, never a code change.
+All of them through one integration: rig-core 0.47.1 (ADR-0011). Adding a backend is a config entry, never a code change:
+
+```toml
+[[catalogs.models]]
+id = "internal-gateway"
+description = "an internal OpenAI-compatible gateway"
+reference_prefix = "openai"
+api_key_env = "INTERNAL_GATEWAY_KEY"
+base_url = "http://gateway.internal/v1"
+```
+
+A same-id entry overrides the committed profile; the credential still comes from the entry's own environment variable.
 
 ## Tools (data, never code)
 
 The tool registry is the committed catalog (`catalogs/tools.json`) plus config entries (merged by name) plus the declared tools of configured external MCP servers. Each entry carries its JSON Schema for the model, its execution backend, and its Cedar contract — the action and resource every call is decided against:
 
 - `echo` — the deterministic echo (`harness.tool.echo`)
-- `exec` — runs a command in the harness's own environment, wall-clock timeout, exit code reported honestly (`harness.tool.exec`)
-- `read_file` / `write_file` — text files inside the session workspace root, confinement enforced (`harness.tool.read_file`, `harness.tool.write_file`)
-- `<server>.<tool>` — any tool of a configured MCP server (rmcp 3.12.0, stdio transport), through its declared action (`harness.tool.mcp.<server>.<tool>`); a server's undeclared tools are never bridged
+- `exec` — runs a command in the session's sandbox environment through the sandbox daemon's collected exec API, with the caller's own bearer token; the combined output and the exit code are reported honestly (`harness.tool.exec`)
+- `read_file` / `write_file` — text files inside the session's sandbox environment workspace, over the daemon's file-copy API with the caller's own token; path confinement is the daemon's boundary (`harness.tool.read_file`, `harness.tool.write_file`)
+- `<server>.<tool>` — any tool of a configured MCP server (rmcp 3.12.0, stdio transport), through its declared action (`harness.tool.mcp.<server>.<tool>`); a server's undeclared tools are never bridged. The server is a daemon child and inherits its full environment plus its configured `env` entries; a call is bounded both ways — a stop request cancels it and `tools.mcp_timeout_secs` abandons a mute server (the in-flight request is dropped; the external server is not killed)
+
+The sandbox tools need three things per call and refuse honestly when one is missing: `tools.sandbox_url` configured, the session bound to an environment (`env_id` at creation), and the caller's verified token — which the guard passes through the turn in memory only, never persisted or logged. At the sandbox daemon that token decides for itself, so a delegated agent's command runs as its delegator owns (ADR-0012). The tools stay catalog entries: a deployment without these three (or with a trimmed catalog, e.g. `echo` only) serves fine without any sandbox.
 
 ```toml
+[tools]
+sandbox_url = "http://127.0.0.1:8900"
+mcp_timeout_secs = 60
+
 [[tools.mcp_servers]]
 name = "git"
 command = "npx"
@@ -59,15 +76,13 @@ roles = []
 
 The tool contracts feed the same policy generator as the route contracts (`aioverload-iam`'s `policy_gen`): the committed Cedar schema and baseline in `contracts/cedar/` cover the committed half and are drift-gated in CI; the daemon regenerates at start over routes plus the full runtime catalog so config-declared tools gate too. The policy matrices live next to the policies they test (`contracts/cedar/policy_tests.json`), evaluated through real Cedar — ADR-0011's inline policy tests.
 
-**The fast-follow:** `exec`/`read_file`/`write_file` run in the harness's own environment this round; delegating them into a sandbox environment's exec/file API is the adoption round after the sandbox pattern is adjudicated.
-
 ## Session events and the rollout log
 
 Every turn publishes the codex taxonomy (ADR-0011) on the NATS bus with versioned subjects — `harness.v0.session.started|message|agent_message|tool_call|tool_result|error|exit` — plus the platform lifecycle `session.v0.started`, and persists every event in the session store (Postgres, SQL-first: `migrations/`, `queries/*.sql`, the offline cache committed under `.sqlx/`). The **rollout session log** appends the same history to the S3-compatible object store, one JSON object per event under `sessions/<id>/rollout/` (codex-style, resumable, never rewritten); `sessions.ephemeral = true` turns it off per ADR-0011's option. Schemas per subject are committed under `contracts/schemas/`.
 
 ## The guard
 
-The consumer-side guard mirrors the platform pattern (ADR-0003, sandbox's accepted round): every route passes the iam guard — public-key-only token verification, fresh principals read from the iam API with the caller's own token, Cedar over the committed baseline, audit on the bus, fail-closed. Undeclared routes deny; an unauditable allow is withdrawn.
+The consumer-side guard mirrors the platform pattern (ADR-0003, sandbox's accepted round; ADR-0012, the launcher/sandbox adoption): every route passes the iam guard — public-key-only token verification, fresh principals read from the iam API with the caller's own token, Cedar over the committed baseline, audit on the bus, fail-closed. Delegated agent tokens verify through iam's introspection route (`GET /v0/delegations/{id}`, chain checked against the fresh record per request) and evaluate on behalf of the delegator — roles always stripped, no admin escalation through a chain. The per-session routes are owner-or-org-admin: `HarnessSession` ownership resolves from this service's own store at decision time, so a session an agent creates for its delegator belongs to the delegator. Undeclared routes deny; an unauditable allow is withdrawn.
 
 ## Configuration
 
@@ -90,13 +105,13 @@ max_turn_steps = 32
 max_context_tokens = 32000
 ephemeral = false
 [tools]
-workspace_root = "/var/lib/aioverload-harness/workspaces"
-exec_timeout_secs = 60
+sandbox_url = "http://127.0.0.1:8900"   # unset: the sandbox tools refuse honestly
+mcp_timeout_secs = 60
 ```
 
 ## Tests
 
-Unit tests cover the loop's state machine, the tool-gating matrices (including every deny path), the event taxonomy shapes and catalog parsing; integration tests drive the real stack through testcontainers — Postgres and NATS, the guard proven end-to-end in process over a real HTTP socket (allows, denials, the delegated-token fail-closed, audit on the bus), and the MCP host over the real child-process stdio transport. No model API is ever called in CI: the provider layer sits behind a trait with a scripted provider for tests — real-provider behavior is config-time, not test-time.
+Unit tests cover the loop's state machine, the tool-gating matrices (including every deny path), the event taxonomy shapes and catalog parsing; integration tests drive the real stack with real containers (through bollard) — Postgres and NATS, the guard proven end-to-end in process over a real HTTP socket with the real iam (allows, denials, the delegated-chain matrix, audit on iam's own trail), the sandbox tools against a stub daemon speaking exactly the sandbox contract, and the MCP host over the real child-process stdio transport. No model API is ever called in CI: the provider layer sits behind a trait with a scripted provider for tests — real-provider behavior is config-time, not test-time.
 
 ## License
 

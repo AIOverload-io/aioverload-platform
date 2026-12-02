@@ -3,11 +3,13 @@
 //! Everything a harness is, as data and thin glue: providers are catalog
 //! entries over `rig` (Mistral, OpenAI-compatible, Anthropic, local —
 //! one integration, every provider, selected per session), tools are
-//! MCP (`rmcp`) — a built-in toolset expressed as the committed
-//! `catalogs/tools.json` data file plus any MCP server declared in the
-//! configuration ([`tools::mcp`]) — and every tool call is a Cedar decision
-//! through the platform's iam authorizer, deny by default, audited on the
-//! bus ([`permissions`]).
+//! data — the committed `catalogs/tools.json` built-ins (`echo`, and
+//! `exec`/`read_file`/`write_file` running inside the session's sandbox
+//! environment through the sandbox client, with the caller's own
+//! token), plus any MCP server declared in the configuration
+//! ([`tools::mcp`]) — and every tool call is a Cedar decision
+//! through the platform's iam authorizer, deny by default, audited on
+//! the bus ([`permissions`]).
 //!
 //! A [`session::SessionRecord`] is the unit everything talks to: history, the
 //! active turn, streaming events in the codex taxonomy adopted by
@@ -40,9 +42,9 @@
 //! ```
 //!
 //! Every route requires a platform token from the iam service; see the
-//! [`guard`] module for the wiring and the one documented interim
-//! (delegated agent tokens are denied fail-closed until the adoption
-//! round's chain-verification pattern lands).
+//! [`guard`] module for the wiring — the delegation-chain verification
+//! and the session-ownership resolver, both adopted from the org
+//! reference pattern (ADR-0012), like the accepted launcher and sandbox.
 
 #![deny(missing_docs)]
 
@@ -72,11 +74,11 @@ pub const DEFAULT_MAX_TURN_STEPS: u32 = 32;
 /// Default context budget, in estimated tokens; older history is
 /// truncated when the session grows past it.
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 32_000;
-/// Default wall-clock bound on one built-in `exec` tool call, in seconds.
-pub const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 60;
-/// The default session workspace, inside the sandbox environment the
-/// harness daemon lives in.
-pub const DEFAULT_WORKSPACE_ROOT: &str = "/workspace";
+/// Default wall-clock bound on one MCP tool call, in seconds. A call
+/// that answers neither within the bound nor before a stop request is
+/// abandoned in flight — the harness stops waiting; the external server
+/// is not killed and may still be processing the request.
+pub const DEFAULT_MCP_TIMEOUT_SECS: u64 = 60;
 
 /// The daemon's full configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -245,9 +247,14 @@ pub struct CatalogConfig {
     /// assembled set denies, fail-closed.
     #[serde(default)]
     pub tools: Vec<ToolSpec>,
+    /// Model profiles (or overrides of committed profiles, merged by
+    /// id). A session names a profile; adding a backend is a config
+    /// entry, never a code change.
+    #[serde(default)]
+    pub models: Vec<crate::providers::ModelProfile>,
 }
 
-/// The local tool backends' and MCP servers' configuration.
+/// The built-in tool backends' and MCP servers' configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolsConfig {
@@ -256,24 +263,25 @@ pub struct ToolsConfig {
     /// declared Cedar action.
     #[serde(default)]
     pub mcp_servers: Vec<crate::tools::mcp::McpServerConfig>,
-    /// Wall-clock bound on one built-in `exec` tool call, in seconds.
-    #[serde(default = "default_exec_timeout_secs")]
-    pub exec_timeout_secs: u64,
-    /// The session workspace root: the built-in file tools and `exec` are
-    /// confined to it. Defaults to `/workspace`, the sandbox environment's
-    /// shared workspace.
-    #[serde(default = "default_workspace_root")]
-    pub workspace_root: String,
+    /// Wall-clock bound on one MCP tool call, in seconds. A call that
+    /// answers neither within the bound nor before a stop request is
+    /// abandoned in flight — the harness stops waiting; the external
+    /// server is not killed and may still be processing the request.
+    #[serde(default = "default_mcp_timeout_secs")]
+    pub mcp_timeout_secs: u64,
+    /// The sandbox daemon's base URL, e.g. `http://127.0.0.1:8900` —
+    /// where the built-in `exec`/`read_file`/`write_file` tools run,
+    /// inside the environment the session is bound to (`env_id`), with
+    /// the caller's own bearer token. Unset makes those tools answer an
+    /// honest error; a catalog without them (e.g. `echo` only) needs no
+    /// sandbox at all.
+    #[serde(default)]
+    pub sandbox_url: Option<String>,
 }
 
-/// Field default: [`DEFAULT_EXEC_TIMEOUT_SECS`].
-fn default_exec_timeout_secs() -> u64 {
-    DEFAULT_EXEC_TIMEOUT_SECS
-}
-
-/// Field default: [`DEFAULT_WORKSPACE_ROOT`].
-fn default_workspace_root() -> String {
-    DEFAULT_WORKSPACE_ROOT.to_string()
+/// Field default: [`DEFAULT_MCP_TIMEOUT_SECS`].
+fn default_mcp_timeout_secs() -> u64 {
+    DEFAULT_MCP_TIMEOUT_SECS
 }
 
 /// The struct default matches the serde field defaults — see
@@ -282,8 +290,8 @@ impl Default for ToolsConfig {
     fn default() -> Self {
         ToolsConfig {
             mcp_servers: Vec::new(),
-            exec_timeout_secs: DEFAULT_EXEC_TIMEOUT_SECS,
-            workspace_root: DEFAULT_WORKSPACE_ROOT.to_string(),
+            mcp_timeout_secs: DEFAULT_MCP_TIMEOUT_SECS,
+            sandbox_url: None,
         }
     }
 }
@@ -358,6 +366,11 @@ mod tests {
         assert_eq!(config.http.bind, DEFAULT_BIND);
         assert_eq!(config.sessions.max_turn_steps, 32);
         assert_eq!(config.sessions.max_context_tokens, 32_000);
+        assert_eq!(config.tools.mcp_timeout_secs, DEFAULT_MCP_TIMEOUT_SECS);
+        assert!(
+            config.tools.sandbox_url.is_none(),
+            "no sandbox daemon is configured by default"
+        );
         assert!(
             !config.sessions.ephemeral,
             "the rollout log is on by default"
@@ -400,6 +413,33 @@ mod tests {
         config
             .validate()
             .expect("the ephemeral option is valid without s3");
+    }
+
+    /// Configured model profiles load like the tool entries: a new
+    /// backend is a config entry, never a code change.
+    #[test]
+    fn model_profiles_load_from_the_config() -> aioverload_shared::SharedResult<()> {
+        let dir = std::env::temp_dir().join(format!("harness-models-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir)?;
+        let file = dir.join("harness.toml");
+        std::fs::write(
+            &file,
+            "[[catalogs.models]]\n\
+             id = \"internal-gateway\"\n\
+             description = \"an internal gateway\"\n\
+             reference_prefix = \"openai\"\n\
+             api_key_env = \"INTERNAL_GATEWAY_KEY\"\n\
+             base_url = \"http://gateway.internal/v1\"\n",
+        )?;
+        let loaded = HarnessConfig::load(Some(&file), &[])?;
+        assert_eq!(loaded.catalogs.models.len(), 1);
+        let profile = &loaded.catalogs.models[0];
+        assert_eq!(profile.id, "internal-gateway");
+        assert_eq!(profile.reference_prefix, "openai");
+        assert_eq!(profile.api_key_env.as_deref(), Some("INTERNAL_GATEWAY_KEY"));
+        assert!(!profile.base_url_required, "unset means not required");
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     /// The layered load works: file <- env <- overrides, the shared way.

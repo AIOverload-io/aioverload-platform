@@ -26,9 +26,9 @@
 //! Every request passes [`crate::guard::guard_middleware`] — the
 //! consumer-side wiring of the real iam guard (the sandbox's accepted
 //! composition, mirrored). Deny by default, audit everything, fail
-//! closed; see [`crate::guard`] for the one documented interim
-//! (delegated agent tokens are denied fail-closed until the adoption
-//! round's proven chain-verification pattern lands in a fast-follow).
+//! closed; see [`crate::guard`] for the delegation-chain verification
+//! and the session-ownership resolver (both ADR-0012, adopted from the
+//! sandbox's and launcher's landed pattern).
 //!
 //! # The streams
 //!
@@ -44,6 +44,7 @@ use aioverload_iam::authorizer::Authenticated;
 use aioverload_iam::principal::Principal;
 use axum::Json;
 use axum::Router;
+use axum::extract::Extension;
 use axum::extract::Path;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -73,13 +74,16 @@ pub struct ErrorDto {
 }
 
 /// One API error mapped to a response: unknown sessions are `404`,
-/// invalid requests `400`, everything else `500` with the message.
+/// invalid requests `400`, a session already running a turn `409`,
+/// everything else `500` with the message.
 #[derive(Debug)]
 pub enum ApiError {
     /// No session with this id exists.
     NotFound(String),
     /// The request is invalid.
     BadRequest(String),
+    /// The session already runs a turn; the caller must stop it first.
+    Conflict(String),
     /// Any other failure, with its message.
     Internal(String),
 }
@@ -92,6 +96,9 @@ impl IntoResponse for ApiError {
             }
             ApiError::BadRequest(message) => {
                 (StatusCode::BAD_REQUEST, Json(ErrorDto { error: message })).into_response()
+            }
+            ApiError::Conflict(message) => {
+                (StatusCode::CONFLICT, Json(ErrorDto { error: message })).into_response()
             }
             ApiError::Internal(message) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -115,7 +122,12 @@ pub struct AppState {
     /// The model registry: profiles from the committed catalog plus
     /// configuration.
     pub models: Arc<ModelRegistry>,
-    /// The session providers, connected at session creation.
+    /// The session providers, connected at session creation. Ops note:
+    /// an entry is added on first use and never removed — the v0 plan
+    /// has no session-delete route — so a long-lived daemon holds one
+    /// connected provider per session it has ever served; restart the
+    /// daemon to reclaim them (the next message reconnects lazily, the
+    /// same as after a crash).
     pub providers: std::sync::Mutex<std::collections::BTreeMap<Uuid, Arc<dyn CompletionProvider>>>,
     /// The active turns.
     pub turns: TurnHub,
@@ -273,12 +285,12 @@ fn session_id(raw: String) -> Result<Uuid, ApiError> {
             "action": "harness.sessions.create",
             "access": "signed_in",
             "resource": {"kind": "HarnessSession", "selector": {"from": "literal", "id": "new"}},
-            // plan.json: "the launcher or the bridge, holding the session
-            // delegated agent token" — delegated tokens are the documented
-            // interim denial, so the closest fail-closed-but-usable posture
-            // is the sandbox's accepted one: any authenticated principal
-            // may create (owning what it creates). self_resource must
-            // stay false: the create resource id is the literal "new".
+            // any authenticated principal may create, owning what it
+            // creates: a session an agent creates for its delegator
+            // belongs to the delegator — the guard substitutes the
+            // principal before the handler runs (ADR-0012). self_resource
+            // must stay false: the create resource id is the literal
+            // "new".
             "who": {"roles": [], "self_resource": false}
         }))
     )
@@ -395,10 +407,10 @@ fn events_bus(events: &Arc<SessionEvents>) -> &aioverload_events::EventBus {
             "action": "harness.sessions.read",
             "access": "signed_in",
             "resource": {"kind": "HarnessSession", "selector": {"from": "path_param", "name": "id"}},
-            // interim org-admin (the sandbox's accepted round-5 posture):
-            // the plan's owner-gated who needs the ownership attribute
-            // resolver, which rides with the adoption round's fast-follow.
-            "who": {"roles": ["org-admin"], "self_resource": false}
+            // the session's owner (its creating principal) or an org-admin
+            // (ADR-0012 — the owner arm resolves through the guard's
+            // SessionAttributeResolver at decision time)
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
         }))
     )
 )]
@@ -427,6 +439,7 @@ async fn read_session(
     responses(
         (status = 200, description = "The turn's event stream: one session event JSON object per line", content_type = "application/x-ndjson"),
         (status = 404, description = "No session with this id", body = ErrorDto),
+        (status = 409, description = "The session already runs a turn; stop it first", body = ErrorDto),
         (status = 403, description = "Denied by the guard", body = ErrorDto),
     ),
     extensions(
@@ -434,13 +447,17 @@ async fn read_session(
             "action": "harness.sessions.message",
             "access": "signed_in",
             "resource": {"kind": "HarnessSession", "selector": {"from": "path_param", "name": "id"}},
-            "who": {"roles": ["org-admin"], "self_resource": false}
+            // the session's owner (its creating principal) or an org-admin
+            // (ADR-0012 — the owner arm resolves through the guard's
+            // SessionAttributeResolver at decision time)
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
         }))
     )
 )]
 async fn send_message(
     State(state): State<Arc<AppState>>,
     Authenticated(principal): Authenticated,
+    bearer: Option<Extension<crate::guard::VerifiedBearer>>,
     Path(id): Path<String>,
     Json(request): Json<SendMessageRequest>,
 ) -> Result<Response, ApiError> {
@@ -458,11 +475,6 @@ async fn send_message(
             "the session `{id}` is stopped and accepts no more messages"
         )));
     }
-    if state.turns.active(id).is_some() {
-        return Err(ApiError::BadRequest(format!(
-            "the session `{id}` already runs a turn; stop it first"
-        )));
-    }
     let provider = state.provider(&session).await?;
 
     let (live, receiver) = tokio::sync::broadcast::channel::<Arc<SessionEvent>>(64);
@@ -471,12 +483,20 @@ async fn send_message(
         cancel: cancel.clone(),
         live: live.clone(),
     };
-    state.turns.register(id, handle);
+    // The check-and-insert under one lock: two senders racing one
+    // session cannot both register — the loser gets the running turn's
+    // `409`, never a silently overwritten turn.
+    if state.turns.try_register(id, handle).is_err() {
+        return Err(ApiError::Conflict(format!(
+            "the session `{id}` already runs a turn; stop it first"
+        )));
+    }
 
     let context = TurnContext {
         session: session.clone(),
         principal,
         provider,
+        bearer: bearer.map(|Extension(bearer)| bearer),
         registry: state.registry.clone(),
         gate: state.gate.clone(),
         events: state.events.clone(),
@@ -515,7 +535,10 @@ async fn send_message(
             "action": "harness.sessions.stop",
             "access": "signed_in",
             "resource": {"kind": "HarnessSession", "selector": {"from": "path_param", "name": "id"}},
-            "who": {"roles": ["org-admin"], "self_resource": false}
+            // the session's owner (its creating principal) or an org-admin
+            // (ADR-0012 — the owner arm resolves through the guard's
+            // SessionAttributeResolver at decision time)
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
         }))
     )
 )]
@@ -553,7 +576,10 @@ async fn stop_turn(
             "action": "harness.sessions.events",
             "access": "signed_in",
             "resource": {"kind": "HarnessSession", "selector": {"from": "path_param", "name": "id"}},
-            "who": {"roles": ["org-admin"], "self_resource": false}
+            // the session's owner (its creating principal) or an org-admin
+            // (ADR-0012 — the owner arm resolves through the guard's
+            // SessionAttributeResolver at decision time)
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
         }))
     )
 )]

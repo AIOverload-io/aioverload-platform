@@ -37,7 +37,11 @@ pub struct McpServerConfig {
     /// The command's arguments.
     #[serde(default)]
     pub args: Vec<String>,
-    /// The child's environment variables, added to the daemon's own.
+    /// The child's environment variables, added to the daemon's own: the
+    /// spawned server is a child of the daemon and inherits its full
+    /// environment — every variable and credential the daemon holds —
+    /// with these entries added or overriding. Scrubbing or sandboxing
+    /// that inheritance is the documented fast-follow.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// The tools this server contributes: only a declared entry becomes
@@ -192,20 +196,26 @@ impl McpHost {
         self.servers.iter().map(|s| s.name.as_str()).collect()
     }
 
-    /// Calls one tool of one connected server. An unknown server or tool
-    /// is an error result, not a panic — the gate has already decided the
-    /// call; this is the honest execution half.
+    /// Calls one tool of one connected server, bounded two ways: a stop
+    /// request cancels the wait, and the configured timeout abandons a
+    /// mute server. Either way only the in-flight *request* is dropped
+    /// client-side — the external server is not killed and may still be
+    /// processing the call. An unknown server or tool is an error result,
+    /// not a panic — the gate has already decided the call; this is the
+    /// honest execution half.
     ///
     /// # Errors
     ///
-    /// Never returns `Err`: a missing server or tool, a refused call or a
-    /// transport failure is an error [`super::ToolOutput`], fed back to
-    /// the model.
+    /// Never returns `Err`: a missing server or tool, a cancelled call,
+    /// a timeout or a refused call is an error [`super::ToolOutput`], fed
+    /// back to the model.
     pub async fn call_tool(
         &self,
         server: &str,
         tool: &str,
         arguments: &serde_json::Value,
+        cancel: &tokio_util::sync::CancellationToken,
+        timeout: std::time::Duration,
     ) -> super::ToolOutput {
         let Some(connected) = self.servers.iter().find(|s| s.name == server) else {
             return super::ToolOutput::error(format!(
@@ -228,7 +238,22 @@ impl McpHost {
         let mut params = CallToolRequestParams::default();
         params.name = tool.to_string().into();
         params.arguments = Some(object);
-        let result = connected.peer.call_tool(params).await;
+        let invoked = connected.peer.call_tool(params);
+        let result = tokio::select! {
+            _ = cancel.cancelled() => {
+                return super::ToolOutput::error(format!(
+                    "the call to `{server}.{tool}` was cancelled by a stop request; it was abandoned in flight and the server may still be processing it"
+                ));
+            }
+            result = tokio::time::timeout(timeout, invoked) => match result {
+                Ok(result) => result,
+                Err(_) => {
+                    return super::ToolOutput::error(format!(
+                        "the call to `{server}.{tool}` did not answer within {timeout:?} and was abandoned; the server may still be processing it"
+                    ));
+                }
+            },
+        };
         match result {
             Ok(result) => {
                 let text = result
@@ -318,6 +343,33 @@ mod tests {
     #[derive(Debug, Clone, Default)]
     struct EchoServer;
 
+    /// A mute MCP server: it handshakes, lists its `echo` tool, then
+    /// never answers a call — the silent peer of the timeout and
+    /// cancellation proofs.
+    #[derive(Debug, Clone, Default)]
+    struct SilentServer;
+
+    /// The `echo` tool both test servers list.
+    fn echo_tool() -> Tool {
+        // rmcp's `Tool` is `#[non_exhaustive]`: no struct literal, no
+        // functional update from outside the crate — Default plus field
+        // assignment is the only construction, so the lint is allowed.
+        #[allow(clippy::field_reassign_with_default)]
+        let mut echo = Tool::default();
+        echo.name = "echo".into();
+        echo.title = Some("Echo".into());
+        echo.description = Some("Echo the message back.".into());
+        echo.input_schema = Arc::new(
+            serde_json::from_value(serde_json::json!({
+                "type": "object",
+                "properties": {"message": {"type": "string"}},
+                "required": ["message"]
+            }))
+            .expect("the schema parses"),
+        );
+        echo
+    }
+
     impl ServerHandler for EchoServer {
         fn get_info(&self) -> ServerConfig {
             let mut info = ServerConfig::default();
@@ -330,24 +382,8 @@ mod tests {
             _request: Option<PaginatedRequestParams>,
             _context: RequestContext<RoleServer>,
         ) -> Result<ListToolsResult, rmcp::ErrorData> {
-            // rmcp's `Tool` is `#[non_exhaustive]`: no struct literal, no
-            // functional update from outside the crate — Default plus field
-            // assignment is the only construction, so the lint is allowed.
-            #[allow(clippy::field_reassign_with_default)]
-            let mut echo = Tool::default();
-            echo.name = "echo".into();
-            echo.title = Some("Echo".into());
-            echo.description = Some("Echo the message back.".into());
-            echo.input_schema = Arc::new(
-                serde_json::from_value(serde_json::json!({
-                    "type": "object",
-                    "properties": {"message": {"type": "string"}},
-                    "required": ["message"]
-                }))
-                .expect("the schema parses"),
-            );
             Ok(ListToolsResult {
-                tools: vec![echo],
+                tools: vec![echo_tool()],
                 ..ListToolsResult::default()
             })
         }
@@ -369,6 +405,34 @@ mod tests {
         }
     }
 
+    impl ServerHandler for SilentServer {
+        fn get_info(&self) -> ServerConfig {
+            let mut info = ServerConfig::default();
+            info.capabilities.tools = Some(rmcp::model::ToolsCapability::default());
+            info
+        }
+
+        async fn list_tools(
+            &self,
+            _request: Option<PaginatedRequestParams>,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<ListToolsResult, rmcp::ErrorData> {
+            Ok(ListToolsResult {
+                tools: vec![echo_tool()],
+                ..ListToolsResult::default()
+            })
+        }
+
+        async fn call_tool(
+            &self,
+            _request: CallToolRequestParams,
+            _context: RequestContext<RoleServer>,
+        ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+            let () = std::future::pending().await;
+            unreachable!("the mute server never answers a call");
+        }
+    }
+
     /// Assembles a one-server host whose halves run over a duplex: the
     /// same handshake, list and call path as the child-process
     /// production transport, without a child. The two halves must come
@@ -380,10 +444,19 @@ mod tests {
     async fn in_process_host(
         config: McpServerConfig,
     ) -> SharedResult<(McpHost, RunningService<RoleServer, EchoServer>)> {
+        in_process_host_with(config, EchoServer).await
+    }
+
+    /// The same host assembly over any server handler — the mute
+    /// server's setup path, identical to the echo one's.
+    async fn in_process_host_with<S: ServerHandler>(
+        config: McpServerConfig,
+        handler: S,
+    ) -> SharedResult<(McpHost, RunningService<RoleServer, S>)> {
         let (client_side, server_side) = tokio::io::duplex(64 * 1024);
         let (server_ready, server_result) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            match EchoServer.serve(server_side).await {
+            match handler.serve(server_side).await {
                 Ok(server) => {
                     let _ = server_ready.send(Ok(server));
                 }
@@ -505,6 +578,8 @@ mod tests {
                 "echo-server",
                 "echo",
                 &serde_json::json!({"message": "through the wire"}),
+                &tokio_util::sync::CancellationToken::new(),
+                std::time::Duration::from_secs(5),
             )
             .await;
         assert!(!output.is_error, "{output:?}");
@@ -512,12 +587,24 @@ mod tests {
 
         // unknown server and unknown tool deny honestly
         let unknown_server = host
-            .call_tool("no-such", "echo", &serde_json::json!({}))
+            .call_tool(
+                "no-such",
+                "echo",
+                &serde_json::json!({}),
+                &tokio_util::sync::CancellationToken::new(),
+                std::time::Duration::from_secs(5),
+            )
             .await;
         assert!(unknown_server.is_error);
         assert!(unknown_server.output.contains("not connected"));
         let unknown_tool = host
-            .call_tool("echo-server", "undeclared", &serde_json::json!({}))
+            .call_tool(
+                "echo-server",
+                "undeclared",
+                &serde_json::json!({}),
+                &tokio_util::sync::CancellationToken::new(),
+                std::time::Duration::from_secs(5),
+            )
             .await;
         assert!(unknown_tool.is_error);
         assert!(unknown_tool.output.contains("undeclared tools deny"));
@@ -543,7 +630,103 @@ mod tests {
         let host = McpHost::empty();
         assert!(host.server_names().is_empty());
         assert!(host.tool_specs().is_empty());
-        let output = host.call_tool("any", "any", &serde_json::json!({})).await;
+        let output = host
+            .call_tool(
+                "any",
+                "any",
+                &serde_json::json!({}),
+                &tokio_util::sync::CancellationToken::new(),
+                std::time::Duration::from_secs(5),
+            )
+            .await;
         assert!(output.is_error);
+    }
+
+    /// The mute server's configuration: one declared `echo` tool.
+    fn silent_config() -> McpServerConfig {
+        McpServerConfig {
+            name: "mute".into(),
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            tools: vec![McpToolContract {
+                tool: "echo".into(),
+                action: "harness.tool.mcp.mute.echo".into(),
+                roles: vec![],
+            }],
+        }
+    }
+
+    /// A call against a mute MCP server is abandoned at the configured
+    /// bound: the caller stops waiting with an honest error — and the
+    /// error does not pretend the server was killed.
+    #[tokio::test]
+    async fn a_mute_server_is_abandoned_at_the_bound() -> SharedResult<()> {
+        let (host, _server_half) = in_process_host_with(silent_config(), SilentServer).await?;
+        assert_eq!(host.tool_specs().len(), 1, "the mute tool bridges");
+
+        let started = std::time::Instant::now();
+        let output = host
+            .call_tool(
+                "mute",
+                "echo",
+                &serde_json::json!({"message": "anyone there?"}),
+                &tokio_util::sync::CancellationToken::new(),
+                std::time::Duration::from_millis(200),
+            )
+            .await;
+        assert!(output.is_error, "{output:?}");
+        assert!(
+            output.output.contains("did not answer within"),
+            "the bound names itself: {output:?}"
+        );
+        assert!(
+            output.output.contains("may still be processing"),
+            "the abandonment is honest — no claim the server died: {output:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the bound is enforced promptly"
+        );
+        Ok(())
+    }
+
+    /// A stop request lands while a call waits on a mute MCP server:
+    /// the call yields at once, naming the cancellation — a stopped
+    /// turn is no longer held hostage by a silent tool.
+    #[tokio::test]
+    async fn a_stop_request_cancels_a_mute_call() -> SharedResult<()> {
+        let (host, _server_half) = in_process_host_with(silent_config(), SilentServer).await?;
+        let host = std::sync::Arc::new(host);
+        let cancel = tokio_util::sync::CancellationToken::new();
+
+        let pending_host = host.clone();
+        let pending_cancel = cancel.clone();
+        let pending = tokio::spawn(async move {
+            pending_host
+                .call_tool(
+                    "mute",
+                    "echo",
+                    &serde_json::json!({"message": "wait for it"}),
+                    &pending_cancel,
+                    std::time::Duration::from_secs(60),
+                )
+                .await
+        });
+        // let the call get in flight, then stop the turn
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let stopped = std::time::Instant::now();
+        cancel.cancel();
+        let output = pending.await.expect("the cancelled call settles");
+        assert!(output.is_error, "{output:?}");
+        assert!(
+            output.output.contains("cancelled by a stop request"),
+            "the cancellation is named: {output:?}"
+        );
+        assert!(
+            stopped.elapsed() < std::time::Duration::from_secs(5),
+            "the stop is prompt — the 60s bound never bound it"
+        );
+        Ok(())
     }
 }

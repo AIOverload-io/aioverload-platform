@@ -125,8 +125,8 @@ async fn run(args: Args) -> SharedResult<()> {
     let registry = Arc::new(ToolRegistry::new(
         catalog,
         mcp,
-        std::path::PathBuf::from(&config.tools.workspace_root),
-        config.tools.exec_timeout_secs,
+        config.tools.sandbox_url.clone(),
+        config.tools.mcp_timeout_secs,
     ));
 
     // the runtime Cedar policies: the routes plus the full runtime tool
@@ -148,10 +148,16 @@ async fn run(args: Args) -> SharedResult<()> {
     );
 
     // the platform guard: this service's contracts in iam's types, the
-    // generated policies, the platform's public token key, and fresh
-    // principals read from iam with the caller's own token
+    // generated policies, the platform's public token key, fresh
+    // principals read from iam with the caller's own token, and the
+    // delegation introspection the chain verification reads
     let verifier = guard::TokenVerifier::from_public_key(&config.guard.token_public_key)?;
     let principals = guard::IamPrincipalSource::new(
+        &config.guard.iam_url,
+        Duration::from_millis(config.guard.iam_connect_timeout_ms),
+        Duration::from_millis(config.guard.iam_timeout_ms),
+    )?;
+    let delegations = guard::IamDelegationSource::new(
         &config.guard.iam_url,
         Duration::from_millis(config.guard.iam_connect_timeout_ms),
         Duration::from_millis(config.guard.iam_timeout_ms),
@@ -161,17 +167,28 @@ async fn run(args: Args) -> SharedResult<()> {
         token_public_key = verifier.public_key_b64(),
         "the platform guard is armed"
     );
-    let guard_state = Arc::new(guard::GuardState::new(
-        openapi::contracts()?,
-        verifier,
-        principals,
-        authorizer,
-        audit,
-        guard::public_routes(),
-    ));
+    let guard_state = Arc::new(
+        guard::GuardState::new(
+            openapi::contracts()?,
+            verifier,
+            principals,
+            delegations,
+            authorizer,
+            audit,
+            guard::public_routes(),
+        )
+        // the harness owns its sessions' data: HarnessSession attributes
+        // resolve from its own store, at decision time (ADR-0012)
+        .attributes(Some(Arc::new(guard::SessionAttributeResolver::new(
+            store.clone(),
+        )))),
+    );
 
     // the model registry: the committed profiles plus configured extras
-    let model_catalog = aioverload_harness::providers::ModelCatalog::load_committed()?;
+    // (merged by id — the dynamic-by-default promise: a backend is a
+    // config entry, never a code change)
+    let model_catalog = aioverload_harness::providers::ModelCatalog::load_committed()?
+        .with_extras(config.catalogs.models.clone())?;
     let models = Arc::new(ModelRegistry::new(model_catalog));
 
     let state = Arc::new(AppState::new(

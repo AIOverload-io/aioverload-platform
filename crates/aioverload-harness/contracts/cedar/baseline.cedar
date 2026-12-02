@@ -9,28 +9,28 @@ permit(principal,
 permit(principal,
     action == AiOverload::Action::"harness.sessions.events",
     resource is AiOverload::HarnessSession)
-when { principal.roles.contains("org-admin") };
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
 
 // harness.sessions.message
 @id("harness.sessions.message")
 permit(principal,
     action == AiOverload::Action::"harness.sessions.message",
     resource is AiOverload::HarnessSession)
-when { principal.roles.contains("org-admin") };
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
 
 // harness.sessions.read
 @id("harness.sessions.read")
 permit(principal,
     action == AiOverload::Action::"harness.sessions.read",
     resource is AiOverload::HarnessSession)
-when { principal.roles.contains("org-admin") };
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
 
 // harness.sessions.stop
 @id("harness.sessions.stop")
 permit(principal,
     action == AiOverload::Action::"harness.sessions.stop",
     resource is AiOverload::HarnessSession)
-when { principal.roles.contains("org-admin") };
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
 
 // harness.tool.echo
 @id("harness.tool.echo")

@@ -1,16 +1,23 @@
 //! Integration tests for the tool layer: the committed catalog, the
-//! local backends against a real temp workspace, and the MCP host over
-//! the real child-process stdio transport — a minimal Python MCP server
-//! answers on the other side, no network anywhere.
+//! sandbox-backed built-ins against a stub daemon speaking exactly the
+//! sandbox contract (the caller's bearer and the session's env_id on
+//! every call, honest errors, no token in any answer), and the MCP host
+//! over the real child-process stdio transport — a minimal Python MCP
+//! server answers on the other side, no network anywhere else.
 //!
 //! Real-provider behavior is config-time, not test-time (ADR-0011): the
 //! provider layer is behind a trait with a scripted provider in
 //! `agent_loop.rs`; here only the tool layer runs.
 
+mod common;
+
 use std::sync::Arc;
 
+use aioverload_harness::guard::VerifiedBearer;
 use aioverload_harness::tools::mcp::{McpServerConfig, McpToolContract};
 use aioverload_harness::tools::{ToolBackend, ToolCatalog, ToolRegistry};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -94,6 +101,122 @@ fn write_mcp_server(dir: &std::path::Path) -> TestResult<std::path::PathBuf> {
     Ok(path)
 }
 
+/// One recorded call to the stub daemon.
+#[derive(Debug, Clone)]
+struct Seen {
+    auth: String,
+    path: String,
+    body: serde_json::Value,
+}
+
+type Log = Arc<std::sync::Mutex<Vec<Seen>>>;
+
+/// A stub sandbox daemon speaking exactly the sandbox contract: the
+/// collected exec endpoint answering the NDJSON event stream, and the
+/// file-copy endpoint serving one programmed file on `out`. Every call
+/// is recorded with its Authorization header.
+async fn stub(log: Log, out_file: Option<aioverload_sandbox::http::FilePayload>) -> String {
+    use axum::extract::Path;
+    use axum::response::IntoResponse;
+    let exec_app = {
+        let log = log.clone();
+        axum::Router::new().route(
+            "/v0/envs/{id}/exec",
+            axum::routing::post(
+                move |_id: Path<String>, request: axum::extract::Request| {
+                    let log = log.clone();
+                    async move {
+                        let auth = request
+                            .headers()
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string();
+                        let path = request.uri().path().to_string();
+                        let body: serde_json::Value =
+                            match axum::body::to_bytes(request.into_body(), usize::MAX).await {
+                                Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+                                Err(_) => serde_json::Value::Null,
+                            };
+                        log.lock().expect("the log").push(Seen { auth, path, body });
+                        (
+                            axum::http::StatusCode::OK,
+                            [(
+                                axum::http::header::CONTENT_TYPE,
+                                "application/x-ndjson",
+                            )],
+                            "{\"type\":\"stdout\",\"text\":\"wire-output \"}\n{\"type\":\"stderr\",\"text\":\"wire-error\"}\n{\"type\":\"exit\",\"code\":0}\n",
+                        )
+                    }
+                },
+            ),
+        )
+    };
+    let files_app = {
+        let log = log.clone();
+        let out_file = out_file.clone();
+        axum::Router::new().route(
+            "/v0/envs/{id}/files",
+            axum::routing::post(move |_id: Path<String>, request: axum::extract::Request| {
+                let log = log.clone();
+                let out_file = out_file.clone();
+                async move {
+                    let auth = request
+                        .headers()
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    let path = request.uri().path().to_string();
+                    let body: serde_json::Value =
+                        match axum::body::to_bytes(request.into_body(), usize::MAX).await {
+                            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+                            Err(_) => serde_json::Value::Null,
+                        };
+                    let direction = body["direction"].as_str().map(str::to_string);
+                    log.lock().expect("the log").push(Seen { auth, path, body });
+                    match direction.as_deref() {
+                        Some("in") => (
+                            axum::http::StatusCode::OK,
+                            axum::Json(serde_json::json!({"copied": 1})),
+                        )
+                            .into_response(),
+                        Some("out") => match &out_file {
+                            Some(file) => (
+                                axum::http::StatusCode::OK,
+                                axum::Json(serde_json::json!({
+                                    "files": [{
+                                        "path": file.path,
+                                        "content_base64": file.content_base64,
+                                    }],
+                                })),
+                            )
+                                .into_response(),
+                            None => (
+                                axum::http::StatusCode::NOT_FOUND,
+                                axum::Json(serde_json::json!({"error": "no such file"})),
+                            )
+                                .into_response(),
+                        },
+                        _ => (
+                            axum::http::StatusCode::BAD_REQUEST,
+                            axum::Json(serde_json::json!({"error": "bad direction"})),
+                        )
+                            .into_response(),
+                    }
+                }
+            }),
+        )
+    };
+    let app = exec_app.merge(files_app);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://{addr}")
+}
+
 /// The committed catalog loads and validates, with the four built-ins.
 #[test]
 fn the_committed_catalog_parses_with_the_built_ins() -> TestResult<()> {
@@ -151,18 +274,27 @@ fn config_entries_override_committed_entries_by_name() -> TestResult<()> {
     Ok(())
 }
 
-/// The local backends run against a real temp workspace: the file tools
-/// round-trip inside it and refuse paths that escape it, exec reports
-/// its exit code honestly, and the echo arg contract holds.
+/// The sandbox backends run against the stub daemon: the caller's
+/// bearer and the session's env_id reach every call, the payloads match
+/// the wire shapes, errors are honest tool results, and the token is
+/// nowhere in any answer. The unbound, unconfigured and unauthenticated
+/// postures refuse without a single call.
 #[tokio::test]
-async fn local_backends_run_against_a_real_workspace() -> TestResult<()> {
-    let workspace = tempfile_workspace()?;
+async fn sandbox_backends_run_against_the_daemon_contract() -> TestResult<()> {
+    use base64::Engine as _;
+    let log: Log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let file = aioverload_sandbox::http::FilePayload {
+        path: "notes.txt".to_string(),
+        content_base64: base64::engine::general_purpose::STANDARD.encode("the turn notes"),
+    };
+    let base = stub(log.clone(), Some(file)).await;
     let registry = ToolRegistry::new(
         ToolCatalog::load_committed()?,
         Arc::new(aioverload_harness::tools::mcp::McpHost::empty()),
-        workspace.clone(),
-        5,
+        Some(base.clone()),
+        60,
     );
+    let cancel = CancellationToken::new();
     let spec = |name: &str| {
         registry
             .catalog()
@@ -170,88 +302,144 @@ async fn local_backends_run_against_a_real_workspace() -> TestResult<()> {
             .unwrap_or_else(|| panic!("the `{name}` spec"))
             .clone()
     };
+    let env_id = Uuid::now_v7();
+    let token = format!("v4.public.tool-token-{}", Uuid::now_v7());
+    let bearer = VerifiedBearer::new(token.clone());
 
-    // write then read back
+    // echo stays local: no sandbox call, no env, no bearer needed
+    let echo = registry
+        .call(
+            &spec("echo"),
+            &serde_json::json!({"message": "hello tools"}),
+            &cancel,
+            None,
+            None,
+        )
+        .await;
+    assert!(!echo.is_error && echo.output == "hello tools");
+
+    // exec through the collected exec API
+    let exec = registry
+        .call(
+            &spec("exec"),
+            &serde_json::json!({"cmd": ["echo", "over the wire"]}),
+            &cancel,
+            Some(env_id),
+            Some(&bearer),
+        )
+        .await;
+    assert!(!exec.is_error, "{exec:?}");
+    assert!(exec.output.contains("wire-output wire-error"), "{exec:?}");
+    assert!(exec.output.contains("exit code: 0"), "{exec:?}");
+
+    // write then read back through the copy API
     let write = registry
         .call(
             &spec("write_file"),
             &serde_json::json!({"path": "notes.txt", "content": "the turn notes"}),
+            &cancel,
+            Some(env_id),
+            Some(&bearer),
         )
         .await;
     assert!(!write.is_error, "{write:?}");
-    let back = std::fs::read_to_string(workspace.join("notes.txt"))?;
-    assert!(
-        back.contains("the turn notes"),
-        "the write landed inside the workspace: {back:?}"
-    );
     let read = registry
         .call(
             &spec("read_file"),
             &serde_json::json!({"path": "notes.txt"}),
+            &cancel,
+            Some(env_id),
+            Some(&bearer),
         )
         .await;
     assert!(!read.is_error, "{read:?}");
     assert_eq!(read.output, "the turn notes");
 
-    // confinement: `..` and absolute paths refuse
-    let escape = registry
-        .call(
-            &spec("read_file"),
-            &serde_json::json!({"path": "../outside.txt"}),
-        )
-        .await;
-    assert!(escape.is_error, "an escaping path refuses");
-    assert!(
-        escape.output.contains("escapes the workspace"),
-        "{escape:?}"
-    );
-    // `temp_dir` is absolute on every supported platform, unlike /tmp
-    let outside_absolute = std::env::temp_dir().join("harness-absolute.txt");
-    let absolute = registry
-        .call(
-            &spec("write_file"),
-            &serde_json::json!({"path": outside_absolute.to_string_lossy(), "content": "no"}),
-        )
-        .await;
-    assert!(absolute.is_error, "an absolute path refuses");
-    assert!(
-        absolute.output.contains("is absolute"),
-        "the absolute refusal names its reason: {absolute:?}"
-    );
+    // the stub saw the caller's bearer and the session's env on every call
+    {
+        let seen = log.lock().expect("the log");
+        assert_eq!(seen.len(), 3, "echo made no sandbox call: {seen:?}");
+        for seen in seen.iter() {
+            assert_eq!(seen.auth, format!("Bearer {token}"));
+            assert!(
+                seen.path.contains(&format!("/v0/envs/{env_id}/")),
+                "every call targets the session's environment: {}",
+                seen.path
+            );
+        }
+        assert_eq!(
+            seen[0].body["cmd"],
+            serde_json::json!(["echo", "over the wire"])
+        );
+        assert_eq!(seen[1].body["direction"], "in");
+        assert_eq!(seen[1].body["files"][0]["path"], "notes.txt");
+        assert_eq!(
+            seen[1].body["files"][0]["content_base64"],
+            base64::engine::general_purpose::STANDARD.encode("the turn notes")
+        );
+        assert_eq!(seen[2].body["direction"], "out");
+        assert_eq!(seen[2].body["paths"], serde_json::json!(["notes.txt"]));
+    }
 
-    // exec: a failing command is honest output with its exit code
-    let failing = registry
+    // confidentiality: no answer carries the token
+    assert!(
+        !exec.output.contains(&token)
+            && !write.output.contains(&token)
+            && !read.output.contains(&token)
+    );
+    // the honest refusals: no environment, no credential, no daemon —
+    // each refuses without adding a stub call
+    let unbound = registry
         .call(
             &spec("exec"),
-            &serde_json::json!({"cmd": ["sh", "-c", "echo oops >&2; exit 3"]}),
+            &serde_json::json!({"cmd": ["ls"]}),
+            &cancel,
+            None,
+            Some(&bearer),
         )
         .await;
+    assert!(unbound.is_error, "{unbound:?}");
     assert!(
-        !failing.is_error,
-        "the tool ran; the command failed: {failing:?}"
+        unbound
+            .output
+            .contains("not bound to a sandbox environment"),
+        "{unbound:?}"
     );
-    assert!(failing.output.contains("exit code: 3"), "{failing:?}");
-
-    // echo: the string contract
-    let echo = registry
+    let anonymous = registry
         .call(
-            &spec("echo"),
-            &serde_json::json!({"message": "hello tools"}),
+            &spec("exec"),
+            &serde_json::json!({"cmd": ["ls"]}),
+            &cancel,
+            Some(env_id),
+            None,
         )
         .await;
-    assert!(!echo.is_error);
-    assert_eq!(echo.output, "hello tools");
-    let no_arg = registry.call(&spec("echo"), &serde_json::json!({})).await;
-    assert!(no_arg.is_error, "a missing argument refuses");
-
-    // session tools resolve; an unknown name is an error, not a skip
-    let resolved = registry.resolve_session_tools(&["echo".to_string(), "exec".to_string()])?;
-    assert_eq!(resolved.len(), 2);
+    assert!(anonymous.is_error, "{anonymous:?}");
     assert!(
-        registry
-            .resolve_session_tools(&["no_such_tool".to_string()])
-            .is_err(),
-        "an unknown session tool errors at creation"
+        anonymous.output.contains("no verified caller token"),
+        "{anonymous:?}"
+    );
+    let unconfigured = ToolRegistry::new(
+        ToolCatalog::load_committed()?,
+        Arc::new(aioverload_harness::tools::mcp::McpHost::empty()),
+        None,
+        60,
+    );
+    let refused = unconfigured
+        .call(
+            &spec("write_file"),
+            &serde_json::json!({"path": "x", "content": "y"}),
+            &cancel,
+            Some(env_id),
+            Some(&bearer),
+        )
+        .await;
+    assert!(refused.is_error, "{refused:?}");
+    assert!(refused.output.contains("not configured"), "{refused:?}");
+    assert_eq!(
+        log.lock().expect("the log").len(),
+        3,
+        "the refusals made no sandbox call"
     );
     Ok(())
 }
@@ -262,7 +450,8 @@ async fn local_backends_run_against_a_real_workspace() -> TestResult<()> {
 /// server offers it.
 #[tokio::test]
 async fn the_mcp_host_bridges_a_real_child_process_server() -> TestResult<()> {
-    let dir = tempfile_workspace()?;
+    let dir = std::env::temp_dir().join(format!("harness-tools-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&dir)?;
     let server_path = write_mcp_server(&dir)?;
     // `python3` is the Microsoft Store alias on Windows; `python` is the
     // real interpreter there (and `python3` on the Unix platforms)
@@ -302,14 +491,20 @@ async fn the_mcp_host_bridges_a_real_child_process_server() -> TestResult<()> {
     // The registry calls through to the child and back.
     let mut catalog = ToolCatalog::load_committed()?;
     catalog.merge(specs)?;
-    let registry = ToolRegistry::new(catalog, Arc::new(host), dir, 5);
+    let registry = ToolRegistry::new(catalog, Arc::new(host), None, 5);
     let spec = registry
         .catalog()
         .entry("python.echo")
         .expect("the bridged spec")
         .clone();
     let called = registry
-        .call(&spec, &serde_json::json!({"message": "over the wire"}))
+        .call(
+            &spec,
+            &serde_json::json!({"message": "over the wire"}),
+            &tokio_util::sync::CancellationToken::new(),
+            None,
+            None,
+        )
         .await;
     assert!(!called.is_error, "{called:?}");
     assert_eq!(called.output, "echo: over the wire");
@@ -317,7 +512,13 @@ async fn the_mcp_host_bridges_a_real_child_process_server() -> TestResult<()> {
     // An undeclared tool denies even though the server offers it.
     let undeclared = registry
         .mcp()
-        .call_tool("python", "undeclared", &serde_json::json!({}))
+        .call_tool(
+            "python",
+            "undeclared",
+            &serde_json::json!({}),
+            &tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        )
         .await;
     assert!(undeclared.is_error, "an undeclared tool denies");
     assert!(
@@ -328,7 +529,13 @@ async fn the_mcp_host_bridges_a_real_child_process_server() -> TestResult<()> {
     // An unknown server denies, fail-closed.
     let unknown = registry
         .mcp()
-        .call_tool("nowhere", "echo", &serde_json::json!({}))
+        .call_tool(
+            "nowhere",
+            "echo",
+            &serde_json::json!({}),
+            &tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        )
         .await;
     assert!(unknown.is_error, "an unknown server denies");
     assert!(unknown.output.contains("not connected"), "{unknown:?}");
@@ -352,7 +559,13 @@ async fn unspawnable_servers_are_skipped_not_fatal() -> TestResult<()> {
         "the ghost server was skipped"
     );
     let denied = host
-        .call_tool("ghost", "echo", &serde_json::json!({}))
+        .call_tool(
+            "ghost",
+            "echo",
+            &serde_json::json!({}),
+            &tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        )
         .await;
     assert!(denied.is_error, "the skipped server's tools deny");
 
@@ -369,11 +582,4 @@ async fn unspawnable_servers_are_skipped_not_fatal() -> TestResult<()> {
         "an empty server name is a configuration error"
     );
     Ok(())
-}
-
-/// A fresh temp directory to use as a workspace.
-fn tempfile_workspace() -> TestResult<std::path::PathBuf> {
-    let dir = std::env::temp_dir().join(format!("harness-tools-{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
 }

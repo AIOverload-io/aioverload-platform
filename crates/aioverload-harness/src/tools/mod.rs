@@ -13,14 +13,16 @@
 //! alike — one generator, one vocabulary.
 //!
 //! The built-in toolset is deliberately small and honest for round 1:
-//! `echo` for the deterministic pipeline, `exec` and the file tools
-//! for real work inside the sandbox environment the harness daemon lives
-//! in (the sandbox's own exec/files API over HTTP is the fast-follow once
-//! the launcher's sandbox client lands). External MCP servers from the
-//! configuration are bridged in by the [`mcp`] host; only the tools their
-//! entries declare become callable, each through its declared Cedar
-//! action — a server that fails to connect contributes no tools, so its
-//! calls deny, fail-closed.
+//! `echo` for the deterministic pipeline, `exec` and the file tools for
+//! real work inside the sandbox environment the session is bound to —
+//! through the sandbox daemon's HTTP API, with the caller's own bearer
+//! token, so every command and file call is decided by the platform
+//! guard for the actual caller (FF2; a session an agent holds acts as
+//! its delegator there, per ADR-0012). External MCP servers from the
+//! configuration are bridged in by the [`mcp`] host; only the tools
+//! their entries declare become callable, each through its declared
+//! Cedar action — a server that fails to connect contributes no tools,
+//! so its calls deny, fail-closed.
 
 use serde::{Deserialize, Serialize};
 
@@ -60,14 +62,15 @@ pub struct ToolContract {
 pub enum ToolBackend {
     /// The deterministic echo: returns the message unchanged.
     Echo,
-    /// Runs a command in the harness's own environment
-    /// ([`exec::run_command`]).
+    /// Runs a command in the session's sandbox environment through the
+    /// sandbox daemon's collected exec API, with the caller's own
+    /// bearer token ([`exec::run_command`]).
     Exec,
-    /// Reads a text file from the session workspace
-    /// ([`files::read_file`]).
+    /// Reads a text file from the session's sandbox environment
+    /// workspace ([`files::read_file`]).
     ReadFile,
-    /// Writes a text file inside the session workspace
-    /// ([`files::write_file`]).
+    /// Writes a text file inside the session's sandbox environment
+    /// workspace ([`files::write_file`]).
     WriteFile,
     /// Calls one tool of a configured external MCP server
     /// ([`mcp::McpHost`]).
@@ -251,30 +254,33 @@ struct ToolCatalogFile {
 }
 
 /// The resolved execution side of the registry: the catalog plus the
-/// running MCP connections, one `call` for every gated tool call.
+/// running MCP connections and the sandbox daemon address, one `call`
+/// for every gated tool call.
 #[derive(Clone)]
 pub struct ToolRegistry {
     catalog: ToolCatalog,
     mcp: std::sync::Arc<mcp::McpHost>,
-    workspace_root: std::path::PathBuf,
-    exec_timeout_secs: u64,
+    sandbox_url: Option<String>,
+    mcp_timeout_secs: u64,
 }
 
 impl ToolRegistry {
     /// Assembles the registry from the catalog, the connected MCP host
-    /// and the local backends' knobs.
+    /// and the backends' knobs. `sandbox_url` unset makes the built-in
+    /// `exec`/`read_file`/`write_file` tools answer an honest error — a
+    /// catalog without them needs no sandbox at all.
     #[must_use]
     pub fn new(
         catalog: ToolCatalog,
         mcp: std::sync::Arc<mcp::McpHost>,
-        workspace_root: std::path::PathBuf,
-        exec_timeout_secs: u64,
+        sandbox_url: Option<String>,
+        mcp_timeout_secs: u64,
     ) -> Self {
         ToolRegistry {
             catalog,
             mcp,
-            workspace_root,
-            exec_timeout_secs,
+            sandbox_url,
+            mcp_timeout_secs,
         }
     }
 
@@ -290,10 +296,46 @@ impl ToolRegistry {
         &self.mcp
     }
 
-    /// The session workspace root the local file tools are confined to.
+    /// The sandbox daemon the built-in exec/file tools talk to, when
+    /// configured.
     #[must_use]
-    pub fn workspace_root(&self) -> &std::path::Path {
-        &self.workspace_root
+    pub fn sandbox_url(&self) -> Option<&str> {
+        self.sandbox_url.as_deref()
+    }
+
+    /// Assembles the per-call sandbox client, or the honest error: the
+    /// sandbox daemon must be configured, the session must be bound to
+    /// one of its environments (`env_id`), and the turn must carry the
+    /// caller's verified bearer — the sandbox daemon's guard decides
+    /// with that credential, so a delegated agent's token verifies
+    /// against the delegator's ownership there (ADR-0012) and nothing
+    /// here widens it.
+    fn sandbox_client(
+        &self,
+        env_id: Option<uuid::Uuid>,
+        bearer: Option<&crate::guard::VerifiedBearer>,
+    ) -> Result<(aioverload_sandbox::SandboxClient, uuid::Uuid), ToolOutput> {
+        let Some(base) = self.sandbox_url.as_deref() else {
+            return Err(ToolOutput::error(
+                "the sandbox daemon is not configured (tools.sandbox_url); the sandbox tools are not usable in this deployment",
+            ));
+        };
+        let Some(env_id) = env_id else {
+            return Err(ToolOutput::error(
+                "the session is not bound to a sandbox environment (env_id); create it with an env to use the sandbox tools",
+            ));
+        };
+        let Some(bearer) = bearer else {
+            return Err(ToolOutput::error(
+                "the turn carries no verified caller token; the sandbox tools cannot act without the caller's credential",
+            ));
+        };
+        match aioverload_sandbox::SandboxClient::with_bearer_token(base, bearer.token()) {
+            Ok(client) => Ok((client, env_id)),
+            Err(error) => Err(ToolOutput::error(format!(
+                "the sandbox client could not be built: {error}"
+            ))),
+        }
     }
 
     /// Resolves a session's declared tools against the catalog; an
@@ -323,24 +365,53 @@ impl ToolRegistry {
 
     /// Executes one tool call — the step after the gate allowed it. A
     /// failed execution is an error result, not a panic: the loop feeds
-    /// it back to the model honestly.
+    /// it back to the model honestly. The cancellation token bounds the
+    /// MCP backends: a stop request abandons a call that waits on its
+    /// server (the sandbox backends are bounded by the daemon).
+    /// `env_id` and `bearer` serve the built-in sandbox tools: the
+    /// environment the session is bound to and the caller's verified
+    /// credential, presented to the sandbox daemon.
     ///
     /// # Errors
     ///
     /// Returns an error when the backend fails; the message becomes the
     /// tool result's output with `is_error` set.
-    pub async fn call(&self, spec: &ToolSpec, arguments: &serde_json::Value) -> ToolOutput {
+    pub async fn call(
+        &self,
+        spec: &ToolSpec,
+        arguments: &serde_json::Value,
+        cancel: &tokio_util::sync::CancellationToken,
+        env_id: Option<uuid::Uuid>,
+        bearer: Option<&crate::guard::VerifiedBearer>,
+    ) -> ToolOutput {
         match &spec.backend {
             ToolBackend::Echo => match arguments.get("message").and_then(|m| m.as_str()) {
                 Some(message) => ToolOutput::ok(message.to_string()),
                 None => ToolOutput::error("the echo tool needs a string `message` argument"),
             },
-            ToolBackend::Exec => {
-                exec::run_command(arguments, &self.workspace_root, self.exec_timeout_secs).await
+            ToolBackend::Exec => match self.sandbox_client(env_id, bearer) {
+                Ok((client, env_id)) => exec::run_command(&client, env_id, arguments).await,
+                Err(output) => output,
+            },
+            ToolBackend::ReadFile => match self.sandbox_client(env_id, bearer) {
+                Ok((client, env_id)) => files::read_file(&client, env_id, arguments).await,
+                Err(output) => output,
+            },
+            ToolBackend::WriteFile => match self.sandbox_client(env_id, bearer) {
+                Ok((client, env_id)) => files::write_file(&client, env_id, arguments).await,
+                Err(output) => output,
+            },
+            ToolBackend::Mcp { server, tool } => {
+                self.mcp
+                    .call_tool(
+                        server,
+                        tool,
+                        arguments,
+                        cancel,
+                        std::time::Duration::from_secs(self.mcp_timeout_secs.max(1)),
+                    )
+                    .await
             }
-            ToolBackend::ReadFile => files::read_file(arguments, &self.workspace_root).await,
-            ToolBackend::WriteFile => files::write_file(arguments, &self.workspace_root).await,
-            ToolBackend::Mcp { server, tool } => self.mcp.call_tool(server, tool, arguments).await,
         }
     }
 }
@@ -511,7 +582,7 @@ mod tests {
         let registry = ToolRegistry::new(
             ToolCatalog::load_committed()?,
             std::sync::Arc::new(mcp::McpHost::empty()),
-            std::path::PathBuf::from("/tmp"),
+            None,
             60,
         );
         let resolved = registry.resolve_session_tools(&["echo".to_string()])?;

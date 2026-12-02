@@ -7,17 +7,15 @@ license = "Apache-2.0"
 description = "The AiOverload agent runtime: the agent loop over rig providers, MCP tools, Cedar-gated tool calls, sessions with the codex event taxonomy, rollout session logs on object storage, and the guarded session API."
 
 [dependencies]
-aioverload-shared = { version = "0.1.0", path = "../aioverload-shared", features = ["http", "objects"] }
-aioverload-events = { version = "0.1.0", path = "../aioverload-events" }
-aioverload-iam = { version = "0.1.0", path = "../aioverload-iam/iam" }
-# The policy generator is a runtime dependency: the daemon generates its
-# Cedar policies from its route and tool contracts at assembly (ADR-0003
-# — policies are generated from contracts, never hand-written), including
-# the config-declared MCP tool contracts that are not in the committed
-# baseline. Deviation noted in the round report: policy_gen lives in the
-# iam server crate; moving it into the iam lib facet is the iam follow-up.
-aioverload-iam-server = { version = "0.1.0", path = "../aioverload-iam/server" }
+aioverload-shared = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-shared.git", features = ["http", "objects"] }
+aioverload-events = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-events.git" }
+aioverload-iam = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
+# The built-in exec/file tools run inside the session's sandbox
+# environment through this client (FF2); every route but the public
+# infrastructure ones takes the caller's own bearer token.
+aioverload-sandbox = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-sandbox.git" }
 axum = { version = "0.8", features = ["json"] }
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 futures = "0.3"
@@ -44,12 +42,17 @@ utoipa = { version = "5", features = ["chrono", "uuid"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
+aioverload-iam-server = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
 base64 = "0.22"
+# The integration tests drive real Postgres and NATS containers through
+# bollard directly — the org's precedent (the sandbox's full-stack test,
+# the launcher's common) — because testcontainers 0.27 pins bollard
+# 0.20 while the sandbox crate needs 0.22, and cargo cannot resolve the
+# two bollard-stubs pins.
+bollard = "0.22"
 # Feature-unified with the aws build only for tests, where the rollout log
 # is exercised against an on-disk store (LocalFileSystem) instead of S3.
 object_store = { version = "0.14", features = ["fs"] }
-testcontainers = "0.27"
-testcontainers-modules = { version = "0.15", features = ["nats", "postgres"] }
 
 [profile.release]
 lto = "thin"

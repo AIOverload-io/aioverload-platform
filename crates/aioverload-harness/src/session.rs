@@ -50,7 +50,11 @@ pub const SOURCE: &str = "harness-service";
 pub enum SessionStatus {
     /// The session accepts messages.
     Active,
-    /// The session was stopped and accepts no more messages.
+    /// The session was stopped and accepts no more messages. Reserved
+    /// today: the stop route cancels the running *turn* only, and
+    /// nothing transitions a session to stopped — the variant exists
+    /// for the stored form the planned session-stop semantics will
+    /// write.
     Stopped,
 }
 
@@ -428,7 +432,43 @@ impl SessionStore {
         stored.into_record()
     }
 
-    /// Sets a session's status.
+    /// Resolves the owners of one resource kind and id, for the guard's
+    /// attribute resolver (ADR-0012): `HarnessSession::<id>` resolves to
+    /// the session's owner — its creating principal; every other kind
+    /// answers unknown.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot answer — the guard fails
+    /// closed on it.
+    pub async fn resolve_attributes(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> SharedResult<Option<aioverload_iam::resource::ResourceAttributes>> {
+        if kind != "HarnessSession" {
+            return Ok(None);
+        }
+        let Ok(id) = Uuid::parse_str(id) else {
+            return Ok(None);
+        };
+        let stored: Option<SessionRow> =
+            sqlx::query_file_as!(SessionRow, "queries/session_get.sql", id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| format!("failed to resolve the session `{id}`: {e}"))?;
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+        let record = stored.into_record()?;
+        Ok(Some(
+            aioverload_iam::resource::ResourceAttributes::owned_by([record.principal_id]),
+        ))
+    }
+
+    /// Sets a session's status. Reserved today: no route transitions a
+    /// session's status (the stop route cancels the running turn only);
+    /// this is the setter the planned session-stop semantics will call.
     ///
     /// # Errors
     ///

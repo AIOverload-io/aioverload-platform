@@ -1,33 +1,31 @@
-//! The built-in shell tool: runs commands in the session sandbox
-//! environment and returns the combined output with the exit code.
+//! The built-in shell tool: runs a command in the session's sandbox
+//! environment through the sandbox daemon's collected exec API, with
+//! the caller's own bearer token, and reports the combined output with
+//! the exit code.
 //!
-//! The harness daemon is designed to live inside a sandbox environment
-//! (its container *is* the sandbox), so round 1 runs commands in its own
-//! environment through `tokio::process`, confined to the session
-//! workspace, under a wall-clock timeout. The plan's end-state — calling
-//! the sandbox daemon's `POST /v0/envs/:id/exec` API over HTTP — is the
-//! fast-follow once the launcher's sandbox client library lands; the
-//! deviation is documented in the round report.
-
-use std::time::Duration;
-
-use tokio::process::Command;
+//! The command executes inside the environment the session is bound to
+//! (`env_id`), at the sandbox daemon (`tools.sandbox_url`), and the
+//! daemon's guard decides for the presented credential — a delegated
+//! agent's token acts as its delegator there (ADR-0012). The local
+//! `tokio::process` path this tool served before FF2 is gone: one
+//! execution surface, the sandbox's.
 
 use super::ToolOutput;
 
-/// Runs one command from a tool call's arguments: `{"cmd": ["ls", "-la"],
-/// "working_dir": "sub"}`. The working directory, when given, is
-/// workspace-relative. Output is `stdout` and `stderr` combined, followed
-/// by the exit line; a timeout ends the call with an error result.
+/// Runs one command from a tool call's arguments: `{"cmd": ["ls",
+/// "-la"]}`. The command runs in the session's environment; output is
+/// `stdout` and `stderr` combined, followed by the exit line. A nonzero
+/// exit is honest output carrying its code — the tool ran; the command
+/// failed — never a tool error.
 ///
 /// # Errors
 ///
-/// Never returns `Err`: a failed spawn or timeout is an error
-/// [`ToolOutput`], honestly fed back to the model.
+/// Never returns `Err`: a malformed command or a failed call is an
+/// error [`ToolOutput`], honestly fed back to the model.
 pub async fn run_command(
+    client: &aioverload_sandbox::SandboxClient,
+    env_id: uuid::Uuid,
     arguments: &serde_json::Value,
-    workspace_root: &std::path::Path,
-    timeout_secs: u64,
 ) -> ToolOutput {
     let Some(cmd) = arguments.get("cmd").and_then(|cmd| cmd.as_array()) else {
         return ToolOutput::error("the exec tool needs a `cmd` array argument");
@@ -42,41 +40,28 @@ pub async fn run_command(
     if argv.len() != cmd.len() {
         return ToolOutput::error("the exec tool's `cmd` must be an array of strings");
     }
-    let working_dir = match arguments.get("working_dir").and_then(|d| d.as_str()) {
-        None => None,
-        Some(dir) => match crate::tools::files::resolve_confined(dir, workspace_root) {
-            Ok(path) => Some(path),
-            Err(error) => return ToolOutput::error(error.to_string()),
-        },
-    };
-    let mut command = Command::new(argv[0]);
-    command
-        .args(&argv[1..])
-        .current_dir(working_dir.unwrap_or_else(|| workspace_root.to_path_buf()));
-    let timed = tokio::time::timeout(Duration::from_secs(timeout_secs.max(1)), command.output());
-    match timed.await {
-        Ok(Ok(output)) => {
-            let mut combined = String::new();
-            use std::io::Write as _;
-            let _ = std::io::stdout().flush();
-            combined.push_str(&String::from_utf8_lossy(&output.stdout));
-            combined.push_str(&String::from_utf8_lossy(&output.stderr));
-            let status = if output.status.success() {
-                "exit code: 0".to_string()
-            } else {
-                format!("exit code: {}", output.status.code().unwrap_or(-1))
-            };
-            if combined.is_empty() {
-                ToolOutput::ok(status)
-            } else {
-                combined.push_str(&status);
-                ToolOutput::ok(combined)
-            }
+    let outcome = match client
+        .exec(env_id, argv.iter().map(|s| s.to_string()).collect())
+        .await
+    {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            return ToolOutput::error(format!("the sandbox exec of `{argv:?}` failed: {error}"));
         }
-        Ok(Err(error)) => ToolOutput::error(format!("failed to run `{argv:?}`: {error}")),
-        Err(_) => ToolOutput::error(format!(
-            "the command `{argv:?}` did not finish within {timeout_secs}s and was terminated"
-        )),
+    };
+    let mut combined = String::new();
+    combined.push_str(&String::from_utf8_lossy(&outcome.stdout));
+    combined.push_str(&String::from_utf8_lossy(&outcome.stderr));
+    let status = if outcome.exit_code == 0 {
+        "exit code: 0".to_string()
+    } else {
+        format!("exit code: {}", outcome.exit_code)
+    };
+    if combined.is_empty() {
+        ToolOutput::ok(status)
+    } else {
+        combined.push_str(&status);
+        ToolOutput::ok(combined)
     }
 }
 
@@ -84,83 +69,125 @@ pub async fn run_command(
 mod tests {
     use super::*;
 
-    /// A real command runs and reports its output and exit code.
-    #[tokio::test]
-    async fn commands_run_and_report_their_output() {
-        let workspace = std::env::temp_dir().join(format!("harness-exec-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&workspace).unwrap();
-        let output = run_command(
-            &serde_json::json!({"cmd": ["echo", "hello tools"]}),
-            &workspace,
-            30,
-        )
-        .await;
-        assert!(!output.is_error);
-        assert!(output.output.contains("hello tools"), "{output:?}");
-        assert!(output.output.contains("exit code: 0"), "{output:?}");
-        let _ = std::fs::remove_dir_all(&workspace);
+    /// One recorded request, for the assertions.
+    #[derive(Debug, Clone)]
+    struct Seen {
+        auth: String,
+        path: String,
+        body: serde_json::Value,
     }
 
-    /// A failing command is honest output carrying its exit code — fed
-    /// back to the model, not swallowed and not a tool failure (the tool
-    /// ran; the command failed).
+    type Log = std::sync::Arc<std::sync::Mutex<Vec<Seen>>>;
+
+    /// A stub sandbox daemon speaking exactly the collected exec
+    /// contract: `POST /v0/envs/:id/exec` answers the NDJSON event
+    /// stream, and records the Authorization header for the
+    /// confidentiality proof.
+    async fn stub(log: Log, status: reqwest::StatusCode) -> String {
+        use axum::extract::Path;
+        use axum::response::IntoResponse;
+        let app = axum::Router::new().route(
+            "/v0/envs/{id}/exec",
+            axum::routing::post(move |Path(_): Path<String>, request: axum::extract::Request| {
+                let log = log.clone();
+                async move {
+                    let auth = request
+                        .headers()
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    let path = request.uri().path().to_string();
+                    let body: serde_json::Value =
+                        match axum::body::to_bytes(request.into_body(), usize::MAX).await {
+                            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+                            Err(_) => serde_json::Value::Null,
+                        };
+                    log.lock().expect("the log").push(Seen { auth, path, body });
+                    if status == reqwest::StatusCode::OK {
+                        (
+                            status,
+                            [(axum::http::header::CONTENT_TYPE, "application/x-ndjson")],
+                            "{\"type\":\"stdout\",\"text\":\"hello \"}\n{\"type\":\"stderr\",\"text\":\"oops\"}\n{\"type\":\"exit\",\"code\":3}\n",
+                        )
+                            .into_response()
+                    } else {
+                        (
+                            status,
+                            axum::Json(serde_json::json!({"error": "no such environment"})),
+                        )
+                            .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+
+    fn client(base: &str, token: &str) -> aioverload_sandbox::SandboxClient {
+        aioverload_sandbox::SandboxClient::with_bearer_token(base, token).unwrap()
+    }
+
+    /// A command runs through the collected exec API: the daemon sees
+    /// the caller's bearer and the environment id, and the tool reports
+    /// the combined output with the exit code.
     #[tokio::test]
-    async fn failing_commands_report_their_exit_code() {
-        let workspace =
-            std::env::temp_dir().join(format!("harness-exec-f-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&workspace).unwrap();
+    async fn commands_run_with_the_callers_token() {
+        let log: Log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = stub(log.clone(), reqwest::StatusCode::OK).await;
+        let token = format!("v4.public.test-token-{}", uuid::Uuid::now_v7());
+        let client = client(&base, &token);
+        let env_id = uuid::Uuid::now_v7();
+
         let output = run_command(
-            &serde_json::json!({"cmd": ["sh", "-c", "echo oops >&2; exit 3"]}),
-            &workspace,
-            30,
+            &client,
+            env_id,
+            &serde_json::json!({"cmd": ["echo", "hello"]}),
         )
         .await;
-        assert!(
-            !output.is_error,
-            "the tool ran; the command failed: {output:?}"
-        );
-        assert!(output.output.contains("oops"), "{output:?}");
+        assert!(!output.is_error, "{output:?}");
+        assert!(output.output.contains("hello oops"), "{output:?}");
         assert!(output.output.contains("exit code: 3"), "{output:?}");
-        let _ = std::fs::remove_dir_all(&workspace);
-    }
 
-    /// A hanging command times out with an honest error.
-    #[tokio::test]
-    async fn hanging_commands_time_out() {
-        let workspace =
-            std::env::temp_dir().join(format!("harness-exec-t-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&workspace).unwrap();
-        let started = std::time::Instant::now();
-        let output = run_command(&serde_json::json!({"cmd": ["sleep", "30"]}), &workspace, 1).await;
-        assert!(output.is_error, "{output:?}");
+        let seen = log.lock().expect("the log");
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].auth, format!("Bearer {token}"));
         assert!(
-            output.output.contains("did not finish within 1s"),
-            "{output:?}"
+            seen[0].path.ends_with(&format!("/v0/envs/{env_id}/exec")),
+            "the call targets the session's environment: {}",
+            seen[0].path
         );
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
-        let _ = std::fs::remove_dir_all(&workspace);
+        assert_eq!(seen[0].body["cmd"], serde_json::json!(["echo", "hello"]));
+        // confidentiality: the tool's output never carries the token
+        assert!(!output.output.contains(&token), "{output:?}");
     }
 
-    /// The argument contract: `cmd` must be a non-empty array of
-    /// strings; `working_dir` must stay inside the workspace.
+    /// A failing command is honest output, not a tool error; a failing
+    /// daemon is an error naming the call.
     #[tokio::test]
-    async fn the_argument_contract_bites() {
-        let workspace =
-            std::env::temp_dir().join(format!("harness-exec-a-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&workspace).unwrap();
-        let no_cmd = run_command(&serde_json::json!({}), &workspace, 5).await;
+    async fn failures_are_honest() {
+        let log: Log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let base = stub(log, reqwest::StatusCode::NOT_FOUND).await;
+        let client = client(&base, "any-token");
+        let env_id = uuid::Uuid::now_v7();
+
+        let missing = run_command(&client, env_id, &serde_json::json!({"cmd": ["ls"]})).await;
+        assert!(missing.is_error, "{missing:?}");
+        assert!(
+            missing.output.contains("no such environment"),
+            "the daemon's message rides through: {missing:?}"
+        );
+
+        let no_cmd = run_command(&client, env_id, &serde_json::json!({})).await;
         assert!(no_cmd.is_error && no_cmd.output.contains("`cmd` array"));
-        let empty = run_command(&serde_json::json!({"cmd": []}), &workspace, 5).await;
+        let empty = run_command(&client, env_id, &serde_json::json!({"cmd": []})).await;
         assert!(empty.is_error && empty.output.contains("non-empty"));
-        let mixed = run_command(&serde_json::json!({"cmd": ["echo", 42]}), &workspace, 5).await;
+        let mixed = run_command(&client, env_id, &serde_json::json!({"cmd": ["echo", 42]})).await;
         assert!(mixed.is_error && mixed.output.contains("array of strings"));
-        let escaping = run_command(
-            &serde_json::json!({"cmd": ["pwd"], "working_dir": "../outside"}),
-            &workspace,
-            5,
-        )
-        .await;
-        assert!(escaping.is_error && escaping.output.contains("escapes the workspace"));
-        let _ = std::fs::remove_dir_all(&workspace);
     }
 }

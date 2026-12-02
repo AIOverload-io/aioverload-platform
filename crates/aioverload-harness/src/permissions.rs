@@ -225,7 +225,7 @@ pub fn cedar_contracts(
 /// Returns an error when the contracts are malformed or the generated
 /// artifacts do not parse — a build-time mistake caught at assembly.
 pub fn policy_store(contracts: &[RouteContract]) -> SharedResult<Arc<PolicyStore>> {
-    let generated = aioverload_iam_server::policy_gen::generate(contracts)?;
+    let generated = aioverload_iam::policy_gen::generate(contracts)?;
     let store = Arc::new(PolicyStore::new());
     store.reload(&generated.schema, &generated.policies)?;
     Ok(store)
