@@ -26,17 +26,24 @@
 //!    **on behalf of its delegator** — roles stripped (roles are never
 //!    delegated), the delegation's fresh scopes on the principal — exactly
 //!    the platform's reference pattern;
-//! 6. the Cedar decision over the command contract runs through the
+//! 6. owner-gated contracts (`who.owner`) resolve the resource's owners
+//!    fresh at decision time through the [`OwnerResolver`] port — the
+//!    owning service's own data, never client input. An unknown resource
+//!    denies uniformly; a failing resolver fails closed; with no resolver
+//!    registered the attributes stay absent, so the owner arm of the Cedar
+//!    policy cannot fire (fail closed) while a declared org-admin arm stays
+//!    independent of the resolver;
+//! 7. the Cedar decision over the command contract runs through the
 //!    [`CommandAuthorizer`] port, and the allow is audited through the
 //!    [`CommandAuditSink`] port — an allow that cannot be audited is
 //!    withdrawn and the handler never runs;
-//! 7. the service's [`IdempotencyStore`] decides: a completed command
+//! 8. the service's [`IdempotencyStore`] decides: a completed command
 //!    replays its recorded outcome, a reserved one is retried later, and
 //!    only a `Fresh` reservation runs the handler — the decision to execute
 //!    is atomic with the outcome record at the service, which is the only
 //!    authority (the jti cache above and the transport's `Nats-Msg-Id` are
 //!    bounded shortcuts, never the mechanism);
-//! 8. the handler runs with the *verified* principal — never a payload
+//! 9. the handler runs with the *verified* principal — never a payload
 //!    identity — and the outcome is recorded and answered.
 //!
 //! # Serving: one queue group, two transports
@@ -76,7 +83,7 @@ use crate::bus::EventBus;
 use crate::command::{
     CommandAuditEvent, CommandAuditKind, CommandAuditSink, CommandAuthorizer, CommandBegin,
     CommandDecision, CommandRegistry, DelegationSource, EffectivePrincipal, IdempotencyStore,
-    PROOF_HEADER, ProofVerifier, PublisherClaims, payload_hash,
+    OwnerResolver, PROOF_HEADER, ProofVerifier, PublisherClaims, payload_hash,
 };
 use crate::events::EventEnvelope;
 use crate::stream::Consumer;
@@ -131,6 +138,10 @@ pub struct CommandGuard {
     /// The idempotence store of the owning service — the only authority on
     /// whether a command executes.
     store: Arc<dyn IdempotencyStore>,
+    /// The owner resolver of the owning service, when this composition
+    /// guards owner contracts. `None` leaves the owner arm of every
+    /// `who.owner` contract unable to fire — fail closed (ADR-0012).
+    owners: Option<Arc<dyn OwnerResolver>>,
     /// The service name audit events are attributed to.
     service: String,
     /// The best-effort replay cache: proof jti → the recorded outcome bytes
@@ -172,11 +183,21 @@ impl CommandGuard {
             authorizer,
             audit,
             store,
+            owners: None,
             service: service.into(),
             jti: Mutex::new(HashMap::new()),
             jti_ttl: DEFAULT_JTI_TTL,
             nak_delay: DEFAULT_NAK_DELAY,
         }
+    }
+
+    /// Registers the owner resolver of the owning service — the composition
+    /// step `who.owner` contracts need (ADR-0012). Without it the owner arm
+    /// of every owner contract stays unable to fire: fail closed.
+    #[must_use]
+    pub fn with_owners(mut self, owners: Option<Arc<dyn OwnerResolver>>) -> Self {
+        self.owners = owners;
+        self
     }
 
     /// Overrides the jti cache entry lifetime (default: 60 s, the proof
@@ -477,13 +498,60 @@ impl CommandGuard {
                     .await;
             }
         };
-        // 9. the Cedar decision over the command contract.
+        // 9. owner-gated contracts resolve the resource's owners from the
+        // owning service at decision time — never from client input. A
+        // resolver that answers "unknown" denies uniformly; a failing
+        // resolver fails closed. With no resolver registered the attributes
+        // stay absent and the owner arm of the policy cannot fire — the
+        // org-admin arm, when the contract declares one, stays independent
+        // of the resolver.
+        let attributes = if contract.who.owner {
+            match &self.owners {
+                None => None,
+                Some(resolver) => {
+                    match resolver
+                        .resolve(&contract.resource_kind, &resolved.resource_id)
+                        .await
+                    {
+                        Ok(Some(attributes)) => Some(attributes),
+                        Ok(None) => {
+                            return self
+                                .deny_final(
+                                    &contract.action,
+                                    raw_subject,
+                                    Some(&claims),
+                                    Some(&resource),
+                                    "the resource is unknown to the owner resolver".to_string(),
+                                    command_id,
+                                )
+                                .await;
+                        }
+                        Err(error) => {
+                            return self
+                                .transient(
+                                    &contract.action,
+                                    raw_subject,
+                                    Some(&claims),
+                                    Some(&resource),
+                                    format!("the owner attributes could not be resolved: {error}"),
+                                    command_id,
+                                )
+                                .await;
+                        }
+                    }
+                }
+            }
+        } else {
+            None
+        };
+        // 10. the Cedar decision over the command contract.
         let decision = CommandDecision {
             principal: &principal,
             action: &contract.action,
             resource_kind: &contract.resource_kind,
             resource_id: &resolved.resource_id,
             subject: &subject,
+            attributes: attributes.as_ref(),
         };
         let authorization = match self.authorizer.authorize(&decision).await {
             Ok(authorization) => authorization,
@@ -512,7 +580,7 @@ impl CommandGuard {
                 )
                 .await;
         }
-        // 10. the allow is audited — or withdrawn.
+        // 11. the allow is audited — or withdrawn.
         let allow = with_chain(
             self.event(
                 CommandAuditKind::Allow,
@@ -538,7 +606,7 @@ impl CommandGuard {
                 )
                 .await;
         }
-        // 11. the store decides: replay, wait, or execute.
+        // 12. the store decides: replay, wait, or execute.
         let outcome = match self.store.begin(command_id).await {
             Ok(CommandBegin::Replay(outcome)) => {
                 self.jti_learn(&claims.token_id, &outcome);
@@ -599,7 +667,7 @@ impl CommandGuard {
                     .await;
             }
         };
-        // 12. the outcome is recorded — atomically with the service's state
+        // 13. the outcome is recorded — atomically with the service's state
         // change where the service has one (see the port's contract).
         if let Err(error) = self.store.complete(command_id, &outcome).await {
             tracing::error!(error = %error, command_id = %command_id, "a command outcome could not be recorded");
@@ -897,7 +965,7 @@ fn with_chain(mut event: CommandAuditEvent, claims: &PublisherClaims) -> Command
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::{CommandContract, CommandWho, PublisherKind};
+    use crate::command::{CommandContract, CommandWho, PublisherKind, command_subject};
     use crate::subject::Version;
 
     /// A registry with one exec contract, for the unit tests below.
@@ -1025,5 +1093,498 @@ mod tests {
         ) -> crate::command::BoxFuture<'a, SharedResult<()>> {
             Box::pin(async { unreachable!("the unit tests never complete") })
         }
+    }
+
+    // -----------------------------------------------------------------
+    // Ownership (ADR-0012): the owner arm of the policy, and the guard's
+    // resolver composition.
+    // -----------------------------------------------------------------
+
+    /// The route-contract shape of an owner-gated exec command, the way a
+    /// service feeds iam's policy generator.
+    fn owner_route_contract() -> aioverload_iam::guard::RouteContract {
+        aioverload_iam::guard::RouteContract {
+            method: "NATS".to_string(),
+            path: "sandbox.v0.envown.*.cmd.exec".to_string(),
+            operation_id: "sandbox.envown.exec".to_string(),
+            action: "sandbox.envown.exec".to_string(),
+            resource: aioverload_iam::guard::ResourceSpec {
+                kind: "Environment".to_string(),
+                selector: aioverload_iam::guard::ResourceSelector::Literal {
+                    id: "subject".to_string(),
+                },
+            },
+            access: aioverload_iam::guard::Access::SignedIn,
+            who: aioverload_iam::guard::Who {
+                roles: vec!["org-admin".to_string()],
+                self_resource: false,
+                owner: true,
+            },
+        }
+    }
+
+    /// A principal of the given roles, for the Cedar-level decisions.
+    fn iam_principal(roles: &[&str]) -> aioverload_iam::principal::Principal {
+        let mut principal = aioverload_iam::principal::Principal::new(
+            Uuid::now_v7(),
+            aioverload_iam::principal::PrincipalKind::Machine,
+            "tester",
+        );
+        principal.roles = roles.iter().map(|role| role.to_string()).collect();
+        principal
+    }
+
+    /// The generated baseline policy carries the owner clause and an
+    /// org-admin arm independent of it, and the schema declares the owner
+    /// attribute on the gated kind.
+    #[test]
+    fn owner_policies_carry_an_independent_admin_arm() -> SharedResult<()> {
+        let generated = aioverload_iam::policy_gen::generate(&[owner_route_contract()])?;
+        assert_eq!(generated.policies.len(), 1);
+        let policy = &generated.policies[0].cedar;
+        assert!(
+            policy.contains("principal.roles.contains(\"org-admin\")"),
+            "the org-admin arm renders: {policy}"
+        );
+        assert!(
+            policy.contains("resource.owner.contains(principal.id)"),
+            "the owner clause renders: {policy}"
+        );
+        assert!(
+            policy.contains(" || "),
+            "the arms are independent (either suffices): {policy}"
+        );
+        let attributes =
+            &generated.schema["AiOverload"]["entityTypes"]["Environment"]["shape"]["attributes"];
+        assert_eq!(
+            attributes["owner"]["type"], "Set",
+            "the gated kind declares the owner attribute: {attributes}"
+        );
+        assert_eq!(
+            attributes["owner"]["required"], false,
+            "the attribute is optional — absent attributes fail closed: {attributes}"
+        );
+        Ok(())
+    }
+
+    /// The arms decide over the real Cedar engine: the org-admin arm allows
+    /// with and without resolved attributes (it never depends on the
+    /// resolver), the owner arm allows exactly the resolved owners, and a
+    /// foreign principal or an absent attribute denies.
+    #[tokio::test]
+    async fn the_owner_and_admin_arms_decide_over_real_cedar() -> SharedResult<()> {
+        let generated = aioverload_iam::policy_gen::generate(&[owner_route_contract()])?;
+        let store = Arc::new(aioverload_iam::policy::PolicyStore::new());
+        store.reload(&generated.schema, &generated.policies)?;
+        let authorizer = aioverload_iam::authorizer::Authorizer::new(store);
+        let env = Uuid::now_v7();
+        let admin = iam_principal(&["org-admin"]);
+        let owner = iam_principal(&[]);
+        let foreign = iam_principal(&[]);
+        let attributes =
+            |owners: Vec<Uuid>| aioverload_iam::resource::ResourceAttributes { owner: owners };
+        async fn decide(
+            authorizer: &aioverload_iam::authorizer::Authorizer,
+            principal: &aioverload_iam::principal::Principal,
+            resource: aioverload_iam::authorizer::Resource,
+        ) -> aioverload_iam::authorizer::Decision {
+            authorizer
+                .authorize(
+                    principal,
+                    "sandbox.envown.exec",
+                    &resource,
+                    &aioverload_iam::authorizer::AuthContext::default(),
+                )
+                .await
+        }
+        // The org-admin arm is resolver-independent: no attributes at all...
+        let decision = decide(
+            &authorizer,
+            &admin,
+            aioverload_iam::authorizer::Resource::new("Environment", env.to_string()),
+        )
+        .await;
+        assert!(decision.allowed, "admin without a resolver: {decision:?}");
+        // ...and attributes that do not name the admin.
+        let decision = decide(
+            &authorizer,
+            &admin,
+            aioverload_iam::authorizer::Resource::with_attributes(
+                "Environment",
+                env.to_string(),
+                attributes(vec![Uuid::now_v7()]),
+            ),
+        )
+        .await;
+        assert!(decision.allowed, "admin with a resolver: {decision:?}");
+        // The owner arm allows exactly the resolved owners.
+        let decision = decide(
+            &authorizer,
+            &owner,
+            aioverload_iam::authorizer::Resource::with_attributes(
+                "Environment",
+                env.to_string(),
+                attributes(vec![owner.id]),
+            ),
+        )
+        .await;
+        assert!(decision.allowed, "the owner allows: {decision:?}");
+        // A foreign principal denies, named owners or not.
+        for resource in [
+            aioverload_iam::authorizer::Resource::with_attributes(
+                "Environment",
+                env.to_string(),
+                attributes(vec![owner.id]),
+            ),
+            aioverload_iam::authorizer::Resource::new("Environment", env.to_string()),
+        ] {
+            let decision = decide(&authorizer, &foreign, resource).await;
+            assert!(
+                !decision.allowed,
+                "the foreign principal denies: {decision:?}"
+            );
+        }
+        Ok(())
+    }
+
+    /// A verifier returning fixed claims — the composition tests drive the
+    /// pipeline without a network.
+    struct FixedVerifier {
+        /// The claims every proof verifies to.
+        claims: PublisherClaims,
+    }
+
+    impl crate::command::ProofVerifier for FixedVerifier {
+        fn verify<'a>(
+            &'a self,
+            _proof: &'a str,
+        ) -> crate::command::BoxFuture<'a, SharedResult<PublisherClaims>> {
+            Box::pin(async move { Ok(self.claims.clone()) })
+        }
+    }
+
+    /// An authorizer recording the attributes each decision carried, and
+    /// allowing everything — the composition tests assert what the guard
+    /// hands over, the Cedar fail-closed semantics are proven above.
+    #[derive(Default)]
+    struct RecordingAuthorizer {
+        /// The attributes seen per decision.
+        seen: Mutex<Vec<Option<crate::command::OwnerAttributes>>>,
+    }
+
+    impl CommandAuthorizer for RecordingAuthorizer {
+        fn authorize<'a>(
+            &'a self,
+            decision: &'a CommandDecision<'a>,
+        ) -> crate::command::BoxFuture<'a, SharedResult<crate::command::CommandAuthorization>>
+        {
+            Box::pin(async move {
+                self.seen
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(decision.attributes.cloned());
+                Ok(crate::command::CommandAuthorization {
+                    allowed: true,
+                    reason: "recorded".to_string(),
+                })
+            })
+        }
+    }
+
+    /// An audit sink recording every event.
+    #[derive(Default)]
+    struct RecordingAudit {
+        /// The recorded events.
+        events: Mutex<Vec<CommandAuditEvent>>,
+    }
+
+    impl crate::command::CommandAuditSink for RecordingAudit {
+        fn audit<'a>(
+            &'a self,
+            event: &'a CommandAuditEvent,
+        ) -> crate::command::BoxFuture<'a, SharedResult<()>> {
+            Box::pin(async move {
+                self.events
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(event.clone());
+                Ok(())
+            })
+        }
+    }
+
+    /// A store that always begins fresh.
+    struct FreshStore;
+
+    impl IdempotencyStore for FreshStore {
+        fn begin<'a>(
+            &'a self,
+            _command_id: Uuid,
+        ) -> crate::command::BoxFuture<'a, SharedResult<CommandBegin>> {
+            Box::pin(async { Ok(CommandBegin::Fresh) })
+        }
+
+        fn complete<'a>(
+            &'a self,
+            _command_id: Uuid,
+            _outcome: &'a [u8],
+        ) -> crate::command::BoxFuture<'a, SharedResult<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// An owner resolver over a fixed answer: owners, unknown, or failing.
+    struct MapOwners {
+        /// The owners to answer, or `None` for "unknown resource".
+        owners: Option<Vec<Uuid>>,
+        /// Whether the resolver fails instead of answering.
+        fail: bool,
+    }
+
+    impl OwnerResolver for MapOwners {
+        fn resolve<'a>(
+            &'a self,
+            _kind: &'a str,
+            _id: &'a str,
+        ) -> crate::command::BoxFuture<'a, SharedResult<Option<crate::command::OwnerAttributes>>>
+        {
+            Box::pin(async move {
+                if self.fail {
+                    return Err("the owner store is down".into());
+                }
+                Ok(self
+                    .owners
+                    .clone()
+                    .map(|owner| crate::command::OwnerAttributes { owner }))
+            })
+        }
+    }
+
+    /// A registry with one owner-gated exec contract.
+    fn owner_registry() -> CommandRegistry {
+        CommandRegistry::new(vec![CommandContract {
+            domain: "sandbox".to_string(),
+            version: Version::V0,
+            kind: "envown".to_string(),
+            verb: "exec".to_string(),
+            action: "sandbox.envown.exec".to_string(),
+            resource_kind: "Environment".to_string(),
+            who: CommandWho {
+                roles: vec!["org-admin".to_string()],
+                owner: true,
+            },
+        }])
+        .expect("the owner registry builds")
+    }
+
+    /// Drives one command through the guard's pipeline with the given
+    /// registry, subject kind and resolver, returning the flow, the
+    /// authorizer's records, the audit events and the handler run count.
+    async fn drive_with(
+        registry: CommandRegistry,
+        kind: &str,
+        resolver: Option<Arc<dyn OwnerResolver>>,
+    ) -> (
+        CommandFlow,
+        Vec<Option<crate::command::OwnerAttributes>>,
+        Vec<CommandAuditEvent>,
+        usize,
+    ) {
+        let subject = command_subject(
+            "sandbox",
+            Version::V0,
+            kind,
+            Uuid::now_v7().to_string(),
+            "exec",
+        )
+        .expect("the command subject builds");
+        let payload = serde_json::to_vec(&EventEnvelope::new(
+            "launcher-service",
+            serde_json::json!({ "command": "pytest -q" }),
+        ))
+        .expect("the envelope serializes");
+        let publisher = Uuid::now_v7();
+        let claims = PublisherClaims {
+            subject: publisher,
+            kind: PublisherKind::Machine,
+            scopes: Vec::new(),
+            on_behalf_of: None,
+            audience: Some(subject.to_string()),
+            payload_hash: Some(payload_hash(&payload)),
+            token_id: Uuid::now_v7(),
+            expires_at: chrono::Utc::now() + chrono::Duration::seconds(30),
+        };
+        let authorizer = Arc::new(RecordingAuthorizer::default());
+        let audit = Arc::new(RecordingAudit::default());
+        let mut guard = CommandGuard::new(
+            registry,
+            Arc::new(FixedVerifier { claims }),
+            Arc::new(Unreachable),
+            authorizer.clone(),
+            audit.clone(),
+            Arc::new(FreshStore),
+            "test",
+        );
+        if let Some(resolver) = resolver {
+            guard = guard.with_owners(Some(resolver));
+        }
+        let runs = Arc::new(Mutex::new(0usize));
+        let counter = runs.clone();
+        let mut headers = HeaderMap::new();
+        headers.insert(PROOF_HEADER, "test-proof");
+        let flow = guard
+            .process::<serde_json::Value, serde_json::Value, _, _>(
+                &subject.to_string(),
+                Some(&headers),
+                &payload,
+                &move |_request| {
+                    let counter = counter.clone();
+                    async move {
+                        *counter
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) += 1;
+                        Ok(serde_json::json!({ "ok": true }))
+                    }
+                },
+            )
+            .await;
+        let seen = authorizer
+            .seen
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let events = audit
+            .events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let runs = *runs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        (flow, seen, events, runs)
+    }
+
+    /// Drives one command through the guard's pipeline with the given
+    /// resolver, on the owner-gated registry.
+    async fn drive(
+        resolver: Option<Arc<dyn OwnerResolver>>,
+    ) -> (
+        CommandFlow,
+        Vec<Option<crate::command::OwnerAttributes>>,
+        Vec<CommandAuditEvent>,
+        usize,
+    ) {
+        drive_with(owner_registry(), "envown", resolver).await
+    }
+
+    /// The resolver's attributes reach the decision, fresh per command.
+    #[tokio::test]
+    async fn owner_attributes_reach_the_decision() {
+        let owners = vec![Uuid::now_v7()];
+        let (flow, seen, _events, runs) = drive(Some(Arc::new(MapOwners {
+            owners: Some(owners.clone()),
+            fail: false,
+        })))
+        .await;
+        assert!(matches!(flow, CommandFlow::Final(_)));
+        assert_eq!(runs, 1, "the handler ran");
+        assert_eq!(
+            seen,
+            vec![Some(crate::command::OwnerAttributes { owner: owners })],
+            "the decision carried the resolved owners"
+        );
+    }
+
+    /// With no resolver registered the decision still evaluates, with the
+    /// attributes absent — the owner arm cannot fire (fail closed, proven
+    /// over real Cedar above) and the admin arm stays independent.
+    #[tokio::test]
+    async fn no_resolver_leaves_the_attributes_absent() {
+        let (_flow, seen, _events, runs) = drive(None).await;
+        assert_eq!(runs, 1);
+        assert_eq!(seen, vec![None], "no attributes without a resolver");
+    }
+
+    /// A resolver answering "unknown" denies uniformly, before any Cedar
+    /// call, and the handler never runs.
+    #[tokio::test]
+    async fn unknown_resource_denies_uniformly() {
+        let (flow, seen, events, runs) = drive(Some(Arc::new(MapOwners {
+            owners: None,
+            fail: false,
+        })))
+        .await;
+        let CommandFlow::Final(bytes) = flow else {
+            panic!("an unknown resource is a final deny");
+        };
+        let reply: crate::command::CommandReply<serde_json::Value> =
+            serde_json::from_slice(&bytes).expect("the reply parses");
+        let crate::command::CommandOutcome::Err(reason) = reply.outcome else {
+            panic!("an unknown resource is denied");
+        };
+        assert!(
+            reason.contains("unknown to the owner resolver"),
+            "the denial names the unknown resource: {reason}"
+        );
+        assert_eq!(runs, 0, "the handler never ran");
+        assert!(seen.is_empty(), "the authorizer was never called");
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == CommandAuditKind::Deny
+                    && event.reason.contains("unknown to the owner resolver")),
+            "the deny is audited: {events:?}"
+        );
+    }
+
+    /// A failing resolver fails closed: transient, no Cedar call, no
+    /// handler.
+    #[tokio::test]
+    async fn failing_resolver_fails_closed() {
+        let (flow, seen, events, runs) = drive(Some(Arc::new(MapOwners {
+            owners: None,
+            fail: true,
+        })))
+        .await;
+        let CommandFlow::Transient(bytes) = flow else {
+            panic!("a failing resolver is transient");
+        };
+        let reply: crate::command::CommandReply<serde_json::Value> =
+            serde_json::from_slice(&bytes).expect("the reply parses");
+        let crate::command::CommandOutcome::Err(reason) = reply.outcome else {
+            panic!("a failing resolver denies the delivery");
+        };
+        assert!(
+            reason.contains("could not be resolved"),
+            "the failure names the resolver: {reason}"
+        );
+        assert_eq!(runs, 0, "the handler never ran");
+        assert!(seen.is_empty(), "the authorizer was never called");
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == CommandAuditKind::Deny
+                    && event.reason.contains("could not be resolved")),
+            "the transient failure is audited: {events:?}"
+        );
+    }
+
+    /// Contracts that do not gate on ownership never touch the resolver —
+    /// even a failing one.
+    #[tokio::test]
+    async fn non_owner_contracts_never_call_the_resolver() {
+        let (flow, seen, _events, runs) = drive_with(
+            registry(),
+            "env",
+            Some(Arc::new(MapOwners {
+                owners: None,
+                fail: true,
+            })),
+        )
+        .await;
+        assert!(
+            matches!(flow, CommandFlow::Final(_)),
+            "a non-owner contract decides without the resolver"
+        );
+        assert_eq!(runs, 1, "the handler ran");
+        assert_eq!(seen, vec![None], "no attributes on a non-owner contract");
     }
 }

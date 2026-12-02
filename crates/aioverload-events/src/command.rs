@@ -186,19 +186,30 @@ pub fn payload_hash(bytes: &[u8]) -> String {
     hex
 }
 
-/// Who a command is for, as the authorization decision consumes it: the
-/// roles that grant access (any of them suffices). An empty `who` means any
-/// verified publisher may send the command — the transport ACL and the proof
-/// already confine and authenticate the publisher.
+/// Who a command is for, as the authorization decision consumes it — the
+/// command twin of the HTTP `Who`: the roles that grant access (any of them
+/// suffices), and whether the resource's owners may act. An empty `who`
+/// means any verified publisher may send the command — the transport ACL
+/// and the proof already confine and authenticate the publisher.
 ///
 /// Roles are resolved by the publisher's identity provider at proof time;
 /// they never ride the proof itself, and they are never delegated — a
 /// role-gated command is for direct human administration through channels
-/// that load fresh roles, not for service-to-service traffic.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// that load fresh roles, not for service-to-service traffic. Owners are
+/// resolved fresh at decision time by the owning service's
+/// [`OwnerResolver`], never from client input; a delegated agent evaluates
+/// on behalf of its delegator, so the owner compared is the delegator
+/// (ADR-0012).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandWho {
     /// Roles that grant access; any of them suffices.
+    #[serde(default)]
     pub roles: Vec<String>,
+    /// Whether the resource owners may act: the principals the owning
+    /// service's [`OwnerResolver`] names as the resource's owners, e.g. an
+    /// environment's creator. Never derived from client input.
+    #[serde(default)]
+    pub owner: bool,
 }
 
 /// The action/resource/who contract of one command, versioned with its
@@ -552,6 +563,38 @@ pub trait DelegationSource: Send + Sync {
     ) -> BoxFuture<'a, SharedResult<Option<CommandDelegation>>>;
 }
 
+/// The owners of a resource, as the owning service resolved them at
+/// decision time — the command twin of IAM's `ResourceAttributes`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OwnerAttributes {
+    /// The principal ids that own the resource.
+    pub owner: Vec<Uuid>,
+}
+
+/// Resolves the owners of a command's target resource, fresh at decision
+/// time — the consumer-side port to the owning service's own data (its
+/// environment store, its run registry), never to client input. The
+/// production implementation mirrors IAM's `AttributeResolver` over the
+/// service's store; the guard calls it per decision on `who.owner`
+/// contracts, so ownership changes bite on the very next command.
+pub trait OwnerResolver: Send + Sync {
+    /// Resolves the owners of the resource `kind`/`id` (the contract's
+    /// resource kind and the subject's resource id).
+    ///
+    /// `Ok(None)` means the resource is unknown to the owning service.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the owning data cannot answer; the guard fails
+    /// closed (the command is not executed, and a durable delivery is
+    /// negatively acknowledged for redelivery).
+    fn resolve<'a>(
+        &'a self,
+        kind: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, SharedResult<Option<OwnerAttributes>>>;
+}
+
 /// Everything a command authorization needs: the effective principal, the
 /// contract's action, the resource from the subject, and the concrete
 /// subject — the command twin of the HTTP guard's decision inputs.
@@ -567,6 +610,11 @@ pub struct CommandDecision<'a> {
     pub resource_id: &'a str,
     /// The concrete command subject.
     pub subject: &'a Subject,
+    /// The owners the [`OwnerResolver`] produced for this decision, on
+    /// `who.owner` contracts with a resolver registered; `None` otherwise —
+    /// and a Cedar `resource.owner` clause over an absent attribute fails
+    /// closed, so the owner arm can never fire without them.
+    pub attributes: Option<&'a OwnerAttributes>,
 }
 
 /// The outcome of a command authorization: the decision plus why, for the
@@ -1010,6 +1058,20 @@ mod tests {
         let id = Uuid::now_v7();
         let subject = command_subject("sandbox", Version::V0, "env", id.to_string(), "exec")?;
         assert!(filter.matches(&subject));
+        Ok(())
+    }
+
+    #[test]
+    fn who_deserializes_without_the_owner_field() -> SharedResult<()> {
+        // Contracts serialized before the owner field existed still parse:
+        // both fields default.
+        let who: CommandWho = serde_json::from_str(r#"{"roles":["org-admin"]}"#)?;
+        assert_eq!(who.roles, vec!["org-admin".to_string()]);
+        assert!(!who.owner);
+        let who: CommandWho = serde_json::from_str(r#"{}"#)?;
+        assert_eq!(who, CommandWho::default());
+        let who: CommandWho = serde_json::from_str(r#"{"roles":["org-admin"],"owner":true}"#)?;
+        assert!(who.owner);
         Ok(())
     }
 

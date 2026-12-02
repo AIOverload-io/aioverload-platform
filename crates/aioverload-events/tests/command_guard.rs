@@ -41,8 +41,9 @@ use aioverload_events::bus::EventBus;
 use aioverload_events::command::{
     self, BoxFuture, CommandAuditEvent, CommandAuditKind, CommandAuditSink, CommandAuthorization,
     CommandAuthorizer, CommandBegin, CommandContract, CommandDecision, CommandDelegation,
-    CommandRegistry, CommandReply, CommandWho, DelegationSource, IdempotencyStore, ProofMinter,
-    ProofVerifier, PublisherClaims, PublisherKind, command_subject, payload_hash,
+    CommandRegistry, CommandReply, CommandWho, DelegationSource, IdempotencyStore, OwnerAttributes,
+    OwnerResolver, ProofMinter, ProofVerifier, PublisherClaims, PublisherKind, command_subject,
+    payload_hash,
 };
 use aioverload_events::command_guard::{CommandGuard, CommandRequest};
 use aioverload_events::events::EventEnvelope;
@@ -605,10 +606,19 @@ impl CommandAuthorizer for IamCommandAuthorizer {
                 }),
                 disabled: false,
             };
-            let resource = aioverload_iam::authorizer::Resource::new(
-                decision.resource_kind,
-                decision.resource_id,
-            );
+            let resource = match decision.attributes {
+                Some(attributes) => aioverload_iam::authorizer::Resource::with_attributes(
+                    decision.resource_kind,
+                    decision.resource_id,
+                    aioverload_iam::resource::ResourceAttributes {
+                        owner: attributes.owner.clone(),
+                    },
+                ),
+                None => aioverload_iam::authorizer::Resource::new(
+                    decision.resource_kind,
+                    decision.resource_id,
+                ),
+            };
             let context = aioverload_iam::authorizer::AuthContext {
                 actor: principal.on_behalf_of.clone(),
                 source: "nats".to_string(),
@@ -848,6 +858,7 @@ fn contracts(kind: &str) -> Vec<CommandContract> {
         resource_kind: "Environment".to_string(),
         who: CommandWho {
             roles: roles.iter().map(|role| role.to_string()).collect(),
+            owner: false,
         },
     };
     vec![
@@ -860,8 +871,8 @@ fn contracts(kind: &str) -> Vec<CommandContract> {
 /// The iam route-contract shape of the scenario's command contracts — the
 /// data iam's policy generator turns into the Cedar schema and baseline
 /// policies, so routes and commands share one vocabulary.
-fn route_contracts(kind: &str) -> Vec<aioverload_iam::guard::RouteContract> {
-    contracts(kind)
+fn route_contracts_for(contracts: &[CommandContract]) -> Vec<aioverload_iam::guard::RouteContract> {
+    contracts
         .iter()
         .map(|contract| aioverload_iam::guard::RouteContract {
             method: "NATS".to_string(),
@@ -881,21 +892,27 @@ fn route_contracts(kind: &str) -> Vec<aioverload_iam::guard::RouteContract> {
             who: aioverload_iam::guard::Who {
                 roles: contract.who.roles.clone(),
                 self_resource: false,
-                owner: false,
+                owner: contract.who.owner,
             },
         })
         .collect()
 }
 
-/// The Cedar authorizer over the policies generated from the scenario's
-/// command contracts.
-fn cedar_authorizer(kind: &str) -> TestResult<IamCommandAuthorizer> {
-    let generated = aioverload_iam::policy_gen::generate(&route_contracts(kind))?;
+/// The Cedar authorizer over the policies generated from the given command
+/// contracts.
+fn cedar_authorizer_for(contracts: &[CommandContract]) -> TestResult<IamCommandAuthorizer> {
+    let generated = aioverload_iam::policy_gen::generate(&route_contracts_for(contracts))?;
     let policies = Arc::new(aioverload_iam::policy::PolicyStore::new());
     policies.reload(&generated.schema, &generated.policies)?;
     Ok(IamCommandAuthorizer {
         inner: aioverload_iam::authorizer::Authorizer::new(policies),
     })
+}
+
+/// The Cedar authorizer over the policies generated from the scenario's
+/// command contracts.
+fn cedar_authorizer(kind: &str) -> TestResult<IamCommandAuthorizer> {
+    cedar_authorizer_for(&contracts(kind))
 }
 
 /// A guard over the real iam ports, plus its probes.
@@ -2076,6 +2093,381 @@ async fn audit_and_store_failures_fail_closed() -> TestResult {
         "the handler never ran without the idempotence decision"
     );
     store_task.abort();
+
+    stack.iam_server.abort();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Ownership (ADR-0012): the owner arm over the real stack.
+// ---------------------------------------------------------------------------
+
+/// The owner resolver of the ownership scenario: the owning service's own
+/// data (a map the test mutates between decisions, proving per-decision
+/// freshness), with a fail switch for the fail-closed proof.
+struct MapOwners {
+    /// Resource id → owner principal ids.
+    map: Mutex<HashMap<String, Vec<Uuid>>>,
+    /// Whether the resolver fails instead of answering.
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl MapOwners {
+    /// An empty resolver.
+    fn new() -> Arc<Self> {
+        Arc::new(MapOwners {
+            map: Mutex::new(HashMap::new()),
+            fail: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Sets the owners of one resource.
+    fn set(&self, id: Uuid, owners: Vec<Uuid>) {
+        self.map
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id.to_string(), owners);
+    }
+
+    /// Removes one resource (the resolver then answers "unknown").
+    fn remove(&self, id: Uuid) {
+        self.map
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&id.to_string());
+    }
+}
+
+impl OwnerResolver for MapOwners {
+    fn resolve<'a>(
+        &'a self,
+        _kind: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, TestResult<Option<OwnerAttributes>>> {
+        Box::pin(async move {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("the owner store is down".into());
+            }
+            Ok(self
+                .map
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(id)
+                .map(|owner| OwnerAttributes {
+                    owner: owner.clone(),
+                }))
+        })
+    }
+}
+
+/// The ownership contract of the scenario: exec gated on the org-admin role
+/// or the resolved owners — the shape the first sandbox command face needs.
+fn ownership_contracts(kind: &str) -> Vec<CommandContract> {
+    vec![CommandContract {
+        domain: "sandbox".to_string(),
+        version: Version::V0,
+        kind: kind.to_string(),
+        verb: "exec".to_string(),
+        action: format!("sandbox.{kind}.exec"),
+        resource_kind: "Environment".to_string(),
+        who: CommandWho {
+            roles: vec!["org-admin".to_string()],
+            owner: true,
+        },
+    }]
+}
+
+/// Builds a guard over the ownership contracts, with or without the owner
+/// resolver, serving on the given queue group.
+fn build_ownership_guard(
+    stack: &Stack,
+    kind: &str,
+    queue_group: &str,
+    resolver: Option<Arc<dyn OwnerResolver>>,
+    audit: Arc<FanoutAudit>,
+    bus: EventBus,
+) -> TestResult<TestGuard> {
+    let guard = Arc::new(
+        CommandGuard::new(
+            CommandRegistry::new(ownership_contracts(kind))?,
+            Arc::new(IamProofVerifier {
+                verifier: TokenVerifier::from_public_key(&stack.public_key)?,
+            }),
+            Arc::new(IamDelegationSource {
+                base: stack.iam_base.clone(),
+                token: stack.admin_token.clone(),
+            }),
+            Arc::new(cedar_authorizer_for(&ownership_contracts(kind))?),
+            audit,
+            Arc::new(InMemoryStore::default()),
+            "test-service",
+        )
+        .with_owners(resolver),
+    );
+    let executions = Arc::new(AtomicUsize::new(0));
+    let counter = executions.clone();
+    let filter = SubjectFilter::new(format!("sandbox.v0.{kind}.*.cmd.>"))?;
+    let queue_group = queue_group.to_string();
+    let serving = guard.clone();
+    let task = tokio::spawn(async move {
+        serving
+            .serve(
+                &bus,
+                &filter,
+                &queue_group,
+                move |request: CommandRequest<ExecCommand>| {
+                    let counter = counter.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Ok(ExecResponse {
+                            output: format!("ran {}", request.envelope.payload.command),
+                            executed_by: request.principal.id,
+                        })
+                    }
+                },
+            )
+            .await
+    });
+    Ok(TestGuard { executions, task })
+}
+
+/// Ownership over the real stack: the owner allows, a foreign publisher
+/// denies, an unknown resource denies uniformly, a failing resolver fails
+/// closed, no resolver leaves the owner arm dead, and a delegated agent
+/// exercises its delegator's ownership — never its own.
+#[tokio::test]
+async fn ownership_over_real_iam() -> TestResult {
+    let stack = boot_stack().await?;
+    let kind = "envown";
+    let bus = EventBus::connect(stack.nats_url.as_str()).await?;
+    let owners = MapOwners::new();
+    let audit = FanoutAudit::new(bus.clone(), "test-service");
+    let test = build_ownership_guard(
+        &stack,
+        kind,
+        "svc-owners",
+        Some(owners.clone()),
+        audit.clone(),
+        bus.clone(),
+    )?;
+
+    let (publisher_id, api_key) = stack
+        .create_machine("launcher-owner", &["events.sandbox"])
+        .await?;
+    let (publisher_token, _) = stack.exchange(json!({ "api_key": api_key })).await?;
+    let minter = IamProofMinter {
+        base: stack.iam_base.clone(),
+        token: publisher_token.clone(),
+    };
+    let env = Uuid::now_v7();
+    let subject = command_subject("sandbox", Version::V0, kind, env.to_string(), "exec")?;
+
+    // --- the owner allows; the resolution is fresh per decision ------------
+    owners.set(env, vec![publisher_id]);
+    let envelope = exec_envelope(Uuid::now_v7());
+    let response: ExecResponse = bus.request_command(&subject, &envelope, &minter).await?;
+    assert_eq!(response.executed_by, publisher_id);
+    assert_eq!(test.executions.load(Ordering::SeqCst), 1);
+    let events = audit.events();
+    let allow = events
+        .iter()
+        .find(|event| {
+            event.command_id == Some(envelope.id) && event.kind == CommandAuditKind::Allow
+        })
+        .expect("the owner allow is audited");
+    assert_eq!(allow.principal_id, Some(publisher_id));
+
+    // --- a foreign publisher denies -----------------------------------------
+    owners.set(env, vec![Uuid::now_v7()]);
+    let envelope = exec_envelope(Uuid::now_v7());
+    let proof = stack
+        .mint_proof(
+            &publisher_token,
+            &subject,
+            &payload_hash(&serde_json::to_vec(&envelope)?),
+            None,
+        )
+        .await?;
+    let reply = send_command(&bus, &subject, &envelope, Some(&proof)).await?;
+    let CommandReply {
+        outcome: command::CommandOutcome::Err(reason),
+        ..
+    } = reply
+    else {
+        panic!("a foreign publisher must be denied");
+    };
+    assert!(
+        reason.contains("no policy permits"),
+        "the foreign deny is the Cedar deny: {reason}"
+    );
+    assert_eq!(test.executions.load(Ordering::SeqCst), 1);
+
+    // --- ownership is fresh per decision: the publisher owns again ---------
+    owners.set(env, vec![publisher_id]);
+    let envelope = exec_envelope(Uuid::now_v7());
+    let response: ExecResponse = bus.request_command(&subject, &envelope, &minter).await?;
+    assert_eq!(response.executed_by, publisher_id);
+    assert_eq!(test.executions.load(Ordering::SeqCst), 2);
+
+    // --- an unknown resource denies uniformly --------------------------------
+    owners.remove(env);
+    let envelope = exec_envelope(Uuid::now_v7());
+    let proof = stack
+        .mint_proof(
+            &publisher_token,
+            &subject,
+            &payload_hash(&serde_json::to_vec(&envelope)?),
+            None,
+        )
+        .await?;
+    let reply = send_command(&bus, &subject, &envelope, Some(&proof)).await?;
+    let CommandReply {
+        outcome: command::CommandOutcome::Err(reason),
+        ..
+    } = reply
+    else {
+        panic!("an unknown resource must be denied");
+    };
+    assert!(
+        reason.contains("unknown to the owner resolver"),
+        "the denial names the unknown resource: {reason}"
+    );
+    assert_eq!(test.executions.load(Ordering::SeqCst), 2);
+
+    // --- a failing resolver fails closed --------------------------------------
+    owners.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+    let envelope = exec_envelope(Uuid::now_v7());
+    let proof = stack
+        .mint_proof(
+            &publisher_token,
+            &subject,
+            &payload_hash(&serde_json::to_vec(&envelope)?),
+            None,
+        )
+        .await?;
+    let reply = send_command(&bus, &subject, &envelope, Some(&proof)).await?;
+    let CommandReply {
+        outcome: command::CommandOutcome::Err(reason),
+        ..
+    } = reply
+    else {
+        panic!("a failing resolver must fail closed");
+    };
+    assert!(
+        reason.contains("could not be resolved"),
+        "the failure names the resolver: {reason}"
+    );
+    assert_eq!(test.executions.load(Ordering::SeqCst), 2);
+    owners
+        .fail
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // --- a delegated agent exercises its delegator's ownership ---------------
+    let (delegator_id, delegator_key) = stack
+        .create_machine("launcher-owner-deleg", &["events.sandbox", "events.run"])
+        .await?;
+    let (delegator_token, _) = stack.exchange(json!({ "api_key": delegator_key })).await?;
+    let delegation = stack
+        .create_delegation(&delegator_token, "agent-owner", &["events.sandbox"], None)
+        .await?;
+    let agent_id: Uuid = delegation["agent_id"].as_str().expect("agent id").parse()?;
+    let delegation_id: Uuid = delegation["delegation_id"]
+        .as_str()
+        .expect("delegation id")
+        .parse()?;
+    let agent_token = delegation["token"]
+        .as_str()
+        .expect("agent token")
+        .to_string();
+    let agent_minter = IamProofMinter {
+        base: stack.iam_base.clone(),
+        token: agent_token,
+    };
+
+    // The delegator owns: the chain-valid agent allows — the owner compared
+    // is the delegator (evaluate-on-behalf-of), never the agent.
+    owners.set(env, vec![delegator_id]);
+    let envelope = exec_envelope(Uuid::now_v7());
+    let response: ExecResponse = bus
+        .request_command(&subject, &envelope, &agent_minter)
+        .await?;
+    assert_eq!(
+        response.executed_by, delegator_id,
+        "the delegated owner exercises the delegator's ownership"
+    );
+    let events = audit.events();
+    let allow = events
+        .iter()
+        .find(|event| {
+            event.command_id == Some(envelope.id) && event.kind == CommandAuditKind::Allow
+        })
+        .expect("the delegated allow is audited");
+    assert_eq!(allow.principal_id, Some(agent_id));
+    assert_eq!(allow.actor_id, Some(delegator_id));
+    assert_eq!(allow.delegation_id, Some(delegation_id));
+
+    // The agent owns but the delegator does not: denied — ownership never
+    // follows the agent's own identity.
+    owners.set(env, vec![agent_id]);
+    let envelope = exec_envelope(Uuid::now_v7());
+    let proof = stack
+        .mint_proof(
+            &agent_minter.token,
+            &subject,
+            &payload_hash(&serde_json::to_vec(&envelope)?),
+            None,
+        )
+        .await?;
+    let reply = send_command(&bus, &subject, &envelope, Some(&proof)).await?;
+    let CommandReply {
+        outcome: command::CommandOutcome::Err(reason),
+        ..
+    } = reply
+    else {
+        panic!("the agent's own ownership must not count");
+    };
+    assert!(
+        reason.contains("no policy permits"),
+        "the delegator is the compared owner: {reason}"
+    );
+
+    test.stop().await;
+
+    // --- no resolver: the owner arm is dead, fail closed ----------------------
+    let kind_nr = "envownr";
+    let audit_nr = FanoutAudit::new(bus.clone(), "test-service");
+    let no_resolver = build_ownership_guard(
+        &stack,
+        kind_nr,
+        "svc-owners-nr",
+        None,
+        audit_nr,
+        bus.clone(),
+    )?;
+    let subject_nr = command_subject("sandbox", Version::V0, kind_nr, env.to_string(), "exec")?;
+    let envelope = exec_envelope(Uuid::now_v7());
+    let proof = stack
+        .mint_proof(
+            &publisher_token,
+            &subject_nr,
+            &payload_hash(&serde_json::to_vec(&envelope)?),
+            None,
+        )
+        .await?;
+    let reply = send_command(&bus, &subject_nr, &envelope, Some(&proof)).await?;
+    let CommandReply {
+        outcome: command::CommandOutcome::Err(reason),
+        ..
+    } = reply
+    else {
+        panic!("without a resolver the owner arm cannot fire");
+    };
+    assert!(
+        reason.contains("no policy permits"),
+        "the owner arm stays dead without a resolver: {reason}"
+    );
+    assert_eq!(no_resolver.executions.load(Ordering::SeqCst), 0);
+    no_resolver.stop().await;
 
     stack.iam_server.abort();
     Ok(())
