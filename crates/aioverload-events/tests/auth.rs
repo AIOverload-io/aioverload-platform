@@ -6,7 +6,7 @@
 //! bridge relies on), and the no-secret guarantee for errors, `Debug` and logs.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
 use testcontainers::ContainerAsync;
@@ -153,6 +153,45 @@ async fn missing_credentials_are_refused() -> TestResult {
     assert!(
         error.to_string().contains("authorization"),
         "expected an authorization failure, got: {error}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_wrong_password_fails_at_once_even_with_retries() -> TestResult {
+    let (_container, url) = start_nats_with_auth().await?;
+    let start = Instant::now();
+    let error = EventBus::connect(
+        BusOptions::new(&url)
+            .with_user_and_password(USER, WRONG_PASSWORD)
+            .with_initial_connect_retry(5, Duration::from_secs(3)),
+    )
+    .await
+    .err()
+    .expect("a wrong password must be refused");
+    let message = error.to_string();
+    assert!(
+        message.contains("authorization"),
+        "expected an authorization failure, got: {message}"
+    );
+    assert!(
+        !message.contains(WRONG_PASSWORD),
+        "the attempted password must not leak: {message}"
+    );
+    assert!(
+        !message.contains(PASSWORD),
+        "the real password must not leak: {message}"
+    );
+    assert!(
+        !message.contains("retries"),
+        "an authorization refusal spends no retry budget: {message}"
+    );
+    // One attempt only: a single retry would have cost the 3s delay on top of
+    // the handshakes, so beating the delay proves no repeated auth handshake.
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "the refusal was immediate, not retried: {:?}",
+        start.elapsed()
     );
     Ok(())
 }

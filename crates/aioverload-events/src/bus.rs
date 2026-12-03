@@ -10,8 +10,14 @@
 //! logged).
 //!
 //! Reconnects are handled by the client itself: it reconnects indefinitely with backoff
-//! and re-establishes subscriptions, buffering publishes while disconnected. The bus
-//! adds the typed layer on top:
+//! and re-establishes subscriptions, buffering publishes while disconnected. The
+//! *initial* connection is fail-fast by default; a service that may boot before its
+//! bus networking is wired opts into a bounded establishment retry through
+//! [`BusOptions::with_initial_connect_retry`] — only the dial is retried, never the
+//! credential or options validation, never an authentication or authorization
+//! refusal, and never anything past a successful connect. URLs are printed redacted
+//! (userinfo never reaches a log, an error or `Debug`). The bus adds the typed layer
+//! on top:
 //!
 //! - [`EventBus::publish`] serializes an [`crate::events::EventEnvelope`] to JSON and
 //!   publishes it on a validated [`crate::subject::Subject`].
@@ -35,6 +41,25 @@ use crate::subject::{Subject, SubjectFilter};
 
 /// Default timeout for request-reply calls made through [`crate::rpc`].
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Bounded retry policy for establishing the *initial* NATS connection.
+///
+/// Opt-in through [`BusOptions::with_initial_connect_retry`]; without it the connect
+/// stays fail-fast. Only the establishment dial is retried — credential and options
+/// validation errors are deterministic and fail at once, and once a connection exists
+/// the client's own indefinite reconnect handling takes over. The policy is bounded
+/// and the exhaustion error says so: async-nats' own `retry_on_initial_connect`
+/// retries forever, which is exactly what a service boot ordering guarantee must not
+/// do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InitialConnectRetry {
+    /// Number of retries after the first failed attempt (0 = a single attempt).
+    pub retries: u32,
+    /// Delay between attempts, applied after every failed attempt. Must be non-zero
+    /// when `retries` is positive, so a misconfigured boot cannot spin on a dead
+    /// server.
+    pub delay: Duration,
+}
 
 /// Options for connecting the bus to NATS.
 ///
@@ -69,17 +94,22 @@ pub struct BusOptions {
     pub name: Option<String>,
     /// Timeout for request-reply calls; see [`crate::rpc`].
     pub request_timeout: Duration,
+    /// Bounded retry of the initial connection establishment; `None` (the default)
+    /// keeps the connect fail-fast. Set through
+    /// [`BusOptions::with_initial_connect_retry`].
+    pub initial_connect_retry: Option<InitialConnectRetry>,
 }
 
 impl std::fmt::Debug for BusOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BusOptions")
-            .field("url", &self.url)
+            .field("url", &redact_userinfo(&self.url))
             .field("credentials_file", &self.credentials_file)
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
             .field("name", &self.name)
             .field("request_timeout", &self.request_timeout)
+            .field("initial_connect_retry", &self.initial_connect_retry)
             .finish()
     }
 }
@@ -96,6 +126,7 @@ impl BusOptions {
             password: None,
             name: None,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            initial_connect_retry: None,
         }
     }
 
@@ -137,6 +168,18 @@ impl BusOptions {
         self
     }
 
+    /// Opts into a bounded retry of the *initial* connection establishment: the dial
+    /// is attempted `retries + 1` times, `delay` apart, before the connect gives up
+    /// with an error that names the budget. Off by default — without this the connect
+    /// is fail-fast. Only establishment is retried: credential and options errors
+    /// fail at once, an authentication or authorization refusal is never retried,
+    /// and post-connect reconnects remain the client's own, indefinite job.
+    #[must_use]
+    pub fn with_initial_connect_retry(mut self, retries: u32, delay: Duration) -> Self {
+        self.initial_connect_retry = Some(InitialConnectRetry { retries, delay });
+        self
+    }
+
     /// Validates the credential fields and returns the user/password pair to
     /// authenticate with, if any. Errors name the problem, never the secret.
     fn credentials(&self) -> SharedResult<Option<(&str, &str)>> {
@@ -152,6 +195,16 @@ impl BusOptions {
             (Some(_), None) => Err("NATS username is set without a password".into()),
             (None, Some(_)) => Err("NATS password is set without a username".into()),
             (None, None) => Ok(None),
+        }
+    }
+
+    /// Validates the initial-connect retry policy, if one is set.
+    fn initial_connect_retry(&self) -> SharedResult<Option<InitialConnectRetry>> {
+        match self.initial_connect_retry {
+            Some(retry) if retry.retries > 0 && retry.delay.is_zero() => {
+                Err("the initial-connect retry needs a non-zero delay between attempts".into())
+            }
+            retry => Ok(retry),
         }
     }
 }
@@ -178,23 +231,34 @@ impl EventBus {
     /// Accepts a URL (`EventBus::connect("nats://127.0.0.1:4222")`) or full
     /// [`BusOptions`] for credentials, client name and request timeout.
     ///
-    /// The connection fails fast when the server is unreachable; once connected,
-    /// reconnects after a server restart are handled automatically, indefinitely, with
-    /// subscriptions re-established and publishes buffered in between.
+    /// The connection fails fast when the server is unreachable, unless the caller
+    /// opted into a bounded initial-connect retry through
+    /// [`BusOptions::with_initial_connect_retry`] — the dial then repeats, `delay`
+    /// apart, until it succeeds or the budget is spent. Only establishment is
+    /// retried, and an authentication or authorization refusal fails at once even
+    /// with retries configured: no retry fixes a wrong password. Once connected,
+    /// reconnects after a server restart are handled automatically, indefinitely,
+    /// with subscriptions re-established and publishes buffered in between.
     ///
     /// # Errors
     ///
     /// Returns an error when the credentials are ambiguous (a user/password pair
     /// combined with a credentials file, or only one half of the pair set), when the
-    /// credentials file cannot be read or parsed, or when the connection cannot be
-    /// established (including the server refusing the credentials). Error messages
-    /// never contain the password.
+    /// retry policy is invalid (a zero delay with retries), when the credentials file
+    /// cannot be read or parsed, or when the connection cannot be established
+    /// (including the server refusing the credentials) — after the configured retries,
+    /// when any. Error messages never contain the password, and any URL userinfo is
+    /// redacted.
     pub async fn connect(options: impl Into<BusOptions>) -> SharedResult<EventBus> {
         async {
             let options = options.into();
             let user_password = options.credentials()?;
+            let initial_retry = options.initial_connect_retry()?;
+            // logs and errors print the URL redacted: it may carry userinfo,
+            // and no password ever reaches a log line or an error message
+            let url = redact_userinfo(&options.url);
             tracing::debug!(
-                url = %options.url,
+                url = %url,
                 name = options.name.as_deref().unwrap_or_default(),
                 credentials = options.credentials_file.is_some(),
                 user_password = user_password.is_some(),
@@ -221,10 +285,48 @@ impl EventBus {
                         )
                     })?;
             }
-            let client = nats::connect_with_options(&options.url, nats_options)
-                .await
-                .map_err(|e| format!("failed to connect to NATS at {}: {e}", options.url))?;
-            tracing::debug!(url = %options.url, "connected to NATS");
+            let mut attempts_left = initial_retry.map(|retry| retry.retries).unwrap_or(0);
+            let client = loop {
+                match nats::connect_with_options(&options.url, nats_options.clone()).await {
+                    Ok(client) => break client,
+                    Err(error) => {
+                        // Authentication and authorization refusals are
+                        // deterministic — no retry fixes a wrong password.
+                        // The same classification async-nats' own reconnect
+                        // loop applies.
+                        if matches!(
+                            error.kind(),
+                            nats::ConnectErrorKind::Authentication
+                                | nats::ConnectErrorKind::AuthorizationViolation
+                        ) {
+                            return Err(
+                                format!("failed to connect to NATS at {url}: {error}").into()
+                            );
+                        }
+                        let Some(retry) = initial_retry.filter(|_| attempts_left > 0) else {
+                            let budget = match initial_retry {
+                                Some(retry) if retry.retries > 0 => {
+                                    format!(" after {} retries", retry.retries)
+                                }
+                                _ => String::new(),
+                            };
+                            return Err(format!(
+                                "failed to connect to NATS at {url}{budget}: {error}"
+                            )
+                            .into());
+                        };
+                        attempts_left -= 1;
+                        tracing::warn!(
+                            url = %url,
+                            error = %error,
+                            attempts_left,
+                            "the initial connection failed, retrying"
+                        );
+                        futures_timer::Delay::new(retry.delay).await;
+                    }
+                }
+            };
+            tracing::debug!(url = %url, "connected to NATS");
             Ok(EventBus { client })
         }
         .instrument(tracing::info_span!("events.connect"))
@@ -338,6 +440,23 @@ fn parse_message<T: DeserializeOwned>(message: nats::Message) -> SharedResult<Re
     Ok(Received { subject, envelope })
 }
 
+/// Redacts the userinfo of a URL for display: `nats://user:pass@host` prints as
+/// `nats://user:***@host`. The async-nats client ignores URL userinfo (the explicit
+/// pair is the only credential path), but a URL may still carry one, and no password
+/// may reach a log line, an error message or a `Debug` rendering.
+fn redact_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let Some((userinfo, host)) = rest.rsplit_once('@') else {
+        return url.to_string();
+    };
+    match userinfo.split_once(':') {
+        Some((user, _password)) => format!("{scheme}://{user}:***@{host}"),
+        None => format!("{scheme}://***@{host}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +543,106 @@ mod tests {
             .expect("ambiguous credentials must fail before dialing");
         assert!(error.to_string().contains("without a username"), "{error}");
         assert!(!error.to_string().contains(PASSWORD), "{error}");
+    }
+
+    #[test]
+    fn the_default_connect_is_fail_fast() {
+        let options = BusOptions::new("nats://127.0.0.1:4222");
+        assert_eq!(
+            options.initial_connect_retry, None,
+            "no retry policy unless the caller opts in"
+        );
+    }
+
+    #[test]
+    fn the_builder_opts_into_a_bounded_retry_without_leaking_the_password() {
+        let options = BusOptions::new("nats://127.0.0.1:4222")
+            .with_user_and_password("bridge", PASSWORD)
+            .with_initial_connect_retry(30, Duration::from_millis(1000));
+        assert_eq!(
+            options.initial_connect_retry,
+            Some(InitialConnectRetry {
+                retries: 30,
+                delay: Duration::from_millis(1000),
+            })
+        );
+        let debug = format!("{options:?}");
+        assert!(debug.contains("initial_connect_retry"), "{debug}");
+        assert!(!debug.contains(PASSWORD), "{debug}");
+    }
+
+    #[tokio::test]
+    async fn a_zero_delay_with_retries_is_rejected_before_dialing() {
+        // Port 1 is never a NATS server: reaching it would surface a connection
+        // error, so the validation message proves the check ran first.
+        let error = EventBus::connect(
+            BusOptions::new("nats://127.0.0.1:1").with_initial_connect_retry(3, Duration::ZERO),
+        )
+        .await
+        .err()
+        .expect("a zero delay with retries must fail before dialing");
+        assert!(error.to_string().contains("non-zero delay"), "{error}");
+
+        // Zero retries needs no delay: it is a single, fail-fast attempt.
+        let error = EventBus::connect(
+            BusOptions::new("nats://127.0.0.1:1").with_initial_connect_retry(0, Duration::ZERO),
+        )
+        .await
+        .err()
+        .expect("a dead server still fails");
+        assert!(
+            error.to_string().contains("failed to connect to NATS"),
+            "the validation passed and the dial ran: {error}"
+        );
+    }
+
+    #[test]
+    fn url_userinfo_is_redacted_in_every_rendering() {
+        let options = BusOptions::new("nats://bridge:url-s3cret@127.0.0.1:4222");
+        let debug = format!("{options:?}");
+        assert!(
+            !debug.contains("url-s3cret"),
+            "Debug may not print the userinfo password: {debug}"
+        );
+        assert!(
+            debug.contains("nats://bridge:***@127.0.0.1:4222"),
+            "Debug keeps the redacted URL shape: {debug}"
+        );
+        assert_eq!(
+            redact_userinfo("nats://user:pass@host:4222"),
+            "nats://user:***@host:4222"
+        );
+        assert_eq!(redact_userinfo("nats://host:4222"), "nats://host:4222");
+        assert_eq!(
+            redact_userinfo("nats://token@host:4222"),
+            "nats://***@host:4222"
+        );
+        assert_eq!(redact_userinfo("not-a-url"), "not-a-url");
+    }
+
+    #[tokio::test]
+    async fn the_connect_error_redacts_the_url_userinfo() {
+        // Port 1 is never a NATS server: the dial fails, and the error (like
+        // the retry logs) must carry the redacted URL, never the userinfo.
+        let error = EventBus::connect(
+            BusOptions::new("nats://bridge:url-s3cret@127.0.0.1:1")
+                .with_initial_connect_retry(1, Duration::from_millis(10)),
+        )
+        .await
+        .err()
+        .expect("a dead server fails");
+        let message = error.to_string();
+        assert!(
+            message.contains("nats://bridge:***@127.0.0.1:1"),
+            "the redacted URL: {message}"
+        );
+        assert!(
+            !message.contains("url-s3cret"),
+            "the userinfo password must not leak: {message}"
+        );
+        assert!(
+            message.contains("after 1 retries"),
+            "the retry ran (the dial error is not an auth refusal): {message}"
+        );
     }
 }

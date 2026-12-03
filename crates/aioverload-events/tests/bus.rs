@@ -444,3 +444,111 @@ async fn unparsable_requests_are_answered_as_errors() -> TestResult {
     responder.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn the_default_connect_stays_fail_fast() -> TestResult {
+    let host_port = reserve_host_port()?;
+    let url = format!("nats://127.0.0.1:{host_port}");
+    let start = Instant::now();
+    let error = EventBus::connect(&url)
+        .await
+        .err()
+        .expect("the default connect fails on a dead server");
+    let message = error.to_string();
+    assert!(
+        message.contains("failed to connect to NATS"),
+        "the plain connection error: {message}"
+    );
+    assert!(
+        !message.contains("retries"),
+        "no retry budget is claimed when none was configured: {message}"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "one dial, no retry budget — a retried connect would take multiples of \
+         this plus the delays: {:?}",
+        start.elapsed()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_retrying_connect_waits_for_a_late_server() -> TestResult {
+    // Warm the image cache first, so the container start below stays well
+    // inside the connect's retry budget even on a cold Docker host.
+    let (warmup, _url) = start_nats().await?;
+    drop(warmup);
+
+    let host_port = reserve_host_port()?;
+    let url = format!("nats://127.0.0.1:{host_port}");
+    // The connect starts before anything listens on the port: the first
+    // attempts are refused and retried.
+    let connect = tokio::spawn(async move {
+        EventBus::connect(
+            BusOptions::new(&url)
+                .with_name("late-server-test")
+                .with_initial_connect_retry(80, Duration::from_millis(250)),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert!(
+        !connect.is_finished(),
+        "the connect keeps waiting while the server is down"
+    );
+
+    // NATS arrives late on the reserved port; the pending connect succeeds.
+    let _container = Nats::default()
+        .with_mapped_port(host_port, 4222.tcp())
+        .start()
+        .await?;
+    let bus = tokio::time::timeout(Duration::from_secs(30), connect)
+        .await
+        .expect("the connect outlives the retry budget")
+        .expect("the connect task panicked")?;
+
+    // The bus the retry produced is fully usable.
+    let subject = Subject::new("sandbox", Version::V0, "env.created")?;
+    let filter = SubjectFilter::new("sandbox.v0.env.>")?;
+    let mut events = bus.subscribe::<EnvCreated>(&filter).await?;
+    let envelope = EventEnvelope::new("sandbox-service", env_created("late-server"));
+    bus.publish(&subject, &envelope).await?;
+    let received = receive(&mut events).await;
+    assert_eq!(received.envelope.id, envelope.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_exhaustion_is_bounded_and_honest() -> TestResult {
+    let host_port = reserve_host_port()?;
+    let url = format!("nats://127.0.0.1:{host_port}");
+    let start = Instant::now();
+    let error = EventBus::connect(
+        BusOptions::new(&url)
+            .with_user_and_password("bridge", "exhaustion-s3cret")
+            .with_initial_connect_retry(3, Duration::from_millis(200)),
+    )
+    .await
+    .err()
+    .expect("a dead server exhausts the retry budget");
+    let message = error.to_string();
+    assert!(
+        message.contains("after 3 retries"),
+        "the exhaustion names the spent budget: {message}"
+    );
+    assert!(
+        !message.contains("exhaustion-s3cret"),
+        "the password must not leak: {message}"
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(600),
+        "the three retry delays really happened: {elapsed:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "the wait is bounded, never a hang (four dials plus the delays, with \
+         margin for a loaded Docker host): {elapsed:?}"
+    );
+    Ok(())
+}

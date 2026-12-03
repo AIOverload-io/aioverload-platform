@@ -164,6 +164,7 @@ change that must instead land as a new subject version segment (`v1` next to `v0
 | `username` / `password` | static user/password pair (`with_user_and_password`), for servers with `--user/--pass` or an `authorization` block with per-user subject permissions | none |
 | `name` | client name for observability | none |
 | `request_timeout` | timeout for request-reply calls and JetStream control calls | 5s |
+| `initial_connect_retry` | bounded retry of the initial connection establishment (`with_initial_connect_retry(retries, delay)`), for a service that may boot before its bus networking is wired; a zero delay with retries is rejected at connect time | none (fail-fast) |
 
 Credential rules:
 
@@ -184,12 +185,27 @@ Credential rules:
 - Reconnect handling is the client's: after a server restart it reconnects indefinitely
   with backoff, re-establishes subscriptions and buffers publishes while disconnected.
   `EventBus::connection_state()` exposes the state for health checks.
+- The *initial* connect is fail-fast by default. A service that may boot before its
+  bus is reachable opts into a bounded establishment retry
+  (`with_initial_connect_retry`): only the dial is retried — credential and options
+  errors fail at once, and an authentication or authorization refusal
+  (`ConnectErrorKind::Authentication`/`AuthorizationViolation`, the classification
+  async-nats' own reconnect loop uses) is never retried — the budget is explicit and
+  the exhaustion error names it (`... after N retries`). async-nats' own
+  `retry_on_initial_connect` retries forever, which is why the bounded loop lives
+  here; past a successful connect, reconnects stay the client's job.
+- Wherever the bus prints the server URL — logs, errors, `Debug` — any userinfo is
+  redacted (`nats://user:***@host`); the async-nats client ignores URL userinfo
+  anyway, the explicit pair is the only credential path.
 - Retries and the delay between them are per request-reply call
   (`rpc::RpcOptions`, default 2 retries, 200 ms apart); the timeout is the bus-level
   `request_timeout`, one knob shared with JetStream control calls.
 - Integration tests run a real NATS with JetStream enabled
   (testcontainers, `nats` image); the reconnect test binds a fixed host port because
-  Docker re-randomizes dynamic ports on restart. The auth tests run NATS with static
+  Docker re-randomizes dynamic ports on restart. The initial-connect tests prove a
+  connect attempted before the server exists succeeds once it starts, that the
+  default stays fail-fast and that retry exhaustion is bounded and honest. The auth
+  tests run NATS with static
   credentials and with an `authorization` config file to prove per-user subject
   permissions, credential refusal, and that no error, `Debug` output or log line
   (DEBUG and above) contains the password.

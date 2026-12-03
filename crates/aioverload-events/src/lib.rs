@@ -80,7 +80,7 @@ pub mod schema;
 pub mod stream;
 pub mod subject;
 
-pub use bus::{BusOptions, EventBus, Received};
+pub use bus::{BusOptions, EventBus, InitialConnectRetry, Received};
 pub use command::{CommandContract, CommandRegistry, CommandReply, CommandWho};
 pub use command_guard::{CommandGuard, CommandRequest};
 pub use events::{EventEnvelope, SCHEMA_VERSION};
