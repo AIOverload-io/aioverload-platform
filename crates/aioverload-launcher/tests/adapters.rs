@@ -157,7 +157,9 @@ async fn a_fake_acp_harness_launches_end_to_end() -> TestResult<()> {
     write_fakes(&fakes_dir)?;
 
     let mut started: Vec<Container> = Vec::new();
-    let boot = boot_stack(&docker, &mut started, Some(&fakes_dir)).await;
+    // serve_commands = false: the adapter suites predate the command face
+    // and drive everything over HTTP
+    let boot = boot_stack(&docker, &mut started, Some(&fakes_dir), false).await;
     let mut stack = match boot {
         Ok(stack) => stack,
         Err(error) => {
@@ -344,7 +346,9 @@ async fn the_ours_session_api_and_the_curated_claude_adapter_launch() -> TestRes
     write_fakes(&fakes_dir)?;
 
     let mut started: Vec<Container> = Vec::new();
-    let boot = boot_stack(&docker, &mut started, Some(&fakes_dir)).await;
+    // serve_commands = false: the adapter suites predate the command face
+    // and drive everything over HTTP
+    let boot = boot_stack(&docker, &mut started, Some(&fakes_dir), false).await;
     let mut stack = match boot {
         Ok(stack) => stack,
         Err(error) => {
