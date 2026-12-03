@@ -48,16 +48,24 @@ url = "http://127.0.0.1:8920"
 # stream = "LAUNCHER_CMD"
 # durable = "launcher-cmd"
 
-# The ours-harness session API (POST /v0/sessions). The launcher→harness
-# leg stays HTTP for this round: the harness's own NATS face is built in
-# parallel (R4) — no false promise here.
+# The ours-harness session API. The launcher→harness leg rides the
+# harness's durable NATS command face by default (ADR-0013); "http" is the
+# documented alternative for synchronous/streaming calls. On the NATS face
+# the harness's sandbox tools carry no caller bearer, so they answer their
+# honest no-credential error until the per-deployment credential lands.
 [harness_api]
 url = "http://127.0.0.1:8930"
+# transport = "nats"
+# How long one `message` command may take — it awaits the whole turn
+# (milliseconds).
+# message_timeout_ms = 300000
 # Optional: the launcher's own credential against the harness daemon, for
 # the graceful session stop of a stopped run (the session routes are
 # owner-gated — an org-admin service identity, like the sandbox's service
 # token). Unset skips the graceful stop: the environment destroy stays the
-# only stop.
+# only stop. On the NATS face the org-admin role is inert, so the stop
+# only reaches service-owned sessions; a caller-owned session honestly
+# falls back to the destroy.
 # service_token = "v4.public...."
 # How long the session-stop call may take before the stop falls back to
 # the destroy, and the bounded grace the harness gets to wind a cancelled

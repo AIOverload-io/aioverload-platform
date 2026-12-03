@@ -1,25 +1,38 @@
 //! The real end-to-end integration test: one user, one launch, the whole
-//! platform — no `StubSandbox`, no `StubHarness`.
+//! platform — no `StubSandbox`, no `StubHarness`. Two scenarios run the
+//! same journey over the two own-harness transports:
 //!
-//! The journey under test: a real human principal (alice, exchanged
-//! through iam's own door) launches `ours` through the real launcher API;
-//! the pipeline mints a real delegation over the real iam, creates a real
-//! sandbox environment on the container engine (busybox, real containers,
-//! real workspace volume), opens a session on the real harness daemon
-//! behind its FF1 guard, and the harness's agent loop runs a real turn
-//! over the real rig streaming provider against a local fake
-//! OpenAI-compatible SSE endpoint — the model's first reply requests the
-//! `exec` tool, which runs the command inside the environment (real exec,
-//! real file), then answers text. The launcher records the run events,
-//! uploads the artifacts, destroys the environment and closes the run.
+//! - **NATS** (the primary, ADR-0013): the session is created and the
+//!   prompt sent over the harness's durable command face. The turn
+//!   carries no caller bearer there (a command proof is never reused as
+//!   an API bearer, and no durable bearer crosses the bus), so the `exec`
+//!   tool refuses with its honest no-credential error — the
+//!   per-deployment credential that would unblock it is not delivered.
+//!   The scenario asserts the tool is called and refuses honestly (no
+//!   proof file is written).
+//! - **HTTP** (the documented alternative): the agent's bearer reaches
+//!   the sandbox, so the `exec` tool really writes the proof in the
+//!   container — the end-to-end tool proof the NATS face cannot deliver
+//!   yet, asserted by the copy-out of `proof\n`.
+//!
+//! Both scenarios cover the session, the prompt, the events, the audit
+//! trail, the artifacts and the teardown, and both clean up every
+//! resource they create. The journey: a real human principal (alice,
+//! exchanged through iam's own door) launches `ours` through the real
+//! launcher API; the pipeline mints a real delegation over the real iam,
+//! creates a real sandbox environment on the container engine (busybox,
+//! real containers, real workspace volume), opens a session on the real
+//! harness daemon, and the harness's agent loop runs a real turn over the
+//! real rig streaming provider against a local fake OpenAI-compatible SSE
+//! endpoint. The launcher records the run events, uploads the artifacts,
+//! destroys the environment and closes the run.
 //!
 //! What is faked, honestly: only the model endpoint — a local SSE server
 //! scripting the two replies; no external model is ever called. What is
 //! not covered: wire S3 / bucket ACLs / SeaweedFS (the launcher artifacts
 //! land in an in-memory store, the harness rollout log on a
 //! `LocalFileSystem` directory — the `ObjectStore` trait is the same, the
-//! backend configuration is not exercised), the bridge, and the NATS
-//! command faces (ADR-0013 rounds, queued).
+//! backend configuration is not exercised), and the bridge.
 
 mod common;
 
@@ -138,7 +151,15 @@ async fn wait_for_audit(stack: &Stack, wants: &[AuditWant]) -> TestResult<()> {
 
 /// The scenario: one real launch through the whole platform. Takes the
 /// booted stack by reference so the caller owns the teardown order.
-async fn scenario(stack: &Stack, model: &FakeModel) -> TestResult<()> {
+async fn scenario(
+    stack: &Stack,
+    model: &FakeModel,
+    harness_transport: aioverload_launcher::config::HarnessTransport,
+) -> TestResult<()> {
+    let over_nats = matches!(
+        harness_transport,
+        aioverload_launcher::config::HarnessTransport::Nats
+    );
     let alice = stack.exchange_password(ALICE_NAME, ALICE_PASSWORD).await?;
     let bob = stack.exchange_password(BOB_NAME, BOB_PASSWORD).await?;
 
@@ -212,10 +233,12 @@ async fn scenario(stack: &Stack, model: &FakeModel) -> TestResult<()> {
         .parse()?;
     assert_eq!(run["status"].as_str(), Some("running"), "the run is live");
 
-    // --- the turn: the exec tool runs inside the real environment ------
+    // --- the turn: the exec tool is called inside the real environment --
     // the harness records the turn's events durably as they happen; the
     // launcher relays them once the turn's stream ends, so the mid-turn
-    // read is the harness's own store
+    // read is the harness's own store. Over HTTP the tool really runs (the
+    // agent's bearer reaches the sandbox); over NATS it refuses honestly
+    // (no caller bearer) — both are asserted, never masked.
     let harness_store = stack
         .harness_store
         .clone()
@@ -237,17 +260,30 @@ async fn scenario(stack: &Stack, model: &FakeModel) -> TestResult<()> {
             }
             let call = find("tool_call");
             let result = find("tool_result");
+            let outcome_ok = if over_nats {
+                // the honest NATS-face limitation: the turn carries no
+                // caller bearer, so the sandbox tool refuses
+                result.as_ref().is_some_and(|result| {
+                    result["is_error"] == true
+                        && result["output"]
+                            .as_str()
+                            .is_some_and(|output| output.contains("no verified caller token"))
+                })
+            } else {
+                // the HTTP face: the tool really runs, exit code 0
+                result.as_ref().is_some_and(|result| {
+                    result["is_error"] != true
+                        && result["output"]
+                            .as_str()
+                            .is_some_and(|output| output.contains("exit code: 0"))
+                })
+            };
             match (call, result) {
                 (Some(call), Some(result))
                     if call["tool"] == "exec"
                         && call["arguments"]["cmd"] == json!(["sh", "-c", PROOF_COMMAND])
                         && result["tool"] == "exec"
-                        // `is_error` serializes only when true — absent
-                        // means the tool call succeeded
-                        && result["is_error"] != true
-                        && result["output"]
-                            .as_str()
-                            .is_some_and(|output| output.contains("exit code: 0")) =>
+                        && outcome_ok =>
                 {
                     Ok(Some((call, result)))
                 }
@@ -256,12 +292,19 @@ async fn scenario(stack: &Stack, model: &FakeModel) -> TestResult<()> {
         },
     )
     .await?;
-    println!(
-        "the exec tool ran in the environment: {} -> {}",
-        tool_result.0, tool_result.1["output"]
-    );
+    if over_nats {
+        println!(
+            "the exec tool was called and refused honestly (no caller bearer on the NATS face): {}",
+            tool_result.1["output"]
+        );
+    } else {
+        println!(
+            "the exec tool ran in the environment: {} -> {}",
+            tool_result.0, tool_result.1["output"]
+        );
+    }
 
-    // --- the real copy-out, while the environment still lives ----------
+    // --- the environment is live; the proof exists only over HTTP -------
     // the model's second round is gated, so the env outlives this read
     let sandbox =
         aioverload_sandbox::SandboxClient::with_bearer_token(&stack.sandbox_base, &alice.token)?;
@@ -273,16 +316,24 @@ async fn scenario(stack: &Stack, model: &FakeModel) -> TestResult<()> {
         ),
         "the env is live: {env:?}"
     );
-    let files = sandbox
+    let copy = sandbox
         .copy_out(env_id, vec!["proof.txt".to_string()])
-        .await?;
-    assert_eq!(files.len(), 1, "one file copies out: {files:?}");
-    let proof = base64::engine::general_purpose::STANDARD.decode(&files[0].content_base64)?;
-    assert_eq!(
-        String::from_utf8_lossy(&proof),
-        "proof\n",
-        "the exec tool really wrote the proof in the container"
-    );
+        .await;
+    if over_nats {
+        assert!(
+            copy.is_err(),
+            "no proof file: the NATS-face tool could not write it (the per-deployment credential is not delivered)"
+        );
+    } else {
+        let files = copy.expect("the copy-out succeeds over HTTP");
+        assert_eq!(files.len(), 1, "one file copies out: {files:?}");
+        let proof = base64::engine::general_purpose::STANDARD.decode(&files[0].content_base64)?;
+        assert_eq!(
+            String::from_utf8_lossy(&proof),
+            "proof\n",
+            "the exec tool really wrote the proof in the container"
+        );
+    }
 
     // --- release the model's final answer, let the run close -----------
     model.answer_the_text();
@@ -366,89 +417,97 @@ async fn scenario(stack: &Stack, model: &FakeModel) -> TestResult<()> {
     );
 
     // --- the audit trail: every leg of the journey, attributed ----------
-    wait_for_audit(
-        stack,
-        &[
-            AuditWant {
-                action: "launcher.agents.create",
-                principal: alice.principal_id,
-                resource: None,
-                kind: "allow",
-                actor: None,
-                delegation: None,
-            },
-            AuditWant {
-                action: "launcher.agents.read",
-                principal: alice.principal_id,
-                resource: Some(format!("LauncherRun::{run_id}")),
-                kind: "allow",
-                actor: None,
-                delegation: None,
-            },
-            AuditWant {
-                action: "launcher.agents.read",
-                principal: bob.principal_id,
-                resource: Some(format!("LauncherRun::{run_id}")),
-                kind: "deny",
-                actor: None,
-                delegation: None,
-            },
-            AuditWant {
-                action: "sandbox.envs.create",
-                principal: alice.principal_id,
-                // the create contract's resource is the literal `new` —
-                // the concrete id does not exist at decision time
-                resource: Some("SandboxEnv::new".to_string()),
-                kind: "allow",
-                actor: None,
-                delegation: None,
-            },
-            AuditWant {
-                action: "sandbox.envs.exec",
-                principal: agent_id,
-                resource: Some(format!("SandboxEnv::{env_id}")),
-                kind: "allow",
-                actor: Some(alice.principal_id),
-                delegation: Some(delegation_id),
-            },
-            AuditWant {
-                action: "sandbox.envs.destroy",
-                principal: stack.admin.principal_id,
-                resource: Some(format!("SandboxEnv::{env_id}")),
-                kind: "allow",
-                actor: None,
-                delegation: None,
-            },
-            AuditWant {
-                action: "harness.sessions.create",
-                principal: agent_id,
-                resource: Some("HarnessSession::new".to_string()),
-                kind: "allow",
-                actor: Some(alice.principal_id),
-                delegation: Some(delegation_id),
-            },
-            AuditWant {
-                action: "harness.sessions.message",
-                principal: agent_id,
-                resource: Some(format!("HarnessSession::{session_id}")),
-                kind: "allow",
-                actor: Some(alice.principal_id),
-                delegation: Some(delegation_id),
-            },
-            AuditWant {
-                action: "harness.tool.exec",
-                // the tool gate decides for the guard-substituted principal
-                // (the delegator) and names it as both the principal and
-                // the actor; the agent's identity rides the route rows
-                principal: alice.principal_id,
-                resource: Some("HarnessTool::exec".to_string()),
-                kind: "allow",
-                actor: Some(alice.principal_id),
-                delegation: None,
-            },
-        ],
-    )
-    .await?;
+    let mut wants = vec![
+        AuditWant {
+            action: "launcher.agents.create",
+            principal: alice.principal_id,
+            resource: None,
+            kind: "allow",
+            actor: None,
+            delegation: None,
+        },
+        AuditWant {
+            action: "launcher.agents.read",
+            principal: alice.principal_id,
+            resource: Some(format!("LauncherRun::{run_id}")),
+            kind: "allow",
+            actor: None,
+            delegation: None,
+        },
+        AuditWant {
+            action: "launcher.agents.read",
+            principal: bob.principal_id,
+            resource: Some(format!("LauncherRun::{run_id}")),
+            kind: "deny",
+            actor: None,
+            delegation: None,
+        },
+        AuditWant {
+            action: "sandbox.envs.create",
+            principal: alice.principal_id,
+            // the create contract's resource is the literal `new` —
+            // the concrete id does not exist at decision time
+            resource: Some("SandboxEnv::new".to_string()),
+            kind: "allow",
+            actor: None,
+            delegation: None,
+        },
+        AuditWant {
+            action: "sandbox.envs.destroy",
+            principal: stack.admin.principal_id,
+            resource: Some(format!("SandboxEnv::{env_id}")),
+            kind: "allow",
+            actor: None,
+            delegation: None,
+        },
+        AuditWant {
+            action: "harness.sessions.create",
+            principal: agent_id,
+            // over NATS the session id is caller-generated and rides the
+            // command subject (the audited resource is the concrete id);
+            // over HTTP the create contract's resource is the literal `new`
+            resource: Some(if over_nats {
+                format!("HarnessSession::{session_id}")
+            } else {
+                "HarnessSession::new".to_string()
+            }),
+            kind: "allow",
+            actor: Some(alice.principal_id),
+            delegation: Some(delegation_id),
+        },
+        AuditWant {
+            action: "harness.sessions.message",
+            principal: agent_id,
+            resource: Some(format!("HarnessSession::{session_id}")),
+            kind: "allow",
+            actor: Some(alice.principal_id),
+            delegation: Some(delegation_id),
+        },
+        AuditWant {
+            action: "harness.tool.exec",
+            // the tool gate decides for the guard-substituted principal
+            // (the delegator) and names it as both the principal and
+            // the actor; the agent's identity rides the route rows
+            principal: alice.principal_id,
+            resource: Some("HarnessTool::exec".to_string()),
+            kind: "allow",
+            actor: Some(alice.principal_id),
+            delegation: None,
+        },
+    ];
+    if !over_nats {
+        // over HTTP the exec tool really reaches the sandbox; over NATS it
+        // refuses before (no caller bearer), so no such row exists
+        wants.push(AuditWant {
+            action: "sandbox.envs.exec",
+            principal: agent_id,
+            resource: Some(format!("SandboxEnv::{env_id}")),
+            kind: "allow",
+            actor: Some(alice.principal_id),
+            delegation: Some(delegation_id),
+        });
+    }
+    wait_for_audit(stack, &wants).await?;
     println!("the audit trail carries every leg, agent and delegator attributed");
 
     // --- the artifacts: the run's logs in the launcher's store ----------
@@ -553,12 +612,29 @@ async fn scenario(stack: &Stack, model: &FakeModel) -> TestResult<()> {
     Ok(())
 }
 
-/// Boots the whole real stack, runs the scenario, tears everything down —
-/// and proves the engine is clean on the success path (the same `Drop`
-/// guard covers a panicking scenario: it is the one the launcher's
-/// teardown round proved with a deliberate scratch panic).
+/// The full real launch over the NATS own-harness leg (the primary
+/// transport): the exec tool refuses honestly (no caller bearer), the rest
+/// of the journey holds.
 #[tokio::test]
-async fn a_real_user_launch_runs_the_whole_platform() -> TestResult<()> {
+async fn a_real_user_launch_runs_the_whole_platform_over_nats() -> TestResult<()> {
+    run_integrated(aioverload_launcher::config::HarnessTransport::Nats).await
+}
+
+/// The full real launch over the documented HTTP own-harness leg: the
+/// exec tool really writes the proof in the container — the end-to-end
+/// tool proof the NATS face cannot deliver yet.
+#[tokio::test]
+async fn a_real_user_launch_runs_the_whole_platform_over_http() -> TestResult<()> {
+    run_integrated(aioverload_launcher::config::HarnessTransport::Http).await
+}
+
+/// Boots the whole real stack with the chosen own-harness transport, runs
+/// the scenario, tears everything down — and proves the engine is clean
+/// on the success path (the same `Drop` guard covers a panicking
+/// scenario).
+async fn run_integrated(
+    harness_transport: aioverload_launcher::config::HarnessTransport,
+) -> TestResult<()> {
     let docker = bollard::Docker::connect_with_defaults()
         .map_err(|e| format!("no container engine: {e}"))?
         .negotiate_version()
@@ -574,9 +650,10 @@ async fn a_real_user_launch_runs_the_whole_platform() -> TestResult<()> {
             profile_id: "itest-local".to_string(),
             model: "itest-model".to_string(),
         },
-        // the preserved integrated test drives the sandbox over HTTP; the
-        // NATS leg has its own proof in the command-face suite
+        // the integrated test drives the sandbox over HTTP; the NATS
+        // sandbox leg has its own proof in the command-face suite
         aioverload_launcher::config::SandboxTransport::Http,
+        harness_transport,
     )
     .await;
     let stack = match boot {
@@ -599,7 +676,7 @@ async fn a_real_user_launch_runs_the_whole_platform() -> TestResult<()> {
         .collect();
     let rollout_dir = stack.rollout_dir.clone();
 
-    let result = scenario(&stack, &model).await;
+    let result = scenario(&stack, &model, harness_transport).await;
     let teardown = stack.teardown().await;
     model.task.abort();
     teardown?;

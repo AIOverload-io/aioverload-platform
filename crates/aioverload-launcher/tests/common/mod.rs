@@ -342,6 +342,9 @@ pub struct Stack {
     /// The real sandbox's NATS command-face task, when the integrated
     /// stack serves one.
     pub sandbox_command_task: Option<tokio::task::JoinHandle<()>>,
+    /// The real harness's NATS command-face task, when the integrated
+    /// stack serves one.
+    pub harness_command_task: Option<tokio::task::JoinHandle<()>>,
     /// The stub sandbox's server task.
     pub sandbox_task: tokio::task::JoinHandle<TestResult<()>>,
     /// The stub harness's server task.
@@ -397,6 +400,9 @@ impl Drop for Stack {
         }
         if let Some(sandbox_command_task) = &self.sandbox_command_task {
             sandbox_command_task.abort();
+        }
+        if let Some(harness_command_task) = &self.harness_command_task {
+            harness_command_task.abort();
         }
         self.sandbox_task.abort();
         self.harness_task.abort();
@@ -907,6 +913,7 @@ pub async fn boot_stack(
         daemon,
         command_task,
         sandbox_command_task: None,
+        harness_command_task: None,
         sandbox_task,
         harness_task,
         iam_server: iam.iam_server,
@@ -939,6 +946,10 @@ pub fn test_config(
     // command-face suite)
     config.sandbox.transport = aioverload_launcher::config::SandboxTransport::Http;
     config.harness_api.url = harness_base.to_string();
+    // the stub harness serves HTTP only: the launcher→harness leg stays
+    // HTTP in these stacks (the NATS leg is proven against the real harness
+    // in the integrated suite)
+    config.harness_api.transport = aioverload_launcher::config::HarnessTransport::Http;
     // the graceful session stop rides the launcher's own service token;
     // the stub harness authenticates nothing, and the race tests want the
     // bounded grace short
@@ -1707,6 +1718,7 @@ async fn boot_real_harness(
     ServedRouter,
     std::path::PathBuf,
     aioverload_harness::session::SessionStore,
+    Option<tokio::task::JoinHandle<()>>,
 )> {
     // The fake endpoint authenticates nothing, but rig's openai dialect
     // demands a credential and the registry only reads one from the
@@ -1735,13 +1747,16 @@ async fn boot_real_harness(
     let registry = Arc::new(aioverload_harness::tools::ToolRegistry::new(
         catalog,
         mcp,
-        Some(sandbox_base.to_string()),
+        Some(aioverload_harness::tools::SandboxBackend::Http(
+            sandbox_base.to_string(),
+        )),
         60,
     ));
     let routes = aioverload_harness::openapi::contracts()?;
     let contracts = aioverload_harness::permissions::cedar_contracts(routes, registry.catalog());
     let policy_store = aioverload_harness::permissions::policy_store(&contracts)?;
     let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
+    let command_authorizer = authorizer.clone();
     let audit: Arc<dyn aioverload_iam::audit::AuditSink> = Arc::new(
         aioverload_iam::audit::AuditPublisher::new(bus.clone(), aioverload_harness::guard::SERVICE),
     );
@@ -1796,8 +1811,36 @@ async fn boot_real_harness(
             max_context_tokens: 8_000,
         },
     ));
+    // the harness's NATS command face (ADR-0013): the launcher's
+    // own-harness leg drives it — the durable WorkQueue consumer over the
+    // same operation layer, every instance sharing the one durable name
+    let replies = aioverload_harness::commands::ReplyPublisher::new(
+        bus.clone(),
+        aioverload_harness::guard::SERVICE,
+    );
+    let command_guard = Arc::new(aioverload_harness::commands::assemble_guard(
+        aioverload_harness::guard::TokenVerifier::from_public_key(&iam.signing_public)?,
+        aioverload_harness::guard::IamDelegationSource::new(&iam.iam_base, timeouts.0, timeouts.1)?,
+        command_authorizer,
+        aioverload_iam::audit::AuditPublisher::new(bus.clone(), aioverload_harness::guard::SERVICE),
+        store.clone(),
+        replies.clone(),
+        aioverload_harness::guard::SERVICE,
+    ));
+    let command_handler = Arc::new(aioverload_harness::commands::CommandHandler::new(
+        state.clone(),
+        replies,
+    ));
+    let command_task = aioverload_harness::commands::serve_durable(
+        command_guard,
+        command_handler,
+        bus,
+        aioverload_harness::commands::DEFAULT_STREAM,
+        aioverload_harness::commands::DEFAULT_GROUP,
+    )
+    .await?;
     let served = serve_router(aioverload_harness::http::router(state, guard_state)).await?;
-    Ok((served, rollout_dir, store))
+    Ok((served, rollout_dir, store, Some(command_task)))
 }
 
 /// Boots the whole REAL stack for `tests/integrated.rs`: the datastores
@@ -1810,18 +1853,22 @@ async fn boot_real_harness(
 /// Every started container is pushed into `started` first, so a boot
 /// failure lets the caller clean up. `transport` selects the launcher→
 /// sandbox leg: HTTP (the preserved integrated test) or NATS (the
-/// command-face leg proof).
+/// command-face leg proof). `harness_transport` selects the launcher→
+/// harness leg: NATS (the primary, with the honest no-credential tool
+/// limitation) or HTTP (the documented alternative, where the exec proof
+/// really writes in the container).
 pub async fn boot_integrated_stack(
     docker: &bollard::Docker,
     started: &mut Vec<Container>,
     model: &IntegratedModel,
     transport: aioverload_launcher::config::SandboxTransport,
+    harness_transport: aioverload_launcher::config::HarnessTransport,
 ) -> TestResult<Stack> {
     let datastores = boot_datastores(docker, started).await?;
     let iam = boot_iam(&datastores).await?;
     let (sandbox, sandbox_command_task) =
         boot_real_sandbox(&iam, &datastores.nats_url, &datastores.sandbox_db_url).await?;
-    let (harness, rollout_dir, harness_store) = boot_real_harness(
+    let (harness, rollout_dir, harness_store, harness_command_task) = boot_real_harness(
         &iam,
         &datastores.nats_url,
         &datastores.harness_db_url,
@@ -1850,6 +1897,10 @@ pub async fn boot_integrated_stack(
     // admin (the env routes are owner-gated; org-admin reaches them)
     launcher_config.sandbox.service_token = Some(iam.admin.token.clone());
     launcher_config.sandbox.transport = transport;
+    // the own-harness leg follows the caller's choice: NATS (the primary,
+    // with the honest no-credential tool limitation) or HTTP (the
+    // documented alternative, where the exec proof really writes)
+    launcher_config.harness_api.transport = harness_transport;
     // the ours profile drives the real harness: the fake model profile,
     // its model, the exec tool that writes the proof — and the smallest
     // real environment (busybox, the same image the bootstrap uses)
@@ -1894,6 +1945,7 @@ pub async fn boot_integrated_stack(
         daemon,
         command_task,
         sandbox_command_task,
+        harness_command_task,
         sandbox_task: sandbox.task,
         harness_task: harness.task,
         iam_server: iam.iam_server,

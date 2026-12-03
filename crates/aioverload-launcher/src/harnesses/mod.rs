@@ -54,6 +54,7 @@ use crate::state::RunEvent;
 pub mod acp;
 pub mod claude;
 pub mod codex;
+pub mod nats;
 pub mod ours;
 pub mod pi;
 

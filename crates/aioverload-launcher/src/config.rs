@@ -330,8 +330,34 @@ pub struct HarnessApiConfig {
     pub stop_timeout_ms: u64,
     /// The bounded grace the harness gets to wind a cancelled turn down
     /// before the environment is destroyed, in milliseconds.
+    /// The bounded grace the harness gets to wind a cancelled turn down
+    /// before the environment is destroyed, in milliseconds.
     #[serde(default = "default_stop_grace_ms")]
     pub stop_grace_ms: u64,
+    /// The launcher→harness transport: NATS commands (the default,
+    /// ADR-0013) or the documented HTTP alternative for synchronous calls.
+    /// On this face the harness's sandbox tools carry no caller bearer, so
+    /// they answer their honest no-credential error until the
+    /// per-deployment credential lands — the limitation stays named, not
+    /// routed around.
+    #[serde(default)]
+    pub transport: HarnessTransport,
+    /// How long one `message` command may take — it awaits the whole turn —
+    /// in milliseconds.
+    #[serde(default = "default_message_timeout_ms")]
+    pub message_timeout_ms: u64,
+}
+
+/// The launcher→harness transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum HarnessTransport {
+    /// The harness's durable NATS command face (ADR-0013, the default).
+    #[default]
+    Nats,
+    /// The documented HTTP alternative (interactive, synchronous or
+    /// streaming cases).
+    Http,
 }
 
 /// Field default: five seconds.
@@ -344,6 +370,11 @@ fn default_stop_grace_ms() -> u64 {
     2_000
 }
 
+/// Field default: five minutes — a turn's bounded wait.
+fn default_message_timeout_ms() -> u64 {
+    300_000
+}
+
 impl Default for HarnessApiConfig {
     fn default() -> Self {
         HarnessApiConfig {
@@ -351,6 +382,8 @@ impl Default for HarnessApiConfig {
             service_token: None,
             stop_timeout_ms: default_stop_timeout_ms(),
             stop_grace_ms: default_stop_grace_ms(),
+            transport: HarnessTransport::default(),
+            message_timeout_ms: default_message_timeout_ms(),
         }
     }
 }
@@ -367,6 +400,8 @@ impl std::fmt::Debug for HarnessApiConfig {
             )
             .field("stop_timeout_ms", &self.stop_timeout_ms)
             .field("stop_grace_ms", &self.stop_grace_ms)
+            .field("transport", &self.transport)
+            .field("message_timeout_ms", &self.message_timeout_ms)
             .finish()
     }
 }
@@ -382,6 +417,12 @@ impl HarnessApiConfig {
     #[must_use]
     pub fn stop_grace(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.stop_grace_ms)
+    }
+
+    /// The `message` command's bound — it awaits the whole turn.
+    #[must_use]
+    pub fn message_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.message_timeout_ms)
     }
 }
 
@@ -1000,6 +1041,8 @@ toolsets = ["shell"]
             service_token: Some("sentinel-harness-secret".to_string()),
             stop_timeout_ms: 1_500,
             stop_grace_ms: 700,
+            transport: HarnessTransport::Nats,
+            message_timeout_ms: 60_000,
         };
         let debug = format!("{harness:?}");
         assert!(!debug.contains("sentinel-harness-secret"), "{debug}");

@@ -665,6 +665,9 @@ async fn the_nats_sandbox_leg_drives_a_real_launch() -> TestResult<()> {
             model: "itest-model".to_string(),
         },
         aioverload_launcher::config::SandboxTransport::Nats,
+        // the NATS-face launch is service-driven: the harness leg rides
+        // NATS too (the service owns the session)
+        aioverload_launcher::config::HarnessTransport::Nats,
     )
     .await;
     let stack = match boot {

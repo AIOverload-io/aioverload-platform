@@ -518,6 +518,70 @@ pub struct Launcher {
     pub live: Arc<LiveRuns>,
 }
 
+/// The launcher→harness leg: the harness's durable NATS command face (the
+/// default, ADR-0013) or the documented HTTP alternative for synchronous
+/// calls. On the NATS face the harness's sandbox tools carry no caller
+/// bearer, so they answer their honest no-credential error until the
+/// per-deployment credential lands — the limitation stays named, not
+/// routed around.
+#[derive(Clone)]
+enum HarnessLeg {
+    /// The harness's durable command face over the bus.
+    Nats {
+        /// The bus the commands ride.
+        bus: EventBus,
+        /// The iam API base URL (the proof minter).
+        iam_base: String,
+        /// The `message` command's bound (it awaits the whole turn).
+        timeout: Duration,
+    },
+    /// The documented HTTP alternative.
+    Http {
+        /// The harness daemon base URL.
+        url: String,
+    },
+}
+
+impl HarnessLeg {
+    /// Creates the session as the agent (on behalf of its delegator) and
+    /// returns its id — caller-generated on the NATS face (the subject and
+    /// the envelope id carry it), harness-generated on HTTP.
+    async fn create_session(
+        &self,
+        agent_token: &str,
+        env_id: Uuid,
+        provider_profile: &str,
+        model: Option<&str>,
+        tools: &[String],
+    ) -> SharedResult<Uuid> {
+        match self {
+            HarnessLeg::Nats {
+                bus,
+                iam_base,
+                timeout,
+            } => {
+                let minter = Arc::new(crate::harnesses::nats::IamProofMinter::new(
+                    iam_base,
+                    agent_token,
+                )?);
+                let client = crate::harnesses::nats::HarnessCommandClient::new(bus.clone(), minter)
+                    .with_source(SERVICE)
+                    .with_timeout(*timeout);
+                let session_id = Uuid::now_v7();
+                client
+                    .create_session(session_id, provider_profile, model, "", Some(env_id), tools)
+                    .await?;
+                Ok(session_id)
+            }
+            HarnessLeg::Http { url } => {
+                HarnessApiClient::new(url, agent_token)?
+                    .create_session(Some(env_id), provider_profile, model, tools)
+                    .await
+            }
+        }
+    }
+}
+
 /// The launcher→sandbox leg: the sandbox's durable NATS command face (the
 /// default, ADR-0013) or the documented HTTP alternative. The streaming
 /// harness spawn stays HTTP either way — a long-lived NDJSON stream is not
@@ -706,6 +770,31 @@ impl Launcher {
     /// service-owned.
     fn service_driven(&self, caller_token: &str) -> bool {
         self.config.sandbox.service_token.as_deref() == Some(caller_token)
+    }
+
+    /// The launcher→harness leg, built from the configuration: NATS when
+    /// the transport says so and the bus is connected, HTTP otherwise.
+    fn harness_leg(&self) -> HarnessLeg {
+        match self.config.harness_api.transport {
+            crate::config::HarnessTransport::Nats => {
+                if let Some(bus) = self.events.bus() {
+                    return HarnessLeg::Nats {
+                        bus,
+                        iam_base: self.config.iam.url.clone(),
+                        timeout: self.config.harness_api.message_timeout(),
+                    };
+                }
+                tracing::warn!(
+                    "the harness transport is NATS but no bus is connected; the harness leg falls back to HTTP"
+                );
+                HarnessLeg::Http {
+                    url: self.harness_api_url.clone(),
+                }
+            }
+            crate::config::HarnessTransport::Http => HarnessLeg::Http {
+                url: self.harness_api_url.clone(),
+            },
+        }
     }
 
     /// The sandbox credential for teardown: the configured service token,
@@ -1045,11 +1134,12 @@ impl Launcher {
         let monitor = self.clone();
         let run = match entry.kind {
             HarnessKind::Ours => {
-                let client = HarnessApiClient::new(&self.harness_api_url, &delegation.token)?;
+                let harness_leg = self.harness_leg();
                 let provider_profile = profile.provider_profile.as_deref().unwrap_or(&entry.id);
-                let session_id = match client
+                let session_id = match harness_leg
                     .create_session(
-                        Some(env.env_id),
+                        &delegation.token,
+                        env.env_id,
                         provider_profile,
                         profile.model.as_deref(),
                         &profile.tools,
@@ -1113,11 +1203,37 @@ impl Launcher {
                     .ok_or("the run vanished at its spawn")?;
                 self.events.launched(&run).await;
                 let prompt = request.prompt.clone();
+                let agent_token = delegation.token.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = monitor
-                        .monitor_ours(run_id, client, session_id, &prompt)
-                        .await
-                    {
+                    let result = match harness_leg {
+                        HarnessLeg::Nats { .. } => {
+                            monitor
+                                .monitor_ours_nats(
+                                    run_id,
+                                    harness_leg,
+                                    agent_token,
+                                    session_id,
+                                    &prompt,
+                                )
+                                .await
+                        }
+                        HarnessLeg::Http { .. } => {
+                            let client = match HarnessApiClient::new(
+                                &monitor.harness_api_url,
+                                &agent_token,
+                            ) {
+                                Ok(client) => client,
+                                Err(error) => {
+                                    tracing::error!(error = %error, run = %run_id, "building the harness client failed");
+                                    return;
+                                }
+                            };
+                            monitor
+                                .monitor_ours(run_id, client, session_id, &prompt)
+                                .await
+                        }
+                    };
+                    if let Err(error) = result {
                         tracing::error!(error = %error, run = %run_id, "monitoring the run failed");
                     }
                 });
@@ -1465,6 +1581,64 @@ impl Launcher {
             .map(|_| ())
     }
 
+    /// The ours monitoring half over the NATS command face: one `message`
+    /// command carries the prompt and awaits the whole turn, whose events
+    /// the reply carries back — recorded and broadcast on arrival (the
+    /// turn's live stream is a documented HTTP-only feature), then the
+    /// finalize. The command id is distinct from the session id, and the
+    /// proof is minted from the agent's delegated token — no durable
+    /// bearer crosses the bus.
+    async fn monitor_ours_nats(
+        &self,
+        run_id: Uuid,
+        harness_leg: HarnessLeg,
+        agent_token: String,
+        session_id: Uuid,
+        prompt: &str,
+    ) -> SharedResult<()> {
+        let HarnessLeg::Nats {
+            bus,
+            iam_base,
+            timeout,
+        } = harness_leg
+        else {
+            return Err("monitor_ours_nats called on a non-NATS leg".into());
+        };
+        let started = std::time::Instant::now();
+        let minter = Arc::new(crate::harnesses::nats::IamProofMinter::new(
+            &iam_base,
+            &agent_token,
+        )?);
+        let client = crate::harnesses::nats::HarnessCommandClient::new(bus, minter)
+            .with_source(SERVICE)
+            .with_timeout(timeout);
+        let command_id = Uuid::now_v7();
+        let reply = client.send_message(session_id, command_id, prompt).await;
+        let mut seq = self.store.last_seq(run_id).await?;
+        let mut raw_lines = Vec::new();
+        let (status, error) = match reply {
+            Ok(reply) => {
+                for event in reply.events {
+                    seq += 1;
+                    raw_lines.push(serde_json::to_string(&event).unwrap_or_default());
+                    self.record(run_id, seq, event).await?;
+                }
+                if reply.outcome == "answered" {
+                    (RunStatus::Succeeded, None)
+                } else {
+                    (
+                        RunStatus::Failed,
+                        Some(format!("the turn ended with outcome `{}`", reply.outcome)),
+                    )
+                }
+            }
+            Err(error) => (RunStatus::Failed, Some(error.to_string())),
+        };
+        self.finalize(run_id, status, None, error.as_deref(), started, raw_lines)
+            .await
+            .map(|_| ())
+    }
+
     /// Records one run event durably and on the live channel — unless the
     /// run already closed: a terminal run records no more content, and the
     /// refusal is atomic across replicas.
@@ -1714,6 +1888,49 @@ impl Launcher {
             );
             return;
         };
+        // the NATS leg stops the turn over the command face when the
+        // transport says so; the proof is minted from the service token,
+        // whose org-admin role is inert on the command face — so the stop
+        // only reaches sessions the service itself owns (a service-driven
+        // launch), and a caller-owned session honestly falls back to the
+        // destroy, exactly like a failed HTTP stop
+        if matches!(
+            self.config.harness_api.transport,
+            crate::config::HarnessTransport::Nats
+        ) && let Some(bus) = self.events.bus()
+        {
+            let minter =
+                match crate::harnesses::nats::IamProofMinter::new(&self.config.iam.url, &token) {
+                    Ok(minter) => minter,
+                    Err(error) => {
+                        tracing::warn!(
+                            error = %error,
+                            session = %session_id,
+                            "building the proof minter for the session stop failed"
+                        );
+                        return;
+                    }
+                };
+            let client = crate::harnesses::nats::HarnessCommandClient::new(bus, Arc::new(minter))
+                .with_source(SERVICE)
+                .with_timeout(self.config.harness_api.stop_timeout());
+            match client.stop_session(session_id, Uuid::now_v7()).await {
+                Ok(true) => {
+                    // the bounded grace: the harness winds the cancelled
+                    // turn down before the destroy kills what is left
+                    tokio::time::sleep(self.config.harness_api.stop_grace()).await;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        session = %session_id,
+                        "the NATS session stop failed (a caller-owned session's org-admin proof is inert on the command face): the destroy proceeds as the only stop"
+                    );
+                }
+            }
+            return;
+        }
         let client = match HarnessApiClient::new(&self.harness_api_url, &token) {
             Ok(client) => client,
             Err(error) => {
