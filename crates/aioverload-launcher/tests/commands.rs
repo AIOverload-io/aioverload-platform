@@ -346,6 +346,7 @@ async fn face_scenario(stack: &Stack) -> TestResult<()> {
         prompt: "the crashed face launch".to_string(),
         profile: None,
         run_id: Some(crashed_run),
+        deployment: None,
     };
     let hash = create_request_hash(crashed_run, alice.principal_id, &request);
     sqlx::query(

@@ -166,11 +166,38 @@ pub struct RunDto {
     pub run: RunRecord,
     /// The artifacts recorded on the run, newest first.
     pub artifacts: Vec<ArtifactRecord>,
+    /// The deployment this run composed, when it did — the id the caller
+    /// addresses the bridge with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_id: Option<Uuid>,
 }
 
 /// The parsed `:id` path parameter: a `404` on malformed ids.
 fn run_id(raw: String) -> Result<Uuid, ApiError> {
     Uuid::parse_str(&raw).map_err(|e| ApiError::NotFound(format!("no such run: {raw} ({e})")))
+}
+
+/// The run's DTO with its artifacts and, when the run composed a
+/// deployment, the deployment id the caller addresses the bridge with.
+async fn run_dto(state: &AppState, run: RunRecord) -> Result<RunDto, ApiError> {
+    let artifacts = state
+        .launcher
+        .store
+        .artifacts(run.id)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let deployment_id = state
+        .launcher
+        .store
+        .deployment_for_run(run.id)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?
+        .map(|deployment| deployment.deployment_id);
+    Ok(RunDto {
+        run,
+        artifacts,
+        deployment_id,
+    })
 }
 
 /// Launches an agent: authorize (the guard), mint the delegation and the
@@ -217,6 +244,10 @@ async fn launch_agent(
         return Err(ApiError::BadRequest("the prompt must not be empty".into()));
     }
     let caller_token = bearer_of(&headers)?;
+    // an AgentDeployment composes through the same journaled create face
+    // (ADR-0019, ADR-0020): the pipeline branches on the deployment spec,
+    // so the create's idempotence (replay, conflict, crash reconciliation)
+    // covers deployments unchanged
     let outcome = state
         .launcher
         .launch(&caller_token, principal.id, &request)
@@ -228,13 +259,7 @@ async fn launch_agent(
         StatusCode::OK
     };
     let run = outcome.into_inner();
-    let artifacts = state
-        .launcher
-        .store
-        .artifacts(run.id)
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
-    Ok((status, Json(RunDto { run, artifacts })))
+    Ok((status, Json(run_dto(&state, run).await?)))
 }
 
 /// Reads one run: harness, environment, owner, status, artifacts.
@@ -270,13 +295,7 @@ async fn read_run(
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound(format!("no such run: {id}")))?;
-    let artifacts = state
-        .launcher
-        .store
-        .artifacts(id)
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
-    Ok(Json(RunDto { run, artifacts }))
+    Ok(Json(run_dto(&state, run).await?))
 }
 
 /// Streams a run's output as server-sent events: the durable replay from
@@ -466,21 +485,20 @@ async fn stop_run(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Query(params): Query<StopParams>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<RunDto>, ApiError> {
     let id = run_id(id)?;
+    // the caller's token drives the graceful bridge stop of a deployment
+    // (the bridge's owner gate resolves the deployment owner from its
+    // config; the caller's proof is what passes it)
+    let caller_token = bearer_of(&headers).ok();
     let run = state
         .launcher
-        .stop(id, params.command_id)
+        .stop(id, params.command_id, caller_token.as_deref())
         .await
         .map_err(ApiError::from)?
         .into_inner();
-    let artifacts = state
-        .launcher
-        .store
-        .artifacts(id)
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
-    Ok(Json(RunDto { run, artifacts }))
+    Ok(Json(run_dto(&state, run).await?))
 }
 
 /// The stop query: the caller's idempotency id.

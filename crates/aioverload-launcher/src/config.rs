@@ -77,6 +77,58 @@ pub struct LauncherConfig {
     /// The guard settings: the platform token public key.
     #[serde(default)]
     pub guard: GuardConfig,
+    /// The AgentDeployment composition: the bridge sidecar image and the
+    /// deployment-facing coordinates injected into bridge specs.
+    #[serde(default)]
+    pub deployment: DeploymentConfig,
+}
+
+/// The AgentDeployment composition (ADR-0019): bridges run inside the
+/// deployment's own network namespace, so the coordinates they dial usually
+/// differ from the launcher's own — the overrides exist for that.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct DeploymentConfig {
+    /// The bridge container image, with a pinned tag — platform
+    /// infrastructure, never caller-supplied (the bridge holds the
+    /// deployment credential). Composing a deployment requires it.
+    #[serde(default)]
+    pub bridge_image: String,
+    /// The bridge command; empty runs the image's default entrypoint.
+    #[serde(default)]
+    pub bridge_command: Vec<String>,
+    /// The NATS URL injected into bridge specs; defaults to
+    /// `events.nats_url` when unset.
+    #[serde(default)]
+    pub nats_url: Option<String>,
+    /// The NATS user injected into bridge specs, set together with
+    /// `nats_password` when the deployment bus enforces ACLs (ADR-0019 §4 —
+    /// the bridge's scoped credential rides the explicit pair, because
+    /// async-nats ignores URL userinfo).
+    #[serde(default)]
+    pub nats_user: Option<String>,
+    /// The NATS password, paired with `nats_user`. Redacted from `Debug`.
+    #[serde(default)]
+    pub nats_password: Option<String>,
+    /// The iam URL injected into bridge specs; defaults to `iam.url` when
+    /// unset.
+    #[serde(default)]
+    pub iam_url: Option<String>,
+}
+
+/// A formatted config is a log line: the password never shows; the unset
+/// state stays visible.
+impl std::fmt::Debug for DeploymentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeploymentConfig")
+            .field("bridge_image", &self.bridge_image)
+            .field("bridge_command", &self.bridge_command)
+            .field("nats_url", &self.nats_url.as_ref().map(|_| "<redacted>"))
+            .field("nats_user", &self.nats_user)
+            .field("nats_password", &self.nats_password.as_ref().map(|_| "***"))
+            .field("iam_url", &self.iam_url)
+            .finish()
+    }
 }
 
 /// Where the launcher serves.
@@ -262,6 +314,7 @@ pub fn profile_manifest(
         services: profile.manifest.services.clone(),
         limits: profile.manifest.limits,
         network: profile.manifest.network.clone(),
+        bridge: None,
     };
     manifest.validate()?;
     Ok(manifest)

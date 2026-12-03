@@ -100,6 +100,19 @@ region = "us-east-1"
 # access_key_id and secret_access_key arrive from the environment or the
 # secret layer — never this file.
 
+# Agent deployments (ADR-0019): the bridge sidecar every deployment runs.
+# The bridge holds the deployment credential, so the image is platform
+# configuration — never caller-supplied. Composing a deployment requires
+# the image; the command defaults to the image's entrypoint.
+[deployment]
+bridge_image = "aioverload-bridge:0.1.0"
+# bridge_command = []
+# The coordinates injected into bridge specs — bridges run inside the
+# deployment's own network namespace, so these usually differ from the
+# launcher's own (unset: events.nats_url and iam.url are used).
+# nats_url = "nats://nats.platform:4222"
+# iam_url = "http://iam.platform:8080"
+
 # The guard: the platform token public key (base64, published by iam).
 # Required — every route passes the guard, deny by default.
 [guard]

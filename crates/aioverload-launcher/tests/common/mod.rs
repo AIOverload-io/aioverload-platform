@@ -180,6 +180,108 @@ pub async fn start_container(
     })
 }
 
+/// Starts the ACL NATS for the deployment suite: the rendered server
+/// config is uploaded into the scratch image before start (no shell in
+/// it — the bridge lane's tar pattern), the client port published for the
+/// in-process stack (which connects credential-less and is mapped to the
+/// config's `no_auth_user`).
+pub async fn start_acl_nats(
+    docker: &bollard::Docker,
+    name: &str,
+    config: &str,
+) -> TestResult<Container> {
+    use futures::StreamExt;
+    let mut pull = docker.create_image(
+        Some(
+            bollard::query_parameters::CreateImageOptionsBuilder::default()
+                .from_image("nats:2.12.4")
+                .build(),
+        ),
+        None,
+        None,
+    );
+    while let Some(progress) = pull.next().await {
+        progress.map_err(|e| format!("pulling nats:2.12.4 failed: {e}"))?;
+    }
+    docker
+        .create_container(
+            Some(
+                bollard::query_parameters::CreateContainerOptionsBuilder::default()
+                    .name(name)
+                    .build(),
+            ),
+            bollard::models::ContainerCreateBody {
+                image: Some("nats:2.12.4".into()),
+                cmd: Some(vec!["--config".into(), "/nats.conf".into(), "-js".into()]),
+                labels: Some(
+                    [(
+                        aioverload_sandbox::isolation::LABEL_MANAGED.to_string(),
+                        "false".to_string(),
+                    )]
+                    .into(),
+                ),
+                host_config: Some(bollard::models::HostConfig {
+                    port_bindings: Some(
+                        std::iter::once((
+                            "4222/tcp".to_string(),
+                            Some(vec![bollard::models::PortBinding {
+                                host_ip: Some("127.0.0.1".into()),
+                                host_port: None,
+                            }]),
+                        ))
+                        .collect(),
+                    ),
+                    ..bollard::models::HostConfig::default()
+                }),
+                ..bollard::models::ContainerCreateBody::default()
+            },
+        )
+        .await
+        .map_err(|e| format!("creating the ACL NATS container failed: {e}"))?;
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(config.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder.append_data(&mut header, "nats.conf", config.as_bytes())?;
+    let archive = builder.into_inner()?;
+    docker
+        .upload_to_container(
+            name,
+            Some(
+                bollard::query_parameters::UploadToContainerOptionsBuilder::default()
+                    .path("/")
+                    .build(),
+            ),
+            bollard::body_full(bytes::Bytes::from(archive)),
+        )
+        .await
+        .map_err(|e| format!("uploading the NATS config failed: {e}"))?;
+    docker
+        .start_container(name, None)
+        .await
+        .map_err(|e| format!("starting the ACL NATS container failed: {e}"))?;
+    let inspect = docker
+        .inspect_container(name, None)
+        .await
+        .map_err(|e| format!("inspecting the ACL NATS container failed: {e}"))?;
+    let port = inspect
+        .network_settings
+        .as_ref()
+        .and_then(|settings| settings.ports.clone())
+        .and_then(|ports| ports.get("4222/tcp").cloned())
+        .and_then(|bindings| bindings.and_then(|bindings| bindings.first().cloned()))
+        .and_then(|binding| binding.host_port)
+        .unwrap_or_default();
+    if port.is_empty() {
+        return Err("the ACL NATS container published no host port".into());
+    }
+    Ok(Container {
+        name: name.to_string(),
+        port,
+    })
+}
+
 /// Force-removes one container, ignoring errors — the cleanup path.
 pub async fn remove_container(docker: &bollard::Docker, name: &str) {
     if let Err(e) = docker
@@ -475,10 +577,14 @@ struct Datastores {
 
 /// Boots the Postgres and NATS containers and creates the per-service
 /// databases. Every started container is pushed into `started` first, so
-/// a boot failure lets the caller clean up.
+/// a boot failure lets the caller clean up. `nats_acl` replaces the plain
+/// NATS with an ACL-enforcing one (the deployment suite: the in-process
+/// stack rides the config's `no_auth_user`, the bridges authenticate with
+/// their scoped credential).
 async fn boot_datastores(
     docker: &bollard::Docker,
     started: &mut Vec<Container>,
+    nats_acl: Option<&str>,
 ) -> TestResult<Datastores> {
     let run = format!("{}-{}", std::process::id(), Uuid::now_v7().simple());
     let postgres = start_container(
@@ -491,15 +597,22 @@ async fn boot_datastores(
     )
     .await?;
     started.push(postgres);
-    let nats = start_container(
-        docker,
-        &format!("launcher-test-nats-{run}"),
-        "nats:2.12.4",
-        "4222/tcp",
-        vec![],
-        vec!["-js".into()],
-    )
-    .await?;
+    let nats = match nats_acl {
+        Some(config) => {
+            start_acl_nats(docker, &format!("launcher-test-nats-{run}"), config).await?
+        }
+        None => {
+            start_container(
+                docker,
+                &format!("launcher-test-nats-{run}"),
+                "nats:2.12.4",
+                "4222/tcp",
+                vec![],
+                vec!["-js".into()],
+            )
+            .await?
+        }
+    };
     started.push(nats);
     let pg_port = &started[0].port;
 
@@ -843,7 +956,7 @@ pub async fn boot_stack(
     bin_dir: Option<&std::path::Path>,
     serve_commands: bool,
 ) -> TestResult<Stack> {
-    let datastores = boot_datastores(docker, started).await?;
+    let datastores = boot_datastores(docker, started, None).await?;
     let iam = boot_iam(&datastores).await?;
     let iam_base = iam.iam_base.clone();
     let signing_public = iam.signing_public.clone();
@@ -1864,7 +1977,32 @@ pub async fn boot_integrated_stack(
     transport: aioverload_launcher::config::SandboxTransport,
     harness_transport: aioverload_launcher::config::HarnessTransport,
 ) -> TestResult<Stack> {
-    let datastores = boot_datastores(docker, started).await?;
+    boot_integrated_stack_with(
+        docker,
+        started,
+        model,
+        transport,
+        harness_transport,
+        None,
+        None,
+    )
+    .await
+}
+
+/// The integrated stack with one last word on the launcher configuration
+/// (the deployment suites pin the bridge image and the deployment-facing
+/// coordinates): `tweak` runs after every standard customization, before
+/// the launcher boots.
+pub async fn boot_integrated_stack_with(
+    docker: &bollard::Docker,
+    started: &mut Vec<Container>,
+    model: &IntegratedModel,
+    transport: aioverload_launcher::config::SandboxTransport,
+    harness_transport: aioverload_launcher::config::HarnessTransport,
+    tweak: Option<&dyn Fn(&mut aioverload_launcher::config::LauncherConfig)>,
+    nats_acl: Option<&str>,
+) -> TestResult<Stack> {
+    let datastores = boot_datastores(docker, started, nats_acl).await?;
     let iam = boot_iam(&datastores).await?;
     let (sandbox, sandbox_command_task) =
         boot_real_sandbox(&iam, &datastores.nats_url, &datastores.sandbox_db_url).await?;
@@ -1912,6 +2050,9 @@ pub async fn boot_integrated_stack(
     ours.model = Some(model.model.clone());
     ours.tools = vec!["exec".to_string()];
     ours.manifest.toolsets = vec!["shell".to_string()];
+    if let Some(tweak) = tweak {
+        tweak(&mut launcher_config);
+    }
     let (launcher_base, daemon, command_task) = boot_launcher(
         launcher_config,
         launcher_store.clone(),

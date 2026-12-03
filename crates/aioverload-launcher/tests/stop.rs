@@ -364,7 +364,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
     );
     let token_less = build_launcher(stack, None)?;
     let calls_before = stack.stubs.calls.lock().unwrap().len();
-    let run = token_less.stop(run_id, None).await?.into_inner();
+    let run = token_less.stop(run_id, None, None).await?.into_inner();
     assert_eq!(run.status, RunStatus::Stopped);
     {
         let calls = stack.stubs.calls.lock().unwrap();
@@ -580,6 +580,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
                 services: Vec::new(),
                 limits: aioverload_sandbox::manifest::ResourceLimits::default(),
                 network: aioverload_sandbox::manifest::NetworkPolicy::default(),
+                bridge: None,
             },
         )?)
         .send()

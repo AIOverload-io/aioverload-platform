@@ -27,6 +27,21 @@ Adding a harness is a catalog entry, not a release. Adding an output *protocol* 
 
 Every transition is a row in Postgres, and every transition is guarded in the SQL itself, so first-writer-wins holds across replicas: a non-terminal transition never lands on a closed run, no event records after the close, and exactly one terminal transition ever happens. A crashed launcher resumes from the store, and its boot reconciler closes what a previous process left dangling — then sweeps the terminal runs whose environment destroy never confirmed, so a failed destroy leaks nothing and a confirmed one is never destroyed twice.
 
+## Agent deployments
+
+`POST /v0/agents` with a `deployment` spec composes an **AgentDeployment** (ADR-0017, ADR-0019) instead of a plain run: one deployed agent — a harness profile, a sandbox manifest with its **bridge sidecar**, and a per-deployment identity — ridden by the same create/stop faces, no new surface. The bridge image comes from the launcher configuration (`deployment.bridge_image`), never from the request: the bridge holds the deployment credential, so it is platform-pinned infrastructure.
+
+Two shapes:
+
+- **D1 — external agent.** The agent runs in the environment and dials the bridge (the `bridge` alias on the environment network) speaking the wire protocol (`contracts/wire.json` in the bridge repo). The bridge holds no iam credential, so no key is provisioned.
+- **D2 — own harness.** The caller first creates the `X→D` delegation herself (iam's delegation route is self-resource), then composes with its `delegation_id` and `agent_id`. The launcher provisions `D`'s API key through iam's admin route with a transient org-admin token (**never persisted**), exchanges it naming the delegation (the chained exchange → `on_behalf_of = X`), creates the harness session with that credential — so the harness records the **owner**, which is what lets the bridge's relayed commands pass the session's owner check — and injects the session id, the delegation id and `D`'s key into the bridge spec. **The bridge alone holds the credential**: no toolset container, no agent process ever sees it.
+
+Two invariants hold unconditionally: the deployment record stores **no secret material** (re-composition re-provisions a fresh key), and a secret-bearing environment — one whose manifest carries a bridge spec — is created **exclusively through the sandbox HTTP face**, never the NATS command face, so no credential ever enters JetStream.
+
+The bridge's coordinates (`bridge.v0.deployment.<id>.cmd.{message,stop}`, replies on `evt.reply`, the turn's output on `evt.output`) are guarded like every command face: proofs, chains, Cedar, audit — and the owner gate resolves from the bridge's own immutable config, never from a payload. A stop first relays `stop` through the bridge with a bounded wait (the agent or the harness session winds down), then the forced R0 cleanup destroys the environment **independently of the bridge** — a dead bridge never blocks a teardown.
+
+The deployment-facing coordinates a bridge dials usually differ from the launcher's own (the bridge runs inside the deployment's network namespace): `deployment.nats_url` and `deployment.iam_url` override what the bridge spec injects, defaulting to `events.nats_url` and `iam.url`.
+
 ## Idempotent commands
 
 `run.create` and `run.stop` are durable commands (ADR-0016), journaled in `run_commands` whatever the face — HTTP today, the NATS command face next. The first writer wins the claim atomically; a redelivery replays the stored result; a crashed executor is reconciled against the run row, never silently re-run when re-running could double the effect.

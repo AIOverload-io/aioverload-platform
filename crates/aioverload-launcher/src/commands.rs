@@ -700,6 +700,7 @@ impl CommandHandler {
                     prompt: command.prompt,
                     profile: command.profile,
                     run_id: Some(run_id),
+                    deployment: None,
                 };
                 let outcome = self
                     .launcher
@@ -714,7 +715,7 @@ impl CommandHandler {
                     serde_json::from_value(payload).map_err(|e| malformed("stop", e))?;
                 let outcome = self
                     .launcher
-                    .stop(run_id, Some(command_id))
+                    .stop(run_id, Some(command_id), None)
                     .await
                     .map_err(command_error)?;
                 serde_json::to_value(outcome.into_inner())

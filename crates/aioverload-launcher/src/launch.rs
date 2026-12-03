@@ -117,6 +117,12 @@ pub struct LaunchRequest {
     /// content is a conflict. Absent, the launch is a plain creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<Uuid>,
+    /// The AgentDeployment to compose (ADR-0017, ADR-0019): when present,
+    /// the launch composes the deployment — the environment with its bridge
+    /// sidecar, the per-deployment identity, and for D2 the harness session
+    /// created with the deployment credential. Absent, a plain launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<crate::deployment::DeploymentSpec>,
 }
 
 /// How long a crashed create blocks its run id before a redelivery
@@ -204,9 +210,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// The canonical hash of a create: the same run id with a different owner,
-/// harness, profile or prompt is a conflict, and this is what proves it.
-/// Public for reconciliation tooling (and the tests that seed crashed
-/// creators).
+/// harness, profile, prompt or deployment spec is a conflict, and this is
+/// what proves it. Public for reconciliation tooling (and the tests that
+/// seed crashed creators).
 #[must_use]
 pub fn create_request_hash(run_id: Uuid, owner_id: Uuid, request: &LaunchRequest) -> String {
     let canonical = serde_json::json!({
@@ -216,6 +222,7 @@ pub fn create_request_hash(run_id: Uuid, owner_id: Uuid, request: &LaunchRequest
         "harness": request.harness,
         "profile": request.profile.clone().unwrap_or_else(|| request.harness.clone()),
         "prompt": request.prompt,
+        "deployment": request.deployment,
     });
     sha256_hex(&serde_json::to_vec(&canonical).unwrap_or_default())
 }
@@ -350,6 +357,61 @@ impl IamClient {
         Self::parse(response, "the NATS credentials").await
     }
 
+    /// Provisions an API key for a principal with a transient org-admin
+    /// token — the deployment credential's root (ADR-0019 §4). The plaintext
+    /// is shown exactly once and never persisted by the launcher: it is
+    /// injected into the bridge container only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when iam is unreachable, refuses the creation or
+    /// answers a malformed body.
+    pub async fn create_api_key(
+        &self,
+        admin_token: &str,
+        principal_id: Uuid,
+        name: &str,
+    ) -> SharedResult<ApiKey> {
+        let url = self.url(&["v0", "api-keys"])?;
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(admin_token)
+            .json(&serde_json::json!({ "principal_id": principal_id, "name": name }))
+            .send()
+            .await
+            .map_err(|e| format!("the iam API is unreachable: {e}"))?;
+        Self::parse(response, "the API key").await
+    }
+
+    /// Exchanges an API key for a token, naming the delegation the agent
+    /// acts through (the chained exchange, ADR-0019 §5): the issued token
+    /// carries `on_behalf_of` and the delegation's fresh scopes. The token
+    /// is held in memory only — the launcher never persists it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when iam is unreachable, refuses the exchange or
+    /// answers a malformed body.
+    pub async fn exchange_api_key(
+        &self,
+        api_key: &str,
+        delegation_id: Uuid,
+    ) -> SharedResult<ExchangedToken> {
+        let url = self.url(&["v0", "tokens", "exchange"])?;
+        let response = self
+            .http
+            .post(url)
+            .json(&serde_json::json!({
+                "api_key": api_key,
+                "delegation_id": delegation_id,
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("the iam API is unreachable: {e}"))?;
+        Self::parse(response, "the token exchange").await
+    }
+
     /// One iam answer, checked and parsed.
     async fn parse<T: serde::de::DeserializeOwned>(
         response: reqwest::Response,
@@ -365,6 +427,58 @@ impl IamClient {
         }
         serde_json::from_str(&body)
             .map_err(|e| format!("iam answered malformed data for {what}: {e}").into())
+    }
+}
+
+/// An API key as iam's `POST /v0/api-keys` returns it — the plaintext is
+/// shown exactly once, held in memory only, never persisted.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ApiKey {
+    /// The key id.
+    pub id: Uuid,
+    /// The principal the key belongs to.
+    pub principal_id: Uuid,
+    /// The key name.
+    pub name: String,
+    /// The plaintext key — never persisted, never logged.
+    pub plaintext: String,
+}
+
+impl std::fmt::Debug for ApiKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiKey")
+            .field("id", &self.id)
+            .field("principal_id", &self.principal_id)
+            .field("name", &self.name)
+            .field("plaintext", &"***")
+            .finish()
+    }
+}
+
+/// A token from the chained exchange — held in memory only.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ExchangedToken {
+    /// The opaque PASETO token.
+    pub token: String,
+    /// When the token expires.
+    pub expires_at: DateTime<Utc>,
+    /// The principal the token speaks for.
+    pub principal_id: Uuid,
+    /// The principal kind.
+    pub kind: String,
+    /// The scopes the token grants.
+    pub scopes: Vec<String>,
+}
+
+impl std::fmt::Debug for ExchangedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExchangedToken")
+            .field("token", &"***")
+            .field("expires_at", &self.expires_at)
+            .field("principal_id", &self.principal_id)
+            .field("kind", &self.kind)
+            .field("scopes", &self.scopes)
+            .finish()
     }
 }
 
@@ -997,6 +1111,16 @@ impl Launcher {
         caller_id: Uuid,
         request: &LaunchRequest,
     ) -> SharedResult<RunRecord> {
+        // an AgentDeployment composes through the same journaled pipeline
+        // (ADR-0019, ADR-0020): the spec branches to the composition, which
+        // creates the environment with its bridge sidecar, the identity and
+        // the D2 session — the journal's replay/conflict/crash discipline
+        // covers it unchanged
+        if request.deployment.is_some() {
+            return self
+                .compose_deployment(run_id, caller_token, caller_id, request)
+                .await;
+        }
         let entry = self.registry.get(&request.harness).ok_or_else(|| {
             format!(
                 "no harness `{}` in the catalog; GET /v0/harnesses lists them",
@@ -1642,7 +1766,7 @@ impl Launcher {
     /// Records one run event durably and on the live channel — unless the
     /// run already closed: a terminal run records no more content, and the
     /// refusal is atomic across replicas.
-    async fn record(&self, run_id: Uuid, seq: i64, event: RunEvent) -> SharedResult<()> {
+    pub(crate) async fn record(&self, run_id: Uuid, seq: i64, event: RunEvent) -> SharedResult<()> {
         if self.store.append_event(run_id, seq, &event).await? {
             self.live.publish(run_id, &SequencedEvent { seq, event });
         }
@@ -1651,7 +1775,7 @@ impl Launcher {
 
     /// The terminal phase: upload the artifacts, finish the run, destroy
     /// the environment, close the live channel, emit `run.v0.completed`.
-    async fn finalize(
+    pub(crate) async fn finalize(
         &self,
         run_id: Uuid,
         status: RunStatus,
@@ -1709,10 +1833,11 @@ impl Launcher {
         &self,
         run_id: Uuid,
         command_id: Option<Uuid>,
+        caller_token: Option<&str>,
     ) -> Result<OpOutcome<RunRecord>, CommandError> {
         let Some(command_id) = command_id else {
             return self
-                .stop_plain(run_id)
+                .stop_plain(run_id, caller_token)
                 .await
                 .map(OpOutcome::Executed)
                 .map_err(|e| CommandError::Failed(e.to_string()));
@@ -1734,7 +1859,7 @@ impl Launcher {
                             .map_err(internal)?;
                         return Err(CommandError::NotFound(error));
                     }
-                    return self.execute_stop(run_id, command_id).await;
+                    return self.execute_stop(run_id, command_id, caller_token).await;
                 }
                 BeginCommand::Replay(result) => {
                     let run: RunRecord = serde_json::from_value(result)
@@ -1770,7 +1895,7 @@ impl Launcher {
                     // the stop is idempotent by run id: re-executing it
                     // never doubles — the claim, the graceful session stop
                     // and the destroy are all guarded
-                    return self.execute_stop(run_id, command_id).await;
+                    return self.execute_stop(run_id, command_id, caller_token).await;
                 }
             }
         }
@@ -1786,8 +1911,9 @@ impl Launcher {
         &self,
         run_id: Uuid,
         command_id: Uuid,
+        caller_token: Option<&str>,
     ) -> Result<OpOutcome<RunRecord>, CommandError> {
-        match self.stop_plain(run_id).await {
+        match self.stop_plain(run_id, caller_token).await {
             Ok(run) => {
                 let result = serde_json::to_value(&run)
                     .map_err(|e| internal(format_args!("run record: {e}")))?;
@@ -1823,7 +1949,11 @@ impl Launcher {
     ///
     /// Returns an error when no run has this id or the store transition
     /// fails.
-    async fn stop_plain(&self, run_id: Uuid) -> SharedResult<RunRecord> {
+    async fn stop_plain(
+        &self,
+        run_id: Uuid,
+        caller_token: Option<&str>,
+    ) -> SharedResult<RunRecord> {
         if !self.store.begin_stop(run_id).await? {
             // the losing stop: no such run, already terminal, or another
             // stop claimed it — the winner owns the cleanup, the caller
@@ -1843,10 +1973,13 @@ impl Launcher {
             .run(run_id)
             .await?
             .ok_or_else(|| format!("no run {run_id}"))?;
-        // this stop owns the run: the graceful session stop first (only
-        // ours runs record a session), while the wind-down events still
-        // record — the run is `stopping`, not terminal
-        if let Some(session_id) = run.session_id {
+        // this stop owns the run: the graceful stop first — via the bridge
+        // for a deployment (ADR-0019), via the harness session stop for a
+        // plain ours run — while the wind-down events still record
+        if let Some(deployment) = self.store.deployment_for_run(run_id).await? {
+            self.stop_deployment_via_bridge(deployment.deployment_id, caller_token)
+                .await;
+        } else if let Some(session_id) = run.session_id {
             self.stop_harness_session(session_id).await;
         }
         // from `stopping` only `stopped` may land: the transition is the

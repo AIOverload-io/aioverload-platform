@@ -437,6 +437,44 @@
           }
         }
       },
+      "DeploymentShape": {
+        "type": "string",
+        "description": "The deployment shape (ADR-0019 §1).",
+        "enum": [
+          "d1",
+          "d2"
+        ]
+      },
+      "DeploymentSpec": {
+        "type": "object",
+        "description": "The deployment request: the shape and the D2 identity coordinates. The\nbridge image and command come from the launcher configuration — the\nbridge holds the deployment credential, so it is platform-pinned\ninfrastructure, never caller-supplied.",
+        "required": [
+          "shape"
+        ],
+        "properties": {
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "D2: the deployment principal (D)."
+          },
+          "delegation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "D2: the caller-provided `X→D` delegation the bridge's chained\nexchange names."
+          },
+          "shape": {
+            "$ref": "#/components/schemas/DeploymentShape",
+            "description": "The deployment shape."
+          }
+        },
+        "additionalProperties": false
+      },
       "ErrorDto": {
         "type": "object",
         "description": "The shared API error body.",
@@ -506,6 +544,17 @@
           "prompt"
         ],
         "properties": {
+          "deployment": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DeploymentSpec",
+                "description": "The AgentDeployment to compose (ADR-0017, ADR-0019): when present,\nthe launch composes the deployment — the environment with its bridge\nsidecar, the per-deployment identity, and for D2 the harness session\ncreated with the deployment credential. Absent, a plain launch."
+              }
+            ]
+          },
           "harness": {
             "type": "string",
             "description": "The harness catalog id, e.g. `claude-code` or `ours`."
@@ -550,6 +599,14 @@
                   "$ref": "#/components/schemas/ArtifactRecord"
                 },
                 "description": "The artifacts recorded on the run, newest first."
+              },
+              "deployment_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid",
+                "description": "The deployment this run composed, when it did — the id the caller\naddresses the bridge with."
               }
             }
           }

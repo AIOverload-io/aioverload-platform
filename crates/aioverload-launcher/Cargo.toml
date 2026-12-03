@@ -46,6 +46,11 @@ aioverload-iam-server = { version = "0.1.0", git = "https://github.com/AIOverloa
 # because testcontainers 0.27/0.28 pins an older bollard than the sandbox
 # crate (0.22) and cargo cannot resolve the two bollard-stubs pins.
 bollard = "0.22"
+# The ACL NATS of the deployment suite uploads its server config into the
+# scratch image before start (no shell in it): tar for the archive, bytes
+# for bollard's body.
+bytes = "1"
+tar = "0.4"
 # Feature-unified with the aws build only for tests, where the harness's
 # rollout log is exercised against an on-disk store (LocalFileSystem)
 # instead of S3 — the same pattern the harness repo's tests use.

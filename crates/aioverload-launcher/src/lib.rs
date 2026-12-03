@@ -59,6 +59,7 @@
 pub mod artifacts;
 pub mod commands;
 pub mod config;
+pub mod deployment;
 pub mod guard;
 pub mod harnesses;
 pub mod http;

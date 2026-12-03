@@ -378,6 +378,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         prompt: "the crashed launch".to_string(),
         profile: None,
         run_id: Some(run_id),
+        deployment: None,
     };
     let hash = create_request_hash(run_id, alice.principal_id, &request);
     seed_crashed_command(stack, run_id, run_id, "create", &hash).await?;
@@ -428,6 +429,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         prompt: "the adopted launch".to_string(),
         profile: None,
         run_id: Some(run_id),
+        deployment: None,
     };
     let hash = create_request_hash(run_id, alice.principal_id, &request);
     seed_crashed_command(stack, run_id, run_id, "create", &hash).await?;
@@ -467,6 +469,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         prompt: "the retried launch".to_string(),
         profile: None,
         run_id: Some(run_id),
+        deployment: None,
     };
     let hash = create_request_hash(run_id, alice.principal_id, &request);
     seed_crashed_command(stack, run_id, run_id, "create", &hash).await?;
