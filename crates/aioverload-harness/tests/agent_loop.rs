@@ -125,7 +125,7 @@ async fn assemble(
 fn context(
     harness: &Loop,
     session: SessionRecord,
-    provider: Arc<ScriptedProvider>,
+    provider: Arc<dyn aioverload_harness::providers::CompletionProvider>,
     bearer: Option<VerifiedBearer>,
     live: tokio::sync::broadcast::Sender<Arc<SessionEvent>>,
     limits: TurnLimits,
@@ -327,25 +327,52 @@ async fn unknown_tools_deny_and_the_turn_continues() -> TestResult<()> {
     Ok(())
 }
 
+/// A provider whose first reply requests the echo tool and whose every
+/// later stream never yields: the turn parks mid-stream until the stop
+/// lands, so the cancellation race is deterministic — no arbitrary delay.
+struct ParkAfterFirstReply {
+    /// How many completions were requested.
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl aioverload_harness::providers::CompletionProvider for ParkAfterFirstReply {
+    fn complete(
+        &self,
+        _request: aioverload_harness::providers::ModelRequest,
+    ) -> aioverload_harness::providers::ModelFuture {
+        let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Box::pin(async move {
+            if call == 0 {
+                Ok(Box::pin(futures::stream::iter(vec![
+                    Ok(ModelItem::ToolCall(ModelToolCall {
+                        id: "call_slow".into(),
+                        name: "echo".into(),
+                        arguments: serde_json::json!({"message": "slow"}),
+                    })),
+                    Ok(ModelItem::Done(TokenUsage::default())),
+                ]))
+                    as aioverload_harness::providers::ModelStream)
+            } else {
+                // the park: this stream never yields, so only the
+                // cancellation can end the turn
+                Ok(Box::pin(futures::stream::pending())
+                    as aioverload_harness::providers::ModelStream)
+            }
+        })
+    }
+}
+
 /// A stopped turn exits honestly: the cancellation lands mid-stream and
-/// the exit reason names it.
+/// the exit reason names it. The race is deterministic: the provider's
+/// second stream never yields, and the stop fires only once the first
+/// tool round is recorded — the turn is provably parked on the stream
+/// when the cancellation arrives.
 #[tokio::test]
 async fn a_stop_request_lands_as_a_stopped_exit() -> TestResult<()> {
-    let (harness, provider, session) = assemble(vec![
-        ScriptedStep::reply(vec![
-            ModelItem::ToolCall(ModelToolCall {
-                id: "call_slow".into(),
-                name: "echo".into(),
-                arguments: serde_json::json!({"message": "slow"}),
-            }),
-            ModelItem::Done(TokenUsage::default()),
-        ]),
-        ScriptedStep::reply(vec![
-            ModelItem::Text("never reached".into()),
-            ModelItem::Done(TokenUsage::default()),
-        ]),
-    ])
-    .await?;
+    let (harness, _scripted, session) = assemble(vec![]).await?;
+    let provider = Arc::new(ParkAfterFirstReply {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
     let cancel = CancellationToken::new();
     let (live, _receiver) = tokio::sync::broadcast::channel(64);
     let ctx = context(
@@ -363,11 +390,27 @@ async fn a_stop_request_lands_as_a_stopped_exit() -> TestResult<()> {
         message_id: Uuid::now_v7(),
         content: "start a turn".into(),
     };
-    // stop the turn right after it starts
-    let stopped = cancel.clone();
+    // stop the turn once the first tool round is recorded: the loop is
+    // then parked on the pending second stream, so the cancellation
+    // lands mid-stream — never after an answer
+    let watcher_store = harness.store.clone();
+    let watcher_cancel = cancel.clone();
+    let watcher_session = session.id;
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        stopped.cancel();
+        for _ in 0..200 {
+            let events = watcher_store
+                .list_events(watcher_session)
+                .await
+                .unwrap_or_default();
+            if events
+                .iter()
+                .any(|event| event.data.kind_segment() == "tool_result")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        watcher_cancel.cancel();
     });
     let outcome = run_turn(ctx, message, cancel).await?;
     assert!(
@@ -378,6 +421,12 @@ async fn a_stop_request_lands_as_a_stopped_exit() -> TestResult<()> {
         "the turn was stopped, not answered"
     );
     let recorded = harness.store.list_events(session.id).await?;
+    assert!(
+        recorded
+            .iter()
+            .any(|event| event.data.kind_segment() == "tool_result"),
+        "the first tool round ran before the stop: the stop really landed mid-stream"
+    );
     let exit = recorded.last().expect("the exit event");
     assert_eq!(exit.data.payload_json()["reason"], "stopped");
     Ok(())
