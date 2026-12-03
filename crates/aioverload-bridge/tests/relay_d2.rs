@@ -248,8 +248,14 @@ async fn boot_d2_with_token_ttl(run: &str, token_ttl_seconds: u64) -> TestResult
         &["events.session", "events.agent"],
     )
     .await?;
-    let delegation =
-        create_delegation(&iam, &owner, "deployment-agent", &["events.session"]).await?;
+    let delegation = create_delegation(
+        &iam,
+        "owner",
+        "owner-pass",
+        "deployment-agent",
+        &["events.session"],
+    )
+    .await?;
     let api_key = create_api_key(&iam, delegation.agent_id, "deployment-key").await?;
     Ok(D2Stack {
         _cleanup: cleanup,

@@ -196,14 +196,24 @@ pub struct Token {
 pub struct Iam {
     /// The iam API base URL.
     pub base: String,
-    /// The org-admin token.
-    pub admin: Token,
+    /// The org-admin password — a fresh admin token is exchanged per setup
+    /// call, so a short token TTL (the renewal tests boot iam with a
+    /// two-second one) never expires the setup credentials mid-boot.
+    admin_password: String,
     /// iam's public token key (b64), for composing guards and verifiers.
     pub signing_public: String,
     /// The iam database URL.
     pub db_url: String,
     /// The serving task.
     pub task: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+impl Iam {
+    /// Exchanges a fresh org-admin token — setup calls never ride a cached
+    /// token that a short TTL could have expired.
+    pub async fn admin_token(&self) -> TestResult<Token> {
+        exchange_password(&self.base, "admin", &self.admin_password).await
+    }
 }
 
 /// Boots the real iam in-process against a fresh database on the given
@@ -346,10 +356,9 @@ pub async fn boot_iam_with_token_ttl(
             Err(e) => return Err(format!("the iam server never served: {e}").into()),
         }
     }
-    let admin = exchange_password(&base, "admin", &admin_password).await?;
     Ok(Iam {
         base,
-        admin,
+        admin_password,
         signing_public,
         db_url: iam_db_url,
         task,
@@ -397,7 +406,7 @@ pub async fn create_principal(
 ) -> TestResult<Token> {
     let response = reqwest::Client::new()
         .post(format!("{}/v0/principals", iam.base))
-        .bearer_auth(&iam.admin.token)
+        .bearer_auth(iam.admin_token().await?.token)
         .json(&json!({
             "kind": "human",
             "name": name,
@@ -427,13 +436,16 @@ pub struct Delegation {
 }
 
 /// The owner creates a delegation (the route is self-resource: the caller
-/// is always the delegator).
+/// is always the delegator). A fresh owner token is exchanged for the
+/// call, so a short token TTL never expires the setup credentials.
 pub async fn create_delegation(
     iam: &Iam,
-    owner: &Token,
+    owner_name: &str,
+    owner_password: &str,
     agent_name: &str,
     scopes: &[&str],
 ) -> TestResult<Delegation> {
+    let owner = exchange_password(&iam.base, owner_name, owner_password).await?;
     let response = reqwest::Client::new()
         .post(format!("{}/v0/delegations", iam.base))
         .bearer_auth(&owner.token)
@@ -469,7 +481,7 @@ pub async fn create_delegation(
 pub async fn create_api_key(iam: &Iam, principal_id: Uuid, name: &str) -> TestResult<String> {
     let response = reqwest::Client::new()
         .post(format!("{}/v0/api-keys", iam.base))
-        .bearer_auth(&iam.admin.token)
+        .bearer_auth(iam.admin_token().await?.token)
         .json(&json!({ "principal_id": principal_id, "name": name }))
         .send()
         .await?;
@@ -579,6 +591,68 @@ pub async fn subscribe_envelopes(
         serde_json::from_slice::<aioverload_events::EventEnvelope<Value>>(&message.payload)
             .map_err(|e| format!("an envelope on `{}` does not parse: {e}", message.subject).into())
     }))
+}
+
+/// Waits for one status value on the deployment's `BRIDGE_EVT` stream
+/// (limits retention): a fresh durable consumer replays from the
+/// beginning, so a one-shot status — the bridge's `agent_connected` is
+/// published exactly once — cannot be missed however the publish/consume
+/// timing falls under load. This is the race-proof read: the core
+/// subscription (even flushed) only covers events published after its
+/// server-side registration, while the durable replays what is already
+/// persisted. The stream must exist (the bridge or the test ensures it).
+pub async fn wait_status_durable(
+    bus: &EventBus,
+    evt_stream: &str,
+    deployment_id: Uuid,
+    expected: &str,
+    timeout: Duration,
+) -> TestResult<()> {
+    wait_status_durable_nth(bus, evt_stream, deployment_id, expected, 1, timeout).await
+}
+
+/// The same read, matching the `n`-th occurrence of the expected status —
+/// a replaying durable sees every occurrence, so a test waiting for a
+/// re-connection's status names which one it means.
+pub async fn wait_status_durable_nth(
+    bus: &EventBus,
+    evt_stream: &str,
+    deployment_id: Uuid,
+    expected: &str,
+    n: usize,
+    timeout: Duration,
+) -> TestResult<()> {
+    let stream = bus.jetstream().get_stream(evt_stream).await?;
+    let filter = aioverload_events::subject::SubjectFilter::new(format!(
+        "bridge.v0.deployment.{deployment_id}.evt.status"
+    ))?;
+    let consumer = stream
+        .durable_consumer(&aioverload_events::stream::ConsumerSpec::new(
+            format!("status-{expected}-{n}-{}", Uuid::now_v7().simple()),
+            Some(filter),
+        ))
+        .await?;
+    let mut messages = consumer.messages::<Value>().await?;
+    let wait = tokio::time::timeout(timeout, async {
+        let mut seen = 0usize;
+        while let Some(message) = messages.next().await {
+            let message = message.map_err(|e| format!("{e}"))?;
+            let matched = message.envelope.payload["status"] == expected;
+            message.ack().await?;
+            if matched {
+                seen += 1;
+                if seen == n {
+                    return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
+                }
+            }
+        }
+        Err("the status stream closed".into())
+    })
+    .await;
+    match wait {
+        Ok(result) => result,
+        Err(_) => Err(format!("the `{expected}` status never arrived").into()),
+    }
 }
 
 /// Awaits the correlated reply of one command on the deployment's reply

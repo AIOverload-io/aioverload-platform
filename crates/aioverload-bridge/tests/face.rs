@@ -140,27 +140,19 @@ async fn boot_face(run: &str) -> TestResult<FaceStack> {
     )
     .await?;
 
-    // the agent connects; the status event is the synchronization point
-    let mut statuses = subscribe_envelopes(
+    // the agent connects; the `agent_connected` status is read from the
+    // BRIDGE_EVT stream (limits retention) — a fresh durable replays from
+    // the beginning, so the one-shot status cannot race the read however
+    // the timing falls under load
+    let agent = FakeAgent::connect(&bridge.agent_addr, deployment_id, "agent").await?;
+    wait_status_durable(
         &bus,
-        &format!("bridge.v0.deployment.{deployment_id}.evt.status"),
+        &evt_stream,
+        deployment_id,
+        "agent_connected",
+        Duration::from_secs(5),
     )
     .await?;
-    let agent = FakeAgent::connect(&bridge.agent_addr, deployment_id, "agent").await?;
-    let connected = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(received) = statuses.next().await {
-            let received = received?;
-            if received.payload["status"] == "agent_connected" {
-                return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
-            }
-        }
-        Err("the status channel closed".into())
-    })
-    .await;
-    match connected {
-        Ok(result) => result?,
-        Err(_) => return Err("the agent_connected status never arrived".into()),
-    }
 
     Ok(FaceStack {
         _cleanup: cleanup,

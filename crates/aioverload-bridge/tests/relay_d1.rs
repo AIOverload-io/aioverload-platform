@@ -24,7 +24,7 @@ use aioverload_bridge::wire::{Frame, PROTOCOL_VERSION};
 use aioverload_events::EventBus;
 use common::*;
 use futures::StreamExt;
-use serde_json::{Value, json};
+use serde_json::json;
 use uuid::Uuid;
 
 /// A D1 relay over a real bus, with its listener address.
@@ -39,11 +39,15 @@ struct D1Stack {
     addr: String,
     /// The deployment id.
     deployment_id: Uuid,
+    /// The event stream name (the status events are read back durably).
+    evt_stream: String,
     /// The serving tasks.
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
-/// Boots a D1 relay on an ephemeral localhost port.
+/// Boots a D1 relay on an ephemeral localhost port. The event stream is
+/// ensured so the one-shot status events are read back durably (limits
+/// retention), never raced.
 async fn boot_d1(run: &str) -> TestResult<D1Stack> {
     let docker = bollard::Docker::connect_with_defaults()?;
     let mut cleanup = Cleanup::new(docker.clone());
@@ -51,6 +55,9 @@ async fn boot_d1(run: &str) -> TestResult<D1Stack> {
     cleanup.track(&nats.name);
     let bus = EventBus::connect(format!("nats://127.0.0.1:{}", nats.port).as_str()).await?;
     let deployment_id = Uuid::now_v7();
+    let evt_stream = format!("BRIDGE_EVT_{run}");
+    aioverload_bridge::face::ensure_streams(&bus, &format!("BRIDGE_CMD_{run}"), &evt_stream)
+        .await?;
     let events = BridgeEvents::new(bus.clone(), deployment_id, "bridge-service");
     let relay = AgentRelay::new(
         deployment_id,
@@ -67,6 +74,7 @@ async fn boot_d1(run: &str) -> TestResult<D1Stack> {
         relay,
         addr,
         deployment_id,
+        evt_stream,
         tasks: vec![task],
     })
 }
@@ -79,48 +87,19 @@ impl Drop for D1Stack {
     }
 }
 
-/// Subscribes the deployment's status channel — call BEFORE connecting
-/// the fake agent, so the `agent_connected` event cannot race the
-/// subscription.
-async fn subscribe_status(
-    bus: &EventBus,
-    deployment_id: Uuid,
-) -> TestResult<
-    impl futures::Stream<Item = TestResult<aioverload_events::EventEnvelope<Value>>>
-    + Send
-    + Unpin
-    + use<>,
-> {
-    subscribe_envelopes(
-        bus,
-        &format!("bridge.v0.deployment.{deployment_id}.evt.status"),
+/// Waits for the `n`-th `agent_connected` status on the deployment's
+/// BRIDGE_EVT stream (limits retention) — the race-proof read for the
+/// one-shot status: a fresh durable replays from the beginning.
+async fn wait_agent_connected(stack: &D1Stack, n: usize) -> TestResult<()> {
+    wait_status_durable_nth(
+        &stack.bus,
+        &stack.evt_stream,
+        stack.deployment_id,
+        "agent_connected",
+        n,
+        Duration::from_secs(5),
     )
     .await
-}
-
-/// Waits for one status value on a status stream, bounded.
-async fn wait_status(
-    statuses: &mut (
-             impl futures::Stream<Item = TestResult<aioverload_events::EventEnvelope<Value>>>
-             + Send
-             + Unpin
-         ),
-    expected: &str,
-) -> TestResult<()> {
-    let wait = tokio::time::timeout(Duration::from_secs(5), async {
-        while let Some(received) = statuses.next().await {
-            let received = received?;
-            if received.payload["status"] == expected {
-                return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
-            }
-        }
-        Err("the status channel closed".into())
-    })
-    .await;
-    match wait {
-        Ok(result) => result,
-        Err(_) => Err(format!("the `{expected}` status never arrived").into()),
-    }
 }
 
 /// The hello validation: a wrong deployment, a wrong protocol version or
@@ -225,9 +204,8 @@ async fn the_hello_validation_refuses_bad_handshakes() -> TestResult<()> {
 async fn a_message_round_trips_with_correlation() -> TestResult<()> {
     let run = Uuid::now_v7().simple().to_string();
     let stack = boot_d1(&run).await?;
-    let mut statuses = subscribe_status(&stack.bus, stack.deployment_id).await?;
     let mut agent = FakeAgent::connect(&stack.addr, stack.deployment_id, "agent").await?;
-    wait_status(&mut statuses, "agent_connected").await?;
+    wait_agent_connected(&stack, 1).await?;
 
     let mut outputs = subscribe_outputs(&stack.bus, stack.deployment_id).await?;
     let command_id = Uuid::now_v7();
@@ -265,9 +243,8 @@ async fn a_message_round_trips_with_correlation() -> TestResult<()> {
 async fn a_stop_round_trips() -> TestResult<()> {
     let run = Uuid::now_v7().simple().to_string();
     let stack = boot_d1(&run).await?;
-    let mut statuses = subscribe_status(&stack.bus, stack.deployment_id).await?;
     let mut agent = FakeAgent::connect(&stack.addr, stack.deployment_id, "agent").await?;
-    wait_status(&mut statuses, "agent_connected").await?;
+    wait_agent_connected(&stack, 1).await?;
     let command_id = Uuid::now_v7();
     let relay = stack.relay.clone();
     let call = tokio::spawn(async move { relay.stop(command_id).await });
@@ -287,9 +264,8 @@ async fn a_stop_round_trips() -> TestResult<()> {
 async fn a_disconnect_mid_command_fails_honestly() -> TestResult<()> {
     let run = Uuid::now_v7().simple().to_string();
     let stack = boot_d1(&run).await?;
-    let mut statuses = subscribe_status(&stack.bus, stack.deployment_id).await?;
     let mut agent = FakeAgent::connect(&stack.addr, stack.deployment_id, "agent").await?;
-    wait_status(&mut statuses, "agent_connected").await?;
+    wait_agent_connected(&stack, 1).await?;
     let command_id = Uuid::now_v7();
     let relay = stack.relay.clone();
     let call = tokio::spawn(async move { relay.message(command_id, "ping".to_string()).await });
@@ -328,9 +304,8 @@ async fn a_message_with_no_agent_fails_honestly() -> TestResult<()> {
 async fn a_second_hello_replaces_the_connection() -> TestResult<()> {
     let run = Uuid::now_v7().simple().to_string();
     let stack = boot_d1(&run).await?;
-    let mut statuses = subscribe_status(&stack.bus, stack.deployment_id).await?;
     let mut first = FakeAgent::connect(&stack.addr, stack.deployment_id, "agent").await?;
-    wait_status(&mut statuses, "agent_connected").await?;
+    wait_agent_connected(&stack, 1).await?;
     let command_id = Uuid::now_v7();
     let relay = stack.relay.clone();
     let call = tokio::spawn(async move { relay.message(command_id, "ping".to_string()).await });
@@ -339,7 +314,7 @@ async fn a_second_hello_replaces_the_connection() -> TestResult<()> {
 
     // the agent reconnects (a restart): the in-flight command fails
     let mut second = FakeAgent::connect(&stack.addr, stack.deployment_id, "agent").await?;
-    wait_status(&mut statuses, "agent_connected").await?;
+    wait_agent_connected(&stack, 2).await?;
     let outcome = call.await?;
     let error = outcome.expect_err("the in-flight command fails on the replace");
     assert!(
