@@ -13,7 +13,11 @@
 //!   runtime. The field is additive: today's iam ignores unknown request
 //!   fields, so this client is forward-compatible, and the renewal path is
 //!   tested against a fake iam honoring the contract (the live
-//!   chained-exchange proof lands with the iam lane, not before).
+//!   chained-exchange proof lands with the iam lane, not before). The
+//!   daemon's *initial* exchange rides the bounded boot retry
+//!   ([`TokenManager::boot_with_retry`]): transient unavailability (iam
+//!   unreachable, or 429/5xx — the shape of a stack still starting) is
+//!   retried, a deterministic refusal fails at once.
 //! - **Renewal at half-life** — a [`TokenManager`] re-exchanges when half
 //!   the token's lifetime has elapsed, keeping the old token until the new
 //!   one is in hand. A revoked delegation denies the next exchange, so
@@ -104,6 +108,34 @@ pub struct IamClient {
     base: reqwest::Url,
 }
 
+/// Why one exchange attempt failed. The boot retry
+/// ([`TokenManager::boot_with_retry`]) retries the transient variants only:
+/// a deterministic refusal (a wrong key, a revoked delegation) or an
+/// unparsable answer is never retried.
+#[derive(Debug)]
+enum ExchangeError {
+    /// iam could not be reached (connect failure, timeout, transport).
+    Unreachable(String),
+    /// iam answered with a transient status — 429 or 5xx, the shape of a
+    /// stack still starting (a proxy before iam, a migrating database).
+    Transient(String),
+    /// iam answered with any other refusal, or the answer did not parse.
+    Deterministic(String),
+}
+
+impl fmt::Display for ExchangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ExchangeError::Unreachable(detail) => {
+                write!(f, "the token exchange could not reach iam: {detail}")
+            }
+            ExchangeError::Transient(message) | ExchangeError::Deterministic(message) => {
+                f.write_str(message)
+            }
+        }
+    }
+}
+
 impl fmt::Debug for IamClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("IamClient")
@@ -145,10 +177,25 @@ impl IamClient {
         api_key: &str,
         delegation_id: Option<Uuid>,
     ) -> SharedResult<ExchangedToken> {
-        let url = self
-            .base
-            .join("v0/tokens/exchange")
-            .map_err(|e| format!("the iam exchange URL does not build: {e}"))?;
+        self.exchange_once(api_key, delegation_id)
+            .await
+            .map_err(|e| e.to_string().into())
+    }
+
+    /// One exchange attempt, the failure classified for the boot retry:
+    /// transport failures are [`ExchangeError::Unreachable`] and 429/5xx
+    /// answers [`ExchangeError::Transient`] (both retried at boot — the
+    /// shape of a stack still starting), every other refusal and unparsable
+    /// answers [`ExchangeError::Deterministic`]. The messages are exactly
+    /// the public [`IamClient::exchange`] ones and never carry the key.
+    async fn exchange_once(
+        &self,
+        api_key: &str,
+        delegation_id: Option<Uuid>,
+    ) -> Result<ExchangedToken, ExchangeError> {
+        let url = self.base.join("v0/tokens/exchange").map_err(|e| {
+            ExchangeError::Deterministic(format!("the iam exchange URL does not build: {e}"))
+        })?;
         let response = self
             .http
             .post(url)
@@ -158,15 +205,21 @@ impl IamClient {
             })
             .send()
             .await
-            .map_err(|e| format!("the token exchange could not reach iam: {e}"))?;
+            .map_err(|e| ExchangeError::Unreachable(e.to_string()))?;
         let status = response.status();
         if !status.is_success() {
-            return Err(format!("the token exchange was refused ({status})").into());
+            let message = format!("the token exchange was refused ({status})");
+            return Err(
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+                    ExchangeError::Transient(message)
+                } else {
+                    ExchangeError::Deterministic(message)
+                },
+            );
         }
-        response
-            .json::<ExchangedToken>()
-            .await
-            .map_err(|e| format!("the token exchange answer does not parse: {e}").into())
+        response.json::<ExchangedToken>().await.map_err(|e| {
+            ExchangeError::Deterministic(format!("the token exchange answer does not parse: {e}"))
+        })
     }
 
     /// Mints one command proof with the current token. The proof is a
@@ -271,6 +324,9 @@ impl TokenManager {
     /// chains to `delegation_id`, so its proofs carry `on_behalf_of = X`
     /// once the iam lane publishes the chained exchange.
     ///
+    /// One attempt, fail-fast — the daemon boots through
+    /// [`TokenManager::boot_with_retry`] instead.
+    ///
     /// # Errors
     ///
     /// Returns an error when the initial exchange fails — the bridge fails
@@ -280,9 +336,69 @@ impl TokenManager {
         api_key: Secret,
         delegation_id: Uuid,
     ) -> SharedResult<Arc<Self>> {
-        let exchanged = client
-            .exchange(api_key.expose(), Some(delegation_id))
-            .await?;
+        Self::boot_with_retry(client, api_key, delegation_id, 0, Duration::ZERO).await
+    }
+
+    /// Like [`TokenManager::boot`], but the initial exchange waits through
+    /// transient iam unavailability: while iam cannot be reached — or
+    /// answers a transient status (429, 5xx — the shape of a stack still
+    /// starting) — the exchange is retried, `retry_delay` apart, `retries`
+    /// times. The bridge may boot before iam is wired, the same bounded boot
+    /// budget as the initial NATS connection. A deterministic refusal (a
+    /// wrong key, a revoked or foreign delegation, an unparsable answer) is
+    /// never retried: it fails at once. The renewal semantics are untouched
+    /// — this bounds only the boot. Worst case the boot waits
+    /// `retries × (retry_delay + one attempt)`; with the daemon's defaults
+    /// (30 × (1 s + the 5 s iam timeout)) that is under three and a half
+    /// minutes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error immediately when the policy is invalid (a zero
+    /// `retry_delay` with `retries > 0`), when the exchange is refused
+    /// deterministically, or when iam stays unreachable past the retry
+    /// budget (the error names it). The error never carries the key.
+    pub async fn boot_with_retry(
+        client: IamClient,
+        api_key: Secret,
+        delegation_id: Uuid,
+        retries: u32,
+        retry_delay: Duration,
+    ) -> SharedResult<Arc<Self>> {
+        if retries > 0 && retry_delay.is_zero() {
+            return Err("the boot retry needs a non-zero delay between attempts".into());
+        }
+        let mut attempts_left = retries;
+        let exchanged = loop {
+            match client
+                .exchange_once(api_key.expose(), Some(delegation_id))
+                .await
+            {
+                Ok(exchanged) => break exchanged,
+                Err(error @ ExchangeError::Deterministic(_)) => {
+                    return Err(error.to_string().into());
+                }
+                Err(error) => {
+                    if attempts_left == 0 {
+                        return Err(if retries > 0 {
+                            format!(
+                                "the initial token exchange failed after {retries} retries: {error}"
+                            )
+                            .into()
+                        } else {
+                            error.to_string().into()
+                        });
+                    }
+                    attempts_left -= 1;
+                    tracing::warn!(
+                        error = %error,
+                        attempts_left,
+                        "the initial token exchange failed; retrying"
+                    );
+                    tokio::time::sleep(retry_delay).await;
+                }
+            }
+        };
         tracing::info!(
             principal = %exchanged.principal_id,
             expires_at = %exchanged.expires_at,

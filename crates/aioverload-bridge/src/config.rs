@@ -8,6 +8,11 @@
 //! `owner_id` from this config at every decision, which is what makes the
 //! config the ownership source of truth for the slice.
 //!
+//! Loading and validation stay fail-fast; the boot *dials* are not — the
+//! bridge may start before its bus networking is wired, so the initial NATS
+//! connection and the initial iam exchange ride the bounded boot retry
+//! (`BRIDGE_BOOT_RETRIES`, `BRIDGE_BOOT_RETRY_DELAY_MS`), on by default.
+//!
 //! Secrets are held in [`Secret`] wrappers: the API key and any credential
 //! embedded in the NATS URL never appear in `Debug` output, logs, events or
 //! artifacts. The API key lives in memory only — the bridge never writes it
@@ -35,6 +40,13 @@ pub const DEFAULT_REPLY_TIMEOUT_MS: u64 = 30_000;
 pub const DEFAULT_IAM_CONNECT_TIMEOUT_MS: u64 = 2_000;
 /// The default total timeout for iam API calls, milliseconds.
 pub const DEFAULT_IAM_TIMEOUT_MS: u64 = 5_000;
+/// The default number of boot retries for the initial NATS connection and
+/// the initial iam exchange — on by default, so a bridge composed before
+/// its bus networking is wired waits instead of dying (ADR-0020's named
+/// follow-up).
+pub const DEFAULT_BOOT_RETRIES: u32 = 30;
+/// The default delay between boot retries, milliseconds.
+pub const DEFAULT_BOOT_RETRY_DELAY_MS: u64 = 1_000;
 
 /// A secret string: the value is never printed. `Debug` and `Display` show
 /// `***`; the value is reachable only through [`Secret::expose`].
@@ -142,6 +154,16 @@ pub struct BridgeConfig {
     pub iam_connect_timeout: Duration,
     /// The total timeout for iam API calls.
     pub iam_timeout: Duration,
+    /// Boot retries for the initial NATS connection and the initial iam
+    /// exchange (0 = fail-fast dials). On by default: the launcher
+    /// deployment scenario composes the bridge before its bus networking is
+    /// wired, and the bridge must wait, not die. Worst-case boot wait per
+    /// dial: `boot_retries × (boot_retry_delay + one attempt)` — under
+    /// three and a half minutes with the defaults (30 × (1 s + the 5 s iam
+    /// timeout)).
+    pub boot_retries: u32,
+    /// The delay between boot retries.
+    pub boot_retry_delay: Duration,
 }
 
 impl fmt::Debug for BridgeConfig {
@@ -167,6 +189,8 @@ impl fmt::Debug for BridgeConfig {
             .field("reply_timeout", &self.reply_timeout)
             .field("iam_connect_timeout", &self.iam_connect_timeout)
             .field("iam_timeout", &self.iam_timeout)
+            .field("boot_retries", &self.boot_retries)
+            .field("boot_retry_delay", &self.boot_retry_delay)
             .finish()
     }
 }
@@ -271,6 +295,13 @@ impl BridgeConfig {
                 DEFAULT_IAM_CONNECT_TIMEOUT_MS,
             )?,
             iam_timeout: millis("BRIDGE_IAM_TIMEOUT_MS", DEFAULT_IAM_TIMEOUT_MS)?,
+            boot_retries: match optional("BRIDGE_BOOT_RETRIES") {
+                None => DEFAULT_BOOT_RETRIES,
+                Some(value) => value.parse::<u32>().map_err(|e| {
+                    format!("the `BRIDGE_BOOT_RETRIES` environment variable is not a count: {e}")
+                })?,
+            },
+            boot_retry_delay: millis("BRIDGE_BOOT_RETRY_DELAY_MS", DEFAULT_BOOT_RETRY_DELAY_MS)?,
         };
         config.validate()?;
         Ok(config)
@@ -316,6 +347,12 @@ impl BridgeConfig {
                 "`BRIDGE_NATS_USER` and `BRIDGE_NATS_PASSWORD` must be set together".into(),
             );
         }
+        if self.boot_retries > 0 && self.boot_retry_delay.is_zero() {
+            return Err(
+                "a positive `BRIDGE_BOOT_RETRIES` needs a non-zero `BRIDGE_BOOT_RETRY_DELAY_MS`"
+                    .into(),
+            );
+        }
         Ok(())
     }
 }
@@ -347,6 +384,8 @@ mod tests {
             reply_timeout: Duration::from_millis(DEFAULT_REPLY_TIMEOUT_MS),
             iam_connect_timeout: Duration::from_millis(DEFAULT_IAM_CONNECT_TIMEOUT_MS),
             iam_timeout: Duration::from_millis(DEFAULT_IAM_TIMEOUT_MS),
+            boot_retries: DEFAULT_BOOT_RETRIES,
+            boot_retry_delay: Duration::from_millis(DEFAULT_BOOT_RETRY_DELAY_MS),
         }
     }
 
@@ -439,5 +478,46 @@ mod tests {
         config.nats_user = None;
         config.nats_password = None;
         assert!(config.validate().is_ok(), "no credential at all is valid");
+    }
+
+    /// The normal configuration opts into the bounded boot retry: a bridge
+    /// composed before its bus networking is wired waits instead of dying.
+    #[test]
+    fn the_boot_retry_is_on_by_default() {
+        let config = d2_config();
+        assert!(
+            config.boot_retries > 0,
+            "the default opts into the retry: {}",
+            config.boot_retries
+        );
+        assert!(
+            !config.boot_retry_delay.is_zero(),
+            "the default delay is non-zero"
+        );
+        assert!(config.validate().is_ok(), "the defaults validate");
+        let rendered = format!("{config:?}");
+        assert!(
+            rendered.contains("boot_retries: 30"),
+            "the boot retry shows in Debug (it is no secret): {rendered}"
+        );
+    }
+
+    /// A positive boot retry count with a zero delay is a spin loop against
+    /// a dead server — rejected at validation.
+    #[test]
+    fn a_zero_boot_delay_with_retries_is_rejected() {
+        let mut config = d2_config();
+        config.boot_retry_delay = Duration::ZERO;
+        assert!(
+            config.validate().is_err(),
+            "retries with a zero delay fail validation"
+        );
+        let mut config = d2_config();
+        config.boot_retries = 0;
+        config.boot_retry_delay = Duration::ZERO;
+        assert!(
+            config.validate().is_ok(),
+            "zero retries is the fail-fast opt-out and needs no delay"
+        );
     }
 }

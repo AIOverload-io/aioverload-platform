@@ -1,7 +1,11 @@
 //! The bridge daemon: loads the env-driven configuration, logging and
 //! observability through [`aioverload_shared`], then serves the deployment.
 //!
-//! Startup order, all fail-fast:
+//! Startup order — the configuration load and every validation fail fast;
+//! the two boot dials (step 3, and the initial exchange of step 5 for D2)
+//! ride the bounded boot retry (`BRIDGE_BOOT_RETRIES`,
+//! `BRIDGE_BOOT_RETRY_DELAY_MS`, on by default), so a bridge composed
+//! before its bus networking is wired waits instead of dying:
 //!
 //! 1. [`aioverload_shared::init`] installs the one global tracing
 //!    subscriber (this binary is the only place in the crate allowed to);
@@ -72,8 +76,11 @@ async fn run() -> SharedResult<()> {
     // events and the audit trail all travel on it. The scoped credential
     // rides the explicit user/password pair when the composition injected
     // one (async-nats ignores URL userinfo — the pair is the only path).
+    // The initial connect rides the bounded boot retry: the bridge may be
+    // composed before its bus networking is wired.
     let mut bus_options = aioverload_events::BusOptions::new(config.nats_url.expose().to_string())
-        .with_name(face::SERVICE);
+        .with_name(face::SERVICE)
+        .with_initial_connect_retry(config.boot_retries, config.boot_retry_delay);
     if let (Some(user), Some(password)) = (&config.nats_user, &config.nats_password) {
         bus_options = bus_options.with_user_and_password(user.clone(), password.expose());
     }
@@ -136,7 +143,7 @@ async fn run() -> SharedResult<()> {
                 config.iam_connect_timeout,
                 config.iam_timeout,
             )?;
-            let manager = credentials::TokenManager::boot(
+            let manager = credentials::TokenManager::boot_with_retry(
                 client,
                 config
                     .api_key
@@ -145,6 +152,8 @@ async fn run() -> SharedResult<()> {
                 config
                     .delegation_id
                     .expect("the config validated the delegation"),
+                config.boot_retries,
+                config.boot_retry_delay,
             )
             .await?;
             tasks.push(manager.spawn_renewal());

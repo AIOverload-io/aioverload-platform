@@ -37,10 +37,17 @@ struct SeenExchange {
 struct FakeIamState {
     /// Every exchange seen, in order.
     exchanges: Mutex<Vec<SeenExchange>>,
+    /// Every exchange *attempt*, refused ones included — the boot-retry
+    /// tests count attempts, not only successes.
+    attempts: Mutex<usize>,
     /// Every proof mint seen (the bearer token, the subject).
     proofs: Mutex<Vec<(String, String)>>,
-    /// When true, exchanges are refused (the renewal-failure knob).
-    refuse: Mutex<bool>,
+    /// When set, exchanges are refused with this status (the
+    /// renewal-failure and permanent-refusal knob).
+    refuse: Mutex<Option<u16>>,
+    /// Statuses answered to the next attempts, one per attempt, before the
+    /// fake serves normally — the transient-startup knob (429, 5xx).
+    script: Mutex<Vec<u16>>,
     /// The token lifetime the fake issues.
     token_ttl: Duration,
 }
@@ -59,6 +66,20 @@ struct FakeIam {
 impl FakeIam {
     /// Boots the fake iam on an ephemeral port.
     async fn boot(token_ttl: Duration) -> TestResult<Self> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        Self::serve(listener, token_ttl).await
+    }
+
+    /// Serves on a pre-bound std listener — the late-iam boot test holds
+    /// the port (silently) before iam exists, then hands it over.
+    async fn serve_on(listener: std::net::TcpListener, token_ttl: Duration) -> TestResult<Self> {
+        listener.set_nonblocking(true)?;
+        let listener = tokio::net::TcpListener::from_std(listener)?;
+        Self::serve(listener, token_ttl).await
+    }
+
+    /// Serves the fake iam on a bound listener.
+    async fn serve(listener: tokio::net::TcpListener, token_ttl: Duration) -> TestResult<Self> {
         use axum::extract::State;
         use axum::http::StatusCode;
         use axum::routing::post;
@@ -66,8 +87,10 @@ impl FakeIam {
 
         let state = Arc::new(FakeIamState {
             exchanges: Mutex::new(Vec::new()),
+            attempts: Mutex::new(0),
             proofs: Mutex::new(Vec::new()),
-            refuse: Mutex::new(false),
+            refuse: Mutex::new(None),
+            script: Mutex::new(Vec::new()),
             token_ttl,
         });
 
@@ -75,6 +98,21 @@ impl FakeIam {
             State(state): State<Arc<FakeIamState>>,
             Json(body): Json<Value>,
         ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+            *state.attempts.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+            let scripted = {
+                let mut script = state.script.lock().unwrap_or_else(|p| p.into_inner());
+                if script.is_empty() {
+                    None
+                } else {
+                    Some(script.remove(0))
+                }
+            };
+            if let Some(status) = scripted {
+                return Err((
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    Json(json!({ "error": "the stack is starting" })),
+                ));
+            }
             let api_key = body["api_key"].as_str().unwrap_or_default().to_string();
             let delegation_id = body["delegation_id"]
                 .as_str()
@@ -85,9 +123,9 @@ impl FakeIam {
                     Json(json!({ "error": "no api key" })),
                 ));
             }
-            if *state.refuse.lock().unwrap_or_else(|p| p.into_inner()) {
+            if let Some(status) = *state.refuse.lock().unwrap_or_else(|p| p.into_inner()) {
                 return Err((
-                    StatusCode::FORBIDDEN,
+                    StatusCode::from_u16(status).unwrap_or(StatusCode::FORBIDDEN),
                     Json(json!({ "error": "the delegation was revoked" })),
                 ));
             }
@@ -145,7 +183,6 @@ impl FakeIam {
             .route("/v0/tokens/exchange", post(exchange))
             .route("/v0/command-proofs", post(command_proofs))
             .with_state(state.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let task = tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -166,6 +203,15 @@ impl FakeIam {
             .len()
     }
 
+    /// How many exchange attempts the fake saw, refused ones included.
+    fn attempt_count(&self) -> usize {
+        *self
+            .state
+            .attempts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
     /// Every exchange the fake saw.
     fn exchanges(&self) -> Vec<SeenExchange> {
         self.state
@@ -184,9 +230,25 @@ impl FakeIam {
             .clone()
     }
 
-    /// Starts or stops refusing exchanges.
+    /// Starts or stops refusing exchanges (403 — the revoked-delegation
+    /// shape).
     fn set_refuse(&self, refuse: bool) {
-        *self.state.refuse.lock().unwrap_or_else(|p| p.into_inner()) = refuse;
+        self.set_refuse_status(refuse.then_some(403));
+    }
+
+    /// Refuses every exchange with the given status until cleared.
+    fn set_refuse_status(&self, status: Option<u16>) {
+        *self.state.refuse.lock().unwrap_or_else(|p| p.into_inner()) = status;
+    }
+
+    /// Answers the next attempts with the given statuses, in order, before
+    /// serving normally — the transient-startup shape (429, 5xx).
+    fn push_script(&self, statuses: &[u16]) {
+        self.state
+            .script
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .extend_from_slice(statuses);
     }
 }
 
@@ -375,6 +437,262 @@ async fn no_secret_ever_reaches_the_logs() -> TestResult<()> {
     assert!(
         logs.contains("renewed its token"),
         "the renewal was logged: {logs}"
+    );
+    Ok(())
+}
+
+/// The boot exchange waits through a late iam: attempts time out while
+/// nothing serves, then the pending boot succeeds once iam arrives — the
+/// launcher deployment scenario no longer needs to restart the container.
+#[tokio::test]
+async fn the_boot_waits_through_a_late_iam() -> TestResult<()> {
+    // Hold the port with a listener that never answers: the TCP handshake
+    // completes (kernel backlog) but no response comes, so each exchange
+    // attempt times out — the transient shape of "iam is not wired yet".
+    let held = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = held.local_addr()?;
+    let client = IamClient::new(
+        &format!("http://{addr}"),
+        Duration::from_millis(500),
+        Duration::from_millis(200),
+    )?;
+    let delegation_id = Uuid::now_v7();
+    let boot = tokio::spawn(TokenManager::boot_with_retry(
+        client,
+        Secret::new("aio_test_key"),
+        delegation_id,
+        60,
+        Duration::from_millis(100),
+    ));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        !boot.is_finished(),
+        "the boot keeps waiting while iam is silent"
+    );
+
+    // iam arrives on the held port: the pending boot succeeds.
+    let fake = FakeIam::serve_on(held, Duration::from_secs(60)).await?;
+    let manager = tokio::time::timeout(Duration::from_secs(15), boot)
+        .await
+        .expect("the boot outlives the retry budget")
+        .expect("the boot task panicked")?;
+    assert!(
+        manager.expires_at() > chrono::Utc::now(),
+        "a live token is in hand"
+    );
+    assert!(
+        fake.attempt_count() >= 1,
+        "the succeeding attempt reached iam"
+    );
+    Ok(())
+}
+
+/// A deterministic refusal — a wrong key, a revoked delegation — is never
+/// retried: the boot fails at once, without burning the retry budget.
+#[tokio::test]
+async fn a_deterministic_refusal_is_never_retried() -> TestResult<()> {
+    let fake = FakeIam::boot(Duration::from_secs(60)).await?;
+    fake.set_refuse(true);
+    let client = IamClient::new(
+        &fake.base,
+        Duration::from_millis(500),
+        Duration::from_millis(1000),
+    )?;
+    let api_key = "aio_01933b7e_wrongkey";
+    let start = std::time::Instant::now();
+    let error = TokenManager::boot_with_retry(
+        client,
+        Secret::new(api_key),
+        Uuid::now_v7(),
+        5,
+        Duration::from_millis(200),
+    )
+    .await
+    .expect_err("a refused exchange fails the boot");
+    let message = error.to_string();
+    assert!(message.contains("refused"), "{message}");
+    assert!(
+        !message.contains(api_key),
+        "the key must not leak: {message}"
+    );
+    assert_eq!(
+        fake.attempt_count(),
+        1,
+        "a deterministic refusal is never retried"
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "no retry delay happened: {:?}",
+        start.elapsed()
+    );
+    Ok(())
+}
+
+/// Boot-retry exhaustion is bounded and honest: the error names the spent
+/// budget, the delays really happened, and the key never leaks.
+#[tokio::test]
+async fn the_boot_retry_exhaustion_is_bounded_and_honest() -> TestResult<()> {
+    // A port nothing listens on: every attempt is refused at connect.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let client = IamClient::new(
+        &format!("http://127.0.0.1:{port}"),
+        Duration::from_millis(500),
+        Duration::from_millis(1000),
+    )?;
+    let api_key = "aio_01933b7e_bootkey";
+    let start = std::time::Instant::now();
+    let error = TokenManager::boot_with_retry(
+        client,
+        Secret::new(api_key),
+        Uuid::now_v7(),
+        2,
+        Duration::from_millis(150),
+    )
+    .await
+    .expect_err("an unreachable iam exhausts the boot budget");
+    let message = error.to_string();
+    assert!(
+        message.contains("after 2 retries"),
+        "the exhaustion names the budget: {message}"
+    );
+    assert!(
+        !message.contains(api_key),
+        "the key must not leak: {message}"
+    );
+    assert!(
+        start.elapsed() >= Duration::from_millis(300),
+        "the two retry delays happened: {:?}",
+        start.elapsed()
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "the wait is bounded, never a hang: {:?}",
+        start.elapsed()
+    );
+    Ok(())
+}
+
+/// A 5xx answer is the shape of a stack still starting: the boot retries
+/// through it and succeeds once iam serves.
+#[tokio::test]
+async fn a_transient_5xx_is_retried_until_iam_serves() -> TestResult<()> {
+    let fake = FakeIam::boot(Duration::from_secs(60)).await?;
+    fake.push_script(&[500, 503]);
+    let client = IamClient::new(
+        &fake.base,
+        Duration::from_millis(500),
+        Duration::from_millis(1000),
+    )?;
+    let manager = TokenManager::boot_with_retry(
+        client,
+        Secret::new("aio_test_key"),
+        Uuid::now_v7(),
+        5,
+        Duration::from_millis(50),
+    )
+    .await?;
+    assert!(
+        manager.expires_at() > chrono::Utc::now(),
+        "a live token is in hand"
+    );
+    assert_eq!(
+        fake.attempt_count(),
+        3,
+        "two transient failures, then the success"
+    );
+    assert_eq!(fake.exchange_count(), 1, "one successful exchange");
+    Ok(())
+}
+
+/// A 429 — iam rate-limiting while the stack settles — is transient too.
+#[tokio::test]
+async fn a_429_is_retried() -> TestResult<()> {
+    let fake = FakeIam::boot(Duration::from_secs(60)).await?;
+    fake.push_script(&[429]);
+    let client = IamClient::new(
+        &fake.base,
+        Duration::from_millis(500),
+        Duration::from_millis(1000),
+    )?;
+    let manager = TokenManager::boot_with_retry(
+        client,
+        Secret::new("aio_test_key"),
+        Uuid::now_v7(),
+        5,
+        Duration::from_millis(50),
+    )
+    .await?;
+    assert!(
+        manager.expires_at() > chrono::Utc::now(),
+        "a live token is in hand"
+    );
+    assert_eq!(fake.attempt_count(), 2, "the 429, then the success");
+    Ok(())
+}
+
+/// A permanent 4xx refusal (a wrong key answers 401) is never retried.
+#[tokio::test]
+async fn a_permanent_4xx_is_never_retried() -> TestResult<()> {
+    let fake = FakeIam::boot(Duration::from_secs(60)).await?;
+    fake.set_refuse_status(Some(401));
+    let client = IamClient::new(
+        &fake.base,
+        Duration::from_millis(500),
+        Duration::from_millis(1000),
+    )?;
+    let api_key = "aio_01933b7e_wrongkey";
+    let error = TokenManager::boot_with_retry(
+        client,
+        Secret::new(api_key),
+        Uuid::now_v7(),
+        5,
+        Duration::from_millis(200),
+    )
+    .await
+    .expect_err("a 401 fails the boot");
+    let message = error.to_string();
+    assert!(message.contains("refused (401"), "{message}");
+    assert!(
+        !message.contains(api_key),
+        "the key must not leak: {message}"
+    );
+    assert_eq!(
+        fake.attempt_count(),
+        1,
+        "a permanent refusal is never retried"
+    );
+    Ok(())
+}
+
+/// A zero delay with retries is invalid — rejected by `boot_with_retry`
+/// itself, before any attempt reaches iam.
+#[tokio::test]
+async fn a_zero_boot_delay_is_rejected_before_any_attempt() -> TestResult<()> {
+    let fake = FakeIam::boot(Duration::from_secs(60)).await?;
+    let client = IamClient::new(
+        &fake.base,
+        Duration::from_millis(500),
+        Duration::from_millis(1000),
+    )?;
+    let error = TokenManager::boot_with_retry(
+        client,
+        Secret::new("aio_test_key"),
+        Uuid::now_v7(),
+        3,
+        Duration::ZERO,
+    )
+    .await
+    .expect_err("a zero delay with retries is invalid");
+    assert!(
+        error.to_string().contains("non-zero delay"),
+        "the validation message: {error}"
+    );
+    assert_eq!(
+        fake.attempt_count(),
+        0,
+        "the validation ran before any attempt"
     );
     Ok(())
 }
