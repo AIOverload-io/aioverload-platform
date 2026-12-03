@@ -344,6 +344,64 @@
         }
       }
     },
+    "/v0/delegations/{id}/revoke": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Revokes one delegation: the delegator's (or an org admin's) cut of the\nauthority it granted (ADR-0019). The guard's per-request introspection\ndenies the chain from the next call, the chained exchange refuses to\nrenew it, and agent scope derivation filters it — one write, every\nfreshness path honors it.",
+        "description": "Idempotent, first writer wins: revoking an already-revoked delegation\nsucceeds again without moving the recorded revocation time.\n\nThe who-contract is the owner gate (the delegation's parties or an org\nadmin), and the handler narrows it: revocation is the delegator's or an\norg admin's — never the agent's own.",
+        "operationId": "revoke_delegation",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The delegation id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The delegation, revoked — idempotent: an already-revoked delegation answers the same state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DelegationIntrospection"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid bearer token"
+          },
+          "403": {
+            "description": "Not the delegator or an org admin"
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.delegation.revoke",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Delegation",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
     "/v0/nats-credentials": {
       "post": {
         "tags": [
@@ -615,7 +673,7 @@
           "auth"
         ],
         "summary": "Exchanges an API key or a password for a short-lived token.",
-        "description": "Public because it must work before anyone is authenticated; keys are\nargon2id-hashed, requests are rate-limited, tokens expire within minutes\nand every exchange is audited.",
+        "description": "Public because it must work before anyone is authenticated; keys are\nargon2id-hashed, requests are rate-limited, tokens expire within minutes\nand every exchange is audited.\n\nAn agent principal may name the delegation it acts through\n(`delegation_id`, ADR-0019): the delegation must belong to the\nauthenticated agent and be active, unrevoked and unexpired, and the\nissued token then carries the on-behalf-of chain and the delegation's\nfresh scopes. Without the field the behavior is exactly the historical\none — no delegation is ever picked implicitly.",
         "operationId": "exchange_token",
         "requestBody": {
           "content": {
@@ -639,13 +697,13 @@
             }
           },
           "400": {
-            "description": "No usable credential was provided"
+            "description": "No usable credential was provided, or a delegation was named for a non-agent principal"
           },
           "401": {
             "description": "The credential was wrong"
           },
           "403": {
-            "description": "The principal is disabled"
+            "description": "The principal is disabled, or the named delegation is unknown, foreign, revoked or expired"
           },
           "429": {
             "description": "Too many attempts from this origin"
@@ -1092,6 +1150,14 @@
               "null"
             ],
             "description": "A machine API key (`aio_<uuid>_<secret>`)."
+          },
+          "delegation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The delegation the agent acts through (ADR-0019): the issued token\ncarries the on-behalf-of chain and the delegation's fresh scopes.\nMeaningful for an agent principal only, always validated against the\nstore — never an implicit pick among several delegations."
           },
           "password": {
             "type": [

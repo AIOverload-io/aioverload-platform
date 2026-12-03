@@ -33,6 +33,13 @@ permit(principal,
     resource is AiOverload::Delegation)
 when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
 
+// iam.delegation.revoke
+@id("iam.delegation.revoke")
+permit(principal,
+    action == AiOverload::Action::"iam.delegation.revoke",
+    resource is AiOverload::Delegation)
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
+
 // iam.nats.mint
 @id("iam.nats.mint")
 permit(principal,

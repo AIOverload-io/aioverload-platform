@@ -1,23 +1,32 @@
 //! End-to-end IAM API tests against a real Postgres (and real NATS for the
-//! audit bus): sign-in, delegation scopes, command proofs, admin actions,
-//! the audit trail, and guard denials on routes without declared contracts.
+//! audit bus): sign-in, delegation scopes and revocation, the chained
+//! exchange, command proofs, admin actions, the audit trail, and guard
+//! denials on routes without declared contracts.
 //!
 //! Each test starts its own containers and drives the real router over HTTP —
 //! the same router the binary serves, guarded by the same Cedar policies.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use aioverload_events::bus::EventBus;
+use aioverload_events::command::{
+    self, BoxFuture, CommandAuditEvent, CommandAuditKind, CommandAuditSink, CommandAuthorization,
+    CommandAuthorizer, CommandBegin, CommandContract, CommandDecision, CommandDelegation,
+    CommandRegistry, CommandWho, DelegationSource, IdempotencyStore, OwnerAttributes,
+    OwnerResolver, ProofMinter, ProofVerifier, PublisherClaims, PublisherKind, command_subject,
+};
+use aioverload_events::command_guard::{CommandGuard, CommandRequest};
 use aioverload_events::events::EventEnvelope;
-use aioverload_events::subject::SubjectFilter;
+use aioverload_events::subject::{Subject, SubjectFilter, Version};
 use aioverload_iam::audit::AuditEvent;
 use aioverload_iam::policy::PolicyStore;
 use aioverload_iam::principal::PrincipalKind;
 use aioverload_iam::token::{TokenAuthority, TokenVerifier};
 use futures::StreamExt;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use testcontainers::ContainerAsync;
 use testcontainers::ImageExt;
@@ -736,6 +745,18 @@ async fn mint_delegation(
     agent_name: &str,
     scopes: &[&str],
 ) -> TestResult<(String, Uuid)> {
+    let (token, delegation_id, _) = mint_delegation_full(api, caller, agent_name, scopes).await?;
+    Ok((token, delegation_id))
+}
+
+/// Mints a delegation as the given caller: the agent token, the record id
+/// and the agent principal id.
+async fn mint_delegation_full(
+    api: &Api,
+    caller: &Token,
+    agent_name: &str,
+    scopes: &[&str],
+) -> TestResult<(String, Uuid, Uuid)> {
     let response = api
         .client(caller)
         .post(format!("{}/v0/delegations", api.base))
@@ -756,6 +777,10 @@ async fn mint_delegation(
         delegation["delegation_id"]
             .as_str()
             .expect("the delegation id")
+            .parse()?,
+        delegation["agent_id"]
+            .as_str()
+            .expect("the agent id")
             .parse()?,
     ))
 }
@@ -1797,5 +1822,1055 @@ async fn command_proof_mints_are_audited_without_the_proof() -> TestResult {
         !trail.contains(&proof),
         "the proof never reaches the audit trail"
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Delegation revocation (ADR-0019): the write path the schema always had.
+// ---------------------------------------------------------------------------
+
+/// Creates an API key for a principal, as the org-admin does; returns the
+/// plaintext, shown exactly once.
+async fn create_api_key(
+    api: &Api,
+    admin: &Token,
+    principal_id: Uuid,
+    name: &str,
+) -> TestResult<String> {
+    let response = api
+        .client(admin)
+        .post(format!("{}/v0/api-keys", api.base))
+        .json(&json!({ "principal_id": principal_id, "name": name }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 201, "the api key must be created");
+    let body: Value = response.json().await?;
+    Ok(body["plaintext"]
+        .as_str()
+        .expect("the plaintext")
+        .to_string())
+}
+
+/// Exchanges an API key, optionally naming the delegation the agent acts
+/// through; returns the status and the body.
+async fn exchange_key(
+    api: &Api,
+    api_key: &str,
+    delegation_id: Option<Uuid>,
+) -> TestResult<(u16, Value)> {
+    let mut body = json!({ "api_key": api_key });
+    if let Some(delegation_id) = delegation_id {
+        body["delegation_id"] = json!(delegation_id.to_string());
+    }
+    let response = api
+        .anon()
+        .post(format!("{}/v0/tokens/exchange", api.base))
+        .json(&body)
+        .send()
+        .await?;
+    Ok((response.status().as_u16(), response.json().await?))
+}
+
+/// Revokes a delegation as the given caller; returns the status and body.
+async fn revoke(
+    api: &Api,
+    caller: &reqwest::Client,
+    delegation_id: Uuid,
+) -> TestResult<(u16, Value)> {
+    let response = caller
+        .post(format!(
+            "{}/v0/delegations/{delegation_id}/revoke",
+            api.base
+        ))
+        .send()
+        .await?;
+    Ok((response.status().as_u16(), response.json().await?))
+}
+
+#[tokio::test]
+async fn a_delegation_revoke_is_idempotent_and_reserved_to_the_delegator_or_an_admin() -> TestResult
+{
+    let (api, admin) = start_api().await?;
+    let ada = create_user(
+        &api,
+        &admin,
+        "ada-cut",
+        "pw-ada-cut",
+        &[],
+        &["events.sandbox", "events.agent"],
+    )
+    .await?;
+    let mallory = create_user(&api, &admin, "mallory-cut", "pw-mallory-cut", &[], &[]).await?;
+
+    let (agent_token, delegation_id, agent_id) =
+        mint_delegation_full(&api, &ada, "ada-cut-agent", &["events.sandbox"]).await?;
+    let agent = agent_client(&agent_token)?;
+
+    // An unknown delegation denies uniformly — no existence oracle.
+    let (status, _) = revoke(&api, &api.client(&ada), Uuid::now_v7()).await?;
+    assert_eq!(status, 403, "an unknown delegation denies uniformly");
+
+    // A third principal is outside the owner gate.
+    let (status, _) = revoke(&api, &api.client(&mallory), delegation_id).await?;
+    assert_eq!(status, 403, "a third principal is denied");
+
+    // The agent passes the owner gate (it is a party) but revocation is
+    // narrower: never the agent's own cut.
+    let (status, body) = revoke(&api, &agent, delegation_id).await?;
+    assert_eq!(status, 403, "the agent never revokes its own delegation");
+    assert!(
+        body["error"]
+            .as_str()
+            .expect("error")
+            .contains("delegator or an org admin"),
+        "the denial names the rule: {body}"
+    );
+
+    // The delegator revokes; the state and its time surface.
+    let (status, body) = revoke(&api, &api.client(&ada), delegation_id).await?;
+    assert_eq!(status, 200, "the delegator revokes: {body}");
+    assert_eq!(body["revoked"], json!(true), "the revoked state surfaces");
+    let revoked_at = body["revoked_at"]
+        .as_str()
+        .expect("the revocation time")
+        .to_string();
+
+    // Idempotent, first writer wins: the duplicate succeeds and the recorded
+    // revocation never moves.
+    let (status, body) = revoke(&api, &api.client(&ada), delegation_id).await?;
+    assert_eq!(status, 200, "a duplicate revoke is an idempotent success");
+    assert_eq!(
+        body["revoked_at"].as_str().expect("the revocation time"),
+        revoked_at,
+        "the original revocation time is preserved"
+    );
+
+    // Introspection — the read every guard freshness path uses — surfaces it.
+    let response = api
+        .client(&ada)
+        .get(format!("{}/v0/delegations/{delegation_id}", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await?;
+    assert_eq!(body["revoked"], json!(true));
+    assert_eq!(body["revoked_at"].as_str().expect("revoked_at"), revoked_at);
+
+    // The revocation is on the audit trail as `revoked`.
+    let response = api
+        .client(&admin)
+        .get(format!("{}/v0/audit?kind=revoked&limit=50", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let page: Value = response.json().await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| {
+                entry["action"] == "iam.delegation.revoke"
+                    && entry["resource"]
+                        .as_str()
+                        .is_some_and(|resource| resource == format!("Delegation::{delegation_id}"))
+            }),
+        "the revocation is audited: {page}"
+    );
+
+    // Revoke → guard denial: the agent's token dies on its next use.
+    let (status, reason) = agent_nats_status(&api, &agent).await?;
+    assert_eq!(status, 403, "a revoked delegation denies at the guard");
+    assert!(reason.contains("revoked"), "the denial names it: {reason}");
+
+    // Revoke → proof mint denied, on the same freshness path.
+    let (status, body) = mint_proof(
+        &api,
+        &agent,
+        &json!({
+            "subject": env_command_subject("exec"),
+            "payload_hash": sha256_hex(b"payload"),
+        }),
+    )
+    .await?;
+    assert_eq!(status, 403, "a revoked delegation mints no proof");
+    assert!(
+        body["error"].as_str().expect("error").contains("revoked"),
+        "the denial names it: {body}"
+    );
+
+    // Revoke → the chained exchange refuses to renew: the agent's root
+    // credential is still valid, the delegation is not.
+    let key = create_api_key(&api, &admin, agent_id, "agent-root").await?;
+    let (status, body) = exchange_key(&api, &key, Some(delegation_id)).await?;
+    assert_eq!(status, 403, "a revoked delegation never renews: {body}");
+    assert!(
+        body["error"].as_str().expect("error").contains("revoked"),
+        "the denial names it: {body}"
+    );
+
+    // An org admin revokes any delegation, and the chain dies the same way.
+    let (second_token, second_id, _) =
+        mint_delegation_full(&api, &ada, "ada-cut-agent-2", &["events.agent"]).await?;
+    let (status, body) = revoke(&api, &api.client(&admin), second_id).await?;
+    assert_eq!(status, 200, "an org admin revokes any delegation: {body}");
+    assert_eq!(body["revoked"], json!(true));
+    let (status, reason) = agent_nats_status(&api, &agent_client(&second_token)?).await?;
+    assert_eq!(status, 403, "the admin's cut denies the agent too");
+    assert!(reason.contains("revoked"), "the denial names it: {reason}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The chained exchange (ADR-0019 decision 5): the agent names its delegation.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_chained_exchange_carries_the_named_delegations_chain_and_fresh_scopes() -> TestResult {
+    let (api, admin) = start_api().await?;
+    let ada = create_user(
+        &api,
+        &admin,
+        "ada-chain",
+        "pw-ada-chain",
+        &[],
+        &["events.sandbox", "events.agent"],
+    )
+    .await?;
+    let (_, delegation_id, agent_id) =
+        mint_delegation_full(&api, &ada, "ada-chain-agent", &["events.sandbox"]).await?;
+    let key = create_api_key(&api, &admin, agent_id, "agent-root").await?;
+
+    // A second, newer delegation for the same agent — the v0 surface mints
+    // one agent per delegation, so the row is planted directly. The named
+    // delegation must win over the implicit latest.
+    let newer_id = Uuid::now_v7();
+    let pool = sqlx::postgres::PgPool::connect(&api.db_url).await?;
+    sqlx::query(
+        "INSERT INTO delegations (id, agent_id, delegator_id, scopes, expires_at) \
+         VALUES ($1, $2, $3, $4, now() + interval '1 hour')",
+    )
+    .bind(newer_id)
+    .bind(agent_id)
+    .bind(ada.principal_id)
+    .bind(&["events.agent".to_string()])
+    .execute(&pool)
+    .await?;
+
+    // Without the field: the historical behavior — no chain, even though the
+    // agent holds active delegations. Never an implicit pick.
+    let (status, body) = exchange_key(&api, &key, None).await?;
+    assert_eq!(status, 200, "the plain exchange still works: {body}");
+    let plain = api
+        .verifier
+        .verify(body["token"].as_str().expect("token"))?;
+    assert_eq!(plain.kind, PrincipalKind::Agent);
+    assert!(
+        plain.on_behalf_of.is_none(),
+        "no delegation is ever picked implicitly"
+    );
+
+    // With the field: the named delegation's chain and fresh scopes — not
+    // the newer delegation's.
+    let (status, body) = exchange_key(&api, &key, Some(delegation_id)).await?;
+    assert_eq!(status, 200, "the chained exchange issues: {body}");
+    assert_eq!(
+        body["scopes"],
+        json!(["events.sandbox"]),
+        "the named delegation's scopes, not the newer one's: {body}"
+    );
+    let claims = api
+        .verifier
+        .verify(body["token"].as_str().expect("token"))?;
+    assert_eq!(claims.subject, agent_id);
+    let actor = claims.on_behalf_of.expect("the chain rides the token");
+    assert_eq!(actor.id, ada.principal_id, "the chain names the delegator");
+    assert_eq!(actor.kind, PrincipalKind::Human);
+    assert_eq!(actor.delegation_id, Some(delegation_id));
+    assert_eq!(
+        claims.scopes,
+        vec!["events.sandbox".to_string()],
+        "the token scopes are the named delegation's fresh scopes"
+    );
+
+    // The chained token acts on guarded routes...
+    let chained = agent_client(body["token"].as_str().expect("token"))?;
+    let (status, _) = agent_nats_status(&api, &chained).await?;
+    assert_eq!(status, 200, "the chained token acts for the agent");
+
+    // ...and a proof minted from it carries the chain and both bindings.
+    let subject = env_command_subject("exec");
+    let hash = sha256_hex(b"payload");
+    let (status, body) = mint_proof(
+        &api,
+        &chained,
+        &json!({ "subject": subject.as_str(), "payload_hash": hash.as_str() }),
+    )
+    .await?;
+    assert_eq!(status, 200, "the chained token mints a proof: {body}");
+    let proof = api
+        .verifier
+        .verify(body["proof"].as_str().expect("proof"))?;
+    assert_eq!(proof.subject, agent_id, "the proof names the agent");
+    assert_eq!(proof.audience.as_deref(), Some(subject.as_str()));
+    assert_eq!(proof.payload_hash.as_deref(), Some(hash.as_str()));
+    let actor = proof.on_behalf_of.expect("the chain rides the proof");
+    assert_eq!(actor.id, ada.principal_id);
+    assert_eq!(actor.delegation_id, Some(delegation_id));
+
+    // A non-agent naming a delegation: 400 — the field is the agent's.
+    let response = api
+        .anon()
+        .post(format!("{}/v0/tokens/exchange", api.base))
+        .json(&json!({
+            "username": "ada-chain",
+            "password": "pw-ada-chain",
+            "delegation_id": delegation_id,
+        }))
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        400,
+        "a non-agent cannot name a delegation"
+    );
+    let body: Value = response.json().await?;
+    assert!(
+        body["error"]
+            .as_str()
+            .expect("error")
+            .contains("only meaningful for an agent"),
+        "the rejection explains the rule: {body}"
+    );
+
+    // A foreign delegation (another agent's): 403, uniform with the unknown
+    // case — no oracle on other agents' delegations.
+    let (_, _, foreign_agent) =
+        mint_delegation_full(&api, &ada, "ada-chain-agent-2", &["events.agent"]).await?;
+    let foreign_key = create_api_key(&api, &admin, foreign_agent, "foreign-root").await?;
+    let (status, body) = exchange_key(&api, &foreign_key, Some(delegation_id)).await?;
+    assert_eq!(status, 403, "another agent's delegation is refused: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .expect("error")
+            .contains("unknown or belongs to another principal"),
+        "the denial is uniform: {body}"
+    );
+    let (status, body) = exchange_key(&api, &key, Some(Uuid::now_v7())).await?;
+    assert_eq!(status, 403, "an unknown delegation is refused the same way");
+    assert!(
+        body["error"]
+            .as_str()
+            .expect("error")
+            .contains("unknown or belongs to another principal"),
+        "the denial is uniform: {body}"
+    );
+
+    // An expired delegation: 403.
+    surgery(
+        &api,
+        "UPDATE delegations SET expires_at = now() - interval '1 second' WHERE id = $1",
+        newer_id,
+    )
+    .await?;
+    let (status, body) = exchange_key(&api, &key, Some(newer_id)).await?;
+    assert_eq!(status, 403, "an expired delegation is refused: {body}");
+    assert!(
+        body["error"].as_str().expect("error").contains("expired"),
+        "the denial names the expiry: {body}"
+    );
+
+    // A revoked delegation: 403 — the renewal path dies with the delegation.
+    let (status, _) = revoke(&api, &api.client(&ada), delegation_id).await?;
+    assert_eq!(status, 200);
+    let (status, body) = exchange_key(&api, &key, Some(delegation_id)).await?;
+    assert_eq!(status, 403, "a revoked delegation is refused: {body}");
+    assert!(
+        body["error"].as_str().expect("error").contains("revoked"),
+        "the denial names the revocation: {body}"
+    );
+
+    // The chained-exchange denials are audited under the exchange action.
+    let response = api
+        .client(&admin)
+        .get(format!("{}/v0/audit?kind=deny&limit=100", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let page: Value = response.json().await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| {
+                entry["action"] == "iam.token.exchange"
+                    && entry["reason"]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("revoked"))
+            }),
+        "the chained-exchange denials are audited: {page}"
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The consumer-side owner gate (the guard every command face runs), fed by
+// real chained exchanges and real proofs over real NATS.
+// ---------------------------------------------------------------------------
+
+/// The command payload of the owner-gate scenario.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct MessageCommand {
+    /// The message content.
+    content: String,
+}
+
+/// The handler's response: who the guard says ran the command.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct MessageResponse {
+    /// The verified effective principal.
+    executed_by: Uuid,
+}
+
+/// The publish-side port: proofs from the real `POST /v0/command-proofs`,
+/// minted with the given bearer token.
+struct ApiProofMinter {
+    /// The iam API base URL.
+    base: String,
+    /// The publisher's own token.
+    token: String,
+}
+
+impl ProofMinter for ApiProofMinter {
+    fn mint<'a>(
+        &'a self,
+        subject: &'a Subject,
+        hash: &'a str,
+    ) -> BoxFuture<'a, TestResult<String>> {
+        Box::pin(async move {
+            let response = reqwest::Client::new()
+                .post(format!("{}/v0/command-proofs", self.base))
+                .bearer_auth(&self.token)
+                .json(&json!({ "subject": subject.to_string(), "payload_hash": hash }))
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                return Err(
+                    format!("iam refused the proof mint: {}", response.text().await?).into(),
+                );
+            }
+            let body: Value = response.json().await?;
+            Ok(body["proof"].as_str().expect("the proof").to_string())
+        })
+    }
+}
+
+/// Maps the platform's principal kinds onto the guard's vocabulary.
+fn publisher_kind(kind: PrincipalKind) -> PublisherKind {
+    match kind {
+        PrincipalKind::Human => PublisherKind::Human,
+        PrincipalKind::Machine => PublisherKind::Machine,
+        PrincipalKind::Agent => PublisherKind::Agent,
+    }
+}
+
+/// The consumer-side verification port: iam's public-key verifier, mapped to
+/// the guard's claims.
+struct ApiProofVerifier {
+    /// The verify-only half of the platform token authority.
+    verifier: TokenVerifier,
+}
+
+impl ProofVerifier for ApiProofVerifier {
+    fn verify<'a>(&'a self, proof: &'a str) -> BoxFuture<'a, TestResult<PublisherClaims>> {
+        Box::pin(async move {
+            let claims = self
+                .verifier
+                .verify(proof)
+                .map_err(|e| format!("the proof failed verification: {e}"))?;
+            Ok(PublisherClaims {
+                subject: claims.subject,
+                kind: publisher_kind(claims.kind),
+                scopes: claims.scopes,
+                on_behalf_of: claims.on_behalf_of.map(|actor| command::DelegationActor {
+                    id: actor.id,
+                    kind: publisher_kind(actor.kind),
+                    delegation_id: actor.delegation_id,
+                }),
+                audience: claims.audience,
+                payload_hash: claims.payload_hash,
+                token_id: claims.token_id,
+                expires_at: claims.expires_at,
+            })
+        })
+    }
+}
+
+/// The chain-verification port: iam's real introspection route, read with
+/// the service's own credential — the wiring that lets the guard's own chain
+/// checks fire on the loaded record.
+struct HttpDelegationSource {
+    /// The iam API base URL.
+    base: String,
+    /// The service credential the introspection reads present.
+    token: String,
+}
+
+impl DelegationSource for HttpDelegationSource {
+    fn delegation<'a>(
+        &'a self,
+        delegation_id: Uuid,
+        _proof: &'a str,
+    ) -> BoxFuture<'a, TestResult<Option<CommandDelegation>>> {
+        Box::pin(async move {
+            let response = reqwest::Client::new()
+                .get(format!("{}/v0/delegations/{delegation_id}", self.base))
+                .bearer_auth(&self.token)
+                .send()
+                .await?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            // iam's guard resolves the Delegation resource's owner attributes
+            // before the handler runs, so an unknown delegation id denies 403
+            // rather than 404 — on this route that denial means exactly "no
+            // such delegation".
+            if response.status() == reqwest::StatusCode::FORBIDDEN {
+                let body = response.text().await?;
+                if body.contains("unknown to the attribute resolver") {
+                    return Ok(None);
+                }
+                return Err(format!("iam refused the delegation read: {body}").into());
+            }
+            if !response.status().is_success() {
+                return Err(format!(
+                    "iam refused the delegation read: {}",
+                    response.text().await?
+                )
+                .into());
+            }
+            let body: Value = response.json().await?;
+            Ok(Some(CommandDelegation {
+                id: delegation_id,
+                agent_id: body["agent_id"].as_str().expect("the agent").parse()?,
+                delegator_id: body["delegator_id"]
+                    .as_str()
+                    .expect("the delegator")
+                    .parse()?,
+                scopes: body["scopes"]
+                    .as_array()
+                    .map(|scopes| {
+                        scopes
+                            .iter()
+                            .filter_map(|scope| scope.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                expires_at: body["expires_at"].as_str().expect("the expiry").parse()?,
+                revoked: body["revoked"].as_bool().unwrap_or(false),
+            }))
+        })
+    }
+}
+
+/// The decision port: iam's `Authorizer` over the Cedar artifacts generated
+/// from the same command contract the guard's registry resolves.
+struct CedarCommandAuthorizer {
+    /// The Cedar authorizer.
+    inner: aioverload_iam::authorizer::Authorizer,
+}
+
+impl CommandAuthorizer for CedarCommandAuthorizer {
+    fn authorize<'a>(
+        &'a self,
+        decision: &'a CommandDecision<'a>,
+    ) -> BoxFuture<'a, TestResult<CommandAuthorization>> {
+        Box::pin(async move {
+            let principal = aioverload_iam::principal::Principal {
+                id: decision.principal.id,
+                kind: match decision.principal.kind {
+                    PublisherKind::Human => PrincipalKind::Human,
+                    PublisherKind::Machine => PrincipalKind::Machine,
+                    PublisherKind::Agent => PrincipalKind::Agent,
+                },
+                name: decision.principal.id.to_string(),
+                roles: decision.principal.roles.iter().cloned().collect(),
+                scopes: decision.principal.scopes.iter().cloned().collect(),
+                on_behalf_of: decision.principal.on_behalf_of.as_ref().map(|actor| {
+                    aioverload_iam::principal::Actor {
+                        id: actor.id,
+                        kind: match actor.kind {
+                            PublisherKind::Human => PrincipalKind::Human,
+                            PublisherKind::Machine => PrincipalKind::Machine,
+                            PublisherKind::Agent => PrincipalKind::Agent,
+                        },
+                        delegation_id: actor.delegation_id,
+                    }
+                }),
+                disabled: false,
+            };
+            let resource = match decision.attributes {
+                Some(attributes) => aioverload_iam::authorizer::Resource::with_attributes(
+                    decision.resource_kind,
+                    decision.resource_id,
+                    aioverload_iam::resource::ResourceAttributes {
+                        owner: attributes.owner.clone(),
+                    },
+                ),
+                None => aioverload_iam::authorizer::Resource::new(
+                    decision.resource_kind,
+                    decision.resource_id,
+                ),
+            };
+            let context = aioverload_iam::authorizer::AuthContext {
+                actor: principal.on_behalf_of.clone(),
+                source: "nats".to_string(),
+                method: "NATS".to_string(),
+                path: decision.subject.to_string(),
+            };
+            let outcome = self
+                .inner
+                .authorize(&principal, decision.action, &resource, &context)
+                .await;
+            Ok(CommandAuthorization {
+                allowed: outcome.allowed,
+                reason: outcome.reason,
+            })
+        })
+    }
+}
+
+/// The audit port: records every decision, so the scenario asserts the exact
+/// attribution.
+#[derive(Default)]
+struct RecordingAudit {
+    /// The recorded events, in order.
+    events: Mutex<Vec<CommandAuditEvent>>,
+}
+
+impl RecordingAudit {
+    /// The recorded events, cloned out.
+    fn events(&self) -> Vec<CommandAuditEvent> {
+        self.events
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl CommandAuditSink for RecordingAudit {
+    fn audit<'a>(&'a self, event: &'a CommandAuditEvent) -> BoxFuture<'a, TestResult<()>> {
+        Box::pin(async move {
+            self.events
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(event.clone());
+            Ok(())
+        })
+    }
+}
+
+/// The in-memory idempotence store of the scenario: the completed outcomes,
+/// by command id.
+#[derive(Default)]
+struct InMemoryStore {
+    /// The records, by command id.
+    entries: Mutex<HashMap<Uuid, Vec<u8>>>,
+}
+
+impl IdempotencyStore for InMemoryStore {
+    fn begin<'a>(&'a self, command_id: Uuid) -> BoxFuture<'a, TestResult<CommandBegin>> {
+        Box::pin(async move {
+            let entries = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match entries.get(&command_id) {
+                Some(outcome) => Ok(CommandBegin::Replay(outcome.clone())),
+                None => Ok(CommandBegin::Fresh),
+            }
+        })
+    }
+
+    fn complete<'a>(
+        &'a self,
+        command_id: Uuid,
+        outcome: &'a [u8],
+    ) -> BoxFuture<'a, TestResult<()>> {
+        Box::pin(async move {
+            self.entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(command_id, outcome.to_vec());
+            Ok(())
+        })
+    }
+}
+
+/// The owner resolver of the scenario: the owning service's own data — a
+/// session's owner is the deployment owner, resolved fresh per decision.
+struct MapOwners {
+    /// Resource id → owner principal ids.
+    map: Mutex<HashMap<String, Vec<Uuid>>>,
+}
+
+impl MapOwners {
+    /// Sets the owners of one resource.
+    fn set(&self, id: Uuid, owners: Vec<Uuid>) {
+        self.map
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(id.to_string(), owners);
+    }
+}
+
+impl OwnerResolver for MapOwners {
+    fn resolve<'a>(
+        &'a self,
+        _kind: &'a str,
+        id: &'a str,
+    ) -> BoxFuture<'a, TestResult<Option<OwnerAttributes>>> {
+        Box::pin(async move {
+            Ok(self
+                .map
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(id)
+                .map(|owner| OwnerAttributes {
+                    owner: owner.clone(),
+                }))
+        })
+    }
+}
+
+/// The owner-gated command contract of the scenario: a harness session
+/// message — the exact shape the bridge relays to the harness session face.
+fn session_message_contract() -> CommandContract {
+    CommandContract {
+        domain: "harness".to_string(),
+        version: Version::V0,
+        kind: "session".to_string(),
+        verb: "message".to_string(),
+        action: "harness.sessions.message".to_string(),
+        resource_kind: "Session".to_string(),
+        who: CommandWho {
+            roles: Vec::new(),
+            owner: true,
+        },
+    }
+}
+
+/// A minter returning one pre-minted proof — a credential minted while the
+/// delegation was live, presented after the revocation.
+struct StaticMinter {
+    /// The pre-minted proof.
+    proof: String,
+}
+
+impl ProofMinter for StaticMinter {
+    fn mint<'a>(
+        &'a self,
+        _subject: &'a Subject,
+        _hash: &'a str,
+    ) -> BoxFuture<'a, TestResult<String>> {
+        Box::pin(async move { Ok(self.proof.clone()) })
+    }
+}
+
+/// Sends a command over the bus, retrying while the freshly spawned guard's
+/// subscription is still registering.
+async fn request_command_retry<Req, Res, M>(
+    bus: &EventBus,
+    subject: &Subject,
+    envelope: &EventEnvelope<Req>,
+    minter: &M,
+) -> TestResult<Res>
+where
+    Req: Serialize,
+    Res: serde::de::DeserializeOwned,
+    M: ProofMinter + ?Sized,
+{
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match bus.request_command(subject, envelope, minter).await {
+            Ok(response) => return Ok(response),
+            Err(error) => {
+                if error.to_string().contains("no responders")
+                    && std::time::Instant::now() < deadline
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_command_owner_gate_accepts_the_chain_and_refuses_its_absence() -> TestResult {
+    let (api, admin) = start_api_with(|_| (), true, axum::Router::new()).await?;
+    let ada = create_user(
+        &api,
+        &admin,
+        "ada-gate",
+        "pw-ada-gate",
+        &[],
+        &["events.sandbox", "events.agent"],
+    )
+    .await?;
+    let (_, delegation_id, agent_id) =
+        mint_delegation_full(&api, &ada, "ada-gate-agent", &["events.sandbox"]).await?;
+    let key = create_api_key(&api, &admin, agent_id, "agent-root").await?;
+
+    // The two tokens of the scenario: the chained exchange and the plain one.
+    let (status, body) = exchange_key(&api, &key, Some(delegation_id)).await?;
+    assert_eq!(status, 200, "the chained exchange issues: {body}");
+    let chained_token = body["token"].as_str().expect("token").to_string();
+    let (status, body) = exchange_key(&api, &key, None).await?;
+    assert_eq!(status, 200, "the plain exchange issues: {body}");
+    let plain_token = body["token"].as_str().expect("token").to_string();
+
+    // The consumer-side guard — the events command guard every NATS command
+    // face runs — over the real iam ports.
+    let nats_port = api
+        ._nats
+        .as_ref()
+        .expect("the nats container")
+        .get_host_port_ipv4(4222)
+        .await?;
+    let bus = EventBus::connect(format!("nats://127.0.0.1:{nats_port}").as_str()).await?;
+
+    // Session one belongs to ada; session two belongs to someone else.
+    let session_one = Uuid::now_v7();
+    let session_two = Uuid::now_v7();
+    let owners = Arc::new(MapOwners {
+        map: Mutex::new(HashMap::new()),
+    });
+    owners.set(session_one, vec![ada.principal_id]);
+    owners.set(session_two, vec![admin.principal_id]);
+
+    let contract = session_message_contract();
+    let route_contract = aioverload_iam::guard::RouteContract {
+        method: "NATS".to_string(),
+        path: contract.filter()?.to_string(),
+        operation_id: contract.action.clone(),
+        action: contract.action.clone(),
+        resource: aioverload_iam::guard::ResourceSpec {
+            kind: contract.resource_kind.clone(),
+            selector: aioverload_iam::guard::ResourceSelector::Literal {
+                id: "subject".to_string(),
+            },
+        },
+        access: aioverload_iam::guard::Access::SignedIn,
+        who: aioverload_iam::guard::Who {
+            roles: contract.who.roles.clone(),
+            self_resource: false,
+            owner: contract.who.owner,
+        },
+    };
+    let generated = aioverload_iam::policy_gen::generate(&[route_contract])?;
+    let policies = Arc::new(PolicyStore::new());
+    policies.reload(&generated.schema, &generated.policies)?;
+
+    let audit = Arc::new(RecordingAudit::default());
+    let guard = Arc::new(
+        CommandGuard::new(
+            CommandRegistry::new(vec![contract])?,
+            Arc::new(ApiProofVerifier {
+                verifier: api.verifier.clone(),
+            }),
+            Arc::new(HttpDelegationSource {
+                base: api.base.clone(),
+                token: admin.token.clone(),
+            }),
+            Arc::new(CedarCommandAuthorizer {
+                inner: aioverload_iam::authorizer::Authorizer::new(policies),
+            }),
+            audit.clone(),
+            Arc::new(InMemoryStore::default()),
+            "harness-test",
+        )
+        .with_owners(Some(owners)),
+    );
+    let filter = SubjectFilter::new("harness.v0.session.*.cmd.>")?;
+    let serving = guard.clone();
+    let serving_bus = bus.clone();
+    let serve_task = tokio::spawn(async move {
+        serving
+            .serve(
+                &serving_bus,
+                &filter,
+                "harness-owner-gate",
+                |request: CommandRequest<MessageCommand>| async move {
+                    Ok(MessageResponse {
+                        executed_by: request.principal.id,
+                    })
+                },
+            )
+            .await
+    });
+    // A fresh envelope per send: the command id is the idempotence key.
+    let envelope = || {
+        EventEnvelope::new(
+            "bridge-test",
+            MessageCommand {
+                content: "hello".to_string(),
+            },
+        )
+    };
+
+    let subject_one = command_subject(
+        "harness",
+        Version::V0,
+        "session",
+        session_one.to_string(),
+        "message",
+    )?;
+
+    // Absence of chain: the plain agent token mints a proof (iam's own guard
+    // lets it — the chain rule is the consumer's), and the owner gate refuses
+    // it: an agent always acts through a delegation.
+    let plain_minter = ApiProofMinter {
+        base: api.base.clone(),
+        token: plain_token,
+    };
+    let denied = request_command_retry::<_, MessageResponse, _>(
+        &bus,
+        &subject_one,
+        &envelope(),
+        &plain_minter,
+    )
+    .await;
+    let reason = denied
+        .expect_err("a chainless agent proof is refused")
+        .to_string();
+    assert!(
+        reason.contains("an agent always acts through a delegation"),
+        "the denial names the missing chain: {reason}"
+    );
+
+    // The chained proof passes: the chain verifies against iam's fresh
+    // introspection, the decision substitutes the delegator, and the owner
+    // arm names her — the handler sees the delegator, never the agent.
+    let chained_minter = ApiProofMinter {
+        base: api.base.clone(),
+        token: chained_token.clone(),
+    };
+    let response: MessageResponse =
+        request_command_retry(&bus, &subject_one, &envelope(), &chained_minter).await?;
+    assert_eq!(
+        response.executed_by, ada.principal_id,
+        "the handler sees the delegator, never the agent"
+    );
+
+    // The owner arm itself bites: the same valid chain on a session owned by
+    // someone else is denied.
+    let subject_two = command_subject(
+        "harness",
+        Version::V0,
+        "session",
+        session_two.to_string(),
+        "message",
+    )?;
+    let denied = request_command_retry::<_, MessageResponse, _>(
+        &bus,
+        &subject_two,
+        &envelope(),
+        &chained_minter,
+    )
+    .await;
+    let reason = denied
+        .expect_err("a foreign-owned session refuses the chain")
+        .to_string();
+    assert!(
+        reason.contains("no policy permits"),
+        "the owner clause is the denying arm: {reason}"
+    );
+
+    // A proof minted while the delegation is live, for one exact envelope.
+    let inflight = envelope();
+    let inflight_hash = sha256_hex(&serde_json::to_vec(&inflight)?);
+    let (status, body) = mint_proof(
+        &api,
+        &agent_client(&chained_token)?,
+        &json!({
+            "subject": subject_one.to_string(),
+            "payload_hash": inflight_hash,
+        }),
+    )
+    .await?;
+    assert_eq!(status, 200, "the live delegation mints: {body}");
+    let inflight_minter = StaticMinter {
+        proof: body["proof"].as_str().expect("the proof").to_string(),
+    };
+
+    // Revoke the delegation through the real route. Two cuts, both honest:
+    // the in-flight proof (minted pre-revoke, within its sixty seconds) is
+    // refused by the consumer guard on its fresh introspection...
+    let (status, _) = revoke(&api, &api.client(&ada), delegation_id).await?;
+    assert_eq!(status, 200);
+    let denied = request_command_retry::<_, MessageResponse, _>(
+        &bus,
+        &subject_one,
+        &inflight,
+        &inflight_minter,
+    )
+    .await;
+    let reason = denied.expect_err("a revoked chain is refused").to_string();
+    assert!(
+        reason.contains("the delegation was revoked"),
+        "the denial names the revocation: {reason}"
+    );
+
+    // ...and no new proof can be minted at all: iam's own guard refuses the
+    // mint on the same freshness path, before anything reaches the bus.
+    let denied = request_command_retry::<_, MessageResponse, _>(
+        &bus,
+        &subject_one,
+        &envelope(),
+        &chained_minter,
+    )
+    .await;
+    let reason = denied
+        .expect_err("the proof mint itself is refused")
+        .to_string();
+    assert!(
+        reason.contains("could not be minted"),
+        "the mint is refused upstream: {reason}"
+    );
+
+    // The decisions were audited with the real attribution: the allow names
+    // the agent as principal, the delegator as actor, the delegation record;
+    // the denials name their reasons.
+    let events = audit.events();
+    assert!(
+        events.iter().any(|event| {
+            event.kind == CommandAuditKind::Allow
+                && event.principal_id == Some(agent_id)
+                && event.actor_id == Some(ada.principal_id)
+                && event.delegation_id == Some(delegation_id)
+        }),
+        "the chained allow is audited with the real attribution: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event.kind == CommandAuditKind::Deny
+                && event
+                    .reason
+                    .contains("an agent always acts through a delegation")
+        }),
+        "the chainless denial is audited: {events:?}"
+    );
+    assert!(
+        events.iter().any(|event| {
+            event.kind == CommandAuditKind::Deny && event.reason.contains("revoked")
+        }),
+        "the revoked denial is audited: {events:?}"
+    );
+
+    serve_task.abort();
     Ok(())
 }

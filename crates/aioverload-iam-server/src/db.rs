@@ -449,6 +449,24 @@ impl Store {
         Ok(created.issued_at)
     }
 
+    /// Revokes one delegation, first writer wins: the revocation time when
+    /// this call revoked it, `None` when it was already revoked — the
+    /// original revocation is never moved, so a duplicate call is an
+    /// idempotent no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn revoke_delegation(&self, id: Uuid) -> SharedResult<Option<DateTime<Utc>>> {
+        let revoked = sqlx::query_file!("queries/delegation_revoke.sql", id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to revoke the delegation `{id}`: {e}"))?;
+        // A returned row always carries the fresh timestamp (the column was
+        // just set); no row means the delegation was already revoked.
+        Ok(revoked.and_then(|row| row.revoked_at))
+    }
+
     /// Loads a delegation with its delegator's kind, for the chain check.
     ///
     /// # Errors

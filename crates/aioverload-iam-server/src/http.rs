@@ -5,10 +5,16 @@
 //! The exchange is the only public door, and it honors its `publicBecause`:
 //! argon2id proofs, per-origin rate limiting, tokens that expire within
 //! minutes, and every attempt audited. Delegations mint an agent principal
-//! with a *strictly smaller* scope subset of the caller. NATS credentials
-//! derive their subject permissions from the target principal's scopes.
-//! Command proofs bind the caller — never another principal — to one exact
-//! command subject and one exact payload hash for at most sixty seconds.
+//! with a *strictly smaller* scope subset of the caller. An agent may name
+//! the delegation it acts through at exchange time (ADR-0019): the token
+//! then carries the on-behalf-of chain and the delegation's fresh scopes —
+//! never an implicit pick among several delegations. Revoking a delegation
+//! is the delegator's (or an org admin's) cut: the guard's per-request
+//! introspection denies the chain from the next call, and the chained
+//! exchange refuses to renew it. NATS credentials derive their subject
+//! permissions from the target principal's scopes. Command proofs bind the
+//! caller — never another principal — to one exact command subject and one
+//! exact payload hash for at most sixty seconds.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -44,6 +50,12 @@ pub struct ExchangeRequest {
     /// The local password, for humans.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    /// The delegation the agent acts through (ADR-0019): the issued token
+    /// carries the on-behalf-of chain and the delegation's fresh scopes.
+    /// Meaningful for an agent principal only, always validated against the
+    /// store — never an implicit pick among several delegations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delegation_id: Option<Uuid>,
 }
 
 /// A successful token exchange.
@@ -179,6 +191,13 @@ pub struct CommandProofResponse {
 /// Public because it must work before anyone is authenticated; keys are
 /// argon2id-hashed, requests are rate-limited, tokens expire within minutes
 /// and every exchange is audited.
+///
+/// An agent principal may name the delegation it acts through
+/// (`delegation_id`, ADR-0019): the delegation must belong to the
+/// authenticated agent and be active, unrevoked and unexpired, and the
+/// issued token then carries the on-behalf-of chain and the delegation's
+/// fresh scopes. Without the field the behavior is exactly the historical
+/// one — no delegation is ever picked implicitly.
 #[utoipa::path(
     post,
     path = "/v0/tokens/exchange",
@@ -187,9 +206,9 @@ pub struct CommandProofResponse {
     request_body = ExchangeRequest,
     responses(
         (status = 200, description = "The token and its principal", body = TokenResponse),
-        (status = 400, description = "No usable credential was provided"),
+        (status = 400, description = "No usable credential was provided, or a delegation was named for a non-agent principal"),
         (status = 401, description = "The credential was wrong"),
-        (status = 403, description = "The principal is disabled"),
+        (status = 403, description = "The principal is disabled, or the named delegation is unknown, foreign, revoked or expired"),
         (status = 429, description = "Too many attempts from this origin"),
     ),
     extensions(
@@ -225,11 +244,47 @@ pub async fn exchange(
 
     match authenticate(&state, &request).await {
         Ok(Ok(record)) => {
+            // The chained exchange (ADR-0019): an agent naming its
+            // delegation gets the on-behalf-of chain and the delegation's
+            // fresh scopes — validated against the store, never picked
+            // implicitly, and refused the moment the delegation is revoked
+            // (which is also what stops a revoked delegation's renewal).
+            let mut on_behalf_of = None;
+            let mut scopes = record.scopes.clone();
+            if let Some(delegation_id) = request.delegation_id {
+                match chained_exchange(&state, &record, delegation_id).await {
+                    Ok(Ok((actor, delegation_scopes))) => {
+                        on_behalf_of = Some(actor);
+                        scopes = delegation_scopes;
+                    }
+                    Ok(Err(denied)) => {
+                        audit_deny(
+                            &state,
+                            aioverload_iam::AuditEvent::new(AuditKind::Deny, SERVICE_NAME)
+                                .for_principal(record.id)
+                                .with_action("iam.token.exchange")
+                                .with_resource("Token::exchange")
+                                .with_reason(denied.reason.clone())
+                                .with_context("source", remote.to_string())
+                                .with_context("delegation_id", delegation_id.to_string()),
+                        )
+                        .await;
+                        return error_json(denied.status, denied.reason);
+                    }
+                    Err(error) => {
+                        tracing::error!(error = %error, "the delegation could not be checked");
+                        return error_json(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "the delegation could not be checked",
+                        );
+                    }
+                }
+            }
             let issued = match state.tokens.issue(TokenRequest {
                 subject: record.id,
                 kind: record.kind,
-                scopes: &record.scopes,
-                on_behalf_of: None,
+                scopes: &scopes,
+                on_behalf_of: on_behalf_of.clone(),
                 audience: None,
                 payload_hash: None,
                 ttl: state.config.token_ttl(),
@@ -243,18 +298,20 @@ pub async fn exchange(
                     );
                 }
             };
-            let audit = state
-                .audit
-                .audit(
-                    &aioverload_iam::AuditEvent::new(AuditKind::Allow, SERVICE_NAME)
-                        .for_principal(record.id)
-                        .with_action("iam.token.exchange")
-                        .with_resource(format!("Token::{}", record.id))
-                        .with_reason("credentials proven with argon2id")
-                        .with_context("kind", record.kind.to_string())
-                        .with_context("source", remote.to_string()),
-                )
-                .await;
+            let mut event = aioverload_iam::AuditEvent::new(AuditKind::Allow, SERVICE_NAME)
+                .for_principal(record.id)
+                .with_action("iam.token.exchange")
+                .with_resource(format!("Token::{}", record.id))
+                .with_reason("credentials proven with argon2id")
+                .with_context("kind", record.kind.to_string())
+                .with_context("source", remote.to_string());
+            if let Some(actor) = &on_behalf_of {
+                event = event.with_context("actor_id", actor.id.to_string());
+                if let Some(delegation_id) = actor.delegation_id {
+                    event = event.with_context("delegation_id", delegation_id.to_string());
+                }
+            }
+            let audit = state.audit.audit(&event).await;
             if let Err(error) = audit {
                 tracing::error!(error = %error, "the token exchange could not be audited");
                 return error_json(
@@ -269,7 +326,7 @@ pub async fn exchange(
                     expires_at: issued.expires_at,
                     principal_id: record.id,
                     kind: record.kind.to_string(),
-                    scopes: record.scopes.clone(),
+                    scopes,
                 }),
             )
                 .into_response()
@@ -402,6 +459,62 @@ async fn authenticate(
         status: StatusCode::BAD_REQUEST,
         reason: "provide an api_key, or a username and password".to_string(),
     }))
+}
+
+/// Validates the delegation an agent named at exchange time (ADR-0019): it
+/// must belong to the authenticated agent and be active, unrevoked and
+/// unexpired. Returns the on-behalf-of actor and the delegation's fresh
+/// scopes — the delegation record is the source of truth, never the token's
+/// claims, and never an implicit pick among several delegations.
+async fn chained_exchange(
+    state: &AppState,
+    record: &aioverload_iam::guard::PrincipalRecord,
+    delegation_id: Uuid,
+) -> SharedResult<Result<(Actor, Vec<String>), Denied>> {
+    if record.kind != aioverload_iam::principal::PrincipalKind::Agent {
+        return Ok(Err(Denied {
+            status: StatusCode::BAD_REQUEST,
+            reason: "a delegation_id is only meaningful for an agent principal".to_string(),
+        }));
+    }
+    let Some(delegation) = state.store.delegation(delegation_id).await? else {
+        return Ok(Err(Denied {
+            status: StatusCode::FORBIDDEN,
+            reason: "the delegation is unknown or belongs to another principal".to_string(),
+        }));
+    };
+    if delegation.agent_id != record.id {
+        // Uniform with the unknown case: no oracle on which delegations
+        // exist for other agents.
+        return Ok(Err(Denied {
+            status: StatusCode::FORBIDDEN,
+            reason: "the delegation is unknown or belongs to another principal".to_string(),
+        }));
+    }
+    if delegation.revoked_at.is_some() {
+        return Ok(Err(Denied {
+            status: StatusCode::FORBIDDEN,
+            reason: "the delegation was revoked".to_string(),
+        }));
+    }
+    if delegation.expires_at <= Utc::now() {
+        return Ok(Err(Denied {
+            status: StatusCode::FORBIDDEN,
+            reason: "the delegation expired".to_string(),
+        }));
+    }
+    let delegator_kind = delegation
+        .delegator_kind
+        .parse()
+        .map_err(|e| format!("the stored delegator kind is invalid: {e}"))?;
+    Ok(Ok((
+        Actor {
+            id: delegation.delegator_id,
+            kind: delegator_kind,
+            delegation_id: Some(delegation.id),
+        },
+        delegation.scopes,
+    )))
 }
 
 /// Mints a delegated agent token: the agent acts on behalf of the caller
@@ -598,6 +711,120 @@ pub async fn read_delegation(
     Authenticated(_caller): Authenticated,
     Path(id): Path<Uuid>,
 ) -> Response {
+    match state.store.introspection(id).await {
+        Ok(Some(row)) => (
+            StatusCode::OK,
+            Json(DelegationIntrospection {
+                delegation_id: row.id,
+                delegator_id: row.delegator_id,
+                agent_id: row.agent_id,
+                scopes: row.scopes,
+                created_at: row.issued_at,
+                expires_at: row.expires_at,
+                revoked: row.revoked_at.is_some(),
+                revoked_at: row.revoked_at,
+            }),
+        )
+            .into_response(),
+        Ok(None) => error_json(StatusCode::NOT_FOUND, "unknown delegation"),
+        Err(error) => error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
+/// Revokes one delegation: the delegator's (or an org admin's) cut of the
+/// authority it granted (ADR-0019). The guard's per-request introspection
+/// denies the chain from the next call, the chained exchange refuses to
+/// renew it, and agent scope derivation filters it — one write, every
+/// freshness path honors it.
+///
+/// Idempotent, first writer wins: revoking an already-revoked delegation
+/// succeeds again without moving the recorded revocation time.
+///
+/// The who-contract is the owner gate (the delegation's parties or an org
+/// admin), and the handler narrows it: revocation is the delegator's or an
+/// org admin's — never the agent's own.
+#[utoipa::path(
+    post,
+    path = "/v0/delegations/{id}/revoke",
+    operation_id = "revoke_delegation",
+    tag = "auth",
+    params(("id" = Uuid, Path, description = "The delegation id")),
+    responses(
+        (status = 200, description = "The delegation, revoked — idempotent: an already-revoked delegation answers the same state", body = DelegationIntrospection),
+        (status = 401, description = "No or invalid bearer token"),
+        (status = 403, description = "Not the delegator or an org admin"),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "iam.delegation.revoke",
+            "access": "signed_in",
+            "resource": {"kind": "Delegation", "selector": {"from": "path_param", "name": "id"}},
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+        }))
+    )
+)]
+pub async fn revoke_delegation(
+    State(state): State<Arc<AppState>>,
+    Authenticated(caller): Authenticated,
+    Path(id): Path<Uuid>,
+) -> Response {
+    // The guard's owner gate already proved the delegation exists and the
+    // caller is one of its parties or an org admin. Revocation is narrower:
+    // the delegator or an org admin — the agent never cuts its own chain
+    // here (its token simply dies with the delegation).
+    let row = match state.store.introspection(id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return error_json(StatusCode::NOT_FOUND, "unknown delegation"),
+        Err(error) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let admin = caller.roles.contains("org-admin");
+    if !admin && caller.id != row.delegator_id {
+        let reason = "only the delegator or an org admin revokes a delegation";
+        audit_deny(
+            &state,
+            aioverload_iam::AuditEvent::new(AuditKind::Deny, SERVICE_NAME)
+                .for_principal(caller.id)
+                .with_action("iam.delegation.revoke")
+                .with_resource(format!("Delegation::{id}"))
+                .with_reason(reason),
+        )
+        .await;
+        return error_json(StatusCode::FORBIDDEN, reason);
+    }
+    let revoked_at = match state.store.revoke_delegation(id).await {
+        Ok(revoked_at) => revoked_at,
+        Err(error) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    // Every call is audited: the effective revocation as `revoked`, the
+    // idempotent replay as the allow it is — neither carries anything
+    // secret, only the parties and the actor.
+    let mut event = match &revoked_at {
+        Some(_) => aioverload_iam::AuditEvent::new(AuditKind::Revoked, SERVICE_NAME)
+            .for_principal(row.delegator_id)
+            .with_action("iam.delegation.revoke")
+            .with_resource(format!("Delegation::{id}"))
+            .with_reason("the delegation was revoked"),
+        None => aioverload_iam::AuditEvent::new(AuditKind::Allow, SERVICE_NAME)
+            .for_principal(row.delegator_id)
+            .with_action("iam.delegation.revoke")
+            .with_resource(format!("Delegation::{id}"))
+            .with_reason("the delegation was already revoked"),
+    }
+    .with_context("agent_id", row.agent_id.to_string())
+    .with_context("delegator_id", row.delegator_id.to_string())
+    .with_context("actor_id", caller.id.to_string());
+    if let Some(revoked_at) = &revoked_at {
+        event = event.with_context("revoked_at", revoked_at.to_rfc3339());
+    }
+    if let Err(error) = state.audit.audit(&event).await {
+        tracing::error!(error = %error, "the delegation revocation could not be audited");
+        return error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the delegation revocation could not be recorded",
+        );
+    }
+    // The response is the fresh state, re-read so the idempotent replay
+    // surfaces the original revocation time, not this call's.
     match state.store.introspection(id).await {
         Ok(Some(row)) => (
             StatusCode::OK,

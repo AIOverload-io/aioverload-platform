@@ -39,6 +39,7 @@ pub const CONTRACT_EXTENSION: &str = "x-aioverload-contract";
         http::exchange,
         http::create_delegation,
         http::read_delegation,
+        http::revoke_delegation,
         http::mint_nats_credentials,
         http::mint_command_proof,
         admin::list_principals,
@@ -183,8 +184,8 @@ mod tests {
         let contracts = contracts()?;
         assert_eq!(
             contracts.len(),
-            11,
-            "the eleven planned endpoints carry eleven contracts"
+            12,
+            "the twelve planned endpoints carry twelve contracts"
         );
         for contract in &contracts {
             assert!(!contract.action.is_empty(), "{:?}", contract.path);
@@ -211,6 +212,7 @@ mod tests {
                 "POST /v0/api-keys",
                 "POST /v0/command-proofs",
                 "POST /v0/delegations",
+                "POST /v0/delegations/{id}/revoke",
                 "POST /v0/nats-credentials",
                 "POST /v0/principals",
                 "POST /v0/principals/{id}/roles",

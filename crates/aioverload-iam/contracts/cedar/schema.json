@@ -282,6 +282,21 @@
           }
         }
       },
+      "iam.delegation.revoke": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Delegation"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
       "iam.nats.mint": {
         "appliesTo": {
           "principalTypes": [

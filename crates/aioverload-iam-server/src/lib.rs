@@ -78,7 +78,7 @@ pub fn build_guard(state: &AppState) -> SharedResult<Arc<Guard>> {
     ))
 }
 
-/// The whole API behind the guard: the eleven planned routes plus the public
+/// The whole API behind the guard: the twelve planned routes plus the public
 /// OpenAPI document. A route mounted here without a declared contract is
 /// denied by the guard before any handler logic runs.
 ///
@@ -108,6 +108,10 @@ pub fn router_with_extra(
             axum::routing::post(http::create_delegation),
         )
         .route("/v0/delegations/{id}", get(http::read_delegation))
+        .route(
+            "/v0/delegations/{id}/revoke",
+            axum::routing::post(http::revoke_delegation),
+        )
         .route(
             "/v0/nats-credentials",
             axum::routing::post(http::mint_nats_credentials),
