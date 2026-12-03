@@ -152,6 +152,7 @@ async fn start_acl_nats(
         .and_then(|bindings| bindings.and_then(|bindings| bindings.first().cloned()))
         .and_then(|binding| binding.host_port)
         .ok_or("the ACL NATS container has no published port")?;
+    wait_nats_ready(&format!("127.0.0.1:{port}")).await?;
     Ok(Container {
         name: name.to_string(),
         port,

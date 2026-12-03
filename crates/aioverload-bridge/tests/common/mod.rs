@@ -170,9 +170,10 @@ pub async fn start_container(
     })
 }
 
-/// Starts a plain JetStream NATS and returns its localhost URL.
+/// Starts a plain JetStream NATS and returns its localhost URL, once the
+/// server answers its INFO banner (the docker-proxy window is retried).
 pub async fn start_nats(docker: &bollard::Docker, name: &str) -> TestResult<Container> {
-    start_container(
+    let container = start_container(
         docker,
         name,
         NATS_IMAGE,
@@ -180,7 +181,50 @@ pub async fn start_nats(docker: &bollard::Docker, name: &str) -> TestResult<Cont
         vec![],
         vec!["-js".into()],
     )
-    .await
+    .await?;
+    wait_nats_ready(&format!("127.0.0.1:{}", container.port)).await?;
+    Ok(container)
+}
+
+/// Waits until the NATS server at `addr` answers its INFO banner — the
+/// bounded readiness wait for the docker-proxy window: the published port
+/// can accept and close before the server binds, so a connection error, an
+/// empty banner or an EOF is retried (~40 × 250 ms), never a fixed sleep.
+/// Every `EventBus::connect` in the suites rides a `start_nats` /
+/// `start_acl_nats` that already waited, so the connect never sees the
+/// window.
+pub async fn wait_nats_ready(addr: &str) -> TestResult<()> {
+    let mut last = String::new();
+    for _ in 0..40 {
+        match nats_info_banner(addr).await {
+            Ok(()) => return Ok(()),
+            Err(reason) => {
+                last = reason;
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    }
+    Err(format!("the NATS server at {addr} never became ready: {last}").into())
+}
+
+/// One readiness attempt: dial, read the first line, expect the INFO
+/// banner the server sends before any auth.
+async fn nats_info_banner(addr: &str) -> Result<(), String> {
+    use tokio::io::AsyncBufReadExt;
+    let stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("the connection failed: {e}"))?;
+    let (read, _write) = stream.into_split();
+    let mut reader = tokio::io::BufReader::new(read);
+    let mut line = String::new();
+    let read = tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line)).await;
+    match read {
+        Ok(Ok(0)) => Err("the server closed before the INFO banner".to_string()),
+        Ok(Ok(_)) if line.starts_with("INFO") => Ok(()),
+        Ok(Ok(_)) => Err(format!("no INFO banner: {}", line.trim())),
+        Ok(Err(e)) => Err(format!("reading the banner failed: {e}")),
+        Err(_) => Err("the INFO banner never arrived".to_string()),
+    }
 }
 
 /// A principal's exchanged token.
