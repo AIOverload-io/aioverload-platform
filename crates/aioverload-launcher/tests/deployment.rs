@@ -17,6 +17,15 @@
 //! second turn, and the stop is graceful through the bridge with the forced
 //! R0 cleanup independent of it — proven once more with the bridge already
 //! dead.
+//!
+//! Prerequisite — the `aioverload-bridge:test` image, a Docker fixture
+//! (never a Cargo dependency): build it from a checkout of the public
+//! bridge repository with `tests/bridge.Dockerfile` (the exact commands
+//! live in that file's header). CI does it in the test job with the
+//! accepted bridge SHA pinned in `.github/workflows/ci.yml`; locally, build
+//! it once before `cargo test --test deployment`. The suite pushes the
+//! image to a throwaway registry and pins it into the launcher's
+//! `deployment.bridge_image` — platform-pinned, never caller-supplied.
 
 mod common;
 
