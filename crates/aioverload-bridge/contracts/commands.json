@@ -1,0 +1,82 @@
+{
+  "service": "bridge",
+  "domain": "bridge",
+  "version": "v0",
+  "kind": "deployment",
+  "stream": {
+    "name": "BRIDGE_CMD",
+    "retention": "workqueue",
+    "subjects": [
+      "bridge.v0.deployment.*.cmd.>"
+    ],
+    "duplicate_window_seconds": 900
+  },
+  "event_stream": {
+    "name": "BRIDGE_EVT",
+    "retention": "limits",
+    "subjects": [
+      "bridge.v0.deployment.*.evt.>"
+    ]
+  },
+  "reply_channel": {
+    "subject_pattern": "bridge.v0.deployment.<deployment_id>.evt.reply",
+    "description": "The correlated reply of every processed command (ok, replayed or honestly failed), as an envelope whose correlation_id is the command id and whose payload is the recorded command reply. Deliberately neither an _INBOX (the JetStream publish acknowledgement would race it on stream-captured subjects) nor a status subject (those carry bridge lifecycle): a caller subscribes here before publishing and matches its own command id. Best-effort: the in-memory dedup is a bounded shortcut, and redelivering the same envelope republishes the recorded reply while the bridge process lives."
+  },
+  "output_channel": {
+    "subject_pattern": "bridge.v0.deployment.<deployment_id>.evt.output",
+    "description": "The agent's output, one event per chunk (D1: wire output frames as they arrive; D2: the harness session events of the turn), each envelope carrying correlation_id and causation_id of the command that caused it."
+  },
+  "status_channel": {
+    "subject_pattern": "bridge.v0.deployment.<deployment_id>.evt.status",
+    "description": "The bridge and agent lifecycle: ready, agent_connected, agent_disconnected, stopping."
+  },
+  "commands": [
+    {
+      "subject_filter": "bridge.v0.deployment.*.cmd.message",
+      "verb": "message",
+      "action": "bridge.deployments.message",
+      "resource_kind": "BridgeDeployment",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "MessageCommand",
+        "description": "The `message` command payload: one user message. The command id is the\nenvelope id; the deployment id is the subject's.",
+        "type": "object",
+        "properties": {
+          "content": {
+            "description": "The message text.",
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "content"
+        ]
+      }
+    },
+    {
+      "subject_filter": "bridge.v0.deployment.*.cmd.stop",
+      "verb": "stop",
+      "action": "bridge.deployments.stop",
+      "resource_kind": "BridgeDeployment",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "StopCommand",
+        "description": "The `stop` command payload: empty — the subject names everything, the\nenvelope id is the command id.",
+        "type": "object",
+        "additionalProperties": false
+      }
+    }
+  ]
+}

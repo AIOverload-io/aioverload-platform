@@ -1,0 +1,55 @@
+[package]
+name = "aioverload-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+description = "The AiOverload bridge sidecar: exactly one per agent deployment, the only credentialed path between the agent and the platform — one versioned JSON-lines wire protocol toward the agent, the guarded bridge.v0 NATS command face toward the platform (ADR-0015, ADR-0019)."
+
+[dependencies]
+aioverload-shared = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-shared.git" }
+aioverload-events = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-events.git" }
+aioverload-iam = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+schemars = { version = "1.2.3", features = ["uuid1", "chrono04"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+uuid = { version = "1", features = ["v7", "serde"] }
+
+[dev-dependencies]
+aioverload-iam-server = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
+axum = { version = "0.8", features = ["json"] }
+# The integration tests start real Postgres and NATS containers through
+# bollard itself — the org's precedent (the sandbox's full-stack test).
+bollard = "0.22"
+# Only to create the per-test databases (CREATE DATABASE) the in-process
+# iam boots against — the sandbox suite's pattern.
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "postgres",
+    "runtime-tokio",
+    "tls-rustls",
+] }
+# Only for the raw republish helper (a duplicate delivery past the stream's
+# Nats-Msg-Id dedup, and the wrong-audience proof) — the guard's own
+# transport, driven by hand in tests.
+async-nats = "0.50"
+# Only for the ACL suite's config upload into the scratch NATS image (the
+# spike's tar pattern).
+tar = "0.4"
+bytes = "1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"

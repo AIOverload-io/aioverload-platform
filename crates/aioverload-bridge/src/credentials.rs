@@ -1,0 +1,474 @@
+//! The deployment credential, in memory only (ADR-0019 §4).
+//!
+//! A D2 bridge holds the deployment principal's API key (injected at
+//! composition, never persisted, never logged) and turns it into short-lived
+//! tokens and per-command proofs:
+//!
+//! - **Exchange** — `POST /v0/tokens/exchange` with the API key and the
+//!   `delegation_id` from the config. The `delegation_id` field is the
+//!   chained exchange of ADR-0019 decision 5: once the iam lane publishes
+//!   it, iam verifies the delegation belongs to the key's principal and
+//!   issues the token with `on_behalf_of = X` and the delegation's fresh
+//!   scopes — which is exactly what the harness owner gate checks at
+//!   runtime. The field is additive: today's iam ignores unknown request
+//!   fields, so this client is forward-compatible, and the renewal path is
+//!   tested against a fake iam honoring the contract (the live
+//!   chained-exchange proof lands with the iam lane, not before).
+//! - **Renewal at half-life** — a [`TokenManager`] re-exchanges when half
+//!   the token's lifetime has elapsed, keeping the old token until the new
+//!   one is in hand. A revoked delegation denies the next exchange, so
+//!   renewal dies with the delegation and the bridge's commands start
+//!   failing honestly at the proof mint.
+//! - **Proof mint** — `POST /v0/command-proofs` per command: a ≤ 60 s PASETO
+//!   proof bound to the exact subject and payload hash, carried as the
+//!   `x-aioverload-publisher-proof` header by the events bus.
+//!
+//! Nothing token-shaped is ever written to disk, logs, events, JetStream or
+//! artifacts: the API key and the tokens live behind [`Secret`] and plain
+//! `String`s that no `Debug` impl prints, and the errors this module
+//! returns never carry credential material (reqwest errors do not echo
+//! authorization headers).
+
+use std::fmt;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use aioverload_events::command::{BoxFuture, ProofMinter};
+use aioverload_events::subject::Subject;
+use aioverload_shared::SharedResult;
+use aioverload_shared::tracing;
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::config::Secret;
+
+/// The exchange request: the API key plus the optional `delegation_id` of
+/// the chained exchange (ADR-0019 decision 5 — honored by iam once the iam
+/// lane publishes; ignored by earlier iam builds).
+#[derive(Debug, Clone, Serialize)]
+struct ExchangeRequest<'a> {
+    /// The deployment principal's API key.
+    api_key: &'a str,
+    /// The delegation the issued token chains to, when the composition
+    /// named one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    delegation_id: Option<Uuid>,
+}
+
+/// A successful token exchange, as iam answers it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExchangedToken {
+    /// The opaque PASETO v4 public token.
+    pub token: String,
+    /// When the token expires.
+    pub expires_at: DateTime<Utc>,
+    /// The principal the token speaks for.
+    pub principal_id: Uuid,
+    /// The scopes the token grants.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+/// The proof mint request: bind a short-lived proof to one exact command
+/// subject and one exact payload hash (ADR-0016).
+#[derive(Debug, Clone, Serialize)]
+struct ProofRequest<'a> {
+    /// The exact command subject; becomes the `aud` claim.
+    subject: &'a str,
+    /// The lowercase hex sha256 of the exact payload bytes; becomes the
+    /// `payload_hash` claim.
+    payload_hash: &'a str,
+    /// How long the proof lives, in seconds; iam clamps it to its maximum.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl_seconds: Option<u64>,
+}
+
+/// A minted command proof, as iam answers it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct MintedProof {
+    /// The opaque PASETO v4 public proof token.
+    pub proof: String,
+    /// When the proof expires.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// The iam API client of the bridge: the exchange and the proof mint, with
+/// bounded timeouts. Holds no credential itself.
+#[derive(Clone)]
+pub struct IamClient {
+    /// The HTTP client, built with short timeouts: a hung iam fails fast
+    /// instead of stalling the relay.
+    http: reqwest::Client,
+    /// The iam API base URL.
+    base: reqwest::Url,
+}
+
+impl fmt::Debug for IamClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IamClient")
+            .field("base", &self.base)
+            .finish_non_exhaustive()
+    }
+}
+
+impl IamClient {
+    /// Builds the client for an iam API at `iam_url`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the URL is invalid or the HTTP client cannot
+    /// be built.
+    pub fn new(iam_url: &str, connect_timeout: Duration, timeout: Duration) -> SharedResult<Self> {
+        let mut base = reqwest::Url::parse(iam_url)
+            .map_err(|e| format!("the configured iam URL `{iam_url}` is invalid: {e}"))?;
+        base.path_segments_mut()
+            .map_err(|_| format!("the configured iam URL `{iam_url}` is invalid"))?
+            .pop_if_empty();
+        let http = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .timeout(timeout)
+            .build()
+            .map_err(|e| format!("failed to build the iam API client: {e}"))?;
+        Ok(IamClient { http, base })
+    }
+
+    /// Exchanges the API key for a token, naming the delegation the token
+    /// must chain to (the chained exchange, ADR-0019 decision 5).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when iam refuses (a wrong key, a revoked or foreign
+    /// delegation) or cannot be reached. The error never carries the key.
+    pub async fn exchange(
+        &self,
+        api_key: &str,
+        delegation_id: Option<Uuid>,
+    ) -> SharedResult<ExchangedToken> {
+        let url = self
+            .base
+            .join("v0/tokens/exchange")
+            .map_err(|e| format!("the iam exchange URL does not build: {e}"))?;
+        let response = self
+            .http
+            .post(url)
+            .json(&ExchangeRequest {
+                api_key,
+                delegation_id,
+            })
+            .send()
+            .await
+            .map_err(|e| format!("the token exchange could not reach iam: {e}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("the token exchange was refused ({status})").into());
+        }
+        response
+            .json::<ExchangedToken>()
+            .await
+            .map_err(|e| format!("the token exchange answer does not parse: {e}").into())
+    }
+
+    /// Mints one command proof with the current token. The proof is a
+    /// credential until expiry: it is returned, never logged or persisted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when iam refuses (an expired token, a dead
+    /// delegation) or cannot be reached. The error never carries the token
+    /// or the proof.
+    pub async fn mint_proof(
+        &self,
+        token: &str,
+        subject: &str,
+        payload_hash: &str,
+        ttl_seconds: Option<u64>,
+    ) -> SharedResult<MintedProof> {
+        let url = self
+            .base
+            .join("v0/command-proofs")
+            .map_err(|e| format!("the iam command-proofs URL does not build: {e}"))?;
+        let response = self
+            .http
+            .post(url)
+            .bearer_auth(token)
+            .json(&ProofRequest {
+                subject,
+                payload_hash,
+                ttl_seconds,
+            })
+            .send()
+            .await
+            .map_err(|e| format!("the proof mint could not reach iam: {e}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("the proof mint was refused ({status})").into());
+        }
+        response
+            .json::<MintedProof>()
+            .await
+            .map_err(|e| format!("the proof mint answer does not parse: {e}").into())
+    }
+}
+
+/// The current token and when it was issued — the renewal schedule is
+/// derived from the pair, never from a configured TTL.
+#[derive(Clone)]
+struct CurrentToken {
+    /// The opaque token.
+    token: String,
+    /// When the token was issued (the exchange's answer time).
+    issued_at: DateTime<Utc>,
+    /// When the token expires.
+    expires_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for CurrentToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CurrentToken")
+            .field("token", &"***")
+            .field("issued_at", &self.issued_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// The D2 deployment credential in memory: the API key, the current token,
+/// and the renewal loop that re-exchanges at half-life (ADR-0019 §4). The
+/// `ProofMinter` port of the events bus is implemented over the current
+/// token, so every relayed harness command carries a fresh ≤ 60 s proof.
+pub struct TokenManager {
+    /// The iam client.
+    client: IamClient,
+    /// The deployment principal's API key — memory only, never printed.
+    api_key: Secret,
+    /// The delegation the chained exchange names.
+    delegation_id: Uuid,
+    /// The current token.
+    current: RwLock<CurrentToken>,
+}
+
+impl fmt::Debug for TokenManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenManager")
+            .field("client", &self.client)
+            .field("api_key", &"***")
+            .field("delegation_id", &self.delegation_id)
+            .field(
+                "current",
+                &self
+                    .current
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .expires_at,
+            )
+            .finish()
+    }
+}
+
+impl TokenManager {
+    /// Performs the initial exchange and returns the manager. The token
+    /// chains to `delegation_id`, so its proofs carry `on_behalf_of = X`
+    /// once the iam lane publishes the chained exchange.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the initial exchange fails — the bridge fails
+    /// fast at boot rather than serving with a dead credential.
+    pub async fn boot(
+        client: IamClient,
+        api_key: Secret,
+        delegation_id: Uuid,
+    ) -> SharedResult<Arc<Self>> {
+        let exchanged = client
+            .exchange(api_key.expose(), Some(delegation_id))
+            .await?;
+        tracing::info!(
+            principal = %exchanged.principal_id,
+            expires_at = %exchanged.expires_at,
+            "the deployment credential exchanged its first token"
+        );
+        Ok(Arc::new(TokenManager {
+            client,
+            api_key,
+            delegation_id,
+            current: RwLock::new(CurrentToken {
+                token: exchanged.token,
+                issued_at: Utc::now(),
+                expires_at: exchanged.expires_at,
+            }),
+        }))
+    }
+
+    /// The current token, for the proof mint.
+    fn token(&self) -> String {
+        self.current
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .token
+            .clone()
+    }
+
+    /// When the current token expires.
+    #[must_use]
+    pub fn expires_at(&self) -> DateTime<Utc> {
+        self.current
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .expires_at
+    }
+
+    /// When the renewal loop re-exchanges: half the current token's
+    /// lifetime, from its issue.
+    fn renewal_at(&self) -> DateTime<Utc> {
+        let current = self
+            .current
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lifetime = current.expires_at - current.issued_at;
+        current.issued_at + lifetime / 2
+    }
+
+    /// Spawns the renewal loop: sleep until half-life, re-exchange, repeat.
+    /// A failed renewal keeps the old token and retries after a bounded
+    /// backoff; once the token expires without a renewal, proof mints fail
+    /// honestly (a revoked delegation is exactly this path — ADR-0019 §4:
+    /// renewal dies with the delegation). The loop ends when the manager is
+    /// dropped (the task holds a weak reference).
+    pub fn spawn_renewal(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                let wait = (manager.renewal_at() - Utc::now())
+                    .to_std()
+                    .unwrap_or(Duration::ZERO);
+                drop(manager);
+                tokio::time::sleep(wait).await;
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                match manager
+                    .client
+                    .exchange(manager.api_key.expose(), Some(manager.delegation_id))
+                    .await
+                {
+                    Ok(exchanged) => {
+                        tracing::info!(
+                            expires_at = %exchanged.expires_at,
+                            "the deployment credential renewed its token"
+                        );
+                        *manager
+                            .current
+                            .write()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = CurrentToken {
+                            token: exchanged.token,
+                            issued_at: Utc::now(),
+                            expires_at: exchanged.expires_at,
+                        };
+                    }
+                    Err(error) => {
+                        let retry = (manager
+                            .current
+                            .read()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .expires_at
+                            - Utc::now())
+                        .to_std()
+                        .unwrap_or(Duration::ZERO);
+                        let retry = (retry / 4).max(Duration::from_secs(1));
+                        tracing::warn!(
+                            error = %error,
+                            retry_in = ?retry,
+                            "the token renewal failed; the current token stands until it expires"
+                        );
+                        tokio::time::sleep(retry).await;
+                    }
+                }
+            }
+        })
+    }
+}
+
+impl ProofMinter for TokenManager {
+    /// Mints the per-command proof with the current token: the events bus
+    /// hands the exact subject and payload hash, iam binds the proof to
+    /// them for at most sixty seconds.
+    fn mint<'a>(
+        &'a self,
+        subject: &'a Subject,
+        payload_hash: &'a str,
+    ) -> BoxFuture<'a, SharedResult<String>> {
+        Box::pin(async move {
+            let minted = self
+                .client
+                .mint_proof(&self.token(), &subject.to_string(), payload_hash, None)
+                .await?;
+            Ok(minted.proof)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The token manager's Debug never prints the API key or the token.
+    #[test]
+    fn the_token_manager_debug_redacts_everything() {
+        let manager = TokenManager {
+            client: IamClient::new(
+                "http://127.0.0.1:8080",
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+            )
+            .expect("the client builds"),
+            api_key: Secret::new("aio_01933b7e_supersecret"),
+            delegation_id: Uuid::now_v7(),
+            current: RwLock::new(CurrentToken {
+                token: "v4.public.supersecrettoken".to_string(),
+                issued_at: Utc::now(),
+                expires_at: Utc::now() + chrono::Duration::minutes(15),
+            }),
+        };
+        let rendered = format!("{manager:?}");
+        assert!(
+            !rendered.contains("aio_01933b7e_supersecret"),
+            "the API key leaks: {rendered}"
+        );
+        assert!(
+            !rendered.contains("v4.public.supersecrettoken"),
+            "the token leaks: {rendered}"
+        );
+        assert!(rendered.contains("***"), "the redaction marker shows");
+    }
+
+    /// The renewal schedule is half the token's lifetime from its issue.
+    #[test]
+    fn renewal_happens_at_half_life() {
+        let issued = Utc::now();
+        let manager = TokenManager {
+            client: IamClient::new(
+                "http://127.0.0.1:8080",
+                Duration::from_millis(100),
+                Duration::from_millis(100),
+            )
+            .expect("the client builds"),
+            api_key: Secret::new("key"),
+            delegation_id: Uuid::now_v7(),
+            current: RwLock::new(CurrentToken {
+                token: "token".to_string(),
+                issued_at: issued,
+                expires_at: issued + chrono::Duration::minutes(10),
+            }),
+        };
+        let renewal = manager.renewal_at();
+        let expected = issued + chrono::Duration::minutes(5);
+        assert!(
+            (renewal - expected).num_seconds().abs() <= 1,
+            "the renewal lands at half-life: {renewal} vs {expected}"
+        );
+    }
+}
