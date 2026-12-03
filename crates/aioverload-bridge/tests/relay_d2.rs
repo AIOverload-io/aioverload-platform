@@ -6,25 +6,23 @@
 //! The harness face is a test double honoring the committed harness
 //! command contract (`harness.v0.session.<sid>.cmd.*`, replies on
 //! `...evt.reply` with the turn events in the reply value) — the real
-//! harness daemon joins in the acceptance lane, once the iam lane's
-//! chained exchange is published. What is proven here, for real:
+//! harness daemon joins in the acceptance lane. What is proven here, for
+//! real, against the published iam (d4c1baf):
 //!
 //! - the production credential mechanics: the deployment principal's API
-//!   key exchanges through iam's real `POST /v0/tokens/exchange` (the
-//!   client sends the `delegation_id` of the chained exchange — additive,
-//!   ignored by today's iam), and every relayed command carries a proof
-//!   minted by iam's real `POST /v0/command-proofs`, bound to the exact
-//!   harness subject;
+//!   key exchanges through iam's real `POST /v0/tokens/exchange` with the
+//!   `delegation_id` of the chained exchange — the issued token carries
+//!   the real `on_behalf_of` chain (the owner, the delegation record) and
+//!   the delegation's fresh scopes — and every relayed command carries a
+//!   proof minted by iam's real `POST /v0/command-proofs`, bound to the
+//!   exact harness subject and carrying the same chain;
+//! - the renewal at half-life against the real iam: a short-lived token
+//!   rotates, and the renewed token's proofs still carry the chain;
 //! - the same command id rides the harness envelope, so the harness
 //!   journal is the authoritative dedup (ADR-0019 §3);
 //! - the correlated reply drives the bridge's reply, and the turn events
 //!   are republished as the deployment's `evt.output`, causally chained;
-//! - the bounded wait fails honestly when the harness face is silent;
-//! - the chained-token compatibility: a proof minted from the existing
-//!   `POST /v0/delegations` agent token carries `on_behalf_of` = the owner
-//!   and the delegation id — exactly the claims the harness owner gate
-//!   needs, available today (the real-time compatible path the round's
-//!   brief names).
+//! - the bounded wait fails honestly when the harness face is silent.
 
 mod common;
 
@@ -216,6 +214,12 @@ struct D2Stack {
 /// route), and the deployment principal's API key (the admin route) — the
 /// slice's issuance chain with the existing iam routes only.
 async fn boot_d2(run: &str) -> TestResult<D2Stack> {
+    boot_d2_with_token_ttl(run, 900).await
+}
+
+/// The same stack with a custom iam token ttl — the renewal proof uses a
+/// short one so the half-life renewal is observable in seconds.
+async fn boot_d2_with_token_ttl(run: &str, token_ttl_seconds: u64) -> TestResult<D2Stack> {
     let docker = bollard::Docker::connect_with_defaults()?;
     let mut cleanup = Cleanup::new(docker.clone());
     let postgres = start_container(
@@ -231,7 +235,8 @@ async fn boot_d2(run: &str) -> TestResult<D2Stack> {
     let nats = start_nats(&docker, &format!("bridge-d2-nats-{run}")).await?;
     cleanup.track(&nats.name);
     let nats_url = format!("nats://127.0.0.1:{}", nats.port);
-    let iam = boot_iam(&nats_url, &postgres.port, run).await?;
+    let iam =
+        boot_iam_with_token_ttl(&nats_url, None, &postgres.port, run, token_ttl_seconds).await?;
     let bus = EventBus::connect(nats_url.as_str()).await?;
     // the owner holds two seeded scopes, so the delegation can be a
     // strictly smaller subset (the harness owner gate checks the chain,
@@ -280,10 +285,9 @@ async fn the_d2_relay_uses_the_same_command_id_with_bound_proofs() -> TestResult
     )
     .await?;
 
-    // the documented seam, asserted honestly: today's iam ignores the
-    // chained exchange's delegation_id, so the exchanged token carries no
-    // on_behalf_of yet — the iam lane's chained exchange is what makes the
-    // real harness owner gate pass (the compatible path is proven below)
+    // the chained exchange is live (iam d4c1baf): the exchanged token
+    // carries the real chain — the owner as the on-behalf-of actor, the
+    // delegation record, and the delegation's fresh scopes
     let exchanged = client
         .exchange(&stack.api_key, Some(stack.delegation.delegation_id))
         .await?;
@@ -291,9 +295,18 @@ async fn the_d2_relay_uses_the_same_command_id_with_bound_proofs() -> TestResult
         aioverload_iam::token::TokenVerifier::from_public_key(&stack.iam.signing_public)?;
     let claims = verifier.verify(&exchanged.token)?;
     assert_eq!(claims.subject, stack.delegation.agent_id);
-    assert!(
-        claims.on_behalf_of.is_none(),
-        "today's exchange issues no chain — the iam lane's chained exchange closes this seam"
+    let actor = claims
+        .on_behalf_of
+        .expect("the chained exchange carries the on-behalf-of chain");
+    assert_eq!(actor.id, stack.owner.principal_id, "the on-behalf-of owner");
+    assert_eq!(
+        actor.delegation_id,
+        Some(stack.delegation.delegation_id),
+        "the delegation record the harness guard introspects"
+    );
+    assert_eq!(
+        claims.scopes, stack.delegation.scopes,
+        "the delegation's fresh scopes ride the exchanged token"
     );
 
     // the relay, over the production credential
@@ -331,6 +344,14 @@ async fn the_d2_relay_uses_the_same_command_id_with_bound_proofs() -> TestResult
         "the proof is bound to the exact harness subject"
     );
     assert_eq!(claims.subject, stack.delegation.agent_id);
+    // the proof the harness face verified carries the chain too — minted
+    // from the chained token, exactly what the harness owner gate needs
+    let actor = claims
+        .on_behalf_of
+        .expect("the relayed proof carries the chain");
+    assert_eq!(actor.id, stack.owner.principal_id);
+    assert_eq!(actor.delegation_id, Some(stack.delegation.delegation_id));
+    assert_eq!(claims.scopes, stack.delegation.scopes);
 
     // the turn events were republished as the deployment's outputs,
     // causally chained to the command
@@ -437,5 +458,60 @@ async fn the_delegation_token_carries_the_chain_the_owner_gate_needs() -> TestRe
         claims.scopes, stack.delegation.scopes,
         "the delegation's fresh scopes ride the proof"
     );
+    Ok(())
+}
+
+/// The renewal against the real iam (d4c1baf): with a two-second token,
+/// the manager re-exchanges at half-life, the token rotates, and the
+/// renewed token still carries the chain — the relay keeps working across
+/// the renewal.
+#[tokio::test]
+async fn the_token_renews_at_half_life_against_the_real_iam() -> TestResult<()> {
+    let run = Uuid::now_v7().simple().to_string();
+    let stack = boot_d2_with_token_ttl(&run, 2).await?;
+    let harness = FakeHarness::boot(&stack.bus, &stack.iam, stack.session_id, &run).await?;
+    let client = IamClient::new(
+        &stack.iam.base,
+        Duration::from_millis(2000),
+        Duration::from_millis(5000),
+    )?;
+    let manager = TokenManager::boot(
+        client,
+        aioverload_bridge::config::Secret::new(&stack.api_key),
+        stack.delegation.delegation_id,
+    )
+    .await?;
+    let first_expiry = manager.expires_at();
+    let renewal = manager.spawn_renewal();
+
+    // the half-life renewal re-exchanges against the real iam
+    wait_for("the half-life renewal", Duration::from_secs(6), || {
+        manager.expires_at() > first_expiry
+    })
+    .await?;
+
+    // the renewed token still carries the chain: a relayed command's proof
+    // verifies with the on-behalf-of owner and the delegation's scopes
+    let events = BridgeEvents::new(stack.bus.clone(), stack.deployment_id, "bridge-service");
+    let relay = HarnessRelay::new(
+        stack.session_id,
+        stack.bus.clone(),
+        manager,
+        events,
+        Duration::from_millis(3000),
+    );
+    let command_id = Uuid::now_v7();
+    relay
+        .message(command_id, "after renewal".to_string())
+        .await
+        .expect("the relay succeeds after the renewal");
+    let claims = harness.first_claims();
+    let actor = claims
+        .on_behalf_of
+        .expect("the renewed token's proof carries the chain");
+    assert_eq!(actor.id, stack.owner.principal_id);
+    assert_eq!(actor.delegation_id, Some(stack.delegation.delegation_id));
+    assert_eq!(claims.scopes, stack.delegation.scopes);
+    renewal.abort();
     Ok(())
 }

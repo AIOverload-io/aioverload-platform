@@ -208,8 +208,27 @@ pub struct Iam {
 
 /// Boots the real iam in-process against a fresh database on the given
 /// Postgres port, with its audit subscriber on the given bus — the sandbox
-/// command suite's composition.
-pub async fn boot_iam(nats_url: &str, pg_port: &str, run: &str) -> TestResult<Iam> {
+/// command suite's composition. `nats_auth` presents a user/password
+/// credential when the bus enforces ACLs (the audit publisher's bus is
+/// also the audit subscriber's, so one credential covers both).
+pub async fn boot_iam(
+    nats_url: &str,
+    nats_auth: Option<(&str, &str)>,
+    pg_port: &str,
+    run: &str,
+) -> TestResult<Iam> {
+    boot_iam_with_token_ttl(nats_url, nats_auth, pg_port, run, 900).await
+}
+
+/// The same boot with a custom token ttl — the renewal proofs use a short
+/// one so the half-life renewal is observable in seconds.
+pub async fn boot_iam_with_token_ttl(
+    nats_url: &str,
+    nats_auth: Option<(&str, &str)>,
+    pg_port: &str,
+    run: &str,
+    token_ttl_seconds: u64,
+) -> TestResult<Iam> {
     use aioverload_iam_server::policy_gen;
     use aioverload_iam_server::state::{AppState as IamState, Config, SERVICE_NAME, ServerAudit};
 
@@ -261,15 +280,20 @@ pub async fn boot_iam(nats_url: &str, pg_port: &str, run: &str) -> TestResult<Ia
     let (signing_secret, signing_public) = authority.to_config();
     let mut config = Config::default();
     config.db.url = iam_db_url.clone();
-    config.token.ttl_seconds = 900;
+    config.token.ttl_seconds = token_ttl_seconds;
     config.token.signing_key = Some(signing_secret);
     config.token.signing_public_key = Some(signing_public.clone());
     config.policy.reload_seconds = 3600;
     config.exchange.rate_limit_per_minute = 100;
     config.nats.url = Some(nats_url.to_string());
     config.validate()?;
+    let mut audit_bus_options = aioverload_events::BusOptions::new(nats_url.to_string());
+    if let Some((user, password)) = nats_auth {
+        audit_bus_options =
+            audit_bus_options.with_user_and_password(user.to_string(), password.to_string());
+    }
     let publisher = aioverload_iam::audit::AuditPublisher::new(
-        EventBus::connect(nats_url).await?,
+        EventBus::connect(audit_bus_options).await?,
         SERVICE_NAME,
     );
     let policies = Arc::new(aioverload_iam::policy::PolicyStore::new());
@@ -736,9 +760,12 @@ impl Drop for BridgeHandle {
 /// The test composition of one D1 bridge, mirroring the daemon's `run`:
 /// the same guard assembly, the same relay, the same durable face — over
 /// the test's bus and iam. The listener binds an ephemeral localhost port.
+/// `nats_auth` presents the bridge's scoped user/password credential when
+/// the bus enforces ACLs.
 #[allow(clippy::too_many_arguments)]
 pub async fn boot_bridge_d1(
     nats_url: &str,
+    nats_auth: Option<(&str, &str)>,
     iam: &Iam,
     deployment_id: Uuid,
     owner_id: Uuid,
@@ -750,10 +777,12 @@ pub async fn boot_bridge_d1(
     use aioverload_bridge::face;
     use aioverload_bridge::relay;
 
-    let bus = EventBus::connect(
-        aioverload_events::BusOptions::new(nats_url.to_string()).with_name(face::SERVICE),
-    )
-    .await?;
+    let mut bus_options =
+        aioverload_events::BusOptions::new(nats_url.to_string()).with_name(face::SERVICE);
+    if let Some((user, password)) = nats_auth {
+        bus_options = bus_options.with_user_and_password(user.to_string(), password.to_string());
+    }
+    let bus = EventBus::connect(bus_options).await?;
     let (schema, policies) = face::committed_cedar()?;
     let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
     policy_store.reload(&schema, &policies)?;

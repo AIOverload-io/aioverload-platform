@@ -120,7 +120,7 @@ async fn boot_face(run: &str) -> TestResult<FaceStack> {
     let nats = start_nats(&docker, &format!("bridge-face-nats-{run}")).await?;
     cleanup.track(&nats.name);
     let nats_url = format!("nats://127.0.0.1:{}", nats.port);
-    let iam = boot_iam(&nats_url, &postgres.port, run).await?;
+    let iam = boot_iam(&nats_url, None, &postgres.port, run).await?;
     let bus = EventBus::connect(nats_url.as_str()).await?;
 
     let owner = create_principal(&iam, "owner", "owner-pass", &[]).await?;
@@ -129,6 +129,7 @@ async fn boot_face(run: &str) -> TestResult<FaceStack> {
     let (stream, evt_stream) = streams(run);
     let bridge = boot_bridge_d1(
         &nats_url,
+        None,
         &iam,
         deployment_id,
         owner.principal_id,
@@ -468,7 +469,7 @@ async fn commands_wait_for_a_down_bridge() -> TestResult<()> {
     let nats = start_nats(&docker, &format!("bridge-down-nats-{run}")).await?;
     cleanup.track(&nats.name);
     let nats_url = format!("nats://127.0.0.1:{}", nats.port);
-    let iam = boot_iam(&nats_url, &postgres.port, &run).await?;
+    let iam = boot_iam(&nats_url, None, &postgres.port, &run).await?;
     let bus = EventBus::connect(nats_url.as_str()).await?;
     let owner = create_principal(&iam, "owner", "owner-pass", &[]).await?;
     let deployment_id = Uuid::now_v7();
@@ -493,6 +494,7 @@ async fn commands_wait_for_a_down_bridge() -> TestResult<()> {
     // the bridge boots: the queued command is processed
     let bridge = boot_bridge_d1(
         &nats_url,
+        None,
         &iam,
         deployment_id,
         owner.principal_id,

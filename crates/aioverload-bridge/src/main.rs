@@ -69,13 +69,17 @@ async fn run() -> SharedResult<()> {
     tracing::info!(config = ?config, "the bridge configuration loaded");
 
     // the event backbone is mandatory: the command face, the emitted
-    // events and the audit trail all travel on it
-    let bus = aioverload_events::EventBus::connect(
-        aioverload_events::BusOptions::new(config.nats_url.expose().to_string())
-            .with_name(face::SERVICE),
-    )
-    .await
-    .map_err(|e| format!("failed to connect to the NATS bus: {e}"))?;
+    // events and the audit trail all travel on it. The scoped credential
+    // rides the explicit user/password pair when the composition injected
+    // one (async-nats ignores URL userinfo — the pair is the only path).
+    let mut bus_options = aioverload_events::BusOptions::new(config.nats_url.expose().to_string())
+        .with_name(face::SERVICE);
+    if let (Some(user), Some(password)) = (&config.nats_user, &config.nats_password) {
+        bus_options = bus_options.with_user_and_password(user.clone(), password.expose());
+    }
+    let bus = aioverload_events::EventBus::connect(bus_options)
+        .await
+        .map_err(|e| format!("failed to connect to the NATS bus: {e}"))?;
 
     // the platform guard: caller proofs verify against iam's public key,
     // chains introspect over iam's API, Cedar decides on the committed

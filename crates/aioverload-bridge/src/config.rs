@@ -113,17 +113,15 @@ pub struct BridgeConfig {
     /// The iam API base URL.
     pub iam_url: String,
     /// The NATS URL; may embed a user/password — redacted from `Debug`.
-    ///
-    /// Named seam: async-nats 0.50 ignores URL userinfo when connecting,
-    /// and events' `BusOptions` carries no user/password path (its
-    /// credentials file is the nkeys/user_jwt shape, which needs the
-    /// deferred operator mode) — so a scoped user/password credential
-    /// cannot yet be presented through `EventBus::connect`. The additive
-    /// events change (`BusOptions` user/password, or a `ConnectOptions`
-    /// passthrough) is the named follow-up; until then the slice's buses
-    /// are engine-internal Docker networks and the credential model is
-    /// proven server-side (the ACL probe suite).
     pub nats_url: Secret,
+    /// The NATS user for user/password authentication, set together with
+    /// `nats_password` — the explicit path, because async-nats ignores
+    /// `user:password` URL userinfo. The bridge's scoped credential
+    /// (ADR-0019 §4) rides these.
+    pub nats_user: Option<String>,
+    /// The NATS password, paired with `nats_user`. Memory only, redacted
+    /// from `Debug`.
+    pub nats_password: Option<Secret>,
     /// The platform token public key (base64) the guard verifies proofs
     /// with.
     pub token_public_key: String,
@@ -159,6 +157,8 @@ impl fmt::Debug for BridgeConfig {
             .field("api_key", &self.api_key.as_ref().map(|_| "***"))
             .field("iam_url", &self.iam_url)
             .field("nats_url", &redact_nats_url(self.nats_url.expose()))
+            .field("nats_user", &self.nats_user)
+            .field("nats_password", &self.nats_password.as_ref().map(|_| "***"))
             .field("token_public_key", &self.token_public_key)
             .field("stream", &self.stream)
             .field("evt_stream", &self.evt_stream)
@@ -254,6 +254,8 @@ impl BridgeConfig {
             api_key: optional("BRIDGE_API_KEY").map(Secret::new),
             iam_url: required("BRIDGE_IAM_URL")?,
             nats_url: Secret::new(required("BRIDGE_NATS_URL")?),
+            nats_user: optional("BRIDGE_NATS_USER"),
+            nats_password: optional("BRIDGE_NATS_PASSWORD").map(Secret::new),
             token_public_key: required("BRIDGE_TOKEN_PUBLIC_KEY")?,
             stream: optional("BRIDGE_STREAM").unwrap_or_else(|| DEFAULT_STREAM.to_string()),
             evt_stream: optional("BRIDGE_EVT_STREAM")
@@ -309,6 +311,11 @@ impl BridgeConfig {
         if self.agent_alias.is_empty() {
             return Err("the agent alias must not be empty".into());
         }
+        if self.nats_user.is_some() != self.nats_password.is_some() {
+            return Err(
+                "`BRIDGE_NATS_USER` and `BRIDGE_NATS_PASSWORD` must be set together".into(),
+            );
+        }
         Ok(())
     }
 }
@@ -330,6 +337,8 @@ mod tests {
             api_key: Some(Secret::new("aio_01933b7e_supersecret")),
             iam_url: "http://127.0.0.1:8080".to_string(),
             nats_url: Secret::new("nats://bridge-a:s3cr3t-password@nats:4222"),
+            nats_user: Some("bridge-a".to_string()),
+            nats_password: Some(Secret::new("s3cr3t-password")),
             token_public_key: "cHVibGljLWtleQ==".to_string(),
             stream: DEFAULT_STREAM.to_string(),
             evt_stream: DEFAULT_EVT_STREAM.to_string(),
@@ -409,5 +418,26 @@ mod tests {
         config.delegation_id = None;
         config.api_key = None;
         assert!(config.validate().is_ok(), "a clean d1 config validates");
+    }
+
+    /// The NATS user and password must be set together.
+    #[test]
+    fn the_nats_credential_pair_is_validated() {
+        let mut config = d2_config();
+        config.nats_password = None;
+        assert!(
+            config.validate().is_err(),
+            "a user without a password fails"
+        );
+        let mut config = d2_config();
+        config.nats_user = None;
+        assert!(
+            config.validate().is_err(),
+            "a password without a user fails"
+        );
+        let mut config = d2_config();
+        config.nats_user = None;
+        config.nats_password = None;
+        assert!(config.validate().is_ok(), "no credential at all is valid");
     }
 }

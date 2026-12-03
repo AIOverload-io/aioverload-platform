@@ -1,4 +1,5 @@
-//! Two deployments on one bus (ADR-0019 §4, §7), proven in two layers:
+//! Two deployments on one bus with test-rendered ACLs (ADR-0019 §4, §7),
+//! proven in two layers:
 //!
 //! 1. **The credential model, server-side** — the spike's test-rendered
 //!    ACL config with one user per role, every assertion read from the
@@ -7,22 +8,14 @@
 //!    Cross-deployment publish/subscribe is refused by name, the JetStream
 //!    durable API is confined to the deployment's own durable, the D2
 //!    harness-leg grants are exact, and a wrong password is refused.
-//! 2. **The subject routing, end to end** — two in-process bridges with
-//!    their per-deployment durables on one bus: caller A's commands reach
-//!    agent A and never agent B, and stopping deployment A leaves
-//!    deployment B fully working.
-//!
-//! **Named seam (events).** The positive layer runs on an unauthenticated
-//! bus: async-nats 0.50 ignores `user:pass` URL userinfo (the CONNECT
-//! message is built from `ConnectOptions` only — verified in its source
-//! and empirically), and events' `BusOptions` carries no user/password
-//! path (its credentials file is the nkeys/user_jwt shape, which needs the
-//! deferred operator mode). So an `EventBus` cannot yet present a scoped
-//! user/password credential — the small additive events change
-//! (`BusOptions` user/password, or a `ConnectOptions` passthrough) is the
-//! named follow-up that lets the bridge run under its scoped credential.
-//! Until then the slice's buses are engine-internal Docker networks, and
-//! the credential model is proven server-side by the probe layer.
+//! 2. **The subject routing, end to end, under real credentials** — two
+//!    in-process bridges and two callers, each authenticating with its
+//!    rendered user/password credential through the events
+//!    `BusOptions::with_user_and_password` path (async-nats ignores URL
+//!    userinfo; the explicit pair is the only path): caller A's commands
+//!    reach agent A and never agent B, and stopping deployment A leaves
+//!    deployment B fully working. The streams are pre-provisioned by the
+//!    operator, exactly the production wiring the ACL model expects.
 
 mod common;
 
@@ -175,20 +168,60 @@ struct Probe {
     reader: tokio::io::BufReader<tokio::net::tcp::OwnedReadHalf>,
 }
 
+/// Why one connect attempt failed: a transient not-ready-yet (retried) or
+/// a definitive server refusal (never retried).
+enum ConnectAttempt {
+    /// The server is not ready: a connection error, an empty banner or an
+    /// EOF in the docker-proxy window before NATS binds.
+    Transient(String),
+    /// The server answered `-ERR` after CONNECT — a credential refusal.
+    Refused(String),
+}
+
 impl Probe {
-    /// Connects and authenticates; a refused authentication is an error
-    /// naming the server's line.
+    /// Connects and authenticates, with a bounded readiness wait: the
+    /// published port can accept and close before the NATS server binds
+    /// (the docker-proxy window), so a connection error or an empty
+    /// banner/EOF is retried (~40 × 250 ms). A definitive server answer —
+    /// an `-ERR` after CONNECT, i.e. a credential refusal — is never
+    /// retried: it fails immediately, naming the server's line.
     async fn connect(addr: &str, user: &str, password: &str) -> TestResult<Self> {
+        let mut last = String::new();
+        for _ in 0..40 {
+            match Self::try_connect(addr, user, password).await {
+                Ok(probe) => return Ok(probe),
+                Err(ConnectAttempt::Refused(reason)) => {
+                    return Err(format!("the credentials were refused: {reason}").into());
+                }
+                Err(ConnectAttempt::Transient(reason)) => {
+                    last = reason;
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+        Err(format!("the NATS server never became ready: {last}").into())
+    }
+
+    /// One connect attempt: the TCP dial, the INFO banner, the CONNECT and
+    /// the PING/PONG flush.
+    async fn try_connect(addr: &str, user: &str, password: &str) -> Result<Self, ConnectAttempt> {
         use tokio::io::AsyncWriteExt;
-        let stream = tokio::net::TcpStream::connect(addr).await?;
+        let stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .map_err(|e| ConnectAttempt::Transient(format!("the connection failed: {e}")))?;
         let (read, write) = stream.into_split();
         let mut probe = Probe {
             writer: write,
             reader: tokio::io::BufReader::new(read),
         };
-        let banner = probe.read_line().await?;
+        let banner = probe
+            .read_line()
+            .await
+            .map_err(|e| ConnectAttempt::Transient(format!("{e}")))?;
         if !banner.starts_with("INFO") {
-            return Err(format!("the server sent no INFO banner: {banner}").into());
+            return Err(ConnectAttempt::Transient(format!(
+                "the server sent no INFO banner: {banner}"
+            )));
         }
         probe
             .writer
@@ -198,10 +231,14 @@ impl Probe {
                 )
                 .as_bytes(),
             )
-            .await?;
-        let line = probe.read_line().await?;
+            .await
+            .map_err(|e| ConnectAttempt::Transient(format!("the CONNECT could not be sent: {e}")))?;
+        let line = probe
+            .read_line()
+            .await
+            .map_err(|e| ConnectAttempt::Transient(format!("{e}")))?;
         if line != "PONG" {
-            return Err(format!("the credentials were refused: {line}").into());
+            return Err(ConnectAttempt::Refused(line));
         }
         Ok(probe)
     }
@@ -316,13 +353,18 @@ impl Probe {
 /// The bridge user's exact grants for one deployment.
 fn bridge_grants(deployment_id: Uuid, stream: &str) -> (Vec<String>, Vec<String>) {
     let durable = format!("bridge-cmd-{deployment_id}");
+    // the durable consumer's filter, as events' deployment_filter builds it
+    // — async-nats 0.50 creates a consumer on
+    // `$JS.API.CONSUMER.CREATE.<stream>.<durable>.<filter>` (the filter is
+    // suffixed to the subject), so the grant names that exact subject
+    let filter = format!("bridge.v0.deployment.{deployment_id}.cmd.>");
     (
         vec![
             format!("bridge.v0.deployment.{deployment_id}.evt.>"),
             "iam.v0.audit.>".to_string(),
             format!("$JS.API.STREAM.INFO.{stream}"),
             format!("$JS.API.CONSUMER.INFO.{stream}.{durable}"),
-            format!("$JS.API.CONSUMER.DURABLE.CREATE.{stream}.{durable}"),
+            format!("$JS.API.CONSUMER.CREATE.{stream}.{durable}.{filter}"),
             format!("$JS.API.CONSUMER.MSG.NEXT.{stream}.{durable}"),
         ],
         vec![
@@ -437,6 +479,10 @@ async fn the_acl_matrix_refuses_cross_deployment_access_by_name() -> TestResult<
         .await?;
     probe.expect_pub_allowed("iam.v0.audit.allow").await?;
     // the JetStream durable API: its own durable is allowed, B's is refused
+    // (the consumer-creation subject embeds the filter's `>` wildcard, which
+    // a raw PUB cannot carry — the CREATE grant is proven end-to-end by the
+    // positive test, where the bridge creates its own durable under its
+    // credential)
     probe
         .expect_pub_allowed(&format!(
             "$JS.API.CONSUMER.MSG.NEXT.{stream}.bridge-cmd-{deployment_a}"
@@ -512,10 +558,13 @@ async fn the_acl_matrix_refuses_cross_deployment_access_by_name() -> TestResult<
     Ok(())
 }
 
-/// The positive isolation on one bus: caller A's commands reach agent A
-/// and never agent B, caller B's reach agent B, and stopping deployment A
-/// leaves deployment B fully working. (The per-deployment durable filters
-/// are the routing; the credential confinement is the probe layer above.)
+/// The positive isolation on the ACL bus, every participant under its
+/// scoped credential: caller A's commands reach agent A and never agent B,
+/// caller B's reach agent B, and stopping deployment A leaves deployment B
+/// fully working. The bridges and callers authenticate with their rendered
+/// user/password credentials (the events `with_user_and_password` path);
+/// the streams are pre-provisioned by the operator, exactly the production
+/// wiring the ACL model expects.
 #[tokio::test]
 async fn caller_commands_never_cross_deployments_and_one_stop_leaves_the_other_working()
 -> TestResult<()> {
@@ -532,43 +581,120 @@ async fn caller_commands_never_cross_deployments_and_one_stop_leaves_the_other_w
     )
     .await?;
     cleanup.track(&postgres.name);
-    let nats = start_nats(&docker, &format!("bridge-iso2-nats-{run}")).await?;
-    cleanup.track(&nats.name);
-    let nats_url = format!("nats://127.0.0.1:{}", nats.port);
-    let iam = boot_iam(&nats_url, &postgres.port, &run).await?;
-    let bus = EventBus::connect(nats_url.as_str()).await?;
 
     let deployment_a = Uuid::now_v7();
     let deployment_b = Uuid::now_v7();
     let stream = format!("BRIDGE_CMD_{run}");
     let evt_stream = format!("BRIDGE_EVT_{run}");
+    let password = |name: &str| format!("{name}-{}", Uuid::now_v7().simple());
+    let (bridge_a_pub, bridge_a_sub) = bridge_grants(deployment_a, &stream);
+    let (bridge_b_pub, bridge_b_sub) = bridge_grants(deployment_b, &stream);
+    let (caller_a_pub, caller_a_sub) = caller_grants(deployment_a);
+    let (caller_b_pub, caller_b_sub) = caller_grants(deployment_b);
+    let bridge_a_password = password("bridge-a");
+    let bridge_b_password = password("bridge-b");
+    let caller_a_password = password("caller-a");
+    let caller_b_password = password("caller-b");
+    let operator_password = password("operator");
+    let users = vec![
+        NatsUser {
+            user: "operator".to_string(),
+            password: operator_password.clone(),
+            publish: vec![],
+            subscribe: vec![],
+        },
+        NatsUser {
+            user: "bridge-a".to_string(),
+            password: bridge_a_password.clone(),
+            publish: bridge_a_pub,
+            subscribe: bridge_a_sub,
+        },
+        NatsUser {
+            user: "bridge-b".to_string(),
+            password: bridge_b_password.clone(),
+            publish: bridge_b_pub,
+            subscribe: bridge_b_sub,
+        },
+        NatsUser {
+            user: "caller-a".to_string(),
+            password: caller_a_password.clone(),
+            publish: caller_a_pub,
+            subscribe: caller_a_sub,
+        },
+        NatsUser {
+            user: "caller-b".to_string(),
+            password: caller_b_password.clone(),
+            publish: caller_b_pub,
+            subscribe: caller_b_sub,
+        },
+    ];
+    let nats = start_acl_nats(
+        &docker,
+        &format!("bridge-iso2-nats-{run}"),
+        &render_config(&users),
+    )
+    .await?;
+    cleanup.track(&nats.name);
+    let nats_addr = format!("127.0.0.1:{}", nats.port);
+    let nats_url = format!("nats://{nats_addr}");
+
+    // iam authenticates with the operator credential (its audit subscriber
+    // rides the same bus)
+    let iam = boot_iam(
+        &nats_url,
+        Some(("operator", &operator_password)),
+        &postgres.port,
+        &run,
+    )
+    .await?;
+    let operator_options = aioverload_events::BusOptions::new(nats_url.clone())
+        .with_user_and_password("operator".to_string(), operator_password.clone());
+    let operator_bus = EventBus::connect(operator_options).await?;
+
+    // the platform pre-provisions the streams (the bridges may not)
+    aioverload_bridge::face::ensure_streams(&operator_bus, &stream, &evt_stream).await?;
+
     let owner = create_principal(&iam, "owner", "owner-pass", &[]).await?;
     let bridge_a = boot_bridge_d1(
         &nats_url,
+        Some(("bridge-a", &bridge_a_password)),
         &iam,
         deployment_a,
         owner.principal_id,
         &stream,
         &evt_stream,
         &format!("bridge-cmd-{deployment_a}"),
-        true,
+        false,
     )
     .await?;
     let bridge_b = boot_bridge_d1(
         &nats_url,
+        Some(("bridge-b", &bridge_b_password)),
         &iam,
         deployment_b,
         owner.principal_id,
         &stream,
         &evt_stream,
         &format!("bridge-cmd-{deployment_b}"),
-        true,
+        false,
     )
     .await?;
     let mut agent_a = FakeAgent::connect(&bridge_a.agent_addr, deployment_a, "agent").await?;
     let mut agent_b = FakeAgent::connect(&bridge_b.agent_addr, deployment_b, "agent").await?;
     // let both agents register
     tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // each caller publishes under its own scoped credential
+    let caller_a_bus = EventBus::connect(
+        aioverload_events::BusOptions::new(nats_url.clone())
+            .with_user_and_password("caller-a".to_string(), caller_a_password.clone()),
+    )
+    .await?;
+    let caller_b_bus = EventBus::connect(
+        aioverload_events::BusOptions::new(nats_url.clone())
+            .with_user_and_password("caller-b".to_string(), caller_b_password.clone()),
+    )
+    .await?;
 
     let minter = IamMinter::new(&iam.base, &owner.token);
     let subject_a = aioverload_events::command::command_subject(
@@ -586,9 +712,14 @@ async fn caller_commands_never_cross_deployments_and_one_stop_leaves_the_other_w
         "message",
     )?;
 
-    // caller → deployment A: the full round-trip; agent B saw nothing
-    let command_id =
-        publish_command(&bus, &minter, &subject_a, json!({ "content": "for A" })).await?;
+    // caller A → deployment A: the full round-trip; agent B saw nothing
+    let command_id = publish_command(
+        &caller_a_bus,
+        &minter,
+        &subject_a,
+        json!({ "content": "for A" }),
+    )
+    .await?;
     let frame = agent_a.recv(Duration::from_secs(5)).await?;
     assert!(
         matches!(frame, Frame::Message { command_id: id, .. } if id == command_id),
@@ -597,12 +728,23 @@ async fn caller_commands_never_cross_deployments_and_one_stop_leaves_the_other_w
     let frame_b = agent_b.recv(Duration::from_secs(1)).await;
     assert!(frame_b.is_err(), "agent B saw nothing: {frame_b:?}");
     agent_a.send(&Frame::Done { command_id }).await?;
-    let reply = await_reply(&bus, deployment_a, command_id, Duration::from_secs(5)).await?;
+    let reply = await_reply(
+        &caller_a_bus,
+        deployment_a,
+        command_id,
+        Duration::from_secs(5),
+    )
+    .await?;
     assert_eq!(reply["outcome"]["Ok"]["done"], json!(true));
 
-    // caller → deployment B: works independently
-    let command_id_b =
-        publish_command(&bus, &minter, &subject_b, json!({ "content": "for B" })).await?;
+    // caller B → deployment B: works independently
+    let command_id_b = publish_command(
+        &caller_b_bus,
+        &minter,
+        &subject_b,
+        json!({ "content": "for B" }),
+    )
+    .await?;
     let frame = agent_b.recv(Duration::from_secs(5)).await?;
     assert!(
         matches!(frame, Frame::Message { command_id: id, .. } if id == command_id_b),
@@ -613,18 +755,35 @@ async fn caller_commands_never_cross_deployments_and_one_stop_leaves_the_other_w
             command_id: command_id_b,
         })
         .await?;
-    let reply = await_reply(&bus, deployment_b, command_id_b, Duration::from_secs(5)).await?;
+    let reply = await_reply(
+        &caller_b_bus,
+        deployment_b,
+        command_id_b,
+        Duration::from_secs(5),
+    )
+    .await?;
     assert_eq!(reply["outcome"]["Ok"]["done"], json!(true));
 
     // stopping deployment A leaves deployment B fully working
     bridge_a.stop();
-    let command_id =
-        publish_command(&bus, &minter, &subject_a, json!({ "content": "anyone?" })).await?;
-    let reply = await_reply(&bus, deployment_a, command_id, Duration::from_secs(3)).await;
+    let command_id = publish_command(
+        &caller_a_bus,
+        &minter,
+        &subject_a,
+        json!({ "content": "anyone?" }),
+    )
+    .await?;
+    let reply = await_reply(
+        &caller_a_bus,
+        deployment_a,
+        command_id,
+        Duration::from_secs(3),
+    )
+    .await;
     assert!(reply.is_err(), "deployment A is down: {reply:?}");
 
     let command_id_b = publish_command(
-        &bus,
+        &caller_b_bus,
         &minter,
         &subject_b,
         json!({ "content": "still there?" }),
@@ -640,7 +799,13 @@ async fn caller_commands_never_cross_deployments_and_one_stop_leaves_the_other_w
             command_id: command_id_b,
         })
         .await?;
-    let reply = await_reply(&bus, deployment_b, command_id_b, Duration::from_secs(5)).await?;
+    let reply = await_reply(
+        &caller_b_bus,
+        deployment_b,
+        command_id_b,
+        Duration::from_secs(5),
+    )
+    .await?;
     assert_eq!(reply["outcome"]["Ok"]["done"], json!(true));
     bridge_b.stop();
     Ok(())

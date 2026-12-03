@@ -28,15 +28,15 @@ The bridge serves `bridge.v0.deployment.<id>.cmd.{message,stop}` as guarded NATS
 
 A D1 bridge calls no service command face: it holds only its NATS credential and its config. A D2 bridge additionally holds the deployment principal's API key — injected at composition, memory only, never logged, never persisted:
 
-- the **chained exchange** (`POST /v0/tokens/exchange` with the key and the config's `delegation_id`) mints the token the per-command proofs ride — the `delegation_id` field is ADR-0019 decision 5, additive and forward-compatible (today's iam ignores it; the live chained-exchange proof lands with the iam lane);
+- the **chained exchange** (`POST /v0/tokens/exchange` with the key and the config's `delegation_id`) mints the token the per-command proofs ride — the issued token carries the real `on_behalf_of` chain (the owner, the delegation record) and the delegation's fresh scopes, so the harness owner gate passes at runtime;
 - **renewal at half-life** keeps the token fresh; a revoked delegation denies the next exchange, so renewal dies with the delegation and commands start failing honestly at the proof mint;
 - **per-command proofs** (`POST /v0/command-proofs`, ≤ 60 s, bound to the exact subject and payload hash) authenticate every relayed harness command.
 
-**Named seam — the NATS credential's transport.** async-nats 0.50 ignores `user:pass` URL userinfo when connecting, and events' `BusOptions` carries no user/password path (its credentials file is the nkeys/user_jwt shape, which needs the deferred operator mode) — so an `EventBus` cannot yet present a scoped user/password credential. The additive events change (`BusOptions` user/password, or a `ConnectOptions` passthrough) is the named follow-up that lets the bridge run under its scoped credential; until then the slice's buses are engine-internal Docker networks, and the credential model is proven server-side by the ACL probe suite (`tests/isolation.rs`).
+**The NATS credential's transport.** The bridge presents its scoped user/password credential through the events `BusOptions::with_user_and_password` path (async-nats ignores `user:pass` URL userinfo, so the explicit pair is the only path); the config carries `BRIDGE_NATS_USER`/`BRIDGE_NATS_PASSWORD` alongside `BRIDGE_NATS_URL`. The two-deployment ACL suite (`tests/isolation.rs`) runs every participant under its rendered credential.
 
 ## Configuration
 
-Everything arrives from the `BRIDGE_*` environment, injected by the backend at composition: `BRIDGE_DEPLOYMENT_ID`, `BRIDGE_OWNER_ID`, `BRIDGE_SHAPE` (`d1`/`d2`), D1's `BRIDGE_AGENT_ALIAS` and `BRIDGE_LISTEN_ADDR`, D2's `BRIDGE_SESSION_ID`, `BRIDGE_DELEGATION_ID` and `BRIDGE_API_KEY`, plus `BRIDGE_IAM_URL`, `BRIDGE_NATS_URL`, `BRIDGE_TOKEN_PUBLIC_KEY` and the stream/durable/timeout overrides. The config's `Debug` redacts the API key and the NATS password; secrets never live in committed files.
+Everything arrives from the `BRIDGE_*` environment, injected by the backend at composition: `BRIDGE_DEPLOYMENT_ID`, `BRIDGE_OWNER_ID`, `BRIDGE_SHAPE` (`d1`/`d2`), D1's `BRIDGE_AGENT_ALIAS` and `BRIDGE_LISTEN_ADDR`, D2's `BRIDGE_SESSION_ID`, `BRIDGE_DELEGATION_ID` and `BRIDGE_API_KEY`, plus `BRIDGE_IAM_URL`, `BRIDGE_NATS_URL` with the optional `BRIDGE_NATS_USER`/`BRIDGE_NATS_PASSWORD` pair, `BRIDGE_TOKEN_PUBLIC_KEY` and the stream/durable/timeout overrides. The config's `Debug` redacts the API key and every NATS password; secrets never live in committed files.
 
 ## Tests
 
