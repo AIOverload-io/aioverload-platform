@@ -2,8 +2,12 @@
 //!
 //! [`EventBus::connect`] is the only entry point to NATS in the platform. It accepts a
 //! plain URL for local development and, through [`BusOptions`], everything a
-//! production service needs — including the nkeys credentials file that IAM issues per
-//! principal, so subject-scoped credentials plug in without touching this crate.
+//! production service needs — the nkeys credentials file that IAM issues per
+//! principal, so subject-scoped credentials plug in without touching this crate, and
+//! an explicit user/password pair for servers with static credentials or an
+//! `authorization` block (the async-nats client ignores `user:password` userinfo in
+//! the URL, so the pair is a first-class option, validated at connect time and never
+//! logged).
 //!
 //! Reconnects are handled by the client itself: it reconnects indefinitely with backoff
 //! and re-establishes subscriptions, buffering publishes while disconnected. The bus
@@ -44,7 +48,7 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 ///     .with_request_timeout(std::time::Duration::from_secs(2));
 /// assert_eq!(options.url, "nats://cluster.internal:4222");
 /// ```
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BusOptions {
     /// NATS server URL, e.g. `nats://127.0.0.1:4222`.
     pub url: String,
@@ -52,10 +56,32 @@ pub struct BusOptions {
     /// seed). IAM issues these per principal with a scoped subject allow-list; the
     /// server then enforces what the principal may publish and subscribe to.
     pub credentials_file: Option<PathBuf>,
+    /// Username for user/password authentication, set together with `password`
+    /// through [`BusOptions::with_user_and_password`]. Mutually exclusive with
+    /// `credentials_file`; connect-time validation rejects ambiguous combinations.
+    pub username: Option<String>,
+    /// Password for user/password authentication. Never logged: [`Debug`] prints
+    /// `<redacted>` and connect errors never echo it.
+    ///
+    /// [`Debug`]: std::fmt::Debug
+    pub password: Option<String>,
     /// Client name, used for observability and server-side connection listings.
     pub name: Option<String>,
     /// Timeout for request-reply calls; see [`crate::rpc`].
     pub request_timeout: Duration,
+}
+
+impl std::fmt::Debug for BusOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BusOptions")
+            .field("url", &self.url)
+            .field("credentials_file", &self.credentials_file)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("name", &self.name)
+            .field("request_timeout", &self.request_timeout)
+            .finish()
+    }
 }
 
 impl BusOptions {
@@ -66,6 +92,8 @@ impl BusOptions {
         BusOptions {
             url: url.into(),
             credentials_file: None,
+            username: None,
+            password: None,
             name: None,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
@@ -75,6 +103,23 @@ impl BusOptions {
     #[must_use]
     pub fn with_credentials_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.credentials_file = Some(path.into());
+        self
+    }
+
+    /// Sets a user/password pair for a server with static credentials or an
+    /// `authorization` block (per-user subject permissions).
+    ///
+    /// This is the explicit path because async-nats ignores `user:password` userinfo
+    /// embedded in the URL. Mutually exclusive with [`BusOptions::with_credentials_file`];
+    /// the pair is validated at connect time and the password is never logged.
+    #[must_use]
+    pub fn with_user_and_password(
+        mut self,
+        username: impl Into<String>,
+        password: impl Into<String>,
+    ) -> Self {
+        self.username = Some(username.into());
+        self.password = Some(password.into());
         self
     }
 
@@ -90,6 +135,24 @@ impl BusOptions {
     pub fn with_request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
+    }
+
+    /// Validates the credential fields and returns the user/password pair to
+    /// authenticate with, if any. Errors name the problem, never the secret.
+    fn credentials(&self) -> SharedResult<Option<(&str, &str)>> {
+        match (&self.username, &self.password) {
+            (Some(username), Some(password)) => {
+                if self.credentials_file.is_some() {
+                    return Err("ambiguous NATS credentials: both a credentials file and a \
+                                user/password pair are set; choose one"
+                        .into());
+                }
+                Ok(Some((username, password)))
+            }
+            (Some(_), None) => Err("NATS username is set without a password".into()),
+            (None, Some(_)) => Err("NATS password is set without a username".into()),
+            (None, None) => Ok(None),
+        }
     }
 }
 
@@ -121,15 +184,20 @@ impl EventBus {
     ///
     /// # Errors
     ///
-    /// Returns an error when the credentials file cannot be read or parsed, or when
-    /// the connection cannot be established.
+    /// Returns an error when the credentials are ambiguous (a user/password pair
+    /// combined with a credentials file, or only one half of the pair set), when the
+    /// credentials file cannot be read or parsed, or when the connection cannot be
+    /// established (including the server refusing the credentials). Error messages
+    /// never contain the password.
     pub async fn connect(options: impl Into<BusOptions>) -> SharedResult<EventBus> {
         async {
             let options = options.into();
+            let user_password = options.credentials()?;
             tracing::debug!(
                 url = %options.url,
                 name = options.name.as_deref().unwrap_or_default(),
                 credentials = options.credentials_file.is_some(),
+                user_password = user_password.is_some(),
                 "connecting to NATS"
             );
             let mut nats_options = nats::ConnectOptions::new()
@@ -137,6 +205,10 @@ impl EventBus {
                 .max_reconnects(None);
             if let Some(name) = &options.name {
                 nats_options = nats_options.name(name);
+            }
+            if let Some((username, password)) = user_password {
+                nats_options =
+                    nats_options.user_and_password(username.to_owned(), password.to_owned());
             }
             if let Some(credentials) = &options.credentials_file {
                 nats_options = nats_options
@@ -264,4 +336,93 @@ fn parse_message<T: DeserializeOwned>(message: nats::Message) -> SharedResult<Re
         tracing::warn!(subject = %raw_subject, error = %e, "dropping message with an unparsable envelope");
     })?;
     Ok(Received { subject, envelope })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PASSWORD: &str = "bus-unit-s3cret";
+
+    #[test]
+    fn debug_redacts_the_password() {
+        let options = BusOptions::new("nats://127.0.0.1:4222")
+            .with_user_and_password("bridge", PASSWORD)
+            .with_name("debug-test");
+        let debug = format!("{options:?}");
+        assert!(
+            debug.contains("bridge"),
+            "the username stays visible: {debug}"
+        );
+        assert!(
+            debug.contains("<redacted>"),
+            "the password is redacted: {debug}"
+        );
+        assert!(
+            !debug.contains(PASSWORD),
+            "the password must never appear: {debug}"
+        );
+    }
+
+    #[test]
+    fn debug_without_a_password_shows_none() {
+        let options = BusOptions::new("nats://127.0.0.1:4222");
+        let debug = format!("{options:?}");
+        assert!(debug.contains("password: None"), "{debug}");
+    }
+
+    #[test]
+    fn a_complete_pair_is_accepted() {
+        let options =
+            BusOptions::new("nats://127.0.0.1:4222").with_user_and_password("bridge", PASSWORD);
+        assert_eq!(
+            options.credentials().expect("a complete pair is valid"),
+            Some(("bridge", PASSWORD))
+        );
+        assert_eq!(
+            BusOptions::new("nats://127.0.0.1:4222")
+                .credentials()
+                .expect("no credentials at all is valid"),
+            None
+        );
+    }
+
+    #[test]
+    fn ambiguous_combinations_are_rejected_without_leaking_the_password() {
+        let mut password_only = BusOptions::new("nats://127.0.0.1:4222");
+        password_only.password = Some(PASSWORD.to_owned());
+        let error = password_only
+            .credentials()
+            .expect_err("password without username");
+        assert!(error.to_string().contains("without a username"), "{error}");
+        assert!(!error.to_string().contains(PASSWORD), "{error}");
+
+        let mut username_only = BusOptions::new("nats://127.0.0.1:4222");
+        username_only.username = Some("bridge".to_owned());
+        let error = username_only
+            .credentials()
+            .expect_err("username without password");
+        assert!(error.to_string().contains("without a password"), "{error}");
+
+        let both = BusOptions::new("nats://127.0.0.1:4222")
+            .with_credentials_file("/run/secrets/nats.creds")
+            .with_user_and_password("bridge", PASSWORD);
+        let error = both.credentials().expect_err("file and pair together");
+        assert!(error.to_string().contains("ambiguous"), "{error}");
+        assert!(!error.to_string().contains(PASSWORD), "{error}");
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_ambiguous_credentials_before_dialing() {
+        // Port 1 is never a NATS server: reaching it would surface a connection
+        // error, so the validation message proves the check ran first.
+        let mut options = BusOptions::new("nats://127.0.0.1:1");
+        options.password = Some(PASSWORD.to_owned());
+        let error = EventBus::connect(options)
+            .await
+            .err()
+            .expect("ambiguous credentials must fail before dialing");
+        assert!(error.to_string().contains("without a username"), "{error}");
+        assert!(!error.to_string().contains(PASSWORD), "{error}");
+    }
 }

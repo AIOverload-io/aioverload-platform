@@ -25,6 +25,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     //         .with_name("sandbox-service")
     //         .with_credentials_file("/run/secrets/nats.creds"),
     // ).await?;
+    // ...or static user/password credentials (never logged, validated at connect):
+    // let bus = EventBus::connect(
+    //     BusOptions::new("nats://cluster:4222").with_user_and_password("bridge", "s3cret"),
+    // ).await?;
 
     // Publish a lifecycle event on a typed, versioned subject.
     let subject = lifecycle::ENV_CREATED.subject()?;
@@ -157,8 +161,25 @@ change that must instead land as a new subject version segment (`v1` next to `v0
 |---|---|---|
 | `url` | NATS server URL, e.g. `nats://127.0.0.1:4222` | required |
 | `credentials_file` | nkeys `.creds` file (account JWT + seed) issued by IAM; the server enforces the principal's scoped subjects | none |
+| `username` / `password` | static user/password pair (`with_user_and_password`), for servers with `--user/--pass` or an `authorization` block with per-user subject permissions | none |
 | `name` | client name for observability | none |
 | `request_timeout` | timeout for request-reply calls and JetStream control calls | 5s |
+
+Credential rules:
+
+- The pair and the credentials file are mutually exclusive; a pair with only one half
+  set, or combined with a credentials file, is rejected at connect time with an error
+  that names the problem and never echoes the secret.
+- The password never appears in `Debug` (`<redacted>`), in errors, or in this crate's
+  logs, and nothing leaks at the client's DEBUG level and above. One upstream limit:
+  async-nats 0.50 logs the raw CONNECT frame at TRACE, password included — never
+  enable TRACE on `async_nats` in production.
+- The async-nats client ignores `user:password` userinfo embedded in the URL; the
+  explicit pair is the only supported path.
+- This is static server-side authentication, not operator mode: there is no account
+  JWT, no instant credential invalidation — cutting access means changing the server
+  config (or stopping it), and scoped, IAM-issued nkeys credentials remain the
+  platform path for principals.
 
 - Reconnect handling is the client's: after a server restart it reconnects indefinitely
   with backoff, re-establishes subscriptions and buffers publishes while disconnected.
@@ -168,7 +189,10 @@ change that must instead land as a new subject version segment (`v1` next to `v0
   `request_timeout`, one knob shared with JetStream control calls.
 - Integration tests run a real NATS with JetStream enabled
   (testcontainers, `nats` image); the reconnect test binds a fixed host port because
-  Docker re-randomizes dynamic ports on restart.
+  Docker re-randomizes dynamic ports on restart. The auth tests run NATS with static
+  credentials and with an `authorization` config file to prove per-user subject
+  permissions, credential refusal, and that no error, `Debug` output or log line
+  (DEBUG and above) contains the password.
 
 ## Telemetry
 
