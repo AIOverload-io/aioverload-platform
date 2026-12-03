@@ -7,10 +7,10 @@
 //!
 //! The journey, per shape: compose through `POST /v0/agents`, wire the
 //! deployment's bus network (the shared NATS and an iam forwarder join it —
-//! the platform-infra attachment a controller owns in production), restart
-//! the bridge (the committed bridge connects fail-fast at boot, before the
-//! bus network can be wired — the restart is the test's stand-in for the
-//! named bridge retry follow-up), then drive the bridge's command face:
+//! the platform-infra attachment a controller owns in production) — the
+//! bridge, started by the sandbox at environment creation, waits out the
+//! unwired bus with its initial-connect retry and turns `ready` once wired —
+//! then drive the bridge's command face:
 //! `message` relays to the agent (D1) or the harness session (D2), `output`
 //! events flow back, a foreign principal is denied, the agent side holds no
 //! credential and no route to NATS, a duplicate command replays without a
@@ -483,11 +483,12 @@ async fn bridge_container(docker: &bollard::Docker, env_id: Uuid) -> TestResult<
         .ok_or_else(|| format!("no bridge container for the env {env_id}").into())
 }
 
-/// Wires one deployment's bus network (NATS and the iam forwarder join
-/// it), then restarts the bridge and waits for its `ready` status. The
-/// restart stands in for the bridge's named initial-connect retry
-/// follow-up: the committed bridge dials NATS and iam fail-fast at boot,
-/// before the bus network can be wired.
+/// Wires one deployment's bus network (NATS and the iam forwarder join it)
+/// and waits for the bridge's `ready` status. The bridge was started by the
+/// sandbox at environment creation and waits out the unwired bus with its
+/// initial-connect retry, so no restart is needed: the ready subscription
+/// and the platform's streams precede the wiring, and the one-shot `ready`
+/// cannot be missed.
 async fn wire_and_boot_bridge(
     stack: &Stack,
     forwarder: &str,
@@ -501,8 +502,10 @@ async fn wire_and_boot_bridge(
         .find(|container| container.name.contains("-nats-"))
         .map(|container| container.name.clone())
         .ok_or("the stack's NATS container")?;
-    connect_to_bus(&stack.docker, &network, &nats, NATS_BUS_ALIAS).await?;
-    connect_to_bus(&stack.docker, &network, forwarder, IAM_BUS_ALIAS).await?;
+    // the ready status is published once: the subscription precedes the
+    // wiring that lets the bridge reach the bus and publish it
+    let filter = SubjectFilter::new(format!("bridge.v0.deployment.{deployment_id}.evt.status"))?;
+    let mut statuses = stack.bus.subscribe::<Value>(&filter).await?;
     // the bridge's streams pre-exist — the platform's job in production:
     // the bridge's scoped credential may INFO them, never CREATE them
     let js = stack.bus.jetstream();
@@ -523,16 +526,8 @@ async fn wire_and_boot_bridge(
         .with_retention(aioverload_events::stream::Retention::Limits),
     )
     .await?;
-    // the ready status is published once: the subscription precedes the
-    // restart so it cannot be missed
-    let filter = SubjectFilter::new(format!("bridge.v0.deployment.{deployment_id}.evt.status"))?;
-    let mut statuses = stack.bus.subscribe::<Value>(&filter).await?;
-    let bridge = bridge_container(&stack.docker, env_id).await?;
-    stack
-        .docker
-        .restart_container(&bridge, None)
-        .await
-        .map_err(|e| format!("restarting the bridge failed: {e}"))?;
+    connect_to_bus(&stack.docker, &network, &nats, NATS_BUS_ALIAS).await?;
+    connect_to_bus(&stack.docker, &network, forwarder, IAM_BUS_ALIAS).await?;
     poll(
         "the bridge's ready status",
         Duration::from_secs(90),
@@ -839,10 +834,13 @@ async fn wait_for_deny(stack: &Stack, principal: &str, action: &str) -> TestResu
 /// The D1 agent stand-in: speaks the bridge's wire protocol (ADR-0019 §2)
 /// — dials `bridge:9000`, says `hello`, answers every `message` with one
 /// `output` chunk and `done`, answers `stop` with `stopped`. The turn
-/// counter proves duplicates never re-enter the agent.
+/// counter proves duplicates never re-enter the agent. The deployment id
+/// comes from the `DEPLOYMENT_ID` variable the launcher's composition
+/// injected into the toolset's environment — the agent learns it at
+/// startup, nothing is passed on the command line.
 const AGENT_SCRIPT: &str = r#"
-import json, socket, sys
-deployment_id = sys.argv[1]
+import json, os, socket
+deployment_id = os.environ["DEPLOYMENT_ID"]
 log = open("/tmp/agent.log", "a", buffering=1)
 sock = socket.create_connection(("bridge", 9000), timeout=10)
 sock.settimeout(None)
@@ -868,15 +866,10 @@ for line in stream:
 "#;
 
 /// Deploys and starts the D1 agent in the environment's primary container:
-/// the script lands base64-encoded (no quoting games), then runs detached
-/// with the deployment id — the post-creation stand-in for the per-toolset
-/// env injection the manifest does not carry yet (named follow-up).
-async fn start_agent(
-    stack: &Stack,
-    token: &str,
-    env_id: Uuid,
-    deployment_id: Uuid,
-) -> TestResult<()> {
+/// the script lands base64-encoded (no quoting games), then runs detached —
+/// the agent reads its deployment id from the `DEPLOYMENT_ID` variable the
+/// launcher's composition injected into the toolset's environment.
+async fn start_agent(stack: &Stack, token: &str, env_id: Uuid) -> TestResult<()> {
     let sandbox = aioverload_sandbox::SandboxClient::with_bearer_token(&stack.sandbox_base, token)?;
     let script_b64 = base64::engine::general_purpose::STANDARD.encode(AGENT_SCRIPT);
     let write = sandbox
@@ -898,9 +891,7 @@ async fn start_agent(
             vec![
                 "sh".to_string(),
                 "-c".to_string(),
-                format!(
-                    "nohup python3 /tmp/agent.py {deployment_id} > /tmp/agent.log 2>&1 & echo started"
-                ),
+                "nohup python3 /tmp/agent.py > /tmp/agent.log 2>&1 & echo started".to_string(),
             ],
         )
         .await?;
@@ -983,7 +974,7 @@ async fn scenario_d1(stack: &Stack, forwarder: &str) -> TestResult<()> {
     // the status subscription precedes the agent start: `agent_connected`
     // is published once, on the hello
     let mut statuses = tap(stack, deployment_id, "status").await?;
-    start_agent(stack, &alice.token, env_id, deployment_id).await?;
+    start_agent(stack, &alice.token, env_id).await?;
     await_status(&mut statuses, "agent_connected", Duration::from_secs(60)).await?;
 
     // --- message/output over the bridge face ----------------------------
@@ -1109,7 +1100,8 @@ async fn scenario_d1(stack: &Stack, forwarder: &str) -> TestResult<()> {
     )
     .await?;
 
-    // --- the agent side: no credential, no route to NATS -----------------
+    // --- the agent side: the deployment id from the env, no credential,
+    // no route to NATS ---------------------------------------------------
     let absence = probe_env(
         stack,
         &alice.token,
@@ -1121,6 +1113,7 @@ async fn scenario_d1(stack: &Stack, forwarder: &str) -> TestResult<()> {
 import os, socket
 leaks = [k for k in os.environ if k.startswith("BRIDGE_") or "API_KEY" in k]
 print("credential-vars=" + (",".join(leaks) if leaks else "none"))
+print("deployment-id=" + os.environ.get("DEPLOYMENT_ID", "missing"))
 try:
     socket.create_connection(("nats", 4222), timeout=3)
     print("nats-name=reachable")
@@ -1131,6 +1124,10 @@ except Exception:
         ],
     )
     .await?;
+    assert!(
+        absence.contains(&format!("deployment-id={deployment_id}")),
+        "the agent learns its deployment id from its container environment: {absence}"
+    );
     assert!(
         absence.contains("credential-vars=none"),
         "the agent container holds no deployment credential: {absence}"
@@ -1153,7 +1150,7 @@ except Exception:
             ],
         )
         .await?;
-    start_agent(stack, &alice.token, env_id, deployment_id).await?;
+    start_agent(stack, &alice.token, env_id).await?;
     // the fresh agent's hello replaces the connection (one agent per
     // deployment); the same status stream carries the new `agent_connected`
     await_status(&mut statuses, "agent_connected", Duration::from_secs(60)).await?;

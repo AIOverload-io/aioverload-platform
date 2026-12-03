@@ -311,6 +311,7 @@ pub fn profile_manifest(
         name: format!("run-{run_id}"),
         owner: owner_id.to_string(),
         toolsets: profile.manifest.toolsets.clone(),
+        toolset_env: Default::default(),
         services: profile.manifest.services.clone(),
         limits: profile.manifest.limits,
         network: profile.manifest.network.clone(),

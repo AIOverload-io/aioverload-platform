@@ -577,6 +577,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
                 name: "the-dangling-env".to_string(),
                 owner: alice.principal_id.to_string(),
                 toolsets: vec!["shell".to_string()],
+                toolset_env: Default::default(),
                 services: Vec::new(),
                 limits: aioverload_sandbox::manifest::ResourceLimits::default(),
                 network: aioverload_sandbox::manifest::NetworkPolicy::default(),

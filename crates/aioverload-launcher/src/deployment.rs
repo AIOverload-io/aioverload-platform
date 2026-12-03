@@ -15,7 +15,9 @@
 //!   into the bridge spec — the bridge alone holds the credential.
 //! - **D1 (external agent)**: the agent runs in the environment; the bridge
 //!   is a sidecar the agent dials. The bridge holds no iam credential, so
-//!   no key is provisioned.
+//!   no key is provisioned. The agent learns its deployment id from its
+//!   primary toolset's environment (`DEPLOYMENT_ID`, injected at creation —
+//!   non-secret metadata, never a credential).
 //!
 //! Two invariants hold unconditionally: the deployment record stores **no
 //! secret material** (re-composition re-provisions a fresh key), and a
@@ -213,6 +215,25 @@ impl Launcher {
         let mut manifest = crate::config::profile_manifest(profile, run_id, caller_id)
             .map_err(|e| format!("the profile's manifest is invalid: {e}"))?;
         manifest.bridge = Some(bridge_spec);
+        // D1: the agent learns its deployment id from its own container
+        // environment at startup — the platform-generated id, injected into
+        // the primary toolset's env (ADR-0020's per-toolset follow-up).
+        // Non-secret metadata, never a credential; the id is the launcher's
+        // own and the insert overwrites, so the caller cannot choose a
+        // different one. D2 injects nothing: its agent is the harness
+        // session, not a process in the environment.
+        if spec.shape == DeploymentShape::D1 {
+            let primary = manifest
+                .toolsets
+                .first()
+                .cloned()
+                .ok_or("the deployment profile declares no toolset")?;
+            manifest
+                .toolset_env
+                .entry(primary)
+                .or_default()
+                .insert("DEPLOYMENT_ID".to_string(), deployment_id.to_string());
+        }
 
         // the environment is secret-bearing (it carries the bridge spec):
         // it is created exclusively through the sandbox HTTP face, never
