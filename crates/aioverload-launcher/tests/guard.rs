@@ -91,7 +91,7 @@ async fn the_real_guard_decides_over_real_tokens() -> TestResult<()> {
         .map_err(|e| format!("no engine version: {e}"))?;
 
     let mut started: Vec<Container> = Vec::new();
-    let boot = boot_stack(&docker, &mut started, None).await;
+    let boot = boot_stack(&docker, &mut started, None, true).await;
     let mut stack = match boot {
         Ok(stack) => stack,
         Err(error) => {
@@ -165,7 +165,7 @@ async fn panic_without_teardown(tx: std::sync::mpsc::Sender<Vec<String>>) -> Tes
         .await
         .map_err(|e| format!("no engine version: {e}"))?;
     let mut started: Vec<Container> = Vec::new();
-    let boot = boot_stack(&docker, &mut started, None).await;
+    let boot = boot_stack(&docker, &mut started, None, true).await;
     let stack = match boot {
         Ok(stack) => stack,
         Err(error) => {
@@ -205,6 +205,7 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
             "ours",
             "ours",
             "alice's task",
+            false,
         )
         .await?;
     let admin_run = Uuid::now_v7();
@@ -216,6 +217,7 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
             "ours",
             "ours",
             "admin's task",
+            false,
         )
         .await?;
 
@@ -425,6 +427,7 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
             "ours",
             "ours",
             "the delegator's task",
+            false,
         )
         .await?;
 
@@ -536,6 +539,8 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
         kind: aioverload_iam::principal::PrincipalKind::Agent,
         scopes: &["events.agent".to_string()],
         on_behalf_of: None,
+        audience: None,
+        payload_hash: None,
         ttl: std::time::Duration::from_secs(600),
     })?;
     let (status, body) = request(

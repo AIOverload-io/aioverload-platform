@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Whether the run's environment is owned by the launcher's service\n-- principal — the teardown's leg choice.\nSELECT service_owned_env\nFROM runs\nWHERE id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "service_owned_env",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "service_owned_env"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "79bd3f7b7997ad0f5a4fa50751465c2463a4d10934c6af16a9f9400c8b4b3c09"
+}

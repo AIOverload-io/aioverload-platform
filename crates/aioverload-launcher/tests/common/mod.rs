@@ -28,6 +28,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use aioverload_events::EventBus;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -92,13 +93,15 @@ pub struct Container {
 
 /// Starts one image with one published container port, bound to 127.0.0.1
 /// on an ephemeral host port — the pattern proven by the sandbox's
-/// full-stack test.
+/// full-stack test. `cmd` overrides the image's command when non-empty
+/// (the NATS server needs `-js` for JetStream).
 pub async fn start_container(
     docker: &bollard::Docker,
     name: &str,
     image: &str,
     container_port: &str,
     env: Vec<String>,
+    cmd: Vec<String>,
 ) -> TestResult<Container> {
     use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
     use futures::StreamExt;
@@ -124,6 +127,7 @@ pub async fn start_container(
             ContainerCreateBody {
                 image: Some(image.into()),
                 env: Some(env),
+                cmd: (!cmd.is_empty()).then_some(cmd),
                 labels: Some(
                     [(
                         aioverload_sandbox::isolation::LABEL_MANAGED.to_string(),
@@ -323,8 +327,21 @@ pub struct Stack {
     pub authority: Arc<aioverload_iam::TokenAuthority>,
     /// The NATS URL, for bus subscriptions.
     pub nats_url: String,
+    /// The event bus every face of the stack shares (commands, replies,
+    /// lifecycle, audit).
+    pub bus: EventBus,
+    /// iam's token signing public key, for assembling extra guard
+    /// instances in the command-face tests.
+    pub signing_public: String,
+    /// The launcher database URL, for the broken-store fail-closed proof.
+    pub launcher_db_url: String,
     /// The daemon's server task.
     pub daemon: tokio::task::JoinHandle<TestResult<()>>,
+    /// The launcher's NATS command-face task, when the stack serves one.
+    pub command_task: Option<tokio::task::JoinHandle<()>>,
+    /// The real sandbox's NATS command-face task, when the integrated
+    /// stack serves one.
+    pub sandbox_command_task: Option<tokio::task::JoinHandle<()>>,
     /// The stub sandbox's server task.
     pub sandbox_task: tokio::task::JoinHandle<TestResult<()>>,
     /// The stub harness's server task.
@@ -375,6 +392,12 @@ impl Stack {
 impl Drop for Stack {
     fn drop(&mut self) {
         self.daemon.abort();
+        if let Some(command_task) = &self.command_task {
+            command_task.abort();
+        }
+        if let Some(sandbox_command_task) = &self.sandbox_command_task {
+            sandbox_command_task.abort();
+        }
         self.sandbox_task.abort();
         self.harness_task.abort();
         self.iam_server.abort();
@@ -432,14 +455,15 @@ impl Drop for Stack {
     }
 }
 
-/// The three databases and the bus URL every stack shares: one Postgres
+/// The four databases and the bus URL every stack shares: one Postgres
 /// container holds one database per service (sqlx keeps one migration
-/// history table per database), one NATS carries the audit trail and the
-/// lifecycle events.
+/// history table per database), one NATS (with JetStream, for the command
+/// faces) carries the audit trail, the lifecycle events and the commands.
 struct Datastores {
     iam_db_url: String,
     launcher_db_url: String,
     harness_db_url: String,
+    sandbox_db_url: String,
     nats_url: String,
 }
 
@@ -457,6 +481,7 @@ async fn boot_datastores(
         "postgres:16-alpine",
         "5432/tcp",
         vec!["POSTGRES_PASSWORD=postgres".into()],
+        vec![],
     )
     .await?;
     started.push(postgres);
@@ -466,6 +491,7 @@ async fn boot_datastores(
         "nats:2.12.4",
         "4222/tcp",
         vec![],
+        vec!["-js".into()],
     )
     .await?;
     started.push(nats);
@@ -505,11 +531,16 @@ async fn boot_datastores(
         .execute(&postgres_pool)
         .await
         .ok();
+    sqlx::query("CREATE DATABASE \"sandbox\"")
+        .execute(&postgres_pool)
+        .await
+        .ok();
     let base = format!("postgres://postgres:postgres@127.0.0.1:{pg_port}");
     Ok(Datastores {
         iam_db_url: format!("{base}/iam"),
         launcher_db_url: format!("{base}/launcher"),
         harness_db_url: format!("{base}/harness"),
+        sandbox_db_url: format!("{base}/sandbox"),
         nats_url: format!("nats://127.0.0.1:{}", started[1].port),
     })
 }
@@ -571,7 +602,8 @@ async fn boot_iam(datastores: &Datastores) -> TestResult<IamParts> {
     policy_gen::sync_to_store(&state.store, &generated).await?;
     aioverload_iam_server::reload_policies(&state).await?;
 
-    // the day-one bootstrap admin
+    // the day-one bootstrap admin — also the launcher's service identity:
+    // it holds the delegation scopes the NATS-face pipeline mints with
     if !state.store.has_org_admin().await? {
         let hash = state.hasher.hash(ADMIN_PASSWORD)?;
         let id = Uuid::now_v7();
@@ -582,6 +614,10 @@ async fn boot_iam(datastores: &Datastores) -> TestResult<IamParts> {
         state
             .store
             .grant_roles(id, &["org-admin".to_string()])
+            .await?;
+        state
+            .store
+            .grant_scopes(id, &["events.agent".to_string(), "events.run".to_string()])
             .await?;
     }
     // plain human principals, for the ownership matrix — two scopes each,
@@ -690,7 +726,8 @@ fn launcher_guard(
 }
 
 /// Builds the launcher daemon over its configuration and serves the
-/// guarded router on an ephemeral localhost port.
+/// guarded router on an ephemeral localhost port — plus the NATS command
+/// face when the configuration enables it (the returned optional task).
 async fn boot_launcher(
     launcher_config: aioverload_launcher::config::LauncherConfig,
     launcher_store: aioverload_launcher::state::Store,
@@ -698,7 +735,11 @@ async fn boot_launcher(
     signing_public: &str,
     nats_url: &str,
     object_store: Arc<aioverload_shared::object_store::memory::InMemory>,
-) -> TestResult<(String, tokio::task::JoinHandle<TestResult<()>>)> {
+) -> TestResult<(
+    String,
+    tokio::task::JoinHandle<TestResult<()>>,
+    Option<tokio::task::JoinHandle<()>>,
+)> {
     let registry =
         aioverload_launcher::config::HarnessRegistry::assemble(&launcher_config.catalog)?;
     let bus = aioverload_events::EventBus::connect(nats_url).await?;
@@ -706,17 +747,69 @@ async fn boot_launcher(
     let read_timeouts = (Duration::from_secs(2), Duration::from_secs(5));
     let iam_client =
         aioverload_launcher::IamClient::new(iam_base, read_timeouts.0, read_timeouts.1)?;
+    let command_config = launcher_config.commands.clone();
+    let command_token = launcher_config.sandbox.service_token.clone();
+    let command_stream = launcher_config.commands.stream.clone();
+    let command_durable = launcher_config.commands.durable.clone();
     let launcher = aioverload_launcher::launch::Launcher::new(
-        launcher_store,
+        launcher_store.clone(),
         iam_client,
         registry,
         Arc::new(launcher_config),
-        aioverload_launcher::launch::LauncherEvents::connected(bus),
+        aioverload_launcher::launch::LauncherEvents::connected(bus.clone()),
         Some(aioverload_launcher::artifacts::Artifacts::new(
             object_store,
             "test",
         )),
     );
+    // the NATS command face, when enabled: the same composition the daemon
+    // wires (the committed Cedar baseline, the real iam ports, the R3A
+    // store, the run-owner resolver)
+    let command_task = if command_config.enabled {
+        let (schema, policies) = aioverload_launcher::guard::committed_cedar()?;
+        let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
+        policy_store.reload(&schema, &policies)?;
+        let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
+        let command_guard = Arc::new(aioverload_launcher::commands::assemble_guard(
+            aioverload_launcher::guard::TokenVerifier::from_public_key(signing_public)?,
+            aioverload_launcher::guard::IamDelegationSource::new(
+                iam_base,
+                read_timeouts.0,
+                read_timeouts.1,
+            )?,
+            authorizer,
+            aioverload_iam::audit::AuditPublisher::new(
+                bus.clone(),
+                aioverload_launcher::guard::SERVICE,
+            ),
+            launcher_store,
+            aioverload_launcher::commands::ReplyPublisher::new(
+                bus.clone(),
+                aioverload_launcher::guard::SERVICE,
+            ),
+            aioverload_launcher::guard::SERVICE,
+        ));
+        let handler = Arc::new(aioverload_launcher::commands::CommandHandler::new(
+            launcher.clone(),
+            command_token,
+            aioverload_launcher::commands::ReplyPublisher::new(
+                bus.clone(),
+                aioverload_launcher::guard::SERVICE,
+            ),
+        ));
+        Some(
+            aioverload_launcher::commands::serve_durable(
+                command_guard,
+                handler,
+                bus.clone(),
+                &command_stream,
+                &command_durable,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let app_state = Arc::new(aioverload_launcher::http::AppState { launcher });
     let router = aioverload_launcher::http::router(app_state, guard_state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -730,16 +823,19 @@ async fn boot_launcher(
         .map_err(|e| format!("the launcher daemon failed: {e}"))?;
         Ok(())
     });
-    Ok((format!("http://{addr}"), daemon))
+    Ok((format!("http://{addr}"), daemon, command_task))
 }
 
 /// Boots the whole stack behind the two HTTP-boundary stubs. Every
 /// started container is pushed into `started` first, so a boot failure
-/// lets the caller clean up.
+/// lets the caller clean up. `serve_commands` toggles the launcher's NATS
+/// command face — the fail-closed tests boot with it off, so only the
+/// broken instance under test serves.
 pub async fn boot_stack(
     docker: &bollard::Docker,
     started: &mut Vec<Container>,
     bin_dir: Option<&std::path::Path>,
+    serve_commands: bool,
 ) -> TestResult<Stack> {
     let datastores = boot_datastores(docker, started).await?;
     let iam = boot_iam(&datastores).await?;
@@ -765,7 +861,7 @@ pub async fn boot_stack(
     let launcher_store = aioverload_launcher::state::Store::new(launcher_pool);
     let object_store = Arc::new(aioverload_shared::object_store::memory::InMemory::new());
 
-    let launcher_config = test_config(
+    let mut launcher_config = test_config(
         &iam_base,
         &nats_url,
         &sandbox_base,
@@ -774,7 +870,11 @@ pub async fn boot_stack(
         &launcher_db_url,
         bin_dir,
     );
-    let (launcher_base, daemon) = boot_launcher(
+    // the NATS-face pipeline drives with the launcher's service credential
+    // (the admin, granted the delegation scopes at boot)
+    launcher_config.sandbox.service_token = Some(iam.admin.token.clone());
+    launcher_config.commands.enabled = serve_commands;
+    let (launcher_base, daemon, command_task) = boot_launcher(
         launcher_config,
         launcher_store.clone(),
         &iam_base,
@@ -800,8 +900,13 @@ pub async fn boot_stack(
         stubs,
         iam_pool: iam.iam_pool,
         authority: iam.authority,
-        nats_url,
+        nats_url: nats_url.clone(),
+        bus: EventBus::connect(&nats_url).await?,
+        signing_public: signing_public.clone(),
+        launcher_db_url: launcher_db_url.clone(),
         daemon,
+        command_task,
+        sandbox_command_task: None,
         sandbox_task,
         harness_task,
         iam_server: iam.iam_server,
@@ -829,6 +934,10 @@ pub fn test_config(
     config.guard.token_public_key = signing_public.to_string();
     config.db.url = db_url.to_string();
     config.sandbox.url = sandbox_base.to_string();
+    // the stubs serve HTTP only: the launcher→sandbox leg stays HTTP in
+    // these stacks (the NATS leg is proven against the real sandbox in the
+    // command-face suite)
+    config.sandbox.transport = aioverload_launcher::config::SandboxTransport::Http;
     config.harness_api.url = harness_base.to_string();
     // the graceful session stop rides the launcher's own service token;
     // the stub harness authenticates nothing, and the race tests want the
@@ -1404,6 +1513,53 @@ impl StubHarness {
     }
 }
 
+/// How many destroy attempts one environment saw at the stub sandbox.
+pub fn destroy_attempts(stack: &Stack, env_id: Uuid) -> usize {
+    stack
+        .stubs
+        .destroys
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|id| **id == env_id)
+        .count()
+}
+
+/// A launcher over the stack's store and stubs, built directly (no HTTP)
+/// for the paths the daemon's own launcher cannot reach with a different
+/// configuration — the reconciler and the token-less stop.
+pub fn build_launcher(
+    stack: &Stack,
+    service_token: Option<String>,
+) -> TestResult<aioverload_launcher::launch::Launcher> {
+    let mut config = test_config(
+        &stack.iam_base,
+        &stack.nats_url,
+        &stack.sandbox_base,
+        &stack.harness_base,
+        // unused by the pipeline paths under test: the store is passed
+        // directly and no guard decision is made here
+        "a2V5",
+        "postgres://unused",
+        None,
+    );
+    config.harness_api.service_token = service_token;
+    let registry = aioverload_launcher::config::HarnessRegistry::assemble(&config.catalog)?;
+    let iam_client = aioverload_launcher::IamClient::new(
+        &stack.iam_base,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )?;
+    Ok(aioverload_launcher::launch::Launcher::new(
+        stack.store.clone(),
+        iam_client,
+        registry,
+        std::sync::Arc::new(config),
+        aioverload_launcher::launch::LauncherEvents::disabled(),
+        None,
+    ))
+}
+
 /// One assembled router served on an ephemeral localhost port, the way
 /// the daemons serve theirs.
 struct ServedRouter {
@@ -1433,8 +1589,14 @@ async fn serve_router(router: axum::Router) -> TestResult<ServedRouter> {
 
 /// Boots the REAL sandbox daemon in process: the true router over the
 /// true guard, the Docker orchestrator as the attribute resolver — real
-/// environments on the engine, real exec, real copies.
-async fn boot_real_sandbox(iam: &IamParts, nats_url: &str) -> TestResult<ServedRouter> {
+/// environments on the engine, real exec, real copies. The idempotence
+/// store rides its own database (the HTTP face's exec/files/destroy are
+/// journaled there).
+async fn boot_real_sandbox(
+    iam: &IamParts,
+    nats_url: &str,
+    sandbox_db_url: &str,
+) -> TestResult<(ServedRouter, Option<tokio::task::JoinHandle<()>>)> {
     let bus = aioverload_events::EventBus::connect(nats_url).await?;
     let events = aioverload_sandbox::events::EnvEvents::connected(bus.clone());
     let orchestrator = aioverload_sandbox::orchestrator::Orchestrator::connect(
@@ -1442,13 +1604,14 @@ async fn boot_real_sandbox(iam: &IamParts, nats_url: &str) -> TestResult<ServedR
         aioverload_sandbox::services::ServiceCatalog::with_extras(Vec::new())?,
     )
     .await?;
+    let idem_store = aioverload_sandbox::store::Store::connect_and_migrate(sandbox_db_url).await?;
 
     let (schema, policies) = aioverload_sandbox::guard::committed_cedar()?;
     let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
     policy_store.reload(&schema, &policies)?;
     let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
     let audit: Arc<dyn aioverload_iam::audit::AuditSink> = Arc::new(
-        aioverload_iam::audit::AuditPublisher::new(bus, aioverload_sandbox::guard::SERVICE),
+        aioverload_iam::audit::AuditPublisher::new(bus.clone(), aioverload_sandbox::guard::SERVICE),
     );
     let timeouts = (Duration::from_secs(2), Duration::from_secs(5));
     let guard_state = Arc::new(
@@ -1465,17 +1628,52 @@ async fn boot_real_sandbox(iam: &IamParts, nats_url: &str) -> TestResult<ServedR
                 timeouts.0,
                 timeouts.1,
             )?,
-            authorizer,
+            authorizer.clone(),
             audit,
             aioverload_sandbox::guard::public_routes(),
         )
         .attributes(Some(Arc::new(orchestrator.clone()))),
     );
     let app_state = Arc::new(aioverload_sandbox::http::AppState::new(
+        orchestrator.clone(),
+        events.clone(),
+        idem_store.clone(),
+    ));
+    let served = serve_router(aioverload_sandbox::http::router(app_state, guard_state)).await?;
+    // the sandbox's NATS command face over the same bus and store — the
+    // launcher's NATS sandbox leg drives it (the HTTP router stays for the
+    // streaming exec and the documented HTTP alternative)
+    let command_guard = Arc::new(aioverload_sandbox::commands::assemble_guard(
+        aioverload_sandbox::guard::TokenVerifier::from_public_key(&iam.signing_public)?,
+        aioverload_sandbox::guard::IamDelegationSource::new(&iam.iam_base, timeouts.0, timeouts.1)?,
+        authorizer,
+        aioverload_iam::audit::AuditPublisher::new(bus.clone(), aioverload_sandbox::guard::SERVICE),
+        idem_store.clone(),
+        orchestrator.clone(),
+        aioverload_sandbox::commands::ReplyPublisher::new(
+            bus.clone(),
+            aioverload_sandbox::guard::SERVICE,
+        ),
+        aioverload_sandbox::guard::SERVICE,
+    ));
+    let command_handler = Arc::new(aioverload_sandbox::commands::CommandHandler::new(
+        idem_store,
         orchestrator,
         events,
+        aioverload_sandbox::commands::ReplyPublisher::new(
+            bus.clone(),
+            aioverload_sandbox::guard::SERVICE,
+        ),
     ));
-    serve_router(aioverload_sandbox::http::router(app_state, guard_state)).await
+    let command_task = aioverload_sandbox::commands::serve_durable(
+        command_guard,
+        command_handler,
+        bus,
+        aioverload_sandbox::commands::DEFAULT_STREAM,
+        aioverload_sandbox::commands::DEFAULT_GROUP,
+    )
+    .await?;
+    Ok((served, Some(command_task)))
 }
 
 /// The local model endpoint the integrated scenario points the harness
@@ -1610,15 +1808,19 @@ async fn boot_real_harness(
 /// in-memory store the returned stack exposes.
 ///
 /// Every started container is pushed into `started` first, so a boot
-/// failure lets the caller clean up.
+/// failure lets the caller clean up. `transport` selects the launcher→
+/// sandbox leg: HTTP (the preserved integrated test) or NATS (the
+/// command-face leg proof).
 pub async fn boot_integrated_stack(
     docker: &bollard::Docker,
     started: &mut Vec<Container>,
     model: &IntegratedModel,
+    transport: aioverload_launcher::config::SandboxTransport,
 ) -> TestResult<Stack> {
     let datastores = boot_datastores(docker, started).await?;
     let iam = boot_iam(&datastores).await?;
-    let sandbox = boot_real_sandbox(&iam, &datastores.nats_url).await?;
+    let (sandbox, sandbox_command_task) =
+        boot_real_sandbox(&iam, &datastores.nats_url, &datastores.sandbox_db_url).await?;
     let (harness, rollout_dir, harness_store) = boot_real_harness(
         &iam,
         &datastores.nats_url,
@@ -1647,6 +1849,7 @@ pub async fn boot_integrated_stack(
     // launcher's own credential: a service token minted by the platform
     // admin (the env routes are owner-gated; org-admin reaches them)
     launcher_config.sandbox.service_token = Some(iam.admin.token.clone());
+    launcher_config.sandbox.transport = transport;
     // the ours profile drives the real harness: the fake model profile,
     // its model, the exec tool that writes the proof — and the smallest
     // real environment (busybox, the same image the bootstrap uses)
@@ -1658,7 +1861,7 @@ pub async fn boot_integrated_stack(
     ours.model = Some(model.model.clone());
     ours.tools = vec!["exec".to_string()];
     ours.manifest.toolsets = vec!["shell".to_string()];
-    let (launcher_base, daemon) = boot_launcher(
+    let (launcher_base, daemon, command_task) = boot_launcher(
         launcher_config,
         launcher_store.clone(),
         &iam.iam_base,
@@ -1684,10 +1887,246 @@ pub async fn boot_integrated_stack(
         stubs: StubControls::default(),
         iam_pool: iam.iam_pool,
         authority: iam.authority,
-        nats_url: datastores.nats_url,
+        nats_url: datastores.nats_url.clone(),
+        bus: EventBus::connect(&datastores.nats_url).await?,
+        signing_public: iam.signing_public.clone(),
+        launcher_db_url: datastores.launcher_db_url.clone(),
         daemon,
+        command_task,
+        sandbox_command_task,
         sandbox_task: sandbox.task,
         harness_task: harness.task,
         iam_server: iam.iam_server,
     })
+}
+
+/// The command the fake model's tool call runs inside the environment:
+/// the proof the copy-out assertion reads back.
+pub const PROOF_COMMAND: &str = "echo proof > /workspace/proof.txt";
+/// The fake model's final text answer.
+pub const ANSWER_TEXT: &str = "the proof file is written";
+
+/// The fake model's shared state: the recorded request bodies, the call
+/// counter, and the gate holding the second answer until the test has
+/// copied the proof out of the still-living environment.
+pub struct FakeModelState {
+    model: String,
+    calls: std::sync::atomic::AtomicUsize,
+    requests: std::sync::Mutex<Vec<Value>>,
+    gate: tokio::sync::Notify,
+}
+
+/// The local OpenAI-compatible endpoint: speaks the Responses API (the
+/// `openai` dialect's route) as streamed SSE — enough of the dialect for
+/// the real rig streaming provider, no external model ever called.
+pub struct FakeModel {
+    /// The base URL.
+    pub base: String,
+    /// The server task.
+    pub task: tokio::task::JoinHandle<()>,
+    /// The shared state, for the assertions and the gate.
+    pub state: Arc<FakeModelState>,
+}
+
+impl FakeModel {
+    /// Boots the endpoint on an ephemeral port.
+    pub async fn start(model: &str) -> TestResult<Self> {
+        let state = Arc::new(FakeModelState {
+            model: model.to_string(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            requests: std::sync::Mutex::new(Vec::new()),
+            gate: tokio::sync::Notify::new(),
+        });
+        let route_state = state.clone();
+        let app = axum::Router::new().route(
+            "/responses",
+            axum::routing::post(move |body: String| {
+                let state = route_state.clone();
+                async move { sse_response(&state, &body).await }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok(FakeModel {
+            base: format!("http://{addr}"),
+            task,
+            state,
+        })
+    }
+
+    /// The bodies of every chat-completion request the harness made.
+    pub fn requests(&self) -> Vec<Value> {
+        self.state.requests.lock().expect("the requests").clone()
+    }
+
+    /// Releases the gated second answer. `notify_one` stores a permit, so
+    /// calling this before the harness's second request lands is safe.
+    pub fn answer_the_text(&self) {
+        self.state.gate.notify_one();
+    }
+}
+
+/// One SSE frame per chunk, `data: [DONE]` at the end, small delays
+/// between frames so the provider's incremental parsing really parses.
+fn sse_frames(chunks: Vec<String>) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
+    tokio::spawn(async move {
+        for (index, chunk) in chunks.iter().enumerate() {
+            if index > 0 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let frame = format!("data: {chunk}\n\n");
+            if tx.send(Ok(frame.into_bytes())).await.is_err() {
+                return;
+            }
+        }
+        let _ = tx.send(Ok(b"data: [DONE]\n\n".to_vec())).await;
+    });
+    let stream = futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    (
+        axum::http::StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("text/event-stream"),
+        )],
+        axum::body::Body::from_stream(stream),
+    )
+        .into_response()
+}
+
+/// Answers one Responses API request: the first call's output is a
+/// `function_call` item asking for the `exec` tool (the session's tool
+/// definitions ride the request — the harness built them from the
+/// declared tools), every later call waits on the gate and answers the
+/// final message.
+async fn sse_response(state: &FakeModelState, body: &str) -> axum::response::Response {
+    let request: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    state.requests.lock().expect("the requests").push(request);
+    let call = state
+        .calls
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let terminal = |output: Value| {
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": "resp_itest",
+                "object": "response",
+                "created_at": 1_700_000_000,
+                "status": "completed",
+                "model": state.model,
+                "output": [output],
+                "usage": { "input_tokens": 1, "output_tokens": 1, "total_tokens": 2 },
+            },
+        })
+        .to_string()
+    };
+    let item_done = |output_index: usize, item: Value| {
+        json!({
+            "type": "response.output_item.done",
+            "output_index": output_index,
+            "item": item,
+        })
+        .to_string()
+    };
+    if call == 0 {
+        // the tool-call round: ask for the exec that writes the proof
+        let arguments = json!({ "cmd": ["sh", "-c", PROOF_COMMAND] }).to_string();
+        let call = json!({
+            "type": "function_call",
+            "id": "fc_itest_1",
+            "call_id": "call-itest-1",
+            "name": "exec",
+            "arguments": arguments,
+        });
+        sse_frames(vec![item_done(0, call.clone()), terminal(call)])
+    } else {
+        // the answering round: held until the test has copied the proof
+        // out of the environment, which must still exist by then
+        state.gate.notified().await;
+        let message = json!({
+            "type": "message",
+            "id": "msg_itest_1",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{ "type": "output_text", "text": ANSWER_TEXT, "annotations": [] }],
+        });
+        sse_frames(vec![item_done(0, message.clone()), terminal(message)])
+    }
+}
+
+/// Lists every engine resource of ONE environment still present — the
+/// honest "the environment is gone" sweep over its containers, network
+/// and volume (the env's id labels them all; the guarded read routes deny
+/// fail-closed on the unknown resource long before its 404, so the
+/// disappearance is asserted at the engine itself). Scoped to one env so
+/// an unrelated run's resources are neither asserted nor touched.
+pub async fn env_leftovers(docker: &bollard::Docker, env_id: Uuid) -> TestResult<Vec<String>> {
+    let mut filters = std::collections::HashMap::new();
+    filters.insert(
+        "label",
+        vec![format!(
+            "{}={env_id}",
+            aioverload_sandbox::isolation::LABEL_ENV
+        )],
+    );
+    let mut leftovers = Vec::new();
+    let options = bollard::query_parameters::ListContainersOptionsBuilder::default()
+        .all(true)
+        .filters(&filters)
+        .build();
+    for container in docker.list_containers(Some(options)).await? {
+        leftovers.push(format!("container {:?}", container.names));
+    }
+    let options = bollard::query_parameters::ListNetworksOptionsBuilder::default()
+        .filters(&filters)
+        .build();
+    for network in docker.list_networks(Some(options)).await? {
+        leftovers.push(format!("network {:?}", network.name));
+    }
+    let options = bollard::query_parameters::ListVolumesOptionsBuilder::default()
+        .filters(&filters)
+        .build();
+    let volumes = docker.list_volumes(Some(options)).await?;
+    for volume in volumes.volumes.unwrap_or_default() {
+        leftovers.push(format!("volume {:?}", volume.name));
+    }
+    Ok(leftovers)
+}
+
+/// Waits until the monitor's turn is parked on the stub harness's held
+/// stream — the deterministic "the run is running" point.
+pub async fn await_parked_turn(stack: &Stack, session_id: Uuid) {
+    for _ in 0..100 {
+        if stack
+            .stubs
+            .turn_gates
+            .lock()
+            .unwrap()
+            .contains_key(&session_id)
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the monitor never parked on the held turn of session {session_id}");
+}
+
+/// Reads iam's audit trail as the admin, filtered by kind (`allow`/`deny`)
+/// — the command-face tests assert their decisions land on the platform's
+/// single trail.
+pub async fn audit_entries(stack: &Stack, kind: &str) -> TestResult<Vec<Value>> {
+    let response = stack
+        .client()
+        .get(format!("{}/v0/audit?limit=500&kind={kind}", stack.iam_base))
+        .bearer_auth(&stack.admin.token)
+        .send()
+        .await?;
+    let body: Value = response.json().await?;
+    Ok(body["entries"].as_array().cloned().unwrap_or_default())
 }

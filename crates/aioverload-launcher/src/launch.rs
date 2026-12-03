@@ -53,6 +53,18 @@
 //! - a destroy that fails leaves the run's `env_destroyed` marker unset,
 //!   and the boot reconciler's sweep retries it.
 //!
+//! # Idempotent commands (ADR-0016)
+//!
+//! `run.create` and `run.stop` are durable commands, journaled in
+//! `run_commands` whatever the face (HTTP today, NATS next): the first
+//! writer wins the claim, a redelivery replays the stored result, and a
+//! crashed executor is reconciled against the run row — never silently
+//! re-run when re-running could double the effect. A create binds the
+//! caller-generated run id to the owner, harness, profile and prompt
+//! (same content replays, different content conflicts, and no second
+//! delegation, environment or session); a stop is idempotent by run id,
+//! so a crashed stop simply re-executes.
+//!
 //! # The iam client half
 //!
 //! [`IamClient`] is the launcher's thin HTTP client over the two iam routes
@@ -76,13 +88,14 @@ use aioverload_shared::SharedResult;
 use aioverload_shared::tracing;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 use uuid::Uuid;
 
 use crate::artifacts::Artifacts;
 use crate::config::LauncherConfig;
 use crate::harnesses::ours::{HarnessApiClient, SessionStop};
 use crate::harnesses::{self, HarnessKind, LaunchInputs};
-use crate::state::{RunEvent, RunRecord, RunStatus, SequencedEvent, Store};
+use crate::state::{BeginCommand, RunEvent, RunRecord, RunStatus, SequencedEvent, Store};
 
 /// The service name lifecycle events are attributed to.
 pub const SERVICE: &str = "launcher-service";
@@ -98,6 +111,122 @@ pub struct LaunchRequest {
     /// The launch profile to use; defaults to the harness id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
+    /// The caller-generated run id for idempotent get-or-create
+    /// (ADR-0016): the same id with the same content replays the run —
+    /// no second delegation, environment or session — and different
+    /// content is a conflict. Absent, the launch is a plain creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<Uuid>,
+}
+
+/// How long a crashed create blocks its run id before a redelivery
+/// reconciles it — past any legitimate launch (the delegated token's own
+/// ttl bounds the pipeline).
+const CREATE_LEASE: Duration = Duration::from_secs(3_600);
+/// How long a crashed stop blocks its command id before a redelivery
+/// reconciles it.
+const STOP_LEASE: Duration = Duration::from_secs(900);
+/// How many times a journaled command re-reads after losing a takeover
+/// race before giving up honestly.
+const BEGIN_ATTEMPTS: usize = 4;
+
+/// The idempotent outcome of a run command: executed by this call, or
+/// replayed from the journal. Faces use it to stay honest — a replayed
+/// create is a `200`, not a `201`, and publishes no duplicate lifecycle
+/// events.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OpOutcome<T> {
+    /// This call performed the effect.
+    Executed(T),
+    /// The effect happened before (or elsewhere); this is the stored
+    /// result.
+    Replayed(T),
+}
+
+impl<T> OpOutcome<T> {
+    /// The value, whichever way it arrived.
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        match self {
+            OpOutcome::Executed(value) | OpOutcome::Replayed(value) => value,
+        }
+    }
+
+    /// Whether this call performed the effect.
+    #[must_use]
+    pub fn was_executed(&self) -> bool {
+        matches!(self, OpOutcome::Executed(_))
+    }
+}
+
+/// The command error, shaped for both faces: the HTTP layer maps it to a
+/// status code, the command face will map it to a reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandError {
+    /// No run with this id exists (`404`).
+    NotFound(String),
+    /// The id exists with different content (`409`).
+    Conflict(String),
+    /// Another instance is executing this id right now (`409`, retryable
+    /// by redelivery).
+    InProgress(String),
+    /// The command failed; terminal failures replay this same error
+    /// (`500`).
+    Failed(String),
+}
+
+impl std::fmt::Display for CommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CommandError::NotFound(message)
+            | CommandError::Conflict(message)
+            | CommandError::InProgress(message)
+            | CommandError::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for CommandError {}
+
+/// Maps a store failure to the internal error it is.
+fn internal(error: impl std::fmt::Display) -> CommandError {
+    CommandError::Failed(format!("the idempotence store failed: {error}"))
+}
+
+/// The sha256 hex of some canonical bytes.
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = sha2::Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    hex
+}
+
+/// The canonical hash of a create: the same run id with a different owner,
+/// harness, profile or prompt is a conflict, and this is what proves it.
+/// Public for reconciliation tooling (and the tests that seed crashed
+/// creators).
+#[must_use]
+pub fn create_request_hash(run_id: Uuid, owner_id: Uuid, request: &LaunchRequest) -> String {
+    let canonical = serde_json::json!({
+        "kind": "create",
+        "run_id": run_id,
+        "owner_id": owner_id,
+        "harness": request.harness,
+        "profile": request.profile.clone().unwrap_or_else(|| request.harness.clone()),
+        "prompt": request.prompt,
+    });
+    sha256_hex(&serde_json::to_vec(&canonical).unwrap_or_default())
+}
+
+/// The canonical hash of a stop: the command id binds the run it stops.
+/// Public for reconciliation tooling (and the tests that seed crashed
+/// stoppers).
+#[must_use]
+pub fn stop_request_hash(run_id: Uuid) -> String {
+    let canonical = serde_json::json!({ "kind": "stop", "run_id": run_id });
+    sha256_hex(&serde_json::to_vec(&canonical).unwrap_or_default())
 }
 
 /// The delegated agent token and its record, minted by iam — the wire shape
@@ -260,6 +389,13 @@ impl LauncherEvents {
         LauncherEvents { bus: None }
     }
 
+    /// The bus the lifecycle events ride, when connected — the sandbox's
+    /// command leg shares it.
+    #[must_use]
+    pub fn bus(&self) -> Option<EventBus> {
+        self.bus.clone()
+    }
+
     /// Publishes `agent.v0.launched`.
     pub async fn launched(&self, run: &RunRecord) {
         let payload = lifecycle::AgentLaunched {
@@ -382,6 +518,130 @@ pub struct Launcher {
     pub live: Arc<LiveRuns>,
 }
 
+/// The launcher→sandbox leg: the sandbox's durable NATS command face (the
+/// default, ADR-0013) or the documented HTTP alternative. The streaming
+/// harness spawn stays HTTP either way — a long-lived NDJSON stream is not
+/// a command.
+#[derive(Clone)]
+enum SandboxLeg {
+    /// The sandbox's durable command face over the bus.
+    Nats {
+        /// The bus the commands ride.
+        bus: EventBus,
+        /// The iam API base URL (the proof minter).
+        iam_base: String,
+    },
+    /// The documented HTTP alternative.
+    Http {
+        /// The sandbox daemon base URL.
+        url: String,
+    },
+}
+
+impl SandboxLeg {
+    /// The NATS command client for one call, minting proofs with `token`.
+    fn nats_client(
+        bus: &EventBus,
+        iam_base: &str,
+        token: &str,
+    ) -> SharedResult<aioverload_sandbox::client::CommandClient> {
+        let minter = std::sync::Arc::new(aioverload_sandbox::client::IamProofMinter::new(
+            iam_base, token,
+        )?);
+        Ok(
+            aioverload_sandbox::client::CommandClient::new(bus.clone(), minter)
+                .with_source(SERVICE),
+        )
+    }
+
+    /// Creates the environment as `token`'s principal.
+    async fn create_env(
+        &self,
+        token: &str,
+        manifest: &aioverload_sandbox::manifest::Manifest,
+    ) -> SharedResult<aioverload_sandbox::orchestrator::EnvRecord> {
+        match self {
+            SandboxLeg::Nats { bus, iam_base } => {
+                Self::nats_client(bus, iam_base, token)?
+                    .create_env(Uuid::now_v7(), Uuid::now_v7(), manifest)
+                    .await
+            }
+            SandboxLeg::Http { url } => {
+                SandboxClient::with_bearer_token(url, token)?
+                    .create_env(manifest)
+                    .await
+            }
+        }
+    }
+
+    /// Copies files into the environment workspace as `token`'s principal.
+    async fn copy_in(
+        &self,
+        token: &str,
+        env_id: Uuid,
+        files: Vec<aioverload_sandbox::http::FilePayload>,
+    ) -> SharedResult<()> {
+        match self {
+            SandboxLeg::Nats { bus, iam_base } => {
+                let files = files
+                    .into_iter()
+                    .map(|file| aioverload_sandbox::commands::CommandFile {
+                        path: file.path,
+                        content_base64: file.content_base64,
+                    })
+                    .collect();
+                Self::nats_client(bus, iam_base, token)?
+                    .copy_in(env_id, Uuid::now_v7(), files)
+                    .await?;
+                Ok(())
+            }
+            SandboxLeg::Http { url } => {
+                SandboxClient::with_bearer_token(url, token)?
+                    .copy_in(env_id, files)
+                    .await?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Runs one setup command in the environment as `token`'s principal.
+    async fn exec(
+        &self,
+        token: &str,
+        env_id: Uuid,
+        cmd: Vec<String>,
+    ) -> SharedResult<aioverload_sandbox::exec::ExecOutcome> {
+        match self {
+            SandboxLeg::Nats { bus, iam_base } => {
+                Self::nats_client(bus, iam_base, token)?
+                    .exec(env_id, Uuid::now_v7(), cmd, None)
+                    .await
+            }
+            SandboxLeg::Http { url } => {
+                SandboxClient::with_bearer_token(url, token)?
+                    .exec(env_id, cmd)
+                    .await
+            }
+        }
+    }
+
+    /// Destroys the environment as `token`'s principal.
+    async fn destroy_env(&self, token: &str, env_id: Uuid) -> SharedResult<()> {
+        match self {
+            SandboxLeg::Nats { bus, iam_base } => {
+                Self::nats_client(bus, iam_base, token)?
+                    .destroy_env(env_id, Uuid::now_v7())
+                    .await
+            }
+            SandboxLeg::Http { url } => {
+                SandboxClient::with_bearer_token(url, token)?
+                    .destroy_env(env_id)
+                    .await
+            }
+        }
+    }
+}
+
 impl Launcher {
     /// Assembles the launcher; the sandbox and harness API URLs come from
     /// the configuration.
@@ -411,6 +671,43 @@ impl Launcher {
         }
     }
 
+    /// The launcher→sandbox leg for one launch. A **service-driven** launch
+    /// (the NATS face, whose pipeline credential is the launcher's service
+    /// token) rides the sandbox's NATS command face when the transport
+    /// allows it: the environment is service-owned, so every command —
+    /// create, copy-in, exec, destroy — is proven by the owner, and the
+    /// teardown needs no org-admin. A **caller-driven** launch (the HTTP
+    /// face) keeps the HTTP leg: the caller owns the environment, and the
+    /// org-admin-inert command face could not tear it down anyway.
+    fn sandbox_leg(&self, service_driven: bool) -> SandboxLeg {
+        if service_driven
+            && matches!(
+                self.config.sandbox.transport,
+                crate::config::SandboxTransport::Nats
+            )
+        {
+            if let Some(bus) = self.events.bus() {
+                return SandboxLeg::Nats {
+                    bus,
+                    iam_base: self.config.iam.url.clone(),
+                };
+            }
+            tracing::warn!(
+                "the sandbox transport is NATS but no bus is connected; the sandbox leg falls back to HTTP"
+            );
+        }
+        SandboxLeg::Http {
+            url: self.sandbox_url.clone(),
+        }
+    }
+
+    /// Whether one launch is service-driven: its pipeline credential is the
+    /// launcher's own service token (the NATS face), so the environment is
+    /// service-owned.
+    fn service_driven(&self, caller_token: &str) -> bool {
+        self.config.sandbox.service_token.as_deref() == Some(caller_token)
+    }
+
     /// The sandbox credential for teardown: the configured service token,
     /// or nothing when unset (the destroy is then attempted with no token
     /// and the failure is warned, named in the log).
@@ -422,6 +719,180 @@ impl Launcher {
             .unwrap_or_default()
     }
 
+    /// Launches a run, idempotently when the request carries a caller
+    /// `run_id` (ADR-0016): the journal claims the id first-writer-wins,
+    /// a redelivery with the same content replays the run's current
+    /// record (no second delegation, environment or session), different
+    /// content is a conflict, and a crashed creator is reconciled against
+    /// the run row — adopted when the run reached a terminal state,
+    /// failed honestly when the pipeline died mid-launch (the boot
+    /// reconciler closes the dangling run), retried when nothing
+    /// persisted. Without a `run_id` the launch is a plain creation.
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::Conflict`] on content mismatch,
+    /// [`CommandError::InProgress`] while another instance creates,
+    /// [`CommandError::Failed`] naming the pipeline phase that failed —
+    /// an unknown harness or profile, a refused delegation, a failed
+    /// environment, a refused spawn. The run is recorded as failed on
+    /// every path that persisted it.
+    pub async fn launch(
+        &self,
+        caller_token: &str,
+        caller_id: Uuid,
+        request: &LaunchRequest,
+    ) -> Result<OpOutcome<RunRecord>, CommandError> {
+        let Some(run_id) = request.run_id else {
+            return self
+                .launch_pipeline(Uuid::now_v7(), caller_token, caller_id, request)
+                .await
+                .map(OpOutcome::Executed)
+                .map_err(|e| CommandError::Failed(e.to_string()));
+        };
+        let hash = create_request_hash(run_id, caller_id, request);
+        for _ in 0..BEGIN_ATTEMPTS {
+            match self
+                .store
+                .begin_command(run_id, run_id, "create", &hash, CREATE_LEASE)
+                .await
+                .map_err(internal)?
+            {
+                BeginCommand::Fresh => {
+                    // the id must be free of any run: a run without a
+                    // journal row was created plainly (or before
+                    // idempotence) and its content cannot be verified —
+                    // an honest conflict
+                    if self.store.run(run_id).await.map_err(internal)?.is_some() {
+                        let error = format!("the run id {run_id} already exists");
+                        self.store
+                            .fail_command(run_id, false, &error)
+                            .await
+                            .map_err(internal)?;
+                        return Err(CommandError::Conflict(error));
+                    }
+                    return self
+                        .execute_create(run_id, caller_token, caller_id, request)
+                        .await;
+                }
+                BeginCommand::Replay(_) => {
+                    // get-or-create tells the truth: the run's current
+                    // record (the hash already proved same owner, harness,
+                    // profile and prompt)
+                    let run = self
+                        .store
+                        .run(run_id)
+                        .await
+                        .map_err(internal)?
+                        .ok_or_else(|| {
+                            internal(format_args!("the completed create of {run_id} has no run"))
+                        })?;
+                    return Ok(OpOutcome::Replayed(run));
+                }
+                BeginCommand::ReplayFailure(error) => {
+                    return Err(CommandError::Failed(error));
+                }
+                BeginCommand::InProgress => {
+                    return Err(CommandError::InProgress(format!(
+                        "the creation of {run_id} is in flight on another instance; retry"
+                    )));
+                }
+                BeginCommand::Conflict => {
+                    return Err(CommandError::Conflict(format!(
+                        "run id {run_id} already exists with a different owner, harness, profile or prompt"
+                    )));
+                }
+                BeginCommand::Expired => {
+                    if !self
+                        .store
+                        .takeover_expired(run_id, CREATE_LEASE)
+                        .await
+                        .map_err(internal)?
+                    {
+                        // a concurrent redelivery settled it: re-read
+                        continue;
+                    }
+                    // the creator crashed: the run row tells the truth
+                    match self.store.run(run_id).await.map_err(internal)? {
+                        Some(run) if run.status.is_terminal() => {
+                            // the outcome is known: adopt it
+                            let result = serde_json::to_value(&run)
+                                .map_err(|e| internal(format_args!("run record: {e}")))?;
+                            self.store
+                                .complete_command(run_id, &result)
+                                .await
+                                .map_err(internal)?;
+                            return Ok(OpOutcome::Replayed(run));
+                        }
+                        Some(_) => {
+                            // the pipeline died mid-launch: the boot
+                            // reconciler closes the run; the command fails
+                            // terminally — never silently re-run
+                            let error = format!(
+                                "the launcher crashed mid-launch; the run {run_id} is closed by the reconciler — retry with a new run id"
+                            );
+                            self.store
+                                .fail_command(run_id, false, &error)
+                                .await
+                                .map_err(internal)?;
+                            return Err(CommandError::Failed(error));
+                        }
+                        None => {
+                            // crashed before the run persisted: nothing
+                            // happened, the create retries cleanly
+                            return self
+                                .execute_create(run_id, caller_token, caller_id, request)
+                                .await;
+                        }
+                    }
+                }
+            }
+        }
+        Err(CommandError::Failed(format!(
+            "the creation of {run_id} did not settle"
+        )))
+    }
+
+    /// The claimed create: run the pipeline, then settle the journal. A
+    /// failure after the run persisted is terminal (the failed run is the
+    /// record; a retry takes a new run id); a failure before it persisted
+    /// is transient (nothing happened, the redelivery retries).
+    async fn execute_create(
+        &self,
+        run_id: Uuid,
+        caller_token: &str,
+        caller_id: Uuid,
+        request: &LaunchRequest,
+    ) -> Result<OpOutcome<RunRecord>, CommandError> {
+        match self
+            .launch_pipeline(run_id, caller_token, caller_id, request)
+            .await
+        {
+            Ok(run) => {
+                let result = serde_json::to_value(&run)
+                    .map_err(|e| internal(format_args!("run record: {e}")))?;
+                self.store
+                    .complete_command(run_id, &result)
+                    .await
+                    .map_err(internal)?;
+                Ok(OpOutcome::Executed(run))
+            }
+            Err(error) => {
+                let transient = self
+                    .store
+                    .run(run_id)
+                    .await
+                    .map(|run| run.is_none())
+                    .unwrap_or(false);
+                self.store
+                    .fail_command(run_id, transient, &error.to_string())
+                    .await
+                    .map_err(internal)?;
+                Err(CommandError::Failed(error.to_string()))
+            }
+        }
+    }
+
     /// One launch, through the spawn; the monitoring continues in the
     /// background and the caller holds a running run.
     ///
@@ -430,8 +901,9 @@ impl Launcher {
     /// Returns an error naming the phase that failed — an unknown harness
     /// or profile, a refused delegation, a failed environment, a refused
     /// spawn. The run is recorded as failed on every path.
-    pub async fn launch(
+    async fn launch_pipeline(
         &self,
+        run_id: Uuid,
         caller_token: &str,
         caller_id: Uuid,
         request: &LaunchRequest,
@@ -450,7 +922,13 @@ impl Launcher {
             )
         })?;
 
-        let run_id = Uuid::now_v7();
+        // the launch face decides the sandbox leg and the environment's
+        // owner: a service-driven launch (the NATS face) owns the
+        // environment with the service principal and rides the NATS leg; a
+        // caller-driven launch (the HTTP face) owns it with the caller and
+        // keeps the HTTP leg
+        let service_driven = self.service_driven(caller_token);
+        let sandbox_leg = self.sandbox_leg(service_driven);
         self.store
             .create_run(
                 run_id,
@@ -458,6 +936,7 @@ impl Launcher {
                 &entry.id,
                 entry.kind.as_str(),
                 &request.prompt,
+                service_driven,
             )
             .await?;
         self.live.open(run_id);
@@ -524,11 +1003,11 @@ impl Launcher {
         };
 
         // 3. the environment, created with the caller's token so the
-        //    caller owns it
-        let sandbox = SandboxClient::with_bearer_token(&self.sandbox_url, caller_token)?;
+        //    caller owns it (the NATS leg mints the create proof from the
+        //    same token; the HTTP leg presents it as the bearer)
         let manifest = crate::config::profile_manifest(profile, run_id, caller_id)
             .map_err(|e| format!("the profile's manifest is invalid: {e}"))?;
-        let env = match sandbox.create_env(&manifest).await {
+        let env = match sandbox_leg.create_env(caller_token, &manifest).await {
             Ok(env) => env,
             Err(error) => {
                 failed(error.to_string()).await;
@@ -544,7 +1023,8 @@ impl Launcher {
         //    credentials, the profile's setup commands
         if let Err(error) = self
             .setup(
-                &sandbox,
+                &sandbox_leg,
+                caller_token,
                 env.env_id,
                 entry,
                 profile,
@@ -553,8 +1033,8 @@ impl Launcher {
             )
             .await
         {
-            let _ = SandboxClient::with_bearer_token(&self.sandbox_url, &self.teardown_token())?
-                .destroy_env(env.env_id)
+            let _ = sandbox_leg
+                .destroy_env(&self.teardown_token(), env.env_id)
                 .await;
             failed(error.to_string()).await;
             return Err(format!("the launch of `{}` failed at setup: {error}", entry.id).into());
@@ -578,12 +1058,9 @@ impl Launcher {
                 {
                     Ok(session_id) => session_id,
                     Err(error) => {
-                        let _ = SandboxClient::with_bearer_token(
-                            &self.sandbox_url,
-                            &self.teardown_token(),
-                        )?
-                        .destroy_env(env.env_id)
-                        .await;
+                        let _ = sandbox_leg
+                            .destroy_env(&self.teardown_token(), env.env_id)
+                            .await;
                         failed(error.to_string()).await;
                         return Err(format!(
                             "the launch of `{}` failed at the session: {error}",
@@ -605,12 +1082,9 @@ impl Launcher {
                         // the environment's creator — destroys it, never
                         // twice. The harness session never ran a turn; its
                         // record is inert on the daemon.
-                        let _ = SandboxClient::with_bearer_token(
-                            &self.sandbox_url,
-                            &self.teardown_token(),
-                        )?
-                        .destroy_env(env.env_id)
-                        .await;
+                        let _ = sandbox_leg
+                            .destroy_env(&self.teardown_token(), env.env_id)
+                            .await;
                         return Err(format!(
                             "the launch of `{}` was stopped while it was launching",
                             entry.id
@@ -621,12 +1095,9 @@ impl Launcher {
                         // the store failed and the environment was never
                         // recorded: no reconciler can find it, so destroy
                         // it here before reporting the launch as failed
-                        let _ = SandboxClient::with_bearer_token(
-                            &self.sandbox_url,
-                            &self.teardown_token(),
-                        )?
-                        .destroy_env(env.env_id)
-                        .await;
+                        let _ = sandbox_leg
+                            .destroy_env(&self.teardown_token(), env.env_id)
+                            .await;
                         failed(error.to_string()).await;
                         return Err(format!(
                             "the launch of `{}` failed at the spawn record: {error}",
@@ -665,6 +1136,9 @@ impl Launcher {
                 let (spawn_tx, spawn_rx) = tokio::sync::oneshot::channel();
                 let (events_tx, events_rx) = tokio::sync::mpsc::channel::<ExecEvent>(64);
                 let agent_token = delegation.token.clone();
+                // the harness spawn stays HTTP either way: it is a
+                // long-lived NDJSON stream the run's live output rides —
+                // not a command (the NATS exec collects its result)
                 let sandbox_url = self.sandbox_url.clone();
                 let env_id = env.env_id;
                 tokio::spawn(async move {
@@ -687,12 +1161,9 @@ impl Launcher {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => {
                         let error = error.to_string();
-                        let _ = SandboxClient::with_bearer_token(
-                            &self.sandbox_url,
-                            &self.teardown_token(),
-                        )?
-                        .destroy_env(env.env_id)
-                        .await;
+                        let _ = sandbox_leg
+                            .destroy_env(&self.teardown_token(), env.env_id)
+                            .await;
                         failed(error.clone()).await;
                         return Err(format!(
                             "the launch of `{}` failed at the spawn: {error}",
@@ -701,12 +1172,9 @@ impl Launcher {
                         .into());
                     }
                     Err(error) => {
-                        let _ = SandboxClient::with_bearer_token(
-                            &self.sandbox_url,
-                            &self.teardown_token(),
-                        )?
-                        .destroy_env(env.env_id)
-                        .await;
+                        let _ = sandbox_leg
+                            .destroy_env(&self.teardown_token(), env.env_id)
+                            .await;
                         failed(error.to_string()).await;
                         return Err(format!(
                             "the launch of `{}` failed at the spawn: {error}",
@@ -727,12 +1195,9 @@ impl Launcher {
                         // nothing (it saw no environment), so this launch —
                         // the environment's creator — destroys it, never
                         // twice; the destroy kills the just-spawned harness
-                        let _ = SandboxClient::with_bearer_token(
-                            &self.sandbox_url,
-                            &self.teardown_token(),
-                        )?
-                        .destroy_env(env.env_id)
-                        .await;
+                        let _ = sandbox_leg
+                            .destroy_env(&self.teardown_token(), env.env_id)
+                            .await;
                         return Err(format!(
                             "the launch of `{}` was stopped while it was launching",
                             entry.id
@@ -743,12 +1208,9 @@ impl Launcher {
                         // the store failed and the environment was never
                         // recorded: no reconciler can find it, so destroy
                         // it here before reporting the launch as failed
-                        let _ = SandboxClient::with_bearer_token(
-                            &self.sandbox_url,
-                            &self.teardown_token(),
-                        )?
-                        .destroy_env(env.env_id)
-                        .await;
+                        let _ = sandbox_leg
+                            .destroy_env(&self.teardown_token(), env.env_id)
+                            .await;
                         failed(error.to_string()).await;
                         return Err(format!(
                             "the launch of `{}` failed at the spawn record: {error}",
@@ -781,9 +1243,11 @@ impl Launcher {
     /// Provisioning: the runner script, the payloads and the harness's
     /// NATS credentials into the workspace, then the profile's setup
     /// commands.
+    #[allow(clippy::too_many_arguments)]
     async fn setup(
         &self,
-        sandbox: &SandboxClient,
+        sandbox_leg: &SandboxLeg,
+        caller_token: &str,
         env_id: Uuid,
         entry: &crate::config::HarnessEntry,
         profile: &crate::config::HarnessProfile,
@@ -838,11 +1302,11 @@ impl Launcher {
                 content_base64: engine.encode(&nats.credentials_file),
             });
         }
-        sandbox.copy_in(env_id, files).await?;
+        sandbox_leg.copy_in(caller_token, env_id, files).await?;
         for command in &profile.setup_commands {
             let words = shlex_split(command)
                 .ok_or_else(|| format!("a setup command cannot be split into words: {command}"))?;
-            let outcome = sandbox.exec(env_id, words).await?;
+            let outcome = sandbox_leg.exec(caller_token, env_id, words).await?;
             if outcome.exit_code != 0 {
                 return Err(format!(
                     "the setup command `{command}` failed with exit code {}",
@@ -1053,6 +1517,122 @@ impl Launcher {
         Ok(run)
     }
 
+    /// Stops a run, idempotently when the caller supplies a `command_id`
+    /// (ADR-0016): the journal claims the command first-writer-wins, a
+    /// redelivery replays the stored record, and a crashed stop is
+    /// reconciled by re-executing — the stop is idempotent by run id (the
+    /// claim, the graceful session stop and the destroy are all guarded),
+    /// so re-running it never doubles. Without a `command_id` the stop is
+    /// the plain R0 stop, already idempotent by run id.
+    ///
+    /// # Errors
+    ///
+    /// [`CommandError::NotFound`] when no run has this id,
+    /// [`CommandError::Conflict`] on a reused command id,
+    /// [`CommandError::InProgress`] while another instance stops,
+    /// [`CommandError::Failed`] otherwise.
+    pub async fn stop(
+        &self,
+        run_id: Uuid,
+        command_id: Option<Uuid>,
+    ) -> Result<OpOutcome<RunRecord>, CommandError> {
+        let Some(command_id) = command_id else {
+            return self
+                .stop_plain(run_id)
+                .await
+                .map(OpOutcome::Executed)
+                .map_err(|e| CommandError::Failed(e.to_string()));
+        };
+        let hash = stop_request_hash(run_id);
+        for _ in 0..BEGIN_ATTEMPTS {
+            match self
+                .store
+                .begin_command(command_id, run_id, "stop", &hash, STOP_LEASE)
+                .await
+                .map_err(internal)?
+            {
+                BeginCommand::Fresh => {
+                    if self.store.run(run_id).await.map_err(internal)?.is_none() {
+                        let error = format!("no run {run_id}");
+                        self.store
+                            .fail_command(command_id, false, &error)
+                            .await
+                            .map_err(internal)?;
+                        return Err(CommandError::NotFound(error));
+                    }
+                    return self.execute_stop(run_id, command_id).await;
+                }
+                BeginCommand::Replay(result) => {
+                    let run: RunRecord = serde_json::from_value(result)
+                        .map_err(|e| internal(format_args!("the stored stop result: {e}")))?;
+                    return Ok(OpOutcome::Replayed(run));
+                }
+                BeginCommand::ReplayFailure(error) => {
+                    if error.starts_with("no run") {
+                        return Err(CommandError::NotFound(error));
+                    }
+                    return Err(CommandError::Failed(error));
+                }
+                BeginCommand::InProgress => {
+                    return Err(CommandError::InProgress(format!(
+                        "the stop of {run_id} is in flight on another instance; retry"
+                    )));
+                }
+                BeginCommand::Conflict => {
+                    return Err(CommandError::Conflict(format!(
+                        "command id {command_id} already exists with a different request"
+                    )));
+                }
+                BeginCommand::Expired => {
+                    if !self
+                        .store
+                        .takeover_expired(command_id, STOP_LEASE)
+                        .await
+                        .map_err(internal)?
+                    {
+                        // a concurrent redelivery settled it: re-read
+                        continue;
+                    }
+                    // the stop is idempotent by run id: re-executing it
+                    // never doubles — the claim, the graceful session stop
+                    // and the destroy are all guarded
+                    return self.execute_stop(run_id, command_id).await;
+                }
+            }
+        }
+        Err(CommandError::Failed(format!(
+            "the stop of {run_id} did not settle"
+        )))
+    }
+
+    /// The claimed stop: execute it, then settle the journal. A stop
+    /// failure leaves no partial effect (the run state decides what
+    /// happened), so it is retryable.
+    async fn execute_stop(
+        &self,
+        run_id: Uuid,
+        command_id: Uuid,
+    ) -> Result<OpOutcome<RunRecord>, CommandError> {
+        match self.stop_plain(run_id).await {
+            Ok(run) => {
+                let result = serde_json::to_value(&run)
+                    .map_err(|e| internal(format_args!("run record: {e}")))?;
+                self.store
+                    .complete_command(command_id, &result)
+                    .await
+                    .map_err(internal)?;
+                Ok(OpOutcome::Executed(run))
+            }
+            Err(error) => {
+                self.store
+                    .fail_command(command_id, true, &error.to_string())
+                    .await
+                    .map_err(internal)?;
+                Err(CommandError::Failed(error.to_string()))
+            }
+        }
+    }
+
     /// Stops a run: the claiming stop drives the graceful session stop
     /// (ours — the harness cancels the turn, then gets a bounded grace to
     /// wind it down), closes the run as `stopped`, destroys the
@@ -1069,7 +1649,7 @@ impl Launcher {
     ///
     /// Returns an error when no run has this id or the store transition
     /// fails.
-    pub async fn stop(&self, run_id: Uuid) -> SharedResult<RunRecord> {
+    async fn stop_plain(&self, run_id: Uuid) -> SharedResult<RunRecord> {
         if !self.store.begin_stop(run_id).await? {
             // the losing stop: no such run, already terminal, or another
             // stop claimed it — the winner owns the cleanup, the caller
@@ -1173,24 +1753,19 @@ impl Launcher {
 
     /// Destroys one recorded environment with the launcher's teardown
     /// credential and confirms it (`env_destroyed`), so the reconciler's
-    /// sweep never retries a confirmed destroy. A failed destroy leaves
-    /// the marker unset — the sweep retries it at the next boot; an
-    /// already-gone environment is confirmed as the goal state.
+    /// sweep never retries a confirmed destroy. The leg follows the
+    /// environment's ownership: a service-owned environment (a
+    /// service-driven launch) is destroyed over the NATS command face with
+    /// the service's own proof — the owner, no org-admin — while a
+    /// caller-owned one goes over HTTP with the org-admin bearer (the
+    /// command face's org-admin arm is inert: proofs carry no roles). A
+    /// failed destroy leaves the marker unset — the sweep retries it at
+    /// the next boot; an already-gone environment is confirmed as the
+    /// goal state.
     async fn destroy_run_env(&self, run_id: Uuid, env_id: Uuid) -> EnvDestroy {
-        let sandbox =
-            match SandboxClient::with_bearer_token(&self.sandbox_url, &self.teardown_token()) {
-                Ok(sandbox) => sandbox,
-                Err(error) => {
-                    tracing::warn!(
-                        error = %error,
-                        run = %run_id,
-                        env = %env_id,
-                        "building the teardown sandbox client failed"
-                    );
-                    return EnvDestroy::Failed;
-                }
-            };
-        match sandbox.destroy_env(env_id).await {
+        let service_owned = self.store.env_service_owned(run_id).await.unwrap_or(false);
+        let leg = self.sandbox_leg(service_owned);
+        match leg.destroy_env(&self.teardown_token(), env_id).await {
             Ok(()) => {
                 self.confirm_env_destroyed(run_id, env_id).await;
                 EnvDestroy::Confirmed
@@ -1302,11 +1877,12 @@ enum EnvDestroy {
 }
 
 /// Whether a destroy error means the environment is already gone — the
-/// goal state, confirmed rather than retried. The sandbox client's error
-/// carries the HTTP status in its message ("the sandbox daemon returned
-/// 404 ..."); a typed status on the client would make this structural.
+/// goal state, confirmed rather than retried. The HTTP client's error
+/// carries the status ("the sandbox daemon returned 404 ..."); the NATS
+/// command face answers its honest "no such environment" — both name the
+/// same absence.
 fn env_already_gone(error: &str) -> bool {
-    error.contains("returned 404")
+    error.contains("returned 404") || error.contains("no such environment")
 }
 
 /// Pumps one sandbox exec stream: opens the exec request with the agent's
@@ -1334,6 +1910,9 @@ async fn pump_exec_stream(
         .json(&aioverload_sandbox::http::ExecRequest {
             cmd: cmd.to_vec(),
             working_dir: None,
+            // the streaming harness spawn is not a journaled command: it
+            // is a long-lived NDJSON stream, not a request-reply
+            command_id: None,
         })
         .send()
         .await

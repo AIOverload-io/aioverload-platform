@@ -33,6 +33,7 @@ use std::sync::Arc;
 use axum::Json;
 use axum::Router;
 use axum::extract::Path;
+use axum::extract::Query;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::http::header;
@@ -64,6 +65,9 @@ pub enum ApiError {
     NotFound(String),
     /// The request is malformed.
     BadRequest(String),
+    /// The id exists with different content, or the command is in flight
+    /// on another instance.
+    Conflict(String),
     /// Any other failure, with its message.
     Internal(String),
 }
@@ -77,11 +81,25 @@ impl IntoResponse for ApiError {
             ApiError::BadRequest(message) => {
                 (StatusCode::BAD_REQUEST, Json(ErrorDto { error: message })).into_response()
             }
+            ApiError::Conflict(message) => {
+                (StatusCode::CONFLICT, Json(ErrorDto { error: message })).into_response()
+            }
             ApiError::Internal(message) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorDto { error: message }),
             )
                 .into_response(),
+        }
+    }
+}
+
+impl From<crate::launch::CommandError> for ApiError {
+    fn from(error: crate::launch::CommandError) -> Self {
+        match error {
+            crate::launch::CommandError::NotFound(message) => ApiError::NotFound(message),
+            crate::launch::CommandError::Conflict(message)
+            | crate::launch::CommandError::InProgress(message) => ApiError::Conflict(message),
+            crate::launch::CommandError::Failed(message) => ApiError::Internal(message),
         }
     }
 }
@@ -157,7 +175,9 @@ fn run_id(raw: String) -> Result<Uuid, ApiError> {
 
 /// Launches an agent: authorize (the guard), mint the delegation and the
 /// agent's NATS credentials, create the sandbox environment, spawn the
-/// harness — the whole pipeline; the response is the running run.
+/// harness — the whole pipeline; the response is the running run. With a
+/// caller `run_id` the launch is idempotent: a redelivery with the same
+/// content replays the run (`200`), different content is a `409`.
 #[utoipa::path(
     post,
     path = "/v0/agents",
@@ -166,8 +186,10 @@ fn run_id(raw: String) -> Result<Uuid, ApiError> {
     request_body = LaunchRequest,
     responses(
         (status = 201, description = "The run launched; its output streams at /v0/agents/{id}/output", body = RunDto),
+        (status = 200, description = "The run the caller's run_id already launched, replayed (no second delegation, environment or session)", body = RunDto),
         (status = 400, description = "No such harness or profile in the catalog", body = ErrorDto),
         (status = 403, description = "Denied by the guard", body = ErrorDto),
+        (status = 409, description = "The run_id exists with different content, or its creation is in flight on another instance", body = ErrorDto),
         (status = 500, description = "A pipeline phase failed; the run is recorded as failed", body = ErrorDto),
     ),
     extensions(
@@ -195,18 +217,24 @@ async fn launch_agent(
         return Err(ApiError::BadRequest("the prompt must not be empty".into()));
     }
     let caller_token = bearer_of(&headers)?;
-    let run = state
+    let outcome = state
         .launcher
         .launch(&caller_token, principal.id, &request)
         .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+        .map_err(ApiError::from)?;
+    let status = if outcome.was_executed() {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    let run = outcome.into_inner();
     let artifacts = state
         .launcher
         .store
         .artifacts(run.id)
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    Ok((StatusCode::CREATED, Json(RunDto { run, artifacts })))
+    Ok((status, Json(RunDto { run, artifacts })))
 }
 
 /// Reads one run: harness, environment, owner, status, artifacts.
@@ -408,17 +436,22 @@ impl OutputStream {
 /// Stops a run: the claiming stop asks the harness to cancel the session's
 /// turn first (ours — a bounded grace lets the wind-down record), then
 /// closes the run as `stopped` and destroys its environment. A stop that
-/// loses the claim only reads the record back.
+/// loses the claim only reads the record back. With `?command_id=` the
+/// stop is journaled: a redelivery replays the stored record.
 #[utoipa::path(
     post,
     path = "/v0/agents/{id}/stop",
     operation_id = "stop_run",
     tag = "agents",
-    params(("id" = Uuid, Path, description = "The run id")),
+    params(
+        ("id" = Uuid, Path, description = "The run id"),
+        StopParams,
+    ),
     responses(
-        (status = 200, description = "The stopped run (or the run as it stands, when the stop lost the claim)", body = RunDto),
+        (status = 200, description = "The stopped run (or the run as it stands, when the stop lost the claim; replayed verbatim on a journaled redelivery)", body = RunDto),
         (status = 404, description = "No run with this id", body = ErrorDto),
         (status = 403, description = "Denied by the guard", body = ErrorDto),
+        (status = 409, description = "The command id exists with a different request, or the stop is in flight on another instance", body = ErrorDto),
     ),
     extensions(
         ("x-aioverload-contract" = json!({
@@ -432,13 +465,15 @@ impl OutputStream {
 async fn stop_run(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(params): Query<StopParams>,
 ) -> Result<Json<RunDto>, ApiError> {
     let id = run_id(id)?;
     let run = state
         .launcher
-        .stop(id)
+        .stop(id, params.command_id)
         .await
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+        .map_err(ApiError::from)?
+        .into_inner();
     let artifacts = state
         .launcher
         .store
@@ -446,6 +481,17 @@ async fn stop_run(
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(Json(RunDto { run, artifacts }))
+}
+
+/// The stop query: the caller's idempotency id.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct StopParams {
+    /// The caller's command id: with it, the stop is journaled — a
+    /// redelivery replays the stored record instead of re-executing.
+    /// Absent, the stop stays idempotent by run id.
+    #[serde(default)]
+    pub command_id: Option<Uuid>,
 }
 
 /// One harness catalog entry as the listing returns it.

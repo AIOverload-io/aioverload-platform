@@ -26,6 +26,7 @@
 //! server-sent events.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use sqlx::PgPool;
@@ -272,6 +273,55 @@ pub struct EnvDestroyPending {
     pub env_id: Uuid,
 }
 
+/// How many times a begin re-reads after losing a takeover race before
+/// giving up honestly.
+const BEGIN_ATTEMPTS: usize = 4;
+
+/// The outcome of [`Store::begin_command`]: the first-writer-wins verdict
+/// for one journaled command (ADR-0016).
+#[derive(Debug)]
+pub enum BeginCommand {
+    /// This caller won the claim and executes now.
+    Fresh,
+    /// The command ran already: the stored result, replayed verbatim.
+    Replay(serde_json::Value),
+    /// The command failed terminally: the stored error, replayed as-is —
+    /// terminal failures are never re-run.
+    ReplayFailure(String),
+    /// Another instance is executing this command right now.
+    InProgress,
+    /// The id exists with a different kind, run or payload.
+    Conflict,
+    /// The row is in progress past its lease: the executor crashed. The
+    /// caller reconciles against the run row (adopt the terminal run,
+    /// retry a stop, or fail the command honestly) after claiming the
+    /// reconcile with [`Store::takeover_expired`].
+    Expired,
+}
+
+/// The face-level verdict for one envelope delivery
+/// ([`Store::envelope_begin`]) — the messaging twin of [`BeginCommand`],
+/// keyed by the envelope id alone: the guard resolves the contract and the
+/// resource, the service's operation layer owns kind and payload identity.
+#[derive(Debug)]
+pub enum EnvelopeBegin {
+    /// No completed outcome stands: the handler runs (its operation layer
+    /// performs the atomic reservation and execution).
+    Fresh,
+    /// A reply stands for this envelope: the recorded command reply, or a
+    /// semantically equal reconstruction from the stored result when the
+    /// reply itself was never recorded (the crash window, or a command the
+    /// HTTP face executed).
+    Replay {
+        /// The run the command targets (the reply's subject).
+        run_id: Uuid,
+        /// The reply to republish.
+        reply: serde_json::Value,
+    },
+    /// A live execution holds the envelope: redeliver later.
+    InProgress,
+}
+
 /// The launcher store: typed functions over the committed queries.
 #[derive(Debug, Clone)]
 pub struct Store {
@@ -303,6 +353,7 @@ impl Store {
         harness: &str,
         harness_kind: &str,
         prompt: &str,
+        service_owned_env: bool,
     ) -> SharedResult<()> {
         sqlx::query_file!(
             "queries/run_create.sql",
@@ -310,12 +361,28 @@ impl Store {
             owner_id as Uuid,
             harness as &str,
             harness_kind as &str,
-            prompt as &str
+            prompt as &str,
+            service_owned_env as bool
         )
         .execute(&self.pool)
         .await
         .map_err(|e| format!("creating the run failed: {e}"))?;
         Ok(())
+    }
+
+    /// Whether the run's environment is owned by the launcher's service
+    /// principal — the teardown's leg choice. Defaults to `false` (the
+    /// caller-owned, HTTP-teardown shape) for a run that is gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the read fails.
+    pub async fn env_service_owned(&self, id: Uuid) -> SharedResult<bool> {
+        let row = sqlx::query_file!("queries/run_env_service_owned.sql", id as Uuid)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("reading the environment ownership of run {id} failed: {e}"))?;
+        Ok(row.map(|row| row.service_owned_env).unwrap_or(false))
     }
 
     /// Loads one run.
@@ -482,6 +549,237 @@ impl Store {
                 })
             })
             .collect()
+    }
+
+    /// Claims `command_id` for `(run_id, kind, request_hash)`; see
+    /// [`BeginCommand`] for the outcomes. `lease` bounds how long a crashed
+    /// executor blocks the id before the caller reconciles. The transient
+    /// retry is settled here (exactly one redelivery takes over); the
+    /// expired row is returned as [`BeginCommand::Expired`] for the caller
+    /// to reconcile against the run row — the journal never decides a
+    /// run's semantics by itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the database fails, or when the begin cannot
+    /// settle after losing takeover races repeatedly.
+    pub async fn begin_command(
+        &self,
+        command_id: Uuid,
+        run_id: Uuid,
+        kind: &str,
+        request_hash: &str,
+        lease: Duration,
+    ) -> SharedResult<BeginCommand> {
+        for _ in 0..BEGIN_ATTEMPTS {
+            let inserted = sqlx::query_file!(
+                "queries/cmd_begin.sql",
+                command_id,
+                run_id,
+                kind,
+                request_hash,
+                lease.as_secs_f64()
+            )
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to begin the command {command_id}: {e}"))?;
+            if inserted.is_some() {
+                return Ok(BeginCommand::Fresh);
+            }
+            let Some(row) = sqlx::query_file!("queries/cmd_get.sql", command_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| format!("failed to read the command {command_id}: {e}"))?
+            else {
+                continue;
+            };
+            if row.run_id != run_id || row.kind != kind || row.request_hash != request_hash {
+                return Ok(BeginCommand::Conflict);
+            }
+            match row.status.as_str() {
+                "completed" => {
+                    let result = row.result.ok_or_else(|| {
+                        format!("the command {command_id} completed without a stored result")
+                    })?;
+                    return Ok(BeginCommand::Replay(result));
+                }
+                "failed_terminal" => {
+                    return Ok(BeginCommand::ReplayFailure(
+                        row.error
+                            .unwrap_or_else(|| "the command failed terminally".to_string()),
+                    ));
+                }
+                "failed_transient" => {
+                    let taken = sqlx::query_file!(
+                        "queries/cmd_takeover_retry.sql",
+                        command_id,
+                        lease.as_secs_f64()
+                    )
+                    .fetch_optional(&self.pool)
+                    .await
+                    .map_err(|e| format!("failed to retry the command {command_id}: {e}"))?;
+                    if taken.is_some() {
+                        return Ok(BeginCommand::Fresh);
+                    }
+                }
+                _ => {
+                    if row.lease_fresh.unwrap_or(false) {
+                        return Ok(BeginCommand::InProgress);
+                    }
+                    return Ok(BeginCommand::Expired);
+                }
+            }
+            // a concurrent redelivery won the takeover: re-read and settle
+        }
+        Err(
+            format!("the command {command_id} did not settle after {BEGIN_ATTEMPTS} attempts")
+                .into(),
+        )
+    }
+
+    /// The crash-reconcile claim behind [`BeginCommand::Expired`]: exactly
+    /// one concurrent redelivery takes the expired row over (a fresh
+    /// lease) and reconciles it; the losers re-read and settle.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the database fails.
+    pub async fn takeover_expired(&self, command_id: Uuid, lease: Duration) -> SharedResult<bool> {
+        Ok(sqlx::query_file!(
+            "queries/cmd_takeover_expired.sql",
+            command_id,
+            lease.as_secs_f64()
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("failed to take over the command {command_id}: {e}"))?
+        .is_some())
+    }
+
+    /// Records the command's result: replayed verbatim on every redelivery.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the command is no longer in flight — a
+    /// concurrent reconcile settled it, so the executor reports its
+    /// outcome as lost rather than overwrite — or when the database fails.
+    pub async fn complete_command(
+        &self,
+        command_id: Uuid,
+        result: &serde_json::Value,
+    ) -> SharedResult<()> {
+        let updated = sqlx::query_file!("queries/cmd_complete.sql", command_id, result)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to complete the command {command_id}: {e}"))?;
+        if updated.is_none() {
+            return Err(format!(
+                "the command {command_id} was reconciled while it executed; \
+                 its outcome could not be recorded"
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Records a failure of an in-flight command: transient (the next
+    /// redelivery retries) or terminal (replayed as-is, never re-run).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the database fails; a row that is no longer
+    /// in flight is ignored (the failure is moot).
+    pub async fn fail_command(
+        &self,
+        command_id: Uuid,
+        transient: bool,
+        error: &str,
+    ) -> SharedResult<()> {
+        let status = if transient {
+            "failed_transient"
+        } else {
+            "failed_terminal"
+        };
+        sqlx::query_file!("queries/cmd_fail.sql", command_id, status, error)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to record the failure of {command_id}: {e}"))?;
+        Ok(())
+    }
+
+    /// The envelope-level verdict for the messaging face: what a redelivery
+    /// of the envelope `command_id` should see. Read-only by design — the
+    /// atomic reservation stays in [`Store::begin_command`], which the
+    /// handler's operation layer performs, so there is exactly one
+    /// idempotence mechanism and one executor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the database cannot answer; the caller fails
+    /// closed.
+    pub async fn envelope_begin(&self, command_id: Uuid) -> SharedResult<EnvelopeBegin> {
+        let Some(row) = sqlx::query_file!("queries/cmd_envelope_get.sql", command_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to read the envelope {command_id}: {e}"))?
+        else {
+            return Ok(EnvelopeBegin::Fresh);
+        };
+        let reply_of = |outcome: serde_json::Value| serde_json::json!({ "command_id": command_id, "outcome": outcome });
+        match row.status.as_str() {
+            "completed" => {
+                let reply = match row.reply {
+                    Some(reply) => reply,
+                    // the crash window (or an HTTP-executed command): the
+                    // stored result reconstructs a semantically equal reply
+                    None => reply_of(serde_json::json!({
+                        "Ok": row.result.unwrap_or(serde_json::Value::Null),
+                    })),
+                };
+                Ok(EnvelopeBegin::Replay {
+                    run_id: row.run_id,
+                    reply,
+                })
+            }
+            "failed_terminal" => {
+                let reason = row
+                    .error
+                    .unwrap_or_else(|| "the command failed terminally".to_string());
+                Ok(EnvelopeBegin::Replay {
+                    run_id: row.run_id,
+                    reply: reply_of(serde_json::json!({ "Err": reason })),
+                })
+            }
+            "failed_transient" => Ok(EnvelopeBegin::Fresh),
+            _ => {
+                if row.lease_fresh.unwrap_or(false) {
+                    Ok(EnvelopeBegin::InProgress)
+                } else {
+                    // expired: the operation layer reconciles it honestly
+                    Ok(EnvelopeBegin::Fresh)
+                }
+            }
+        }
+    }
+
+    /// Records the exact reply a command face answered, for verbatim replay
+    /// of the envelope. Bookkeeping, not a state transition; zero rows
+    /// updated is valid (a command whose envelope id differs from its run
+    /// id has no row here — the run-level journal stays the authority).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the database fails.
+    pub async fn record_reply(
+        &self,
+        command_id: Uuid,
+        reply: &serde_json::Value,
+    ) -> SharedResult<()> {
+        sqlx::query_file!("queries/cmd_record_reply.sql", command_id, reply)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to record the reply of {command_id}: {e}"))?;
+        Ok(())
     }
 
     /// Appends one streamed event with its per-run sequence — refused

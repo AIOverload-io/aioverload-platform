@@ -12,14 +12,17 @@ aioverload-events = { version = "0.1.0", git = "https://github.com/AIOverload-io
 aioverload-iam = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
 aioverload-sandbox = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-sandbox.git" }
 agent-client-protocol = "5.6.1"
+async-nats = "0.50"
 axum = { version = "0.8", features = ["json"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+schemars = { version = "1.2.3", features = ["uuid1", "chrono04"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 toml = "0.9"
 sqlx = { version = "0.9.1", default-features = false, features = [
     "chrono",

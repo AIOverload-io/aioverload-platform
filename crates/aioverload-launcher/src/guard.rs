@@ -1149,6 +1149,8 @@ mod tests {
             kind: PrincipalKind::Human,
             scopes: &["events.launcher".into()],
             on_behalf_of: None,
+            audience: None,
+            payload_hash: None,
             ttl: Duration::from_secs(60),
         })?;
         let claims = verifier.verify(&issued.token)?;
@@ -1180,6 +1182,8 @@ mod tests {
                 kind: PrincipalKind::Human,
                 delegation_id: Some(delegation),
             }),
+            audience: None,
+            payload_hash: None,
             ttl: Duration::from_secs(60),
         })?;
         let claims = verifier.verify(&issued.token)?;
@@ -1205,6 +1209,8 @@ mod tests {
             kind: PrincipalKind::Machine,
             scopes: &[],
             on_behalf_of: None,
+            audience: None,
+            payload_hash: None,
             ttl: Duration::from_secs(60),
         })?;
         assert!(verifier.verify(&issued.token).is_err());

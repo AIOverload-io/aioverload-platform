@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- One run enters the store at the start of its pipeline, in `launching`.\n-- `service_owned_env` records who owns the environment the pipeline is\n-- about to create (the launcher's service principal for a service-driven\n-- launch, the caller otherwise) — the teardown's leg choice.\nINSERT INTO runs (id, owner_id, harness, harness_kind, prompt, status, service_owned_env)\nVALUES ($1, $2, $3, $4, $5, 'launching', $6)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5e395a3354e38e328d0ad04e48c40fa2178a3159f9c55a037b1a5ea50afb0606"
+}

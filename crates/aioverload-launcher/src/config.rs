@@ -62,6 +62,9 @@ pub struct LauncherConfig {
     /// The ours-harness session API (`POST /v0/sessions`).
     #[serde(default)]
     pub harness_api: HarnessApiConfig,
+    /// The NATS command face: guarded, idempotent run commands.
+    #[serde(default)]
+    pub commands: CommandsConfig,
     /// The harness registry as data.
     #[serde(default)]
     pub catalog: CatalogConfig,
@@ -194,13 +197,22 @@ pub struct SandboxSection {
     /// The sandbox daemon base URL, e.g. `http://127.0.0.1:8900`.
     #[serde(default)]
     pub url: String,
-    /// The launcher's own credential against the sandbox, used where the
-    /// caller's token cannot reach: environment teardown after a run ends
-    /// and the boot reconciler's cleanup of orphaned environments. The
-    /// environment routes are owner-gated (ADR-0012), so the practical
-    /// choice is an org-admin service identity.
+    /// The launcher's own service credential: environment teardown after a
+    /// run ends, the boot reconciler's cleanup, and — for NATS-face
+    /// launches — the credential the pipeline's delegation mint and
+    /// sandbox leg run with (the publisher's credential never crosses the
+    /// bus, so the launcher drives with its own; the run still belongs to
+    /// the verified publisher). The environment routes are owner-gated
+    /// (ADR-0012), so the practical choice is an org-admin service
+    /// identity, granted the delegation scopes.
     #[serde(default)]
     pub service_token: Option<String>,
+    /// The launcher→sandbox transport: NATS commands (the default,
+    /// ADR-0013) or the documented HTTP alternative. The streaming harness
+    /// spawn stays HTTP either way — a long-lived NDJSON stream is not a
+    /// command.
+    #[serde(default)]
+    pub transport: SandboxTransport,
 }
 
 /// A formatted config is a log line: the service token never shows, the
@@ -213,8 +225,21 @@ impl std::fmt::Debug for SandboxSection {
                 "service_token",
                 &self.service_token.as_ref().map(|_| "<redacted>"),
             )
+            .field("transport", &self.transport)
             .finish()
     }
+}
+
+/// The launcher→sandbox transport.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SandboxTransport {
+    /// The sandbox's durable NATS command face (ADR-0013, the default).
+    #[default]
+    Nats,
+    /// The documented HTTP alternative (interactive, latency-critical or
+    /// streaming cases).
+    Http,
 }
 
 /// The sandbox manifest for one launch: the profile's manifest (toolsets,
@@ -240,6 +265,48 @@ pub fn profile_manifest(
     };
     manifest.validate()?;
     Ok(manifest)
+}
+
+/// The NATS command face configuration: the durable stream and the one
+/// consumer group every instance shares (ADR-0016: one group per command
+/// subject, ever).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandsConfig {
+    /// Whether the daemon serves the command face.
+    #[serde(default = "default_commands_enabled")]
+    pub enabled: bool,
+    /// The JetStream stream carrying the durable commands (WorkQueue).
+    #[serde(default = "default_commands_stream")]
+    pub stream: String,
+    /// The durable pull consumer name, shared by every instance.
+    #[serde(default = "default_commands_group")]
+    pub durable: String,
+}
+
+/// Field default: the command face serves by default.
+fn default_commands_enabled() -> bool {
+    true
+}
+
+/// Field default: [`crate::commands::DEFAULT_STREAM`].
+fn default_commands_stream() -> String {
+    crate::commands::DEFAULT_STREAM.to_string()
+}
+
+/// Field default: [`crate::commands::DEFAULT_GROUP`].
+fn default_commands_group() -> String {
+    crate::commands::DEFAULT_GROUP.to_string()
+}
+
+impl Default for CommandsConfig {
+    fn default() -> Self {
+        CommandsConfig {
+            enabled: default_commands_enabled(),
+            stream: default_commands_stream(),
+            durable: default_commands_group(),
+        }
+    }
 }
 
 /// The ours-harness session API section.
@@ -602,6 +669,14 @@ impl LauncherConfig {
         if self.sandbox.url.trim().is_empty() {
             return Err("sandbox.url is required: launches create sandbox environments".into());
         }
+        if matches!(self.sandbox.transport, SandboxTransport::Nats)
+            && self.sandbox.service_token.is_none()
+        {
+            return Err(
+                "sandbox.service_token is required when sandbox.transport is \"nats\": the NATS leg proves every command with the launcher's service identity (the environment owner), and the NATS-face pipeline mints delegations with it"
+                    .into(),
+            );
+        }
         if self.iam.delegation_scopes.is_empty() {
             return Err(
                 "iam.delegation_scopes is required: the delegated agent token carries a strictly smaller subset of the caller's scopes — name at least one"
@@ -664,6 +739,7 @@ token_public_key = "a2V5"
 
 [sandbox]
 url = "http://127.0.0.1:8900"
+service_token = "v4.public.service"
 
 [profiles.default]
 extra_args = ["--model", "sonnet"]
@@ -826,6 +902,7 @@ delegation_scopes = ["events.harness"]
 token_public_key = "a2V5"
 [sandbox]
 url = "http://127.0.0.1:8900"
+service_token = "v4.public.service"
 
 [profiles.ours]
 [profiles.ours.manifest]
@@ -890,6 +967,9 @@ toolsets = ["shell"]
         assert!(error.contains("sandbox.url"), "{error}");
         config.sandbox.url = "http://127.0.0.1:8900".into();
         let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("service_token"), "{error}");
+        config.sandbox.service_token = Some("v4.public.service".into());
+        let error = config.validate().unwrap_err().to_string();
         assert!(error.contains("delegation_scopes"), "{error}");
         config.iam.delegation_scopes = vec!["events.harness".into()];
         let error = config.validate().unwrap_err().to_string();
@@ -908,6 +988,7 @@ toolsets = ["shell"]
         let sandbox = SandboxSection {
             url: "http://127.0.0.1:8900".to_string(),
             service_token: Some("sentinel-sandbox-secret".to_string()),
+            transport: SandboxTransport::Nats,
         };
         let debug = format!("{sandbox:?}");
         assert!(!debug.contains("sentinel-sandbox-secret"), "{debug}");

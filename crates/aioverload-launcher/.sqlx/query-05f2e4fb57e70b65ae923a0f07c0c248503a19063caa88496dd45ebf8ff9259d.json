@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- First writer wins: exactly one concurrent begin claims the command id.\n-- The inserter executes; everyone else reads the existing row.\nINSERT INTO run_commands (command_id, run_id, kind, request_hash, status, lease_until)\nVALUES ($1, $2, $3, $4, 'in_progress', now() + make_interval(secs => $5))\nON CONFLICT (command_id) DO NOTHING\nRETURNING command_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "command_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run_commands",
+            "name": "command_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "05f2e4fb57e70b65ae923a0f07c0c248503a19063caa88496dd45ebf8ff9259d"
+}

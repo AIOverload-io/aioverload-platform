@@ -21,7 +21,7 @@
         "tags": [
           "agents"
         ],
-        "summary": "Launches an agent: authorize (the guard), mint the delegation and the\nagent's NATS credentials, create the sandbox environment, spawn the\nharness — the whole pipeline; the response is the running run.",
+        "summary": "Launches an agent: authorize (the guard), mint the delegation and the\nagent's NATS credentials, create the sandbox environment, spawn the\nharness — the whole pipeline; the response is the running run. With a\ncaller `run_id` the launch is idempotent: a redelivery with the same\ncontent replays the run (`200`), different content is a `409`.",
         "operationId": "launch_agent",
         "requestBody": {
           "content": {
@@ -34,6 +34,16 @@
           "required": true
         },
         "responses": {
+          "200": {
+            "description": "The run the caller's run_id already launched, replayed (no second delegation, environment or session)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunDto"
+                }
+              }
+            }
+          },
           "201": {
             "description": "The run launched; its output streams at /v0/agents/{id}/output",
             "content": {
@@ -56,6 +66,16 @@
           },
           "403": {
             "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The run_id exists with different content, or its creation is in flight on another instance",
             "content": {
               "application/json": {
                 "schema": {
@@ -235,7 +255,7 @@
         "tags": [
           "agents"
         ],
-        "summary": "Stops a run: the claiming stop asks the harness to cancel the session's\nturn first (ours — a bounded grace lets the wind-down record), then\ncloses the run as `stopped` and destroys its environment. A stop that\nloses the claim only reads the record back.",
+        "summary": "Stops a run: the claiming stop asks the harness to cancel the session's\nturn first (ours — a bounded grace lets the wind-down record), then\ncloses the run as `stopped` and destroys its environment. A stop that\nloses the claim only reads the record back. With `?command_id=` the\nstop is journaled: a redelivery replays the stored record.",
         "operationId": "stop_run",
         "parameters": [
           {
@@ -247,11 +267,21 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "command_id",
+            "in": "query",
+            "description": "The caller's command id: with it, the stop is journaled — a\nredelivery replays the stored record instead of re-executing.\nAbsent, the stop stays idempotent by run id.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "The stopped run (or the run as it stands, when the stop lost the claim)",
+            "description": "The stopped run (or the run as it stands, when the stop lost the claim; replayed verbatim on a journaled redelivery)",
             "content": {
               "application/json": {
                 "schema": {
@@ -272,6 +302,16 @@
           },
           "404": {
             "description": "No run with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The command id exists with a different request, or the stop is in flight on another instance",
             "content": {
               "application/json": {
                 "schema": {
@@ -480,6 +520,14 @@
           "prompt": {
             "type": "string",
             "description": "The task the harness runs."
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The caller-generated run id for idempotent get-or-create\n(ADR-0016): the same id with the same content replays the run —\nno second delegation, environment or session — and different\ncontent is a conflict. Absent, the launch is a plain creation."
           }
         },
         "additionalProperties": false

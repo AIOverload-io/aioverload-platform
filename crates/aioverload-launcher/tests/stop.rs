@@ -108,71 +108,6 @@ async fn launch(stack: &Stack, token: &str) -> TestResult<(Uuid, Uuid, Uuid)> {
     ))
 }
 
-/// Waits until the monitor's turn is parked on the stub harness's held
-/// stream — the deterministic "the turn is active" point of the race.
-async fn await_parked_turn(stack: &Stack, session_id: Uuid) {
-    for _ in 0..100 {
-        if stack
-            .stubs
-            .turn_gates
-            .lock()
-            .unwrap()
-            .contains_key(&session_id)
-        {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    panic!("the monitor never parked on the held turn of session {session_id}");
-}
-
-/// How many destroy attempts one environment saw.
-fn destroy_attempts(stack: &Stack, env_id: Uuid) -> usize {
-    stack
-        .stubs
-        .destroys
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|id| **id == env_id)
-        .count()
-}
-
-/// A launcher over the stack's store and stubs, built directly (no HTTP)
-/// for the paths the daemon's own launcher cannot reach with a different
-/// configuration — the reconciler and the token-less stop.
-fn build_launcher(
-    stack: &Stack,
-    service_token: Option<String>,
-) -> TestResult<aioverload_launcher::launch::Launcher> {
-    let mut config = test_config(
-        &stack.iam_base,
-        &stack.nats_url,
-        &stack.sandbox_base,
-        &stack.harness_base,
-        // unused by the pipeline paths under test: the store is passed
-        // directly and no guard decision is made here
-        "a2V5",
-        "postgres://unused",
-        None,
-    );
-    config.harness_api.service_token = service_token;
-    let registry = aioverload_launcher::config::HarnessRegistry::assemble(&config.catalog)?;
-    let iam_client = aioverload_launcher::IamClient::new(
-        &stack.iam_base,
-        Duration::from_secs(2),
-        Duration::from_secs(5),
-    )?;
-    Ok(aioverload_launcher::launch::Launcher::new(
-        stack.store.clone(),
-        iam_client,
-        registry,
-        std::sync::Arc::new(config),
-        aioverload_launcher::launch::LauncherEvents::disabled(),
-        None,
-    ))
-}
-
 /// The whole stop/race matrix over one booted stack.
 #[tokio::test]
 async fn the_stop_paths_hold_against_real_stacks() -> TestResult<()> {
@@ -184,7 +119,7 @@ async fn the_stop_paths_hold_against_real_stacks() -> TestResult<()> {
         .map_err(|e| format!("no engine version: {e}"))?;
 
     let mut started: Vec<Container> = Vec::new();
-    let boot = boot_stack(&docker, &mut started, None).await;
+    let boot = boot_stack(&docker, &mut started, None, true).await;
     let stack = match boot {
         Ok(stack) => stack,
         Err(error) => {
@@ -372,6 +307,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             "ours",
             "ours",
             "the absent session",
+            false,
         )
         .await?;
     assert!(
@@ -417,6 +353,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             "ours",
             "ours",
             "the token-less stop",
+            false,
         )
         .await?;
     assert!(
@@ -427,7 +364,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
     );
     let token_less = build_launcher(stack, None)?;
     let calls_before = stack.stubs.calls.lock().unwrap().len();
-    let run = token_less.stop(run_id).await?;
+    let run = token_less.stop(run_id, None).await?.into_inner();
     assert_eq!(run.status, RunStatus::Stopped);
     {
         let calls = stack.stubs.calls.lock().unwrap();
@@ -501,6 +438,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             "ours",
             "ours",
             "the guard probe",
+            false,
         )
         .await?;
     // the spawn guard: only from launching, only once
@@ -620,6 +558,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             "ours",
             "ours",
             "the crashed stop",
+            false,
         )
         .await?;
     assert!(
@@ -659,6 +598,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             "ours",
             "ours",
             "the crashed run",
+            false,
         )
         .await?;
     assert!(

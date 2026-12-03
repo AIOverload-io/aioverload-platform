@@ -118,6 +118,7 @@ async fn run(args: Args) -> SharedResult<()> {
     let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
     policy_store.reload(&schema, &policies)?;
     let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
+    let command_authorizer = authorizer.clone();
     let audit: Arc<dyn aioverload_iam::audit::AuditSink> = Arc::new(
         aioverload_iam::audit::AuditPublisher::new(bus.clone(), guard::SERVICE),
     );
@@ -173,6 +174,47 @@ async fn run(args: Args) -> SharedResult<()> {
         );
     }
 
+    // The NATS command face (ADR-0013): the same guard discipline on the
+    // bus — proofs verify against iam's public key, delegation chains
+    // introspect over iam's API, Cedar decides on the committed baseline,
+    // decisions audit on the bus, and the R3A store arbitrates idempotence
+    // for both faces. The handler drives the very same launcher pipeline.
+    let command_task = if config.commands.enabled {
+        let command_guard = Arc::new(aioverload_launcher::commands::assemble_guard(
+            guard::TokenVerifier::from_public_key(&config.guard.token_public_key)?,
+            guard::IamDelegationSource::new(&config.iam.url, read_timeouts.0, read_timeouts.1)?,
+            command_authorizer,
+            aioverload_iam::audit::AuditPublisher::new(bus.clone(), guard::SERVICE),
+            store.clone(),
+            aioverload_launcher::commands::ReplyPublisher::new(bus.clone(), guard::SERVICE),
+            guard::SERVICE,
+        ));
+        let handler = Arc::new(aioverload_launcher::commands::CommandHandler::new(
+            launcher.clone(),
+            config.sandbox.service_token.clone(),
+            aioverload_launcher::commands::ReplyPublisher::new(bus.clone(), guard::SERVICE),
+        ));
+        // async-first (ADR-0013): the daemon serves the durable WorkQueue
+        // face; the core request-reply face exists for deployments that
+        // keep the command subjects out of every stream (see serve_core)
+        let durable = aioverload_launcher::commands::serve_durable(
+            command_guard,
+            handler,
+            bus.clone(),
+            &config.commands.stream,
+            &config.commands.durable,
+        )
+        .await?;
+        tracing::info!(
+            stream = %config.commands.stream,
+            durable = %config.commands.durable,
+            "serving the NATS command face"
+        );
+        Some(durable)
+    } else {
+        None
+    };
+
     let state = Arc::new(AppState { launcher });
     let router = aioverload_launcher::http::router(state, guard_state);
 
@@ -188,5 +230,12 @@ async fn run(args: Args) -> SharedResult<()> {
     .with_graceful_shutdown(aioverload_shared::http::shutdown_signal())
     .await
     .map_err(|e| format!("the launch API server failed: {e}"))?;
+
+    // stop the command face: an interrupted command stays reserved until
+    // its lease and is then reconciled honestly by the store — aborting
+    // the serve loop is the documented stop
+    if let Some(task) = command_task {
+        task.abort();
+    }
     Ok(())
 }

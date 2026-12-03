@@ -24,7 +24,6 @@
 mod common;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use base64::Engine;
@@ -33,8 +32,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use common::{
-    ALICE_NAME, ALICE_PASSWORD, BOB_NAME, BOB_PASSWORD, Container, IntegratedModel, Stack,
-    TestResult, boot_integrated_stack, remove_container,
+    ALICE_NAME, ALICE_PASSWORD, ANSWER_TEXT, BOB_NAME, BOB_PASSWORD, Container, FakeModel,
+    IntegratedModel, PROOF_COMMAND, Stack, TestResult, boot_integrated_stack, env_leftovers,
+    remove_container,
 };
 
 /// Everything a probe can fail with is a test failure; `None` means "not
@@ -53,164 +53,6 @@ async fn poll<T>(
             return Err(format!("timed out after {timeout:?} waiting for {what}").into());
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
-    }
-}
-
-/// The command the fake model's tool call runs inside the environment:
-/// the proof the copy-out assertion reads back.
-const PROOF_COMMAND: &str = "echo proof > /workspace/proof.txt";
-/// The fake model's final text answer.
-const ANSWER_TEXT: &str = "the proof file is written";
-
-/// The fake model's shared state: the recorded request bodies, the call
-/// counter, and the gate holding the second answer until the test has
-/// copied the proof out of the still-living environment.
-struct FakeModelState {
-    model: String,
-    calls: AtomicUsize,
-    requests: std::sync::Mutex<Vec<Value>>,
-    gate: tokio::sync::Notify,
-}
-
-/// The local OpenAI-compatible endpoint: speaks the Responses API (the
-/// `openai` dialect's route) as streamed SSE — enough of the dialect for
-/// the real rig streaming provider, no external model ever called.
-struct FakeModel {
-    /// The base URL.
-    base: String,
-    /// The server task.
-    task: tokio::task::JoinHandle<()>,
-    /// The shared state, for the assertions and the gate.
-    state: Arc<FakeModelState>,
-}
-
-impl FakeModel {
-    /// Boots the endpoint on an ephemeral port.
-    async fn start(model: &str) -> TestResult<Self> {
-        let state = Arc::new(FakeModelState {
-            model: model.to_string(),
-            calls: AtomicUsize::new(0),
-            requests: std::sync::Mutex::new(Vec::new()),
-            gate: tokio::sync::Notify::new(),
-        });
-        let route_state = state.clone();
-        let app = axum::Router::new().route(
-            "/responses",
-            axum::routing::post(move |body: String| {
-                let state = route_state.clone();
-                async move { sse_response(&state, &body).await }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let addr = listener.local_addr()?;
-        let task = tokio::spawn(async move {
-            let _ = axum::serve(listener, app).await;
-        });
-        Ok(FakeModel {
-            base: format!("http://{addr}"),
-            task,
-            state,
-        })
-    }
-
-    /// The bodies of every chat-completion request the harness made.
-    fn requests(&self) -> Vec<Value> {
-        self.state.requests.lock().expect("the requests").clone()
-    }
-
-    /// Releases the gated second answer. `notify_one` stores a permit, so
-    /// calling this before the harness's second request lands is safe.
-    fn answer_the_text(&self) {
-        self.state.gate.notify_one();
-    }
-}
-
-/// One SSE frame per chunk, `data: [DONE]` at the end, small delays
-/// between frames so the provider's incremental parsing really parses.
-fn sse_frames(chunks: Vec<String>) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
-    tokio::spawn(async move {
-        for (index, chunk) in chunks.iter().enumerate() {
-            if index > 0 {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-            let frame = format!("data: {chunk}\n\n");
-            if tx.send(Ok(frame.into_bytes())).await.is_err() {
-                return;
-            }
-        }
-        let _ = tx.send(Ok(b"data: [DONE]\n\n".to_vec())).await;
-    });
-    let stream = futures::stream::unfold(rx, |mut rx| async move {
-        rx.recv().await.map(|item| (item, rx))
-    });
-    (
-        axum::http::StatusCode::OK,
-        [(
-            axum::http::header::CONTENT_TYPE,
-            axum::http::HeaderValue::from_static("text/event-stream"),
-        )],
-        axum::body::Body::from_stream(stream),
-    )
-        .into_response()
-}
-
-/// Answers one Responses API request: the first call's output is a
-/// `function_call` item asking for the `exec` tool (the session's tool
-/// definitions ride the request — the harness built them from the
-/// declared tools), every later call waits on the gate and answers the
-/// final message.
-async fn sse_response(state: &FakeModelState, body: &str) -> axum::response::Response {
-    let request: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-    state.requests.lock().expect("the requests").push(request);
-    let call = state.calls.fetch_add(1, Ordering::SeqCst);
-    let terminal = |output: Value| {
-        json!({
-            "type": "response.completed",
-            "response": {
-                "id": "resp_itest",
-                "object": "response",
-                "created_at": 1_700_000_000,
-                "status": "completed",
-                "model": state.model,
-                "output": [output],
-                "usage": { "input_tokens": 1, "output_tokens": 1, "total_tokens": 2 },
-            },
-        })
-        .to_string()
-    };
-    let item_done = |output_index: usize, item: Value| {
-        json!({
-            "type": "response.output_item.done",
-            "output_index": output_index,
-            "item": item,
-        })
-        .to_string()
-    };
-    if call == 0 {
-        // the tool-call round: ask for the exec that writes the proof
-        let arguments = json!({ "cmd": ["sh", "-c", PROOF_COMMAND] }).to_string();
-        let call = json!({
-            "type": "function_call",
-            "id": "fc_itest_1",
-            "call_id": "call-itest-1",
-            "name": "exec",
-            "arguments": arguments,
-        });
-        sse_frames(vec![item_done(0, call.clone()), terminal(call)])
-    } else {
-        // the answering round: held until the test has copied the proof
-        // out of the environment, which must still exist by then
-        state.gate.notified().await;
-        let message = json!({
-            "type": "message",
-            "id": "msg_itest_1",
-            "role": "assistant",
-            "status": "completed",
-            "content": [{ "type": "output_text", "text": ANSWER_TEXT, "annotations": [] }],
-        });
-        sse_frames(vec![item_done(0, message.clone()), terminal(message)])
     }
 }
 
@@ -292,45 +134,6 @@ async fn wait_for_audit(stack: &Stack, wants: &[AuditWant]) -> TestResult<()> {
         },
     )
     .await
-}
-
-/// Lists every engine resource of ONE environment still present — the
-/// honest "the environment is gone" sweep over its containers, network
-/// and volume (the env's id labels them all; the guarded read routes deny
-/// fail-closed on the unknown resource long before its 404, so the
-/// disappearance is asserted at the engine itself). Scoped to one env so
-/// an unrelated run's resources are neither asserted nor touched.
-async fn env_leftovers(docker: &bollard::Docker, env_id: Uuid) -> TestResult<Vec<String>> {
-    let mut filters = std::collections::HashMap::new();
-    filters.insert(
-        "label",
-        vec![format!(
-            "{}={env_id}",
-            aioverload_sandbox::isolation::LABEL_ENV
-        )],
-    );
-    let mut leftovers = Vec::new();
-    let options = bollard::query_parameters::ListContainersOptionsBuilder::default()
-        .all(true)
-        .filters(&filters)
-        .build();
-    for container in docker.list_containers(Some(options)).await? {
-        leftovers.push(format!("container {:?}", container.names));
-    }
-    let options = bollard::query_parameters::ListNetworksOptionsBuilder::default()
-        .filters(&filters)
-        .build();
-    for network in docker.list_networks(Some(options)).await? {
-        leftovers.push(format!("network {:?}", network.name));
-    }
-    let options = bollard::query_parameters::ListVolumesOptionsBuilder::default()
-        .filters(&filters)
-        .build();
-    let volumes = docker.list_volumes(Some(options)).await?;
-    for volume in volumes.volumes.unwrap_or_default() {
-        leftovers.push(format!("volume {:?}", volume.name));
-    }
-    Ok(leftovers)
 }
 
 /// The scenario: one real launch through the whole platform. Takes the
@@ -771,6 +574,9 @@ async fn a_real_user_launch_runs_the_whole_platform() -> TestResult<()> {
             profile_id: "itest-local".to_string(),
             model: "itest-model".to_string(),
         },
+        // the preserved integrated test drives the sandbox over HTTP; the
+        // NATS leg has its own proof in the command-face suite
+        aioverload_launcher::config::SandboxTransport::Http,
     )
     .await;
     let stack = match boot {

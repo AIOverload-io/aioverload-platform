@@ -28,12 +28,29 @@ delegation_scopes = ["events.agent", "events.run"]
 # The sandbox service: environment creation, setup exec, teardown.
 [sandbox]
 url = "http://127.0.0.1:8920"
-# Optional: the launcher's own service token for environment teardown and
-# the boot reconciler. Unset means the caller's token is used where the
-# pipeline holds it.
+# The launcher→sandbox transport: "nats" (the default — the sandbox's
+# durable command face, ADR-0013) or "http" (the documented alternative).
+# The streaming harness spawn stays HTTP either way.
+# transport = "nats"
+# The launcher's own service credential: environment teardown, the boot
+# reconciler's cleanup, and — for NATS-face launches — the credential the
+# pipeline's delegation mint and sandbox leg run with (the publisher's
+# credential never crosses the bus, so the launcher drives with its own;
+# the run still belongs to the verified publisher). The practical choice
+# is an org-admin service identity, granted the delegation scopes.
 # service_token = "v4.public...."
 
-# The ours-harness session API (POST /v0/sessions).
+# The NATS command face: guarded, idempotent run commands
+# (launcher.v0.run.<id>.cmd.{create,stop}), served on a JetStream
+# WorkQueue durable every instance shares.
+[commands]
+# enabled = true
+# stream = "LAUNCHER_CMD"
+# durable = "launcher-cmd"
+
+# The ours-harness session API (POST /v0/sessions). The launcher→harness
+# leg stays HTTP for this round: the harness's own NATS face is built in
+# parallel (R4) — no false promise here.
 [harness_api]
 url = "http://127.0.0.1:8930"
 # Optional: the launcher's own credential against the harness daemon, for
