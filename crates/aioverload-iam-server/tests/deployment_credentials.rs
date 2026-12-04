@@ -295,6 +295,36 @@ fn connected(bus: &EventBus) -> bool {
     bus.connection_state() == async_nats::connection::State::Connected
 }
 
+/// Proves a fresh subscription is registered before the publish under test
+/// fires: the server processes one connection's operations in order, so a
+/// barrier published on the SUBSCRIBER's own connection comes back only once
+/// its SUB is active. `flush()` is no substitute — unlike the PING/PONG
+/// flush of other NATS clients, async-nats 0.50's flush only drains the
+/// client's write buffer (its `Command::Flush` enqueues no PING), so a
+/// cross-connection publish can overtake the SUB (the publisher_identity.rs
+/// pattern, observed as a starved receive under load).
+async fn await_subscription(
+    bus: &EventBus,
+    events: &mut async_nats::Subscriber,
+    barrier_subject: &str,
+) -> TestResult {
+    bus.client()
+        .publish(barrier_subject.to_string(), "barrier".into())
+        .await?;
+    let message = tokio::time::timeout(WAIT_TIMEOUT, futures::StreamExt::next(events))
+        .await
+        .map_err(|_| format!("the barrier on `{barrier_subject}` never came back"))?
+        .ok_or_else(|| {
+            format!("the subscription stream ended before the barrier on `{barrier_subject}`")
+        })?;
+    assert_eq!(
+        message.payload.as_ref(),
+        b"barrier",
+        "the barrier must be the first message on `{barrier_subject}`"
+    );
+    Ok(())
+}
+
 /// Polls a condition until it holds or the timeout elapses.
 async fn wait_for(
     what: &str,
@@ -414,9 +444,15 @@ async fn d1_provision_binds_the_caller_and_enforces_the_exact_subjects() -> Test
     let monitor = connect_monitor(&api).await?;
     let evt_filter = SubjectFilter::new(format!("bridge.v0.deployment.{deployment_id}.evt.>"))?;
     let mut monitor_events = monitor.client().subscribe(evt_filter.to_string()).await?;
-    // SUB is fire-and-forget: flush so the server has the subscription
-    // before the publish under test fires (core NATS is at-most-once).
+    // The subscription must be proven live before the cross-connection
+    // publish under test fires; flush alone cannot order them.
     monitor.client().flush().await?;
+    await_subscription(
+        &monitor,
+        &mut monitor_events,
+        &format!("bridge.v0.deployment.{deployment_id}.evt.barrier"),
+    )
+    .await?;
     user.client()
         .publish(
             format!("bridge.v0.deployment.{deployment_id}.evt.status"),
@@ -429,13 +465,16 @@ async fn d1_provision_binds_the_caller_and_enforces_the_exact_subjects() -> Test
         .expect("the monitor subscription stays open");
     assert_eq!(message.payload.as_ref(), b"up");
 
-    // A publish outside the allow list never arrives.
+    // A publish outside the allow list never arrives — with the barrier
+    // proving the subscription live first, so the denial cannot false-pass
+    // on an unregistered SUB.
     let harness_filter = SubjectFilter::new("harness.v0.session.>")?;
     let mut monitor_harness = monitor
         .client()
         .subscribe(harness_filter.to_string())
         .await?;
     monitor.client().flush().await?;
+    await_subscription(&monitor, &mut monitor_harness, "harness.v0.session.barrier").await?;
     user.client()
         .publish("harness.v0.session.deadbeef.cmd.message", "nope".into())
         .await?;
@@ -1074,6 +1113,12 @@ async fn revoke_disconnects_the_live_deployment_and_leaves_the_second_untouched(
     let filter_b = SubjectFilter::new(format!("bridge.v0.deployment.{deployment_b}.evt.>"))?;
     let mut events_b = monitor.client().subscribe(filter_b.to_string()).await?;
     monitor.client().flush().await?;
+    await_subscription(
+        &monitor,
+        &mut events_b,
+        &format!("bridge.v0.deployment.{deployment_b}.evt.barrier"),
+    )
+    .await?;
     bus_b
         .client()
         .publish(
