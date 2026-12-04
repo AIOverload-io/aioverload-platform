@@ -1,0 +1,237 @@
+{
+  "AiOverload": {
+    "commonTypes": {
+      "RequestContext": {
+        "type": "Record",
+        "attributes": {
+          "actor_id": {
+            "type": "String"
+          },
+          "actor_kind": {
+            "type": "String"
+          },
+          "source": {
+            "type": "String"
+          },
+          "method": {
+            "type": "String"
+          },
+          "path": {
+            "type": "String"
+          }
+        }
+      }
+    },
+    "entityTypes": {
+      "Human": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "name": {
+              "type": "String"
+            },
+            "kind": {
+              "type": "String"
+            },
+            "roles": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "scopes": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "disabled": {
+              "type": "Boolean"
+            },
+            "delegator_id": {
+              "type": "String",
+              "required": false
+            }
+          }
+        }
+      },
+      "Machine": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "name": {
+              "type": "String"
+            },
+            "kind": {
+              "type": "String"
+            },
+            "roles": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "scopes": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "disabled": {
+              "type": "Boolean"
+            },
+            "delegator_id": {
+              "type": "String",
+              "required": false
+            }
+          }
+        }
+      },
+      "Agent": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "name": {
+              "type": "String"
+            },
+            "kind": {
+              "type": "String"
+            },
+            "roles": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "scopes": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "disabled": {
+              "type": "Boolean"
+            },
+            "delegator_id": {
+              "type": "String",
+              "required": false
+            }
+          }
+        }
+      },
+      "LauncherHarness": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            }
+          }
+        }
+      },
+      "LauncherRun": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "owner": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              },
+              "required": false
+            }
+          }
+        }
+      }
+    },
+    "actions": {
+      "launcher.agents.create": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "LauncherRun"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "launcher.agents.read": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "LauncherRun"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "launcher.agents.output": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "LauncherRun"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "launcher.agents.stop": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "LauncherRun"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "launcher.harnesses.list": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "LauncherHarness"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      }
+    }
+  }
+}

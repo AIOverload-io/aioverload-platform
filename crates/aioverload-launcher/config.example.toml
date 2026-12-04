@@ -1,0 +1,119 @@
+# Example configuration for the aioverload-launcher daemon.
+#
+# Every field can also arrive from the environment with the LAUNCHER_ prefix
+# (e.g. LAUNCHER_DB__URL, LAUNCHER_GUARD__TOKEN_PUBLIC_KEY) or from CLI
+# overrides. Secrets never live in committed files.
+
+# Where the launcher serves its API.
+[http]
+bind = "127.0.0.1:8910"
+
+# The run-state store (Postgres, SQL-first): runs, run events, artifacts.
+[db]
+url = "postgres://launcher:launcher@127.0.0.1:5432/launcher"
+
+# The event backbone: run lifecycle events and the guard's audit trail.
+# Required — an allow that cannot be audited is withdrawn (fail closed).
+[events]
+nats_url = "nats://127.0.0.1:4222"
+
+# The iam service: delegation minting, NATS credentials, the guard's reads.
+[iam]
+url = "http://127.0.0.1:8900"
+delegation_ttl_secs = 3600
+# The scopes a launched run's delegation carries; the harness's NATS
+# credentials derive their subjects from them.
+delegation_scopes = ["events.agent", "events.run"]
+
+# The sandbox service: environment creation, setup exec, teardown.
+[sandbox]
+url = "http://127.0.0.1:8920"
+# The launcher→sandbox transport: "nats" (the default — the sandbox's
+# durable command face, ADR-0013) or "http" (the documented alternative).
+# The streaming harness spawn stays HTTP either way.
+# transport = "nats"
+# The launcher's own service credential: environment teardown, the boot
+# reconciler's cleanup, and — for NATS-face launches — the credential the
+# pipeline's delegation mint and sandbox leg run with (the publisher's
+# credential never crosses the bus, so the launcher drives with its own;
+# the run still belongs to the verified publisher). The practical choice
+# is an org-admin service identity, granted the delegation scopes.
+# service_token = "v4.public...."
+
+# The NATS command face: guarded, idempotent run commands
+# (launcher.v0.run.<id>.cmd.{create,stop}), served on a JetStream
+# WorkQueue durable every instance shares.
+[commands]
+# enabled = true
+# stream = "LAUNCHER_CMD"
+# durable = "launcher-cmd"
+
+# The ours-harness session API. The launcher→harness leg rides the
+# harness's durable NATS command face by default (ADR-0013); "http" is the
+# documented alternative for synchronous/streaming calls. On the NATS face
+# the harness's sandbox tools carry no caller bearer, so they answer their
+# honest no-credential error until the per-deployment credential lands.
+[harness_api]
+url = "http://127.0.0.1:8930"
+# transport = "nats"
+# How long one `message` command may take — it awaits the whole turn
+# (milliseconds).
+# message_timeout_ms = 300000
+# Optional: the launcher's own credential against the harness daemon, for
+# the graceful session stop of a stopped run (the session routes are
+# owner-gated — an org-admin service identity, like the sandbox's service
+# token). Unset skips the graceful stop: the environment destroy stays the
+# only stop. On the NATS face the org-admin role is inert, so the stop
+# only reaches service-owned sessions; a caller-owned session honestly
+# falls back to the destroy.
+# service_token = "v4.public...."
+# How long the session-stop call may take before the stop falls back to
+# the destroy, and the bounded grace the harness gets to wind a cancelled
+# turn down before the environment is destroyed (milliseconds).
+# stop_timeout_ms = 5000
+# stop_grace_ms = 2000
+
+# The harness registry as data: the committed catalog is always loaded;
+# `file` adds another catalog on top (merged by id), and inline `[[harness]]`
+# entries layer after that. See catalog/harnesses.toml for the fields.
+[catalog]
+# file = "/etc/aioverload/harnesses.extra.toml"
+
+# Launch profiles, keyed by harness id: extra argv, environment, setup
+# commands, the session's provider profile / model / declared tools (the
+# ours harness), toolsets and limits for the sandbox manifest.
+[profiles.ours]
+extra_args = []
+setup_commands = []
+# provider_profile = "mistral"      # the harness model catalog id
+# model = "mistral-small-latest"
+# tools = ["exec", "read_file", "write_file"]
+
+# Run artifacts (S3-compatible object storage); artifacts are skipped when
+# the section is unset.
+[artifacts]
+prefix = "launcher"
+[artifacts.s3]
+bucket = "aioverload-artifacts"
+region = "us-east-1"
+# endpoint = "http://seaweedfs:8333"   # the platform default (SeaweedFS)
+# access_key_id and secret_access_key arrive from the environment or the
+# secret layer — never this file.
+
+# Agent deployments (ADR-0019): the bridge sidecar every deployment runs.
+# The bridge holds the deployment credential, so the image is platform
+# configuration — never caller-supplied. Composing a deployment requires
+# the image; the command defaults to the image's entrypoint.
+[deployment]
+bridge_image = "aioverload-bridge:0.1.0"
+# bridge_command = []
+# The coordinates injected into bridge specs — bridges run inside the
+# deployment's own network namespace, so these usually differ from the
+# launcher's own (unset: events.nats_url and iam.url are used).
+# nats_url = "nats://nats.platform:4222"
+# iam_url = "http://iam.platform:8080"
+
+# The guard: the platform token public key (base64, published by iam).
+# Required — every route passes the guard, deny by default.
+[guard]
+token_public_key = "BASE64_ED25519_PUBLIC_KEY"

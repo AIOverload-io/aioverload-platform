@@ -1,0 +1,821 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AiOverload Launcher",
+    "description": "Agent launches: the harness adapter registry as data (universal ACP plus curated CLIs), the launch pipeline over iam, sandbox and the events backbone. v0 is unstable.",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "this service"
+    }
+  ],
+  "paths": {
+    "/v0/agents": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Launches an agent: authorize (the guard), mint the delegation and the\nagent's NATS credentials, create the sandbox environment, spawn the\nharness — the whole pipeline; the response is the running run. With a\ncaller `run_id` the launch is idempotent: a redelivery with the same\ncontent replays the run (`200`), different content is a `409`.",
+        "operationId": "launch_agent",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/LaunchRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The run the caller's run_id already launched, replayed (no second delegation, environment or session)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunDto"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The run launched; its output streams at /v0/agents/{id}/output",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No such harness or profile in the catalog",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The run_id exists with different content, or its creation is in flight on another instance",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "A pipeline phase failed; the run is recorded as failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "launcher.agents.create",
+          "access": "signed_in",
+          "resource": {
+            "kind": "LauncherRun",
+            "selector": {
+              "from": "literal",
+              "id": "new"
+            }
+          },
+          "who": {
+            "roles": [],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/agents/{id}": {
+      "get": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Reads one run: harness, environment, owner, status, artifacts.",
+        "operationId": "read_run",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The run id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No run with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "launcher.agents.read",
+          "access": "signed_in",
+          "resource": {
+            "kind": "LauncherRun",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/agents/{id}/output": {
+      "get": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Streams a run's output as server-sent events: the durable replay from\nthe store, then the live tail while the run runs.",
+        "operationId": "stream_output",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The run id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The output stream: one run event per SSE data frame, ending when the run ends",
+            "content": {
+              "text/event-stream": {}
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No run with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "launcher.agents.output",
+          "access": "signed_in",
+          "resource": {
+            "kind": "LauncherRun",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/agents/{id}/stop": {
+      "post": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Stops a run: the claiming stop asks the harness to cancel the session's\nturn first (ours — a bounded grace lets the wind-down record), then\ncloses the run as `stopped` and destroys its environment. A stop that\nloses the claim only reads the record back. With `?command_id=` the\nstop is journaled: a redelivery replays the stored record.",
+        "operationId": "stop_run",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The run id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "command_id",
+            "in": "query",
+            "description": "The caller's command id: with it, the stop is journaled — a\nredelivery replays the stored record instead of re-executing.\nAbsent, the stop stays idempotent by run id.",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The stopped run (or the run as it stands, when the stop lost the claim; replayed verbatim on a journaled redelivery)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No run with this id",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The command id exists with a different request, or the stop is in flight on another instance",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "launcher.agents.stop",
+          "access": "signed_in",
+          "resource": {
+            "kind": "LauncherRun",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/harnesses": {
+      "get": {
+        "tags": [
+          "harnesses"
+        ],
+        "summary": "Lists the harnesses the adapter registry knows, with capabilities and\nwhether they speak ACP — the committed catalog as data.",
+        "operationId": "list_harnesses",
+        "responses": {
+          "200": {
+            "description": "The harness catalog",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/HarnessDto"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "launcher.harnesses.list",
+          "access": "signed_in",
+          "resource": {
+            "kind": "LauncherHarness",
+            "selector": {
+              "from": "literal",
+              "id": "all"
+            }
+          },
+          "who": {
+            "roles": [],
+            "self_resource": false
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ArtifactRecord": {
+        "type": "object",
+        "description": "One recorded artifact of a run.",
+        "required": [
+          "id",
+          "run_id",
+          "kind",
+          "uri",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it was recorded."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The artifact id."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`output-log`, `event-log` or `workspace-export`."
+          },
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The run it belongs to."
+          },
+          "size_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The size in bytes, when known."
+          },
+          "uri": {
+            "type": "string",
+            "description": "The object-store URI."
+          }
+        }
+      },
+      "DeploymentShape": {
+        "type": "string",
+        "description": "The deployment shape (ADR-0019 §1).",
+        "enum": [
+          "d1",
+          "d2"
+        ]
+      },
+      "DeploymentSpec": {
+        "type": "object",
+        "description": "The deployment request: the shape and the D2 identity coordinate. The\nbridge image and command come from the launcher configuration — the\nbridge holds the deployment credential, so it is platform-pinned\ninfrastructure, never caller-supplied. The D2 agent identity is derived\nby iam from the delegation alone (ADR-0021 §3) — a caller-supplied\n`agent_id` is rejected by the contract's `deny_unknown_fields`.",
+        "required": [
+          "shape"
+        ],
+        "properties": {
+          "delegation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "D2: the caller-provided `X→D` delegation the deployment derives its\nagent identity and owner from."
+          },
+          "shape": {
+            "$ref": "#/components/schemas/DeploymentShape",
+            "description": "The deployment shape."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ErrorDto": {
+        "type": "object",
+        "description": "The shared API error body.",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "The human-readable error."
+          }
+        },
+        "additionalProperties": false
+      },
+      "HarnessDto": {
+        "type": "object",
+        "description": "One harness catalog entry as the listing returns it.",
+        "required": [
+          "id",
+          "name",
+          "description",
+          "kind",
+          "protocol",
+          "acp",
+          "capabilities"
+        ],
+        "properties": {
+          "acp": {
+            "type": "boolean",
+            "description": "Whether the harness speaks the Agent Client Protocol."
+          },
+          "capabilities": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Informational capabilities."
+          },
+          "description": {
+            "type": "string",
+            "description": "One-line description."
+          },
+          "id": {
+            "type": "string",
+            "description": "The catalog id."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The adapter kind driving it."
+          },
+          "name": {
+            "type": "string",
+            "description": "The human-readable name."
+          },
+          "protocol": {
+            "type": "string",
+            "description": "The wire/output protocol the adapter parses."
+          }
+        },
+        "additionalProperties": false
+      },
+      "LaunchRequest": {
+        "type": "object",
+        "description": "The launch request: which harness, with what task.",
+        "required": [
+          "harness",
+          "prompt"
+        ],
+        "properties": {
+          "deployment": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DeploymentSpec",
+                "description": "The AgentDeployment to compose (ADR-0017, ADR-0019): when present,\nthe launch composes the deployment — the environment with its bridge\nsidecar, the per-deployment identity, and for D2 the harness session\ncreated with the deployment credential. Absent, a plain launch."
+              }
+            ]
+          },
+          "harness": {
+            "type": "string",
+            "description": "The harness catalog id, e.g. `claude-code` or `ours`."
+          },
+          "job_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The Job the run belongs to (ADR-0017): the workflow references of an\nagent step. All three of `job_id`, `workflow_execution_id` and\n`step_execution_id` are required together; absent, an ordinary\nlaunch. Coordinates only — the launcher holds no orchestration logic."
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The launch profile to use; defaults to the harness id."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "The task the harness runs."
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The caller-generated run id for idempotent get-or-create\n(ADR-0016): the same id with the same content replays the run —\nno second delegation, environment or session — and different\ncontent is a conflict. Absent, the launch is a plain creation."
+          },
+          "step_execution_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The agent step's execution id (ADR-0017); required together with\n`job_id` and `workflow_execution_id`."
+          },
+          "workflow_execution_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The workflow execution the run belongs to (ADR-0017); required\ntogether with `job_id` and `step_execution_id`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RunDto": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/RunRecord",
+            "description": "The run record."
+          },
+          {
+            "type": "object",
+            "required": [
+              "artifacts"
+            ],
+            "properties": {
+              "artifacts": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ArtifactRecord"
+                },
+                "description": "The artifacts recorded on the run, newest first."
+              },
+              "deployment_id": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "format": "uuid",
+                "description": "The deployment this run composed, when it did — the id the caller\naddresses the bridge with."
+              }
+            }
+          }
+        ],
+        "description": "The run with its artifacts, as the read route returns it."
+      },
+      "RunEvent": {
+        "type": "object",
+        "description": "The event taxonomy of a run's output stream — the codex-rs JSONL\nvocabulary (`thread/turn/item.*` with usage) every adapter maps onto\n(ADR-0011). `data` carries the typed payload of the kind.",
+        "required": [
+          "kind",
+          "data"
+        ],
+        "properties": {
+          "at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the event was recorded."
+          },
+          "data": {
+            "description": "The typed payload of the kind."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The kind: `thread.started`, `turn.started`, `item.started`,\n`item.updated`, `item.completed`, `usage`, `turn.completed`,\n`turn.failed`, `exit`, `log`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "RunRecord": {
+        "type": "object",
+        "description": "One recorded run: the whole story of one launch.",
+        "required": [
+          "id",
+          "owner_id",
+          "harness",
+          "harness_kind",
+          "prompt",
+          "status",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "agent_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The delegated agent principal, once minted."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the run entered the store."
+          },
+          "delegation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The delegation record, once minted."
+          },
+          "env_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The sandbox environment, once created."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last pipeline error, when the run failed."
+          },
+          "exit_code": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The harness process exit code, when it ran to an exit."
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the run reached a terminal state."
+          },
+          "harness": {
+            "type": "string",
+            "description": "The harness catalog id."
+          },
+          "harness_kind": {
+            "type": "string",
+            "description": "The adapter kind driving the harness."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The run id."
+          },
+          "job_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The Job the run belongs to (ADR-0017), for an agent step's run."
+          },
+          "owner_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The launching principal — the run's owner."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "The task the harness was spawned with."
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The ours-harness session, for `ours`."
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the harness spawned."
+          },
+          "status": {
+            "$ref": "#/components/schemas/RunStatus",
+            "description": "The pipeline state."
+          },
+          "step_execution_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The agent step's execution id (ADR-0017)."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the run last changed."
+          },
+          "workflow_execution_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The workflow execution the run belongs to (ADR-0017)."
+          }
+        }
+      },
+      "RunStatus": {
+        "type": "string",
+        "description": "The run's pipeline state.\n\nThe transitions are guarded in SQL, so the state machine holds across\nreplicas: `launching` → `running` only from `launching`\n([`Store::mark_spawned`]), `launching`/`running` → `stopping` for the\none stop that claims the run ([`Store::begin_stop`]), and exactly one\nterminal transition ever lands ([`Store::finish`]) — from `stopping`\nonly the claiming stop's `stopped` may land, so the stop owns the\ncleanup and the monitor's racing finalize is a no-op.",
+        "enum": [
+          "launching",
+          "running",
+          "stopping",
+          "succeeded",
+          "failed",
+          "stopped"
+        ]
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "agents",
+      "description": "Launch, inspect, stream, and stop agent runs"
+    },
+    {
+      "name": "harnesses",
+      "description": "The harness adapter catalog as data"
+    }
+  ]
+}

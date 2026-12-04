@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The delegation is minted: the agent principal and its record persist with\n-- the run, so a crashed launch can be reconciled against iam's introspection.\nUPDATE runs\nSET agent_id = $2, delegation_id = $3, updated_at = now()\nWHERE id = $1\nRETURNING id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "fa4fd594a82dc2ea2db72c6dcd90d12b77f748c704795f69b1e9866eff3f4f3d"
+}

@@ -1,0 +1,76 @@
+[package]
+name = "aioverload-launcher"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+description = "Agent launcher for AiOverload: harness adapters as a committed catalog (universal ACP plus curated CLIs), the launch pipeline over iam, sandbox and the events backbone, run state in Postgres, artifacts in S3-compatible storage."
+
+[dependencies]
+aioverload-shared = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-shared.git", features = ["http", "objects"] }
+aioverload-events = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-events.git" }
+aioverload-iam = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
+aioverload-sandbox = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-sandbox.git" }
+agent-client-protocol = "5.6.1"
+async-nats = "0.50"
+axum = { version = "0.8", features = ["json"] }
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+schemars = { version = "1.2.3", features = ["uuid1", "chrono04"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+toml = "0.9"
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "chrono",
+    "json",
+    "macros",
+    "migrate",
+    "postgres",
+    "runtime-tokio",
+    "tls-rustls",
+    "uuid",
+] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "time", "process"] }
+utoipa = { version = "5", features = ["chrono", "uuid"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+
+[dev-dependencies]
+aioverload-harness = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-harness.git" }
+# The workflow acceptance suite drives the REAL workflows service (ADR-0018)
+# through the real launcher. Git-only like every org dependency; the
+# publication order is events → iam → workflows → bridge → launcher — both
+# workflows and bridge precede the launcher, so the launcher CI resolves the
+# published workflows SHA. Until the workflows repo is published the git
+# dependency cannot be locked (Cargo.lock carries no aioverload-workflows
+# entry yet): local verification used untracked temporary overrides pointing
+# at the sibling checkouts, now removed, and the suite resumes once workflows
+# is published and the Git lock is regenerated; the order is documented in
+# the suite's header.
+aioverload-workflows = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-workflows.git" }
+aioverload-iam-server = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
+# The integration tests start real Postgres and NATS containers through
+# bollard itself — the org's precedent (the sandbox's full-stack test) —
+# because testcontainers 0.27/0.28 pins an older bollard than the sandbox
+# crate (0.22) and cargo cannot resolve the two bollard-stubs pins.
+bollard = "0.22"
+# The ACL NATS of the deployment suite uploads its server config into the
+# scratch image before start (no shell in it): tar for the archive, bytes
+# for bollard's body.
+bytes = "1"
+tar = "0.4"
+# The raw-socket JWT probe of the deployment suite signs the server nonce
+# with the probed credential's seed — the same nkeys async-nats 0.50 pins,
+# so no new tree.
+nkeys = "0.4"
+# Feature-unified with the aws build only for tests, where the harness's
+# rollout log is exercised against an on-disk store (LocalFileSystem)
+# instead of S3 — the same pattern the harness repo's tests use.
+object_store = { version = "0.14", features = ["fs"] }
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+lto = "thin"

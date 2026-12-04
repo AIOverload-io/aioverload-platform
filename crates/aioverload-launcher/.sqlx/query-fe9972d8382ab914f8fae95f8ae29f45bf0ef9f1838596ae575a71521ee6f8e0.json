@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The environment destroy is confirmed: the reconciler's sweep never\n-- retries a confirmed environment. Bookkeeping only — the terminal\n-- record's updated_at stays untouched.\nUPDATE runs\nSET env_destroyed = true\nWHERE id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fe9972d8382ab914f8fae95f8ae29f45bf0ef9f1838596ae575a71521ee6f8e0"
+}

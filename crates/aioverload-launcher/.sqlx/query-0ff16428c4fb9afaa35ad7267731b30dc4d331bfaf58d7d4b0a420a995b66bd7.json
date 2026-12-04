@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The crash-reconcile claim: an in_progress row past its lease lost its\n-- executor; exactly one redelivery takes it over to reconcile it against\n-- the run row (the service decides: adopt the terminal run, retry a stop,\n-- or fail the command honestly). The row stays in_progress under a fresh\n-- lease while the winner reconciles.\nUPDATE run_commands\nSET updated_at = now(),\n    lease_until = now() + make_interval(secs => $2)\nWHERE command_id = $1 AND status = 'in_progress' AND lease_until < now()\nRETURNING command_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "command_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run_commands",
+            "name": "command_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "0ff16428c4fb9afaa35ad7267731b30dc4d331bfaf58d7d4b0a420a995b66bd7"
+}

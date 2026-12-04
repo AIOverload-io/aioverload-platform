@@ -1,0 +1,103 @@
+# The harness adapter catalog — the launcher's registry as data (ADR-0005).
+#
+# Every harness the launcher can run is an entry here: the dispatch is dynamic,
+# keyed by `kind` (which adapter drives it), and no adapter is a hard-coded
+# branch — adding a harness is a catalog entry, never code. Curated adapters
+# exist only where a CLI needs output parsing; ACP-speaking harnesses run
+# through the universal ACP adapter with zero custom code.
+#
+# Fields:
+#   id            catalog id, referenced by launch requests and profiles
+#   name          human-readable name
+#   description   one line
+#   kind          the adapter: ours | acp | claude-cli | codex-cli | pi-rpc
+#   protocol      the wire/output protocol the adapter parses
+#   command       the harness executable spawned inside the sandbox env
+#   args          fixed arguments; `{prompt}` marks where the launch prompt
+#                 goes (stdin-driven kinds carry no `{prompt}`)
+#   env           non-secret environment variables set for the harness
+#   capabilities  informational, surfaced by GET /v0/harnesses
+#
+# Secrets never live here: profiles (layered config) inject credentials at
+# launch time through the shared config layering.
+#
+# Pinned CLI versions (research 2026-11-30, reports/2026-11-30-research-harnesses.md):
+#   claude-code 2.1.332 (Node 22+, proprietary — spawn-only), codex 0.172.0,
+#   mistral-vibe 3.1.5, kimi-code 2.8.1, @opencode/cli 2.4.3, pi 1.7.0.
+
+[[harness]]
+id = "ours"
+name = "AiOverload Harness"
+description = "Our own agent runtime, driven through its session API."
+kind = "ours"
+protocol = "aioverload-session"
+command = ""
+args = []
+env = {}
+capabilities = ["sessions", "streaming", "delegated-scopes"]
+
+[[harness]]
+id = "claude-code"
+name = "Claude Code"
+description = "Anthropic's Claude Code CLI, headless with the safe scripted mode (--bare)."
+kind = "claude-cli"
+protocol = "claude-stream-json"
+command = "claude"
+args = ["-p", "{prompt}", "--bare", "--output-format", "stream-json"]
+env = { "DISABLE_AUTOUPDATER" = "1", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" = "1" }
+capabilities = ["headless", "streaming", "resume"]
+
+[[harness]]
+id = "codex"
+name = "Codex CLI"
+description = "OpenAI's Codex CLI in non-interactive mode with JSONL events."
+kind = "codex-cli"
+protocol = "codex-jsonl"
+command = "codex"
+args = ["exec", "--json", "--ephemeral", "--ignore-user-config", "{prompt}"]
+env = {}
+capabilities = ["headless", "streaming", "usage"]
+
+[[harness]]
+id = "pi"
+name = "Pi"
+description = "Earendil Works' pi coding agent over its rpc mode (stdin JSONL, client-supplied correlation ids)."
+kind = "pi-rpc"
+protocol = "pi-rpc-jsonl"
+command = "pi"
+args = ["--mode", "rpc", "--no-session"]
+env = {}
+capabilities = ["headless", "streaming", "usage", "process-isolation"]
+
+[[harness]]
+id = "vibe"
+name = "Vibe"
+description = "Mistral's Vibe agent, native ACP (vibe-acp)."
+kind = "acp"
+protocol = "acp"
+command = "vibe-acp"
+args = []
+env = { "VIBE_CONFIG_DIR" = "/workspace/.agent/vibe" }
+capabilities = ["acp", "streaming", "sessions"]
+
+[[harness]]
+id = "kimi"
+name = "Kimi Code"
+description = "Moonshot AI's Kimi Code CLI, native ACP (kimi acp)."
+kind = "acp"
+protocol = "acp"
+command = "kimi"
+args = ["acp"]
+env = {}
+capabilities = ["acp", "streaming", "sessions"]
+
+[[harness]]
+id = "opencode"
+name = "OpenCode"
+description = "Anomaly's OpenCode, native ACP (opencode acp)."
+kind = "acp"
+protocol = "acp"
+command = "opencode"
+args = ["acp"]
+env = {}
+capabilities = ["acp", "streaming", "sessions"]

@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- A terminal transition: succeeded, failed or stopped, with the exit code\n-- and the error the pipeline ended with. Only a non-terminal run can\n-- transition, and from `stopping` only the claiming stop's `stopped` may\n-- land: the monitor's racing finalize is refused, so exactly one terminal\n-- transition ever happens and its winner owns the cleanup — a late finish\n-- is then a no-op, not an error.\nUPDATE runs\nSET status = $2, exit_code = $3, error = $4,\n    finished_at = now(), updated_at = now()\nWHERE id = $1\n  AND (status IN ('launching', 'running') OR (status = 'stopping' AND $2 = 'stopped'))\nRETURNING id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int4",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "22db8ee5233864c6c84649150f9ce8d438f8c39b924526bb5facd34c85d55083"
+}

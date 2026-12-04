@@ -1,0 +1,102 @@
+{
+  "service": "launcher",
+  "domain": "launcher",
+  "version": "v0",
+  "kind": "run",
+  "stream": {
+    "name": "LAUNCHER_CMD",
+    "retention": "workqueue",
+    "subjects": [
+      "launcher.v0.run.*.cmd.>"
+    ],
+    "duplicate_window_seconds": 900
+  },
+  "reply_channel": {
+    "subject_pattern": "launcher.v0.run.<run_id>.evt.reply",
+    "description": "The correlated reply of every processed command (ok, replayed or honestly failed), as an envelope whose correlation_id is the command id and whose payload is the recorded command reply. Deliberately neither an _INBOX (the JetStream publish acknowledgement would race it on stream-captured subjects) nor a lifecycle subject (those carry effects, Executed only): a client subscribes here before publishing and matches its own command id. Best-effort: the store stays the authority, and redelivering the same envelope republishes the recorded reply."
+  },
+  "commands": [
+    {
+      "subject_filter": "launcher.v0.run.*.cmd.create",
+      "verb": "create",
+      "action": "launcher.agents.create",
+      "resource_kind": "LauncherRun",
+      "who": {
+        "roles": [],
+        "owner": false
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "CreateRunCommand",
+        "description": "The `create` command payload: the launch request, minus the run id —\nthe run id is the subject's (and, by the client convention, the\nenvelope id's), never the payload's.",
+        "type": "object",
+        "properties": {
+          "harness": {
+            "description": "The harness catalog id, e.g. `claude-code` or `ours`.",
+            "type": "string"
+          },
+          "prompt": {
+            "description": "The task the harness runs.",
+            "type": "string"
+          },
+          "profile": {
+            "description": "The launch profile to use; defaults to the harness id.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "job_id": {
+            "description": "The Job the run belongs to (ADR-0017): the workflow references of an\nagent step. All three are required together; absent, an ordinary\nlaunch. Coordinates only — the launcher holds no orchestration logic.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "workflow_execution_id": {
+            "description": "The workflow execution the run belongs to (ADR-0017); required\ntogether with `job_id` and `step_execution_id`.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "step_execution_id": {
+            "description": "The agent step's execution id (ADR-0017); required together with\n`job_id` and `workflow_execution_id`.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "harness",
+          "prompt"
+        ]
+      }
+    },
+    {
+      "subject_filter": "launcher.v0.run.*.cmd.stop",
+      "verb": "stop",
+      "action": "launcher.agents.stop",
+      "resource_kind": "LauncherRun",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "StopRunCommand",
+        "description": "The `stop` command payload: empty — the subject names the run.",
+        "type": "object",
+        "additionalProperties": false
+      }
+    }
+  ]
+}
