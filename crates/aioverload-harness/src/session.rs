@@ -423,8 +423,8 @@ pub enum EnvelopeBegin {
     /// No completed outcome stands: the handler runs (its operation layer
     /// performs the atomic reservation and execution).
     Fresh,
-    /// A reply stands for this envelope: the recorded command reply, or a
-    /// semantically equal reconstruction from the stored result when the
+    /// A reply stands for this envelope: the recorded command reply, or
+    /// the exact per-verb reconstruction from the stored result when the
     /// reply itself was never recorded (the crash window, or a command the
     /// HTTP face executed).
     Replay {
@@ -737,10 +737,43 @@ impl SessionStore {
                 let reply = match row.reply {
                     Some(reply) => reply,
                     // the crash window (or an HTTP-executed command): the
-                    // stored result reconstructs a semantically equal reply
-                    None => reply_of(serde_json::json!({
-                        "Ok": row.result.unwrap_or(serde_json::Value::Null),
-                    })),
+                    // recorded reply is missing, so rebuild the exact
+                    // per-verb reply from the stored result — never a
+                    // summary wrapper, or a redelivery would answer a
+                    // different shape than the original call
+                    None => {
+                        let result = row.result.unwrap_or(serde_json::Value::Null);
+                        let outcome = match row.kind.as_str() {
+                            "message" => {
+                                let turn_id = result["turn_id"]
+                                    .as_str()
+                                    .and_then(|id| Uuid::parse_str(id).ok())
+                                    .ok_or_else(|| {
+                                        format!(
+                                            "the stored message result of {command_id} carries no turn id"
+                                        )
+                                    })?;
+                                let exit = result["outcome"].as_str().ok_or_else(|| {
+                                    format!(
+                                        "the stored message result of {command_id} carries no outcome"
+                                    )
+                                })?;
+                                // the same event-read path the fresh tail
+                                // uses: the turn's stored events, never a
+                                // second run
+                                let events =
+                                    crate::ops::turn_events_of(self, row.session_id, turn_id)
+                                        .await
+                                        .map_err(|e| e.to_string())?;
+                                serde_json::json!({"Ok": crate::ops::message_reply(turn_id, exit, &events)})
+                            }
+                            // a stop's stored result already is the reply's
+                            // `stopped` payload, a create's already is the
+                            // full record — pass both through untouched
+                            _ => serde_json::json!({"Ok": result}),
+                        };
+                        reply_of(outcome)
+                    }
                 };
                 Ok(EnvelopeBegin::Replay {
                     session_id: row.session_id,

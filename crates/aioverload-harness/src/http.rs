@@ -556,7 +556,7 @@ async fn send_message(
     let command_id = request.command_id;
     if let Some(command_id) = command_id {
         match crate::ops::begin_message(&state.store, id, command_id, &request.content).await {
-            Ok(crate::ops::MessagePlan::Replay(events)) => {
+            Ok(crate::ops::MessagePlan::Replay { events, .. }) => {
                 return Ok(event_replay_response(events).await);
             }
             Ok(crate::ops::MessagePlan::Fresh) => {}

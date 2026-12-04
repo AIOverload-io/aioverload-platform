@@ -680,10 +680,10 @@ impl CommandHandler {
         outcome.map_err(Into::into)
     }
 
-    /// The per-verb dispatch onto [`ops`]. The reply value mirrors the
-    /// stored operation result, so the store's reconstruction fallback
-    /// (the crash window) answers semantically what a fresh execution
-    /// answered.
+    /// The per-verb dispatch onto [`ops`]. The reply value is built by the
+    /// same constructors the store's reconstruction fallback uses (the
+    /// crash window), so a redelivery answers identically whichever path
+    /// serves it.
     async fn dispatch(
         &self,
         verb: &str,
@@ -815,9 +815,14 @@ impl CommandHandler {
             .await
             .map_err(|e| e.to_string())?
         {
-            MessagePlan::Replay(events) => {
-                // the stored turn, never re-run
-                return Ok(serde_json::json!({ "events": events }));
+            MessagePlan::Replay {
+                turn_id,
+                outcome,
+                events,
+            } => {
+                // the stored turn, never re-run — the identical reply shape
+                // the fresh tail answered (one shared constructor)
+                return Ok(ops::message_reply(turn_id, &outcome, &events));
             }
             MessagePlan::Fresh => {}
         }
@@ -906,11 +911,7 @@ impl CommandHandler {
         let events = ops::turn_events_of(&self.state.store, session_id, turn_id)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(serde_json::json!({
-            "turn_id": turn_id,
-            "outcome": outcome.reason(),
-            "events": events,
-        }))
+        Ok(ops::message_reply(turn_id, outcome.reason(), &events))
     }
 }
 

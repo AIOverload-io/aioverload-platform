@@ -713,6 +713,96 @@ async fn the_command_lifecycle_is_idempotent_over_the_bus() -> TestResult<()> {
     Ok(())
 }
 
+/// The envelope fallback — the recorded reply lost to the crash window, or
+/// a command the HTTP face executed — reconstructs the EXACT per-verb
+/// reply, never a summary wrapper, so a redelivery answers byte-identically
+/// whichever path serves it. Deterministic: the `reply` column is nulled
+/// (and restored) by hand, no timing involved.
+#[tokio::test]
+async fn the_envelope_fallback_reconstructs_the_exact_reply() -> TestResult<()> {
+    let stack = Stack::boot().await?;
+    let minter = stack.minter(&stack.admin);
+
+    let session_id = Uuid::now_v7();
+    let create = json!({
+        "provider_profile": "ollama",
+        "model": "llama3",
+        "system_prompt": "you are under test",
+        "tools": ["echo"],
+    });
+    call(&stack, "create", session_id, session_id, create, &minter).await?;
+
+    let scripted = Arc::new(ScriptedProvider::new(vec![ScriptedStep::reply(vec![
+        ModelItem::Text("the fallback answer".into()),
+        ModelItem::Done(TokenUsage::default()),
+    ])]));
+    stack
+        .state
+        .providers
+        .lock()
+        .expect("the provider registry lock")
+        .insert(session_id, scripted);
+    let message_id = Uuid::now_v7();
+    let message = json!({"content": "prove the fallback"});
+    let reply = call(
+        &stack,
+        "message",
+        session_id,
+        message_id,
+        message.clone(),
+        &minter,
+    )
+    .await?;
+    assert!(
+        reply["outcome"]["Ok"]["events"].is_array(),
+        "the fresh reply carries the turn's events: {reply}"
+    );
+
+    // the crash window, deterministically: the recorded reply is gone
+    sqlx::query("UPDATE session_commands SET reply = NULL WHERE command_id = $1")
+        .bind(message_id)
+        .execute(stack.store.pool())
+        .await?;
+    let replayed = call(
+        &stack,
+        "message",
+        session_id,
+        message_id,
+        message.clone(),
+        &minter,
+    )
+    .await?;
+    assert_eq!(
+        replayed, reply,
+        "the fallback reconstructs the identical message reply"
+    );
+
+    // the verbatim recorded-reply path, deterministically: the exact reply
+    // is on the row, the redelivery republishes it untouched
+    sqlx::query("UPDATE session_commands SET reply = $2 WHERE command_id = $1")
+        .bind(message_id)
+        .bind(&reply)
+        .execute(stack.store.pool())
+        .await?;
+    let verbatim = call(&stack, "message", session_id, message_id, message, &minter).await?;
+    assert_eq!(verbatim, reply, "the verbatim replay is identical");
+
+    // the stop shape survives the fallback too
+    let stop_id = Uuid::now_v7();
+    let stopped = call(&stack, "stop", session_id, stop_id, json!({}), &minter).await?;
+    assert_eq!(stopped["outcome"]["Ok"]["stopped"], false);
+    sqlx::query("UPDATE session_commands SET reply = NULL WHERE command_id = $1")
+        .bind(stop_id)
+        .execute(stack.store.pool())
+        .await?;
+    let stop_replayed = call(&stack, "stop", session_id, stop_id, json!({}), &minter).await?;
+    assert_eq!(
+        stop_replayed, stopped,
+        "the fallback preserves the stop shape"
+    );
+    Ok(())
+}
+
 /// The authorization matrix matches the HTTP face, and two agents'
 /// subjects stay isolated: the owner allows, the foreign denies, the
 /// delegated agent acts as its delegator — and one session's reply never

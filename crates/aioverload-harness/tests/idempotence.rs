@@ -264,9 +264,17 @@ async fn a_message_replays_verbatim_after_a_restart() -> TestResult<()> {
     drop(first);
     let restarted = SessionStore::new(aioverload_harness::session::connect(&db_url).await?);
     let replayed = ops::begin_message(&restarted, session_id, command_id, "hello").await?;
-    let MessagePlan::Replay(events) = replayed else {
+    let MessagePlan::Replay {
+        turn_id: replayed_turn,
+        outcome,
+        events,
+    } = replayed
+    else {
         panic!("the redelivery replays the stored turn: {replayed:?}");
     };
+    // the replay carries everything the exact reply rebuild needs
+    assert_eq!(replayed_turn, turn_id);
+    assert_eq!(outcome, "answered");
     let kinds: Vec<&str> = events.iter().map(|e| e.data.kind_segment()).collect();
     assert_eq!(kinds, ["message", "exit"], "the turn's events, in order");
     assert_eq!(events[0].data.payload_json()["content"], "hello");

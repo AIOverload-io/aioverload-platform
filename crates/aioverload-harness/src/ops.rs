@@ -319,11 +319,34 @@ struct StoredMessage {
 /// status code.
 #[derive(Debug)]
 pub enum MessagePlan {
-    /// The command ran already: the turn's stored events, to stream as-is.
-    Replay(Vec<SessionEvent>),
+    /// The command ran already: the stored turn's identity and events —
+    /// everything [`message_reply`] needs to rebuild the exact original
+    /// reply, never a second run.
+    Replay {
+        /// The stored turn id.
+        turn_id: Uuid,
+        /// The stored exit reason (`answered`, `stopped`, `error`).
+        outcome: String,
+        /// The stored turn's events, in order.
+        events: Vec<SessionEvent>,
+    },
     /// This caller owns the execution: run the turn, then
     /// [`complete_message`].
     Fresh,
+}
+
+/// The one message-reply shape — the turn id, its exit reason and the
+/// turn's events — built here and ONLY here, so the fresh tail, the
+/// handler-level replay and the envelope-level fallback answer a
+/// redelivery with the identical reply (ADR-0016 §4: completed is
+/// terminal, the stored result replays exactly).
+#[must_use]
+pub fn message_reply(turn_id: Uuid, outcome: &str, events: &[SessionEvent]) -> serde_json::Value {
+    serde_json::json!({
+        "turn_id": turn_id,
+        "outcome": outcome,
+        "events": events,
+    })
 }
 
 /// Begins a message, exactly once per `command_id`: the replay, the
@@ -370,7 +393,11 @@ pub async fn begin_message(
             let stored: StoredMessage = serde_json::from_value(result)
                 .map_err(|e| internal(format_args!("stored message result: {e}")))?;
             let events = turn_events(store, session_id, &stored).await?;
-            Ok(MessagePlan::Replay(events))
+            Ok(MessagePlan::Replay {
+                turn_id: stored.turn_id,
+                outcome: stored.outcome,
+                events,
+            })
         }
         BeginCommand::ReplayFailure(error) => Err(OpsError::Failed(error)),
         BeginCommand::Fresh => Ok(MessagePlan::Fresh),
