@@ -1,0 +1,312 @@
+//! The engine boundary (ADR-0018 decision 7): every DBOS touch lives here
+//! and in [`crate::interpreter`]. The `dbos` schema is the sole
+//! execution-state authority; this module maps engine records onto the
+//! public contracts so no engine type leaks into them.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use aioverload_shared::SharedResult;
+use dbos::{Children, DBOS, SendMessage, SendOptions, StartOptions, Timeout};
+use serde_json::Value;
+use uuid::Uuid;
+
+use crate::contracts::{ExecutionOutcome, ExecutionView, StepExecutionView};
+use crate::interpreter::{InterpretInput, InterpreterDeps, InterpreterRef, register};
+
+/// The engine configuration.
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    /// The DBOS application name.
+    pub app_name: String,
+    /// The DBOS application version — mandatory: nothing computes one, and
+    /// recovery is version-scoped.
+    pub app_version: String,
+    /// The system database URL (the same Postgres the service stores its
+    /// own state in; the engine owns the `dbos` schema).
+    pub database_url: String,
+}
+
+/// The engine's record of one execution, mapped off the engine types.
+#[derive(Debug, Clone)]
+pub struct EngineExecution {
+    /// The engine status, lowercased (`pending`, `success`, `cancelled`, …).
+    pub status: String,
+    /// The business outcome, once the workflow finished successfully.
+    pub outcome: Option<ExecutionOutcome>,
+    /// The pinned definition name (from the recorded input).
+    pub definition_name: String,
+    /// The pinned definition version (from the recorded input).
+    pub definition_version: u32,
+    /// The causal root (from the recorded input).
+    pub correlation_id: Uuid,
+    /// What caused this execution (from the recorded input) — for a child,
+    /// the parent step-execution id.
+    pub causation_id: Uuid,
+    /// When the execution was created.
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// The running engine: the DBOS instance plus the registered interpreter.
+pub struct Engine {
+    dbos: DBOS,
+    interpreter: InterpreterRef,
+}
+
+impl Engine {
+    /// Boots the engine: config, interpreter registration, launch (which
+    /// migrates the system database and recovers abandoned executions).
+    ///
+    /// # Errors
+    ///
+    /// Returns the engine's boot error.
+    pub async fn boot(config: &EngineConfig, deps: Arc<InterpreterDeps>) -> SharedResult<Self> {
+        let mut dbos_config = dbos::Config::new(&config.app_name, &config.database_url);
+        dbos_config.app_version = Some(config.app_version.clone());
+        let dbos = DBOS::new(dbos_config);
+        let interpreter = register(&dbos, deps)
+            .map_err(|e| format!("failed to register the interpreter: {e}"))?;
+        dbos.launch()
+            .await
+            .map_err(|e| format!("failed to launch the engine: {e}"))?;
+        Ok(Engine { dbos, interpreter })
+    }
+
+    /// Starts an execution: the workflow id is the execution id, the
+    /// definition's deadline maps to the engine timeout. Idempotent by
+    /// execution id (the engine returns the existing workflow).
+    ///
+    /// # Errors
+    ///
+    /// Returns the engine's start error.
+    pub async fn start(&self, input: InterpretInput) -> SharedResult<()> {
+        let execution_id = input.execution_id.clone();
+        let timeout = input
+            .definition
+            .deadline_secs
+            .map(|secs| Timeout::Explicit(Duration::from_secs(secs)))
+            .unwrap_or_default();
+        self.interpreter
+            .start_with(
+                input,
+                StartOptions {
+                    workflow_id: Some(&execution_id),
+                    timeout,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| format!("the engine refused to start `{execution_id}`: {e}"))?;
+        Ok(())
+    }
+
+    /// Signals an execution: a message on a topic for a waiting `wait`
+    /// event step, idempotent by `idempotency_key`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the engine's send error.
+    pub async fn signal(
+        &self,
+        execution_id: &str,
+        topic: &str,
+        payload: &Value,
+        idempotency_key: Option<String>,
+    ) -> SharedResult<()> {
+        self.dbos
+            .send_with(
+                SendMessage {
+                    destination_id: execution_id,
+                    message: payload,
+                    topic: Some(topic),
+                    idempotency_key: idempotency_key.as_deref(),
+                },
+                SendOptions::default(),
+            )
+            .await
+            .map_err(|e| format!("the engine refused the signal to `{execution_id}`: {e}"))?;
+        Ok(())
+    }
+
+    /// Sends a typed message to an execution (the approval decision path).
+    ///
+    /// # Errors
+    ///
+    /// Returns the engine's send error.
+    pub async fn send_message<T: serde::Serialize>(
+        &self,
+        execution_id: &str,
+        topic: &str,
+        message: &T,
+        idempotency_key: Option<String>,
+    ) -> SharedResult<()> {
+        self.dbos
+            .send_with(
+                SendMessage {
+                    destination_id: execution_id,
+                    message,
+                    topic: Some(topic),
+                    idempotency_key: idempotency_key.as_deref(),
+                },
+                SendOptions::default(),
+            )
+            .await
+            .map_err(|e| format!("the engine refused the message to `{execution_id}`: {e}"))?;
+        Ok(())
+    }
+
+    /// Cancels an execution and everything descended from it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the engine's cancel error.
+    pub async fn cancel(&self, execution_id: &str) -> SharedResult<()> {
+        self.dbos
+            .cancel_all(&[execution_id], Children::Include)
+            .await
+            .map_err(|e| format!("the engine refused to cancel `{execution_id}`: {e}"))?;
+        Ok(())
+    }
+
+    /// The engine's record of one execution, mapped off the engine types.
+    ///
+    /// # Errors
+    ///
+    /// Returns the engine's read error.
+    pub async fn execution(&self, execution_id: &str) -> SharedResult<Option<EngineExecution>> {
+        let records = self
+            .dbos
+            .list_workflows(&dbos::sysdb::types::WorkflowFilter {
+                workflow_ids: vec![execution_id],
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| format!("the engine could not read `{execution_id}`: {e}"))?;
+        Ok(records.into_iter().next().map(engine_execution))
+    }
+
+    /// The child executions of an execution (parallel branches,
+    /// subworkflows), mapped off the engine types.
+    ///
+    /// # Errors
+    ///
+    /// Returns the engine's read error.
+    pub async fn children(
+        &self,
+        execution_id: &str,
+    ) -> SharedResult<Vec<(String, EngineExecution)>> {
+        let records = self
+            .dbos
+            .list_workflows(&dbos::sysdb::types::WorkflowFilter {
+                parent_workflow_ids: vec![execution_id],
+                ..Default::default()
+            })
+            .await
+            .map_err(|e| {
+                format!("the engine could not read the children of `{execution_id}`: {e}")
+            })?;
+        Ok(records
+            .into_iter()
+            .map(|record| {
+                let id = record.workflow_id.clone();
+                (id, engine_execution(record))
+            })
+            .collect())
+    }
+
+    /// The step journal of one execution, in execution order.
+    ///
+    /// # Errors
+    ///
+    /// Returns the engine's read error.
+    pub async fn steps(&self, execution_id: &str) -> SharedResult<Vec<StepExecutionView>> {
+        let records = self
+            .dbos
+            .list_workflow_steps(execution_id)
+            .await
+            .map_err(|e| format!("the engine could not read the steps of `{execution_id}`: {e}"))?;
+        let mut steps = Vec::new();
+        for record in records {
+            steps.push(StepExecutionView {
+                step_id: record.step_id,
+                name: record.step_name,
+                output: record
+                    .output
+                    .map(|output| {
+                        serde_json::from_str(&output)
+                            .map_err(|e| format!("a recorded step output does not parse: {e}"))
+                    })
+                    .transpose()?,
+                error: record.error,
+                child_execution_id: record.child_workflow_id,
+                started_at: record
+                    .started_at
+                    .and_then(|ts| chrono::DateTime::from_timestamp_millis(ts.as_epoch_ms())),
+                completed_at: record
+                    .completed_at
+                    .and_then(|ts| chrono::DateTime::from_timestamp_millis(ts.as_epoch_ms())),
+            });
+        }
+        Ok(steps)
+    }
+
+    /// Drains the engine at shutdown.
+    pub async fn shutdown(&self) {
+        self.dbos.shutdown().await;
+    }
+}
+
+/// Maps an engine workflow record onto the engine-side view.
+fn engine_execution(record: dbos::sysdb::types::WorkflowRecord) -> EngineExecution {
+    let status = serde_json::to_value(record.status)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_lowercase))
+        .unwrap_or_else(|| "unknown".to_string());
+    let outcome = record
+        .output
+        .and_then(|output| serde_json::from_str(&output).ok());
+    let (definition_name, definition_version, correlation_id, causation_id) = record
+        .input
+        .and_then(|input| serde_json::from_str::<InterpretInput>(&input).ok())
+        .map(|input| {
+            (
+                input.definition.name,
+                input.definition.version,
+                input.correlation_id,
+                input.causation_id,
+            )
+        })
+        .unwrap_or_else(|| ("unknown".to_string(), 0, Uuid::nil(), Uuid::nil()));
+    EngineExecution {
+        status,
+        outcome,
+        definition_name,
+        definition_version,
+        correlation_id,
+        causation_id,
+        created_at: chrono::DateTime::from_timestamp_millis(record.created_at.as_epoch_ms())
+            .unwrap_or_else(chrono::Utc::now),
+    }
+}
+
+/// Builds the public execution view from the projection row (ownership,
+/// causality) and the engine record (status, outcome).
+#[must_use]
+pub fn execution_view(
+    execution_id: &str,
+    row: &crate::store::ExecutionRow,
+    engine: &EngineExecution,
+) -> ExecutionView {
+    ExecutionView {
+        execution_id: execution_id.to_string(),
+        name: row.definition_name.clone(),
+        version: u32::try_from(row.definition_version).unwrap_or(0),
+        owner_id: Some(row.owner_id),
+        job_id: row.job_id,
+        correlation_id: row.correlation_id,
+        causation_id: row.causation_id,
+        status: engine.status.clone(),
+        outcome: engine.outcome.clone(),
+        created_at: row.created_at,
+    }
+}

@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Every principal assigned to an approval task on the execution, pending or\n-- decided — the coarse owner set the Cedar decision checks: each assigned\n-- approver passes (including an idempotent replay of their own decision),\n-- and the exact step + pending status is enforced atomically by\n-- approval_decide.sql.\nSELECT approver_id FROM approval_tasks WHERE execution_id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "approver_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "approval_tasks",
+            "name": "approver_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a50fe596aa3607e49879b0396f42c99e535cf39c5eeff048f58735c7ad79c9c9"
+}

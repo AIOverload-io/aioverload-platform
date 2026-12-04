@@ -1,0 +1,626 @@
+{
+  "service": "workflows",
+  "domain": "workflows",
+  "version": "v0",
+  "stream": {
+    "name": "WORKFLOWS_CMD",
+    "retention": "workqueue",
+    "subjects": [
+      "workflows.v0.definition.*.cmd.>",
+      "workflows.v0.execution.*.cmd.>",
+      "workflows.v0.approval.*.cmd.>"
+    ],
+    "duplicate_window_ms": 100
+  },
+  "reply_channel": {
+    "subject_pattern": "workflows.v0.<kind>.<id>.evt.reply",
+    "description": "The correlated reply of every processed command (ok, replayed or honestly failed), as an envelope whose correlation_id is the command id and whose payload is the recorded command reply. Deliberately neither an _INBOX (the JetStream publish acknowledgement would race it on stream-captured subjects) nor a lifecycle subject. Best-effort: the journal stays the authority, and a guard-level replay republishes the recorded reply."
+  },
+  "commands": [
+    {
+      "subject_filter": "workflows.v0.definition.*.cmd.publish",
+      "verb": "publish",
+      "action": "workflows.definitions.publish",
+      "resource_kind": "WorkflowDefinition",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": false
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "PublishDefinitionRequest",
+        "description": "`POST /v0/definitions` — publish a new immutable definition version.\nThe definition carries its own `(name, version)`; publishing an existing\nversion conflicts.",
+        "type": "object",
+        "properties": {
+          "definition": {
+            "description": "The definition to publish.",
+            "$ref": "#/$defs/WorkflowDefinition"
+          }
+        },
+        "required": [
+          "definition"
+        ],
+        "$defs": {
+          "WorkflowDefinition": {
+            "description": "A named, versioned workflow definition: a step graph as data. Published versions are immutable.",
+            "type": "object",
+            "properties": {
+              "name": {
+                "description": "The definition name, e.g. `incident-response` (`[a-z0-9-]`).",
+                "type": "string"
+              },
+              "version": {
+                "description": "The published version; a definition change is a new version.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "deadline_secs": {
+                "description": "An explicit wall-clock deadline for the whole execution, in seconds.\nExpiry is the terminal `cancelled` state, never a silent hang.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint64",
+                "minimum": 0,
+                "default": null
+              },
+              "steps": {
+                "description": "The steps, in execution order.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/StepDefinition"
+                }
+              }
+            },
+            "required": [
+              "name",
+              "version",
+              "steps"
+            ]
+          },
+          "StepDefinition": {
+            "description": "One step of a definition: common fields plus the kind-specific payload.",
+            "type": "object",
+            "properties": {
+              "id": {
+                "description": "Unique within the whole definition tree; `[a-z0-9-]` only, so it can\nride NATS subjects and derived ids.",
+                "type": "string"
+              },
+              "timeout_secs": {
+                "description": "Per-step timeout in seconds: the outcome wait of an `action`/`agent`\nstep, the patience of a `wait` event variant, the deadline of an\n`approval`. Engine retries re-apply it per attempt.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint64",
+                "minimum": 0,
+                "default": null
+              },
+              "attempts": {
+                "description": "Engine retry attempts for `action`/`agent` steps (default 1 = no\nretry). A retry re-derives the same envelope id, so the platform\njournal deduplicates it.",
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "uint32",
+                "minimum": 0,
+                "default": null
+              }
+            },
+            "required": [
+              "id"
+            ],
+            "oneOf": [
+              {
+                "description": "Delegate work to an agent run through the launcher run face.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "agent"
+                  },
+                  "agent": {
+                    "description": "The agent task.",
+                    "$ref": "#/$defs/AgentSpec"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "agent"
+                ]
+              },
+              {
+                "description": "A deterministic connector call.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "action"
+                  },
+                  "action": {
+                    "description": "The connector call.",
+                    "$ref": "#/$defs/ActionSpec"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "action"
+                ]
+              },
+              {
+                "description": "Wait for a timer or an external event.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "wait"
+                  },
+                  "wait": {
+                    "description": "Which wait.",
+                    "$ref": "#/$defs/WaitSpec"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "wait"
+                ]
+              },
+              {
+                "description": "A decision assigned to a human principal, guarded and audited.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "approval"
+                  },
+                  "approval": {
+                    "description": "The approval assignment.",
+                    "$ref": "#/$defs/ApprovalSpec"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "approval"
+                ]
+              },
+              {
+                "description": "Branch on data: run `then` when the condition holds, else `otherwise`.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "condition"
+                  },
+                  "condition": {
+                    "description": "The branch.",
+                    "$ref": "#/$defs/ConditionSpec"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "condition"
+                ]
+              },
+              {
+                "description": "Fan out branches as child executions, fan in their outcomes.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "parallel"
+                  },
+                  "parallel": {
+                    "description": "The branches.",
+                    "$ref": "#/$defs/ParallelSpec"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "parallel"
+                ]
+              },
+              {
+                "description": "Compose another published definition as a child execution.",
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "const": "subworkflow"
+                  },
+                  "subworkflow": {
+                    "description": "The reference.",
+                    "$ref": "#/$defs/SubworkflowSpec"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "subworkflow"
+                ]
+              }
+            ]
+          },
+          "AgentSpec": {
+            "description": "An agent task: what the launcher is asked to run. The agent step creates\na launcher Run referencing `job_id` + `workflow_execution_id` +\n`step_execution_id` (ADR-0017).",
+            "type": "object",
+            "properties": {
+              "harness": {
+                "description": "The harness catalog id, e.g. `claude-code` or `ours`.",
+                "type": "string"
+              },
+              "prompt": {
+                "description": "The task the harness runs.",
+                "type": "string"
+              },
+              "profile": {
+                "description": "The launch profile to use; defaults to the harness id.",
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "default": null
+              }
+            },
+            "required": [
+              "harness",
+              "prompt"
+            ]
+          },
+          "ActionSpec": {
+            "description": "A deterministic connector call.",
+            "type": "object",
+            "properties": {
+              "connector": {
+                "description": "The connector id, e.g. `slack`.",
+                "type": "string"
+              },
+              "operation": {
+                "description": "The operation on the connector, e.g. `post-message`.",
+                "type": "string"
+              },
+              "params": {
+                "description": "Free-form call parameters.",
+                "default": null
+              }
+            },
+            "required": [
+              "connector",
+              "operation"
+            ]
+          },
+          "WaitSpec": {
+            "description": "The wait variants: a durable timer, or an external event on a topic.",
+            "oneOf": [
+              {
+                "description": "Wait for `duration_secs` (durable: a recovery resumes at the\noriginal wake time).",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "timer"
+                  },
+                  "duration_secs": {
+                    "description": "How long.",
+                    "type": "integer",
+                    "format": "uint64",
+                    "minimum": 0
+                  }
+                },
+                "required": [
+                  "type",
+                  "duration_secs"
+                ]
+              },
+              {
+                "description": "Wait for an external event signalled on `topic`.",
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "const": "event"
+                  },
+                  "topic": {
+                    "description": "The topic the event is signalled on (`[a-z0-9-]`).",
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "type",
+                  "topic"
+                ]
+              }
+            ]
+          },
+          "ApprovalSpec": {
+            "description": "A human approval assignment.",
+            "type": "object",
+            "properties": {
+              "approver": {
+                "description": "The principal allowed to decide — the owner the guard checks fresh\nat decision time.",
+                "type": "string",
+                "format": "uuid"
+              },
+              "prompt": {
+                "description": "What the approver is asked to approve.",
+                "type": "string",
+                "default": ""
+              }
+            },
+            "required": [
+              "approver"
+            ]
+          },
+          "ConditionSpec": {
+            "description": "A data condition: equality of a context path against a value.",
+            "type": "object",
+            "properties": {
+              "if": {
+                "description": "If this holds, run `then`, else `otherwise`.",
+                "$ref": "#/$defs/Condition"
+              },
+              "then": {
+                "description": "Steps when the condition holds.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/StepDefinition"
+                },
+                "default": []
+              },
+              "otherwise": {
+                "description": "Steps when it does not.",
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/StepDefinition"
+                },
+                "default": []
+              }
+            },
+            "required": [
+              "if"
+            ]
+          },
+          "Condition": {
+            "description": "`path` (e.g. `steps.triage.output.severity`) equals `equals`.",
+            "type": "object",
+            "properties": {
+              "path": {
+                "description": "Dotted path into the execution view (`input`, `steps.<id>.output…`).",
+                "type": "string"
+              },
+              "equals": {
+                "description": "The value the path must equal (never null — a missing path would\nmatch)."
+              }
+            },
+            "required": [
+              "path",
+              "equals"
+            ]
+          },
+          "ParallelSpec": {
+            "description": "Parallel branches; each becomes a child execution.",
+            "type": "object",
+            "properties": {
+              "branches": {
+                "description": "The branches, each a step list.",
+                "type": "array",
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/StepDefinition"
+                  }
+                }
+              }
+            },
+            "required": [
+              "branches"
+            ]
+          },
+          "SubworkflowSpec": {
+            "description": "A subworkflow reference, pinned by name and version.",
+            "type": "object",
+            "properties": {
+              "name": {
+                "description": "The referenced definition name.",
+                "type": "string"
+              },
+              "version": {
+                "description": "The referenced published version.",
+                "type": "integer",
+                "format": "uint32",
+                "minimum": 0
+              },
+              "input": {
+                "description": "The input handed to the child execution.",
+                "default": null
+              }
+            },
+            "required": [
+              "name",
+              "version"
+            ]
+          }
+        }
+      }
+    },
+    {
+      "subject_filter": "workflows.v0.execution.*.cmd.start",
+      "verb": "start",
+      "action": "workflows.executions.start",
+      "resource_kind": "WorkflowExecution",
+      "who": {
+        "roles": [],
+        "owner": false
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "StartExecutionRequest",
+        "description": "`POST /v0/executions` — start an execution of a published definition.",
+        "type": "object",
+        "properties": {
+          "name": {
+            "description": "The definition name.",
+            "type": "string"
+          },
+          "version": {
+            "description": "The definition version to pin.",
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "execution_id": {
+            "description": "The execution id — the WorkflowExecution's id, a UUID (ADR-0017), so\nit can ride the launcher run face's `workflow_execution_id`\ncoordinate; generated when absent. Supplying it makes the start\nidempotent: a retry replays the existing execution.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "input": {
+            "description": "The input data of the execution.",
+            "default": null
+          },
+          "job_id": {
+            "description": "The Job this execution belongs to (ADR-0017: one WorkflowExecution\nper Job); carried through to agent steps.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "default": null
+          },
+          "correlation_id": {
+            "description": "The causal root (the WorkItem); generated when absent.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "default": null
+          },
+          "causation_id": {
+            "description": "What caused this execution; defaults to the correlation root.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "default": null
+          }
+        },
+        "required": [
+          "name",
+          "version"
+        ]
+      }
+    },
+    {
+      "subject_filter": "workflows.v0.execution.*.cmd.signal",
+      "verb": "signal",
+      "action": "workflows.executions.signal",
+      "resource_kind": "WorkflowExecution",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "SignalRequest",
+        "description": "`POST /v0/executions/{id}/signals` — deliver an external event to a\nwaiting `wait` event step.",
+        "type": "object",
+        "properties": {
+          "topic": {
+            "description": "The topic the execution's `wait` event step listens on.",
+            "type": "string"
+          },
+          "payload": {
+            "description": "The event payload.",
+            "default": null
+          }
+        },
+        "required": [
+          "topic"
+        ]
+      }
+    },
+    {
+      "subject_filter": "workflows.v0.execution.*.cmd.cancel",
+      "verb": "cancel",
+      "action": "workflows.executions.cancel",
+      "resource_kind": "WorkflowExecution",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "EmptyCommand",
+        "description": "The empty payload of the `cancel` and `get` commands.",
+        "type": "object",
+        "additionalProperties": false
+      }
+    },
+    {
+      "subject_filter": "workflows.v0.execution.*.cmd.get",
+      "verb": "get",
+      "action": "workflows.executions.get",
+      "resource_kind": "WorkflowExecution",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "EmptyCommand",
+        "description": "The empty payload of the `cancel` and `get` commands.",
+        "type": "object",
+        "additionalProperties": false
+      }
+    },
+    {
+      "subject_filter": "workflows.v0.approval.*.cmd.decide",
+      "verb": "decide",
+      "action": "workflows.approvals.decide",
+      "resource_kind": "Approval",
+      "who": {
+        "roles": [],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "DecideCommand",
+        "description": "The payload of an `approval.decide` command (both faces share it).",
+        "type": "object",
+        "properties": {
+          "step_id": {
+            "description": "The approval step being decided.",
+            "type": "string"
+          },
+          "approved": {
+            "description": "Approve or reject.",
+            "type": "boolean"
+          },
+          "comment": {
+            "description": "An optional comment.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "step_id",
+          "approved"
+        ]
+      }
+    }
+  ]
+}

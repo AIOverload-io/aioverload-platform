@@ -1,0 +1,44 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Record the decision on a pending approval task, atomically binding the\n-- verified decider to the step's assigned approver; no row when none is\n-- pending for THIS decider.\nUPDATE approval_tasks\nSET status = 'decided', decision = $3, decided_by = $4, decided_at = now(), comment = $5\nWHERE execution_id = $1 AND step_id = $2 AND status = 'pending' AND approver_id = $4\nRETURNING decision, decided_by\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "decision",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "approval_tasks",
+            "name": "decision"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "decided_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "approval_tasks",
+            "name": "decided_by"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Bool",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "1571c14faedd9ba736a344aa9104058d584e72de2fade6bcc55a7a1766298a98"
+}

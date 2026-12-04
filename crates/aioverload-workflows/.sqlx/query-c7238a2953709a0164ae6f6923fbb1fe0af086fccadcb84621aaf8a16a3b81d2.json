@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Register a pending approval task; idempotent on (execution_id, step_id).\nINSERT INTO approval_tasks (execution_id, step_id, approver_id)\nVALUES ($1, $2, $3)\nON CONFLICT (execution_id, step_id) DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c7238a2953709a0164ae6f6923fbb1fe0af086fccadcb84621aaf8a16a3b81d2"
+}

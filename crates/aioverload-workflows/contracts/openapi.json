@@ -1,0 +1,1905 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AiOverload Workflows",
+    "description": "Durable workflow orchestration: versioned WorkflowDefinitions as data, one generic interpreter, guarded executions, approvals on iam. v0 is unstable.",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "this service"
+    }
+  ],
+  "paths": {
+    "/v0/definitions": {
+      "get": {
+        "tags": [
+          "definitions"
+        ],
+        "summary": "Lists every published definition version.",
+        "operationId": "list_definitions",
+        "responses": {
+          "200": {
+            "description": "Every published definition version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/DefinitionRecord"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workflows.definitions.list",
+          "access": "signed_in",
+          "resource": {
+            "kind": "WorkflowDefinition",
+            "selector": {
+              "from": "literal",
+              "id": "registry"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "definitions"
+        ],
+        "summary": "Publishes a new immutable definition version.",
+        "operationId": "publish_definition",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PublishDefinitionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The definition version was published",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PublishedDefinition"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The definition is invalid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The version is already published; a definition change is a new version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workflows.definitions.publish",
+          "access": "signed_in",
+          "resource": {
+            "kind": "WorkflowDefinition",
+            "selector": {
+              "from": "literal",
+              "id": "registry"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/definitions/{name}/{version}": {
+      "get": {
+        "tags": [
+          "definitions"
+        ],
+        "summary": "Reads one published definition version.",
+        "operationId": "read_definition",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The definition name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "version",
+            "in": "path",
+            "description": "The published version",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The published definition",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DefinitionRecord"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such definition version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workflows.definitions.read",
+          "access": "signed_in",
+          "resource": {
+            "kind": "WorkflowDefinition",
+            "selector": {
+              "from": "literal",
+              "id": "registry"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/executions": {
+      "get": {
+        "tags": [
+          "executions"
+        ],
+        "summary": "Lists executions (the projection, enriched with the engine status).",
+        "operationId": "list_executions",
+        "responses": {
+          "200": {
+            "description": "Every execution, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ExecutionView"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workflows.executions.list",
+          "access": "signed_in",
+          "resource": {
+            "kind": "WorkflowExecution",
+            "selector": {
+              "from": "literal",
+              "id": "all"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "executions"
+        ],
+        "summary": "Starts an execution of a published definition.",
+        "operationId": "start_execution",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StartExecutionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Idempotent replay: the execution id already existed with the same content",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartedExecution"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The execution was started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StartedExecution"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The request is invalid (unknown definition, bad input)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The execution id exists with different content",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workflows.executions.start",
+          "access": "signed_in",
+          "resource": {
+            "kind": "WorkflowExecution",
+            "selector": {
+              "from": "literal",
+              "id": "new"
+            }
+          },
+          "who": {
+            "roles": [],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/executions/{id}": {
+      "get": {
+        "tags": [
+          "executions"
+        ],
+        "summary": "Reads one execution: the projection plus the engine's authoritative\nstatus and outcome.",
+        "operationId": "read_execution",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The execution id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The execution view",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionView"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such execution",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workflows.executions.get",
+          "access": "signed_in",
+          "resource": {
+            "kind": "WorkflowExecution",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/executions/{id}/approvals/decide": {
+      "post": {
+        "tags": [
+          "approvals"
+        ],
+        "summary": "Decides a pending approval. The guard has already established that the\ncaller is the assigned approver (fresh owner resolution); the operation\nrecords the decision and delivers it to the waiting execution.",
+        "operationId": "decide_approval",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The execution id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecideApprovalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The decision was recorded and delivered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApprovalDecision"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard (not the assigned approver)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such execution",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No pending approval with this step id, or a conflicting decision stands",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workflows.approvals.decide",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Approval",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/executions/{id}/cancel": {
+      "post": {
+        "tags": [
+          "executions"
+        ],
+        "summary": "Cancels an execution and its children.",
+        "operationId": "cancel_execution",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The execution id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "description": "The cancellation was requested"
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such execution",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workflows.executions.cancel",
+          "access": "signed_in",
+          "resource": {
+            "kind": "WorkflowExecution",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/executions/{id}/signals": {
+      "post": {
+        "tags": [
+          "executions"
+        ],
+        "summary": "Signals an execution: an external event for a waiting `wait` event step.",
+        "operationId": "signal_execution",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The execution id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignalRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "description": "The signal was delivered to the engine"
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such execution",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workflows.executions.signal",
+          "access": "signed_in",
+          "resource": {
+            "kind": "WorkflowExecution",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/executions/{id}/steps": {
+      "get": {
+        "tags": [
+          "executions"
+        ],
+        "summary": "Reads one execution's step journal and children, from the engine's\nauthoritative store.",
+        "operationId": "read_execution_steps",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The execution id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The execution detail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutionDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such execution",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workflows.executions.get",
+          "access": "signed_in",
+          "resource": {
+            "kind": "WorkflowExecution",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ActionCommand": {
+        "type": "object",
+        "description": "The payload of a `workflows.v0.action.<step_execution_id>.cmd.invoke`\ncommand — the connector-facing effect contract. The terminal connector\nis out of scope for this slice; the contract is the real boundary.",
+        "required": [
+          "step_execution_id",
+          "execution_id",
+          "step_id",
+          "action",
+          "context"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ActionSpec",
+            "description": "The connector call."
+          },
+          "context": {
+            "description": "The execution view when the step ran."
+          },
+          "execution_id": {
+            "type": "string",
+            "description": "The execution the step belongs to."
+          },
+          "step_execution_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The step execution this command serves — the effect's idempotence\nkey beside the envelope id."
+          },
+          "step_id": {
+            "type": "string",
+            "description": "The definition step id."
+          }
+        }
+      },
+      "ActionSpec": {
+        "type": "object",
+        "description": "A deterministic connector call.",
+        "required": [
+          "connector",
+          "operation"
+        ],
+        "properties": {
+          "connector": {
+            "type": "string",
+            "description": "The connector id, e.g. `slack`."
+          },
+          "operation": {
+            "type": "string",
+            "description": "The operation on the connector, e.g. `post-message`."
+          },
+          "params": {
+            "description": "Free-form call parameters."
+          }
+        }
+      },
+      "AgentRunCommand": {
+        "type": "object",
+        "description": "The launcher run-face create payload, carrying the workflow references\nof ADR-0017 (`job_id`, `workflow_execution_id`, `step_execution_id`).\nThe launcher accepts all three on both its create faces (HTTP and NATS);\nthe real end-to-end path is proven in the launcher's\n`workflow_acceptance` suite, and this contract is also covered against a\ntest double in this repo's scenarios.",
+        "required": [
+          "harness",
+          "prompt",
+          "workflow_execution_id",
+          "step_execution_id"
+        ],
+        "properties": {
+          "harness": {
+            "type": "string",
+            "description": "The harness catalog id, e.g. `claude-code` or `ours`."
+          },
+          "job_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The Job the run belongs to (ADR-0017)."
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The launch profile to use; defaults to the harness id."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "The task the harness runs."
+          },
+          "step_execution_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The agent step's execution id."
+          },
+          "workflow_execution_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The workflow execution the run belongs to."
+          }
+        }
+      },
+      "AgentSpec": {
+        "type": "object",
+        "description": "An agent task: what the launcher is asked to run. The agent step creates\na launcher Run referencing `job_id` + `workflow_execution_id` +\n`step_execution_id` (ADR-0017).",
+        "required": [
+          "harness",
+          "prompt"
+        ],
+        "properties": {
+          "harness": {
+            "type": "string",
+            "description": "The harness catalog id, e.g. `claude-code` or `ours`."
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The launch profile to use; defaults to the harness id."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "The task the harness runs."
+          }
+        }
+      },
+      "ApprovalDecision": {
+        "type": "object",
+        "description": "The decision receipt.",
+        "required": [
+          "execution_id",
+          "step_id",
+          "approved",
+          "decided_by"
+        ],
+        "properties": {
+          "approved": {
+            "type": "boolean",
+            "description": "The recorded decision."
+          },
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An optional comment."
+          },
+          "decided_by": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The verified principal the guard attributed the decision to."
+          },
+          "execution_id": {
+            "type": "string",
+            "description": "The execution decided."
+          },
+          "step_id": {
+            "type": "string",
+            "description": "The step decided."
+          }
+        }
+      },
+      "ApprovalSignal": {
+        "type": "object",
+        "description": "The message the approval handler sends to the waiting workflow once the\nguard has allowed a decision — the payload the approval step receives.",
+        "required": [
+          "step_id",
+          "approved",
+          "decided_by"
+        ],
+        "properties": {
+          "approved": {
+            "type": "boolean",
+            "description": "Approve or reject."
+          },
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An optional comment."
+          },
+          "decided_by": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The verified principal the guard attributed the decision to."
+          },
+          "step_id": {
+            "type": "string",
+            "description": "The approval step decided."
+          }
+        }
+      },
+      "ApprovalSpec": {
+        "type": "object",
+        "description": "A human approval assignment.",
+        "required": [
+          "approver"
+        ],
+        "properties": {
+          "approver": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The principal allowed to decide — the owner the guard checks fresh\nat decision time."
+          },
+          "prompt": {
+            "type": "string",
+            "description": "What the approver is asked to approve."
+          }
+        }
+      },
+      "Condition": {
+        "type": "object",
+        "description": "`path` (e.g. `steps.triage.output.severity`) equals `equals`.",
+        "required": [
+          "path",
+          "equals"
+        ],
+        "properties": {
+          "equals": {
+            "description": "The value the path must equal (never null — a missing path would\nmatch)."
+          },
+          "path": {
+            "type": "string",
+            "description": "Dotted path into the execution view (`input`, `steps.<id>.output…`)."
+          }
+        }
+      },
+      "ConditionSpec": {
+        "type": "object",
+        "description": "A data condition: equality of a context path against a value.",
+        "required": [
+          "if"
+        ],
+        "properties": {
+          "if": {
+            "$ref": "#/components/schemas/Condition",
+            "description": "If this holds, run `then`, else `otherwise`."
+          },
+          "otherwise": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StepDefinition"
+            },
+            "description": "Steps when it does not."
+          },
+          "then": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StepDefinition"
+            },
+            "description": "Steps when the condition holds."
+          }
+        }
+      },
+      "DecideApprovalRequest": {
+        "type": "object",
+        "description": "`POST /v0/executions/{id}/approvals/decide` — decide a pending approval.",
+        "required": [
+          "step_id",
+          "approved"
+        ],
+        "properties": {
+          "approved": {
+            "type": "boolean",
+            "description": "Approve or reject."
+          },
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An optional comment."
+          },
+          "step_id": {
+            "type": "string",
+            "description": "The approval step being decided."
+          }
+        }
+      },
+      "DecideCommand": {
+        "type": "object",
+        "description": "The payload of an `approval.decide` command (both faces share it).",
+        "required": [
+          "step_id",
+          "approved"
+        ],
+        "properties": {
+          "approved": {
+            "type": "boolean",
+            "description": "Approve or reject."
+          },
+          "comment": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "An optional comment."
+          },
+          "step_id": {
+            "type": "string",
+            "description": "The approval step being decided."
+          }
+        }
+      },
+      "DefinitionRecord": {
+        "type": "object",
+        "description": "A published definition as listed/read (the registry row).",
+        "required": [
+          "name",
+          "version",
+          "sha256",
+          "definition",
+          "published_at"
+        ],
+        "properties": {
+          "definition": {
+            "$ref": "#/components/schemas/WorkflowDefinition",
+            "description": "The definition itself."
+          },
+          "name": {
+            "type": "string",
+            "description": "The definition name."
+          },
+          "published_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it was published."
+          },
+          "sha256": {
+            "type": "string",
+            "description": "The lowercase hex sha256 of the canonical definition JSON."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The published version.",
+            "minimum": 0
+          }
+        }
+      },
+      "EffectOutcome": {
+        "type": "object",
+        "description": "The outcome of an effect command: mirrored on the correlated outcome\nevent the waiting step reads.",
+        "required": [
+          "status",
+          "result"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it failed, when it did."
+          },
+          "result": {
+            "description": "The effect's result data."
+          },
+          "status": {
+            "$ref": "#/components/schemas/EffectStatus",
+            "description": "Success or deterministic error."
+          }
+        }
+      },
+      "EffectStatus": {
+        "type": "string",
+        "description": "Whether the effect ran.",
+        "enum": [
+          "success",
+          "error"
+        ]
+      },
+      "ErrorDto": {
+        "type": "object",
+        "description": "One API error body.",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "The human-readable error."
+          }
+        }
+      },
+      "ExecutionCompleted": {
+        "type": "object",
+        "description": "The `workflows.v0.execution.completed` lifecycle event payload: the\nbusiness-terminal outcome of an execution (engine-cancelled executions\nare queryable but publish no completion event — a documented v0 gap).",
+        "required": [
+          "execution_id",
+          "status",
+          "correlation_id",
+          "causation_id"
+        ],
+        "properties": {
+          "causation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "What caused this execution."
+          },
+          "correlation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The causal root."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it failed, when it did."
+          },
+          "execution_id": {
+            "type": "string",
+            "description": "The execution id."
+          },
+          "status": {
+            "$ref": "#/components/schemas/OutcomeStatus",
+            "description": "The business-terminal status."
+          }
+        }
+      },
+      "ExecutionDetail": {
+        "type": "object",
+        "description": "The full execution detail: the view plus its step journal.",
+        "required": [
+          "view",
+          "steps",
+          "children"
+        ],
+        "properties": {
+          "children": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ExecutionView"
+            },
+            "description": "The child executions (parallel branches, subworkflows)."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StepExecutionView"
+            },
+            "description": "The step journal, in execution order."
+          },
+          "view": {
+            "$ref": "#/components/schemas/ExecutionView",
+            "description": "The execution view."
+          }
+        }
+      },
+      "ExecutionOutcome": {
+        "type": "object",
+        "description": "The workflow result: the business outcome plus the final context.",
+        "required": [
+          "execution_id",
+          "status",
+          "context"
+        ],
+        "properties": {
+          "context": {
+            "description": "The final execution view (`input` + every step record)."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why it failed, when it did."
+          },
+          "execution_id": {
+            "type": "string",
+            "description": "The execution id."
+          },
+          "status": {
+            "$ref": "#/components/schemas/OutcomeStatus",
+            "description": "The business-terminal status."
+          }
+        }
+      },
+      "ExecutionStarted": {
+        "type": "object",
+        "description": "The `workflows.v0.execution.started` lifecycle event payload.",
+        "required": [
+          "execution_id",
+          "name",
+          "version",
+          "owner_id",
+          "correlation_id",
+          "causation_id"
+        ],
+        "properties": {
+          "causation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "What caused this execution."
+          },
+          "correlation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The causal root."
+          },
+          "execution_id": {
+            "type": "string",
+            "description": "The execution id."
+          },
+          "job_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The Job this execution belongs to, when given."
+          },
+          "name": {
+            "type": "string",
+            "description": "The pinned definition name."
+          },
+          "owner_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The owning principal (the starter)."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The pinned definition version.",
+            "minimum": 0
+          }
+        }
+      },
+      "ExecutionView": {
+        "type": "object",
+        "description": "The execution view returned by the query face: the registry projection\nplus the engine's authoritative status and, when finished, the outcome.",
+        "required": [
+          "execution_id",
+          "name",
+          "version",
+          "correlation_id",
+          "causation_id",
+          "status",
+          "created_at"
+        ],
+        "properties": {
+          "causation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "What caused this execution."
+          },
+          "correlation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The causal root."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the execution was started."
+          },
+          "execution_id": {
+            "type": "string",
+            "description": "The execution id."
+          },
+          "job_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The Job this execution belongs to, when given at start."
+          },
+          "name": {
+            "type": "string",
+            "description": "The pinned definition name."
+          },
+          "outcome": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExecutionOutcome",
+                "description": "The business outcome, once the workflow finished successfully."
+              }
+            ]
+          },
+          "owner_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The owning principal (the starter); `None` for engine-side child\nexecutions, which inherit the root's ownership."
+          },
+          "status": {
+            "type": "string",
+            "description": "The engine's authoritative status (`pending`, `enqueued`, `success`,\n`error`, `cancelled`, …), lowercased."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The pinned definition version.",
+            "minimum": 0
+          }
+        }
+      },
+      "OutcomeStatus": {
+        "type": "string",
+        "description": "The business-terminal status of an execution (the engine's own terminal\nstates — `cancelled`, `error` — stay engine-level).",
+        "enum": [
+          "completed",
+          "failed",
+          "rejected",
+          "timed_out"
+        ]
+      },
+      "ParallelSpec": {
+        "type": "object",
+        "description": "Parallel branches; each becomes a child execution.",
+        "required": [
+          "branches"
+        ],
+        "properties": {
+          "branches": {
+            "type": "array",
+            "items": {
+              "type": "array",
+              "items": {
+                "$ref": "#/components/schemas/StepDefinition"
+              }
+            },
+            "description": "The branches, each a step list."
+          }
+        }
+      },
+      "PublishDefinitionRequest": {
+        "type": "object",
+        "description": "`POST /v0/definitions` — publish a new immutable definition version.\nThe definition carries its own `(name, version)`; publishing an existing\nversion conflicts.",
+        "required": [
+          "definition"
+        ],
+        "properties": {
+          "definition": {
+            "$ref": "#/components/schemas/WorkflowDefinition",
+            "description": "The definition to publish."
+          }
+        }
+      },
+      "PublishedDefinition": {
+        "type": "object",
+        "description": "The published-definition acknowledgement.",
+        "required": [
+          "name",
+          "version",
+          "sha256"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "The definition name."
+          },
+          "sha256": {
+            "type": "string",
+            "description": "The lowercase hex sha256 of the canonical definition JSON."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The published version.",
+            "minimum": 0
+          }
+        }
+      },
+      "SignalRequest": {
+        "type": "object",
+        "description": "`POST /v0/executions/{id}/signals` — deliver an external event to a\nwaiting `wait` event step.",
+        "required": [
+          "topic"
+        ],
+        "properties": {
+          "payload": {
+            "description": "The event payload."
+          },
+          "topic": {
+            "type": "string",
+            "description": "The topic the execution's `wait` event step listens on."
+          }
+        }
+      },
+      "StartExecutionRequest": {
+        "type": "object",
+        "description": "`POST /v0/executions` — start an execution of a published definition.",
+        "required": [
+          "name",
+          "version"
+        ],
+        "properties": {
+          "causation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "What caused this execution; defaults to the correlation root."
+          },
+          "correlation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The causal root (the WorkItem); generated when absent."
+          },
+          "execution_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The execution id — the WorkflowExecution's id, a UUID (ADR-0017), so\nit can ride the launcher run face's `workflow_execution_id`\ncoordinate; generated when absent. Supplying it makes the start\nidempotent: a retry replays the existing execution."
+          },
+          "input": {
+            "description": "The input data of the execution."
+          },
+          "job_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The Job this execution belongs to (ADR-0017: one WorkflowExecution\nper Job); carried through to agent steps."
+          },
+          "name": {
+            "type": "string",
+            "description": "The definition name."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The definition version to pin.",
+            "minimum": 0
+          }
+        }
+      },
+      "StartedExecution": {
+        "type": "object",
+        "description": "The start acknowledgement.",
+        "required": [
+          "execution_id",
+          "name",
+          "version",
+          "replayed"
+        ],
+        "properties": {
+          "execution_id": {
+            "type": "string",
+            "description": "The execution id (the engine's workflow id)."
+          },
+          "name": {
+            "type": "string",
+            "description": "The pinned definition name."
+          },
+          "replayed": {
+            "type": "boolean",
+            "description": "Whether this start replayed an existing execution (idempotent\nredelivery) rather than creating one."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The pinned definition version.",
+            "minimum": 0
+          }
+        }
+      },
+      "StepDefinition": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/StepKind",
+            "description": "What the step does."
+          },
+          {
+            "type": "object",
+            "required": [
+              "id"
+            ],
+            "properties": {
+              "attempts": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32",
+                "description": "Engine retry attempts for `action`/`agent` steps (default 1 = no\nretry). A retry re-derives the same envelope id, so the platform\njournal deduplicates it.",
+                "minimum": 0
+              },
+              "id": {
+                "type": "string",
+                "description": "Unique within the whole definition tree; `[a-z0-9-]` only, so it can\nride NATS subjects and derived ids."
+              },
+              "timeout_secs": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int64",
+                "description": "Per-step timeout in seconds: the outcome wait of an `action`/`agent`\nstep, the patience of a `wait` event variant, the deadline of an\n`approval`. Engine retries re-apply it per attempt.",
+                "minimum": 0
+              }
+            }
+          }
+        ],
+        "description": "One step of a definition: common fields plus the kind-specific payload."
+      },
+      "StepExecutionView": {
+        "type": "object",
+        "description": "One step of the execution's journal, as the engine recorded it.",
+        "required": [
+          "step_id",
+          "name"
+        ],
+        "properties": {
+          "child_execution_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The child execution id, when this step was a child workflow call."
+          },
+          "completed_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the step completed."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The recorded error, when present."
+          },
+          "name": {
+            "type": "string",
+            "description": "The recorded step name (`step:<id>` for effect steps, `DBOS.sleep` /\n`DBOS.recv` for durable waits, the child workflow name for child\ncalls)."
+          },
+          "output": {
+            "description": "The recorded output, when present."
+          },
+          "started_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the step started."
+          },
+          "step_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The engine step ordinal."
+          }
+        }
+      },
+      "StepKind": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Delegate work to an agent run through the launcher run face.",
+            "required": [
+              "agent",
+              "kind"
+            ],
+            "properties": {
+              "agent": {
+                "$ref": "#/components/schemas/AgentSpec",
+                "description": "The agent task."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "agent"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A deterministic connector call.",
+            "required": [
+              "action",
+              "kind"
+            ],
+            "properties": {
+              "action": {
+                "$ref": "#/components/schemas/ActionSpec",
+                "description": "The connector call."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "action"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Wait for a timer or an external event.",
+            "required": [
+              "wait",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "wait"
+                ]
+              },
+              "wait": {
+                "$ref": "#/components/schemas/WaitSpec",
+                "description": "Which wait."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "A decision assigned to a human principal, guarded and audited.",
+            "required": [
+              "approval",
+              "kind"
+            ],
+            "properties": {
+              "approval": {
+                "$ref": "#/components/schemas/ApprovalSpec",
+                "description": "The approval assignment."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "approval"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Branch on data: run `then` when the condition holds, else `otherwise`.",
+            "required": [
+              "condition",
+              "kind"
+            ],
+            "properties": {
+              "condition": {
+                "$ref": "#/components/schemas/ConditionSpec",
+                "description": "The branch."
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "condition"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Fan out branches as child executions, fan in their outcomes.",
+            "required": [
+              "parallel",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "parallel"
+                ]
+              },
+              "parallel": {
+                "$ref": "#/components/schemas/ParallelSpec",
+                "description": "The branches."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Compose another published definition as a child execution.",
+            "required": [
+              "subworkflow",
+              "kind"
+            ],
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "subworkflow"
+                ]
+              },
+              "subworkflow": {
+                "$ref": "#/components/schemas/SubworkflowSpec",
+                "description": "The reference."
+              }
+            }
+          }
+        ],
+        "description": "The seven step kinds of ADR-0018 §2 — `wait` covers both the timer and\nthe external-event variant. Adding a kind is a contract change with a\nversion bump, not a configuration entry."
+      },
+      "StepRecordOut": {
+        "type": "object",
+        "description": "One step's record in the execution context — and, for effect steps, the\nengine step's recorded output.",
+        "required": [
+          "step_id",
+          "step_execution_id",
+          "status",
+          "output",
+          "attempt"
+        ],
+        "properties": {
+          "attempt": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The engine attempt that produced this record (1-based).",
+            "minimum": 0
+          },
+          "output": {
+            "description": "The step's output data."
+          },
+          "status": {
+            "$ref": "#/components/schemas/StepStatus",
+            "description": "How the step ended."
+          },
+          "step_execution_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The deterministic step-execution id."
+          },
+          "step_id": {
+            "type": "string",
+            "description": "The definition step id."
+          }
+        }
+      },
+      "StepStatus": {
+        "type": "string",
+        "description": "The status of one step record.",
+        "enum": [
+          "success",
+          "failed",
+          "timed_out",
+          "approved",
+          "rejected"
+        ]
+      },
+      "SubworkflowSpec": {
+        "type": "object",
+        "description": "A subworkflow reference, pinned by name and version.",
+        "required": [
+          "name",
+          "version"
+        ],
+        "properties": {
+          "input": {
+            "description": "The input handed to the child execution."
+          },
+          "name": {
+            "type": "string",
+            "description": "The referenced definition name."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The referenced published version.",
+            "minimum": 0
+          }
+        }
+      },
+      "WaitSpec": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Wait for `duration_secs` (durable: a recovery resumes at the\noriginal wake time).",
+            "required": [
+              "duration_secs",
+              "type"
+            ],
+            "properties": {
+              "duration_secs": {
+                "type": "integer",
+                "format": "int64",
+                "description": "How long.",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "timer"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Wait for an external event signalled on `topic`.",
+            "required": [
+              "topic",
+              "type"
+            ],
+            "properties": {
+              "topic": {
+                "type": "string",
+                "description": "The topic the event is signalled on (`[a-z0-9-]`)."
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "event"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "The wait variants: a durable timer, or an external event on a topic."
+      },
+      "WorkflowDefinition": {
+        "type": "object",
+        "description": "A named, versioned step graph. A published version is immutable: a\nrunning execution never sees its definition change, and a definition\nchange is a new version.",
+        "required": [
+          "name",
+          "version",
+          "steps"
+        ],
+        "properties": {
+          "deadline_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "An explicit wall-clock deadline for the whole execution, in seconds.\nExpiry is the terminal `cancelled` state, never a silent hang.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "The definition name, e.g. `incident-response` (`[a-z0-9-]`)."
+          },
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/StepDefinition"
+            },
+            "description": "The steps, in execution order."
+          },
+          "version": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The published version; a definition change is a new version.",
+            "minimum": 0
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "definitions",
+      "description": "Publish and read immutable workflow definitions"
+    },
+    {
+      "name": "executions",
+      "description": "Start, signal, cancel and query executions"
+    },
+    {
+      "name": "approvals",
+      "description": "Decide pending approvals"
+    }
+  ]
+}

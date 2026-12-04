@@ -1,0 +1,122 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- List every execution projection row, newest first.\nSELECT execution_id, definition_name, definition_version, owner_id, job_id, correlation_id, causation_id, input_hash, created_at\nFROM executions ORDER BY created_at DESC\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "execution_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "executions",
+            "name": "execution_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "definition_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "executions",
+            "name": "definition_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "definition_version",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "executions",
+            "name": "definition_version"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "owner_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "executions",
+            "name": "owner_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "executions",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "correlation_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "executions",
+            "name": "correlation_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "causation_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "executions",
+            "name": "causation_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "input_hash",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "executions",
+            "name": "input_hash"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "executions",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "5b7cc942fff2f8ae706d59bfe68555fd04cdecf32021715f218140f4efa6fd8a"
+}

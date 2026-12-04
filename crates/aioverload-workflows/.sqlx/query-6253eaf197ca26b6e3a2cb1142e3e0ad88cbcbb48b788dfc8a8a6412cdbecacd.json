@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Attach the correlated reply subject to a reserved command (the handler knows it).\nUPDATE command_journal SET reply_subject = $2 WHERE command_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6253eaf197ca26b6e3a2cb1142e3e0ad88cbcbb48b788dfc8a8a6412cdbecacd"
+}

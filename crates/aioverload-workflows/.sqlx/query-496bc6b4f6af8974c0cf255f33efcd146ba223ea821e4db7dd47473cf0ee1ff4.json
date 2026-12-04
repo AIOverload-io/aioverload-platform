@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Reclaim a reservation whose lease expired (the reserver crashed).\nUPDATE command_journal SET reserved_at = now() WHERE command_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "496bc6b4f6af8974c0cf255f33efcd146ba223ea821e4db7dd47473cf0ee1ff4"
+}
