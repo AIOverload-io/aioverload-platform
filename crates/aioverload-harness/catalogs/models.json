@@ -1,0 +1,35 @@
+{
+  "profiles": [
+    {
+      "id": "mistral",
+      "description": "Mistral La Plateforme, through rig's mistral dialect (OpenAI wire)",
+      "reference_prefix": "mistral",
+      "api_key_env": "MISTRAL_API_KEY"
+    },
+    {
+      "id": "openai",
+      "description": "OpenAI, through rig's openai dialect",
+      "reference_prefix": "openai",
+      "api_key_env": "OPENAI_API_KEY"
+    },
+    {
+      "id": "anthropic",
+      "description": "Anthropic Messages API, through rig's anthropic dialect",
+      "reference_prefix": "anthropic",
+      "api_key_env": "ANTHROPIC_API_KEY"
+    },
+    {
+      "id": "openai-compatible",
+      "description": "Any OpenAI-compatible endpoint (vLLM, llamacpp, an internal gateway): point base_url at it and name the model",
+      "reference_prefix": "openai",
+      "api_key_env": null,
+      "base_url_required": true
+    },
+    {
+      "id": "ollama",
+      "description": "A local Ollama server, through rig's ollama dialect (OpenAI wire, unauthenticated by default)",
+      "reference_prefix": "ollama",
+      "api_key_env": null
+    }
+  ]
+}

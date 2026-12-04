@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Records the exact reply a command face answered, for verbatim replay.\n-- Deliberately not a state transition: the status and updated_at stay as\n-- the operation left them (a reply record is bookkeeping, not a transition),\n-- and zero rows updated is a valid outcome.\nUPDATE session_commands\nSET reply = $2\nWHERE command_id = $1\nRETURNING command_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "command_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "session_commands",
+            "name": "command_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Jsonb"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "c761454384633bf8d494ddd856036965051e3888b4dd6670e8a6d296191f9a00"
+}

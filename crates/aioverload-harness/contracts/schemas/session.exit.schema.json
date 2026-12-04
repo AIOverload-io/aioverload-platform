@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "TurnExit",
+  "description": "`harness.v0.session.exit`: the turn ended (answered, stopped or\nfailed) — the codex `turn.completed` shape.",
+  "type": "object",
+  "properties": {
+    "session_id": {
+      "description": "The session id.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "seq": {
+      "description": "The event's sequence number within the session.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "at": {
+      "description": "When the event happened.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "turn_id": {
+      "description": "The turn id (the user message id that started the turn).",
+      "type": "string",
+      "format": "uuid"
+    },
+    "reason": {
+      "description": "Why the turn ended: `answered`, `stopped` or `error`.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "session_id",
+    "seq",
+    "at",
+    "turn_id",
+    "reason"
+  ]
+}

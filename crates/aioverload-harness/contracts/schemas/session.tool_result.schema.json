@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ToolResult",
+  "description": "`harness.v0.session.tool_result`: the tool answered — or the gate\ndenied it (`is_error`, with the denial as the output).",
+  "type": "object",
+  "properties": {
+    "session_id": {
+      "description": "The session id.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "seq": {
+      "description": "The event's sequence number within the session.",
+      "type": "integer",
+      "format": "uint64",
+      "minimum": 0
+    },
+    "at": {
+      "description": "When the event happened.",
+      "type": "string",
+      "format": "date-time"
+    },
+    "call_id": {
+      "description": "The call id this result answers.",
+      "type": "string"
+    },
+    "tool": {
+      "description": "The tool's registry name.",
+      "type": "string"
+    },
+    "output": {
+      "description": "The tool's output.",
+      "type": "string"
+    },
+    "is_error": {
+      "description": "Whether the output is an error (a failed execution or a denial).",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "session_id",
+    "seq",
+    "at",
+    "call_id",
+    "tool",
+    "output"
+  ]
+}

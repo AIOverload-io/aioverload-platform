@@ -1,0 +1,148 @@
+{
+  "cases": [
+    {
+      "describe": "any authenticated principal may create a session (the committed create contract has no who conditions)",
+      "policy": "harness.sessions.create",
+      "principal": { "kind": "human", "roles": [], "scopes": [], "disabled": false },
+      "action": "harness.sessions.create",
+      "resource": { "kind": "HarnessSession", "id": "new" },
+      "expect": "match"
+    },
+    {
+      "describe": "a machine principal may create a session too — create is any authenticated",
+      "policy": "harness.sessions.create",
+      "principal": { "kind": "machine", "roles": [], "scopes": [], "disabled": false },
+      "action": "harness.sessions.create",
+      "resource": { "kind": "HarnessSession", "id": "new" },
+      "expect": "match"
+    },
+    {
+      "describe": "an org-admin may read a session (the interim posture)",
+      "policy": "harness.sessions.read",
+      "principal": { "kind": "human", "roles": ["org-admin"], "scopes": [], "disabled": false },
+      "action": "harness.sessions.read",
+      "resource": { "kind": "HarnessSession", "id": "018f1a2b-0000-7000-8000-000000000001" },
+      "expect": "match"
+    },
+    {
+      "describe": "a plain principal may not read a session — the interim org-admin gate denies",
+      "policy": "harness.sessions.read",
+      "principal": { "kind": "human", "roles": ["dev"], "scopes": [], "disabled": false },
+      "action": "harness.sessions.read",
+      "resource": { "kind": "HarnessSession", "id": "018f1a2b-0000-7000-8000-000000000001" },
+      "expect": "not_match"
+    },
+    {
+      "describe": "a principal with no roles at all may not read a session",
+      "policy": "harness.sessions.read",
+      "principal": { "kind": "human", "roles": [], "scopes": [], "disabled": false },
+      "action": "harness.sessions.read",
+      "resource": { "kind": "HarnessSession", "id": "018f1a2b-0000-7000-8000-000000000001" },
+      "expect": "not_match"
+    },
+    {
+      "describe": "an org-admin may drive a turn (the message route's interim gate)",
+      "policy": "harness.sessions.message",
+      "principal": { "kind": "human", "roles": ["org-admin"], "scopes": [], "disabled": false },
+      "action": "harness.sessions.message",
+      "resource": { "kind": "HarnessSession", "id": "018f1a2b-0000-7000-8000-000000000001" },
+      "expect": "match"
+    },
+    {
+      "describe": "a plain principal may not drive a turn",
+      "policy": "harness.sessions.message",
+      "principal": { "kind": "machine", "roles": [], "scopes": ["events.harness"], "disabled": false },
+      "action": "harness.sessions.message",
+      "resource": { "kind": "HarnessSession", "id": "018f1a2b-0000-7000-8000-000000000001" },
+      "expect": "not_match"
+    },
+    {
+      "describe": "an org-admin may stop a running turn",
+      "policy": "harness.sessions.stop",
+      "principal": { "kind": "human", "roles": ["org-admin"], "scopes": [], "disabled": false },
+      "action": "harness.sessions.stop",
+      "resource": { "kind": "HarnessSession", "id": "018f1a2b-0000-7000-8000-000000000001" },
+      "expect": "match"
+    },
+    {
+      "describe": "a plain principal may not stop a turn",
+      "policy": "harness.sessions.stop",
+      "principal": { "kind": "human", "roles": ["dev"], "scopes": [], "disabled": false },
+      "action": "harness.sessions.stop",
+      "resource": { "kind": "HarnessSession", "id": "018f1a2b-0000-7000-8000-000000000001" },
+      "expect": "not_match"
+    },
+    {
+      "describe": "an org-admin may stream and replay session events",
+      "policy": "harness.sessions.events",
+      "principal": { "kind": "human", "roles": ["org-admin"], "scopes": [], "disabled": false },
+      "action": "harness.sessions.events",
+      "resource": { "kind": "HarnessSession", "id": "018f1a2b-0000-7000-8000-000000000001" },
+      "expect": "match"
+    },
+    {
+      "describe": "a plain principal may not stream session events",
+      "policy": "harness.sessions.events",
+      "principal": { "kind": "human", "roles": [], "scopes": [], "disabled": false },
+      "action": "harness.sessions.events",
+      "resource": { "kind": "HarnessSession", "id": "018f1a2b-0000-7000-8000-000000000001" },
+      "expect": "not_match"
+    },
+    {
+      "describe": "any authenticated principal may call the echo tool (the committed who is empty)",
+      "policy": "harness.tool.echo",
+      "principal": { "kind": "human", "roles": [], "scopes": [], "disabled": false },
+      "action": "harness.tool.echo",
+      "resource": { "kind": "HarnessTool", "id": "echo" },
+      "expect": "match"
+    },
+    {
+      "describe": "any authenticated principal may call the exec tool",
+      "policy": "harness.tool.exec",
+      "principal": { "kind": "human", "roles": [], "scopes": [], "disabled": false },
+      "action": "harness.tool.exec",
+      "resource": { "kind": "HarnessTool", "id": "exec" },
+      "expect": "match"
+    },
+    {
+      "describe": "any authenticated principal may read files through the tool",
+      "policy": "harness.tool.read_file",
+      "principal": { "kind": "human", "roles": [], "scopes": [], "disabled": false },
+      "action": "harness.tool.read_file",
+      "resource": { "kind": "HarnessTool", "id": "read_file" },
+      "expect": "match"
+    },
+    {
+      "describe": "any authenticated principal may write files through the tool",
+      "policy": "harness.tool.write_file",
+      "principal": { "kind": "machine", "roles": [], "scopes": [], "disabled": false },
+      "action": "harness.tool.write_file",
+      "resource": { "kind": "HarnessTool", "id": "write_file" },
+      "expect": "match"
+    },
+    {
+      "describe": "a tool call naming an action no policy covers denies — the deny-by-default arm for undeclared tools",
+      "policy": "harness.tool.unknown (no policy)",
+      "principal": { "kind": "human", "roles": ["org-admin"], "scopes": [], "disabled": false },
+      "action": "harness.tool.unknown",
+      "resource": { "kind": "HarnessTool", "id": "undeclared-tool" },
+      "expect": "not_match"
+    },
+    {
+      "describe": "a disabled principal denies everywhere, even on the any-authenticated tools — the fail-closed arm",
+      "policy": "harness.tool.echo",
+      "principal": { "kind": "human", "roles": ["org-admin"], "scopes": [], "disabled": true },
+      "action": "harness.tool.echo",
+      "resource": { "kind": "HarnessTool", "id": "echo" },
+      "expect": "not_match"
+    },
+    {
+      "describe": "an agent principal is a first-class Cedar kind on the same actions",
+      "policy": "harness.tool.echo",
+      "principal": { "kind": "agent", "roles": [], "scopes": [], "disabled": false },
+      "action": "harness.tool.echo",
+      "resource": { "kind": "HarnessTool", "id": "echo" },
+      "expect": "match"
+    }
+  ]
+}

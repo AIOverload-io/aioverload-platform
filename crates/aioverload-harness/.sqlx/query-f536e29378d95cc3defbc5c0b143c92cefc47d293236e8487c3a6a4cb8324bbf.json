@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Record a failure of an in-flight command: transient (the next redelivery\n-- takes over and re-runs) or terminal (replayed as-is, never re-run).\n-- Zero rows updated is valid: a row no longer in flight makes the failure\n-- moot.\nUPDATE session_commands\nSET status = CASE WHEN $2 THEN 'failed_transient' ELSE 'failed_terminal' END,\n    error = $3, updated_at = now()\nWHERE command_id = $1 AND status = 'in_progress'\nRETURNING command_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "command_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "session_commands",
+            "name": "command_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f536e29378d95cc3defbc5c0b143c92cefc47d293236e8487c3a6a4cb8324bbf"
+}

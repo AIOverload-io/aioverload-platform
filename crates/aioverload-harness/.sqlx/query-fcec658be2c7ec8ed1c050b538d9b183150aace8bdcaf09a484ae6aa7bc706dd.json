@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Set a session's status; the touch updates the change timestamp.\nUPDATE sessions\nSET status = $2, updated_at = now()\nWHERE id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fcec658be2c7ec8ed1c050b538d9b183150aace8bdcaf09a484ae6aa7bc706dd"
+}
