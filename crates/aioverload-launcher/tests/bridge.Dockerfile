@@ -3,25 +3,24 @@
 # AgentDeployments whose bridge sidecar is the real bridge binary, and the
 # suite pushes this image to a throwaway registry the sandbox pulls from.
 #
-# The build context is a checkout of the public AIOverload-io/aioverload-bridge
-# repository (the bridge repo carries no Dockerfile of its own):
+# Monorepo build (ADR-0024 §4, correction 4): the build context is the
+# WORKSPACE ROOT and the binary is built from local source with the
+# workspace lock — no sibling checkout, no SHA pinning (the workspace is
+# the pin):
 #
-#   git clone https://github.com/AIOverload-io/aioverload-bridge bridge-checkout
-#   git -C bridge-checkout checkout <accepted-sha>
-#   docker build -t aioverload-bridge:test -f tests/bridge.Dockerfile bridge-checkout
-#   cargo test --locked --test deployment
+#   docker build -t aioverload-bridge:test -f crates/aioverload-launcher/tests/bridge.Dockerfile .
+#   cargo test -p aioverload-launcher --locked --test deployment
 #
-# CI does exactly this in the test job (`.github/workflows/ci.yml`), with the
-# accepted SHA pinned in the workflow's bridge checkout step — bump that ref
-# when a new bridge version is accepted; the suite then proves whatever the
-# pinned image contains. The image tag is referenced only by the test, which
-# pins it into the launcher's `deployment.bridge_image` (platform-pinned
-# infrastructure, never caller-supplied — ADR-0020).
+# CI does exactly this in the crate job before the launcher test step (the
+# committed non-Cargo edge launcher -> bridge makes a bridge change run that
+# job). The image tag is referenced only by the test, which pins it into the
+# launcher's `deployment.bridge_image` (platform-pinned infrastructure,
+# never caller-supplied — ADR-0020).
 
 FROM rust:slim AS build
 WORKDIR /src
 COPY . .
-RUN cargo build --release --locked
+RUN cargo build --release --locked -p aioverload-bridge
 
 FROM debian:bookworm-slim
 RUN apt-get update \

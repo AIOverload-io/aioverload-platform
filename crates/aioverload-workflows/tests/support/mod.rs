@@ -257,6 +257,10 @@ pub async fn boot() -> TestResult<Stack> {
         tokens.clone(),
         policies,
         audit,
+        // Unified-workspace adaptation (ADR-0024 Round C): iam-server's
+        // AppState::new gained `operator: Option<Arc<OperatorState>>` after
+        // the iam revision this suite was published against.
+        None,
     ));
 
     let contracts = aioverload_iam_server::openapi::contracts()?;
@@ -342,6 +346,7 @@ async fn apply_double_schema(pool: &PgPool) -> TestResult<()> {
             step_execution_id UUID NOT NULL PRIMARY KEY,
             command_id UUID NOT NULL,
             payload JSONB NOT NULL,
+            subject TEXT,
             executed_at TIMESTAMPTZ NOT NULL DEFAULT now()
         )",
     )
@@ -434,29 +439,50 @@ impl IdempotencyStore for DoubleJournal {
     }
 }
 
-/// The double's command contracts: the connector's `action.invoke` and the
-/// launcher's `run.create` — the real subjects the service publishes.
+/// The connector names the double serves — one exact contract per connector
+/// (ADR-0022 §6), mirroring the production per-connector streams/ACLs. A
+/// test definition using another connector adds it here.
+const DOUBLE_CONNECTORS: [&str; 10] = [
+    "argocd",
+    "ci",
+    "confluence",
+    "jira",
+    "k8s",
+    "ledger",
+    "pagerduty",
+    "slack",
+    "smtp",
+    "test",
+];
+
+/// The double's command contracts: the connectors' `action.invoke` (one per
+/// served connector, the real segmented subject shape) and the launcher's
+/// `run.create`.
 fn double_contracts() -> Vec<CommandContract> {
-    vec![
-        CommandContract {
+    let mut contracts: Vec<CommandContract> = DOUBLE_CONNECTORS
+        .iter()
+        .map(|connector| CommandContract {
             domain: "workflows".to_string(),
             version: Version::V0,
             kind: "action".to_string(),
+            connector: Some(connector.to_string()),
             verb: "invoke".to_string(),
             action: "workflows.action.invoke".to_string(),
-            resource_kind: "Effect".to_string(),
+            resource_kind: "ConnectorAction".to_string(),
             who: CommandWho::default(),
-        },
-        CommandContract {
-            domain: "launcher".to_string(),
-            version: Version::V0,
-            kind: "run".to_string(),
-            verb: "create".to_string(),
-            action: "launcher.agents.create".to_string(),
-            resource_kind: "LauncherRun".to_string(),
-            who: CommandWho::default(),
-        },
-    ]
+        })
+        .collect();
+    contracts.push(CommandContract {
+        domain: "launcher".to_string(),
+        version: Version::V0,
+        kind: "run".to_string(),
+        connector: None,
+        verb: "create".to_string(),
+        action: "launcher.agents.create".to_string(),
+        resource_kind: "LauncherRun".to_string(),
+        who: CommandWho::default(),
+    });
+    contracts
 }
 
 /// Assembles a double's guard over the real iam ports and its journal.
@@ -611,6 +637,17 @@ impl ConnectorDouble {
         Ok(row.map(|(payload,)| payload))
     }
 
+    /// The exact subject the effect's command arrived on, when it ran — the
+    /// segmented-routing proof.
+    pub async fn effect_subject(&self, step_execution_id: Uuid) -> TestResult<Option<String>> {
+        let row: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT subject FROM double_effects WHERE step_execution_id = $1")
+                .bind(step_execution_id)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.and_then(|(subject,)| subject))
+    }
+
     /// Spawns the double's serve loops.
     pub async fn spawn(&self, bus: &EventBus, public_key: &str, iam_base: &str) -> TestResult<()> {
         // the effects stream the service also ensures; the double publishes outcomes here
@@ -629,7 +666,7 @@ impl ConnectorDouble {
             .get_or_create_stream(
                 &StreamSpec::new(
                     "CONNECTOR_CMD",
-                    vec![SubjectFilter::new("workflows.v0.action.*.cmd.invoke")?],
+                    vec![SubjectFilter::new("workflows.v0.action.*.*.cmd.invoke")?],
                 )
                 .with_retention(Retention::WorkQueue)
                 .with_duplicate_window(Duration::from_millis(100)),
@@ -646,7 +683,7 @@ impl ConnectorDouble {
         let consumer = stream
             .durable_consumer(&ConsumerSpec::new(
                 "connector-double",
-                Some(SubjectFilter::new("workflows.v0.action.*.cmd.invoke")?),
+                Some(SubjectFilter::new("workflows.v0.action.*.*.cmd.invoke")?),
             ))
             .await?;
         let pool = self.pool.clone();
@@ -694,12 +731,13 @@ async fn handle_action(
         "detail": format!("effect `{}` executed once", command.step_id),
     });
     sqlx::query(
-        "INSERT INTO double_effects (step_execution_id, command_id, payload)
-         VALUES ($1, $2, $3) ON CONFLICT (step_execution_id) DO NOTHING",
+        "INSERT INTO double_effects (step_execution_id, command_id, payload, subject)
+         VALUES ($1, $2, $3, $4) ON CONFLICT (step_execution_id) DO NOTHING",
     )
     .bind(command.step_execution_id)
     .bind(request.command_id)
     .bind(serde_json::to_value(command)?)
+    .bind(request.subject.to_string())
     .execute(pool)
     .await?;
     let outcome = EffectOutcome {
@@ -707,10 +745,16 @@ async fn handle_action(
         result,
         error: None,
     };
+    let parts = aioverload_events::command::parse_command_subject(&request.subject)
+        .ok_or("the action subject parses")?;
+    let connector = parts.connector.as_deref().unwrap_or("unknown");
     let subject = aioverload_events::subject::Subject::new(
         "workflows",
         Version::V0,
-        format!("action.{}.evt.completed", command.step_execution_id),
+        format!(
+            "action.{connector}.{}.evt.completed",
+            command.step_execution_id
+        ),
     )?;
     let mut envelope = EventEnvelope::new("connector-double", outcome.clone());
     envelope.id = ids::outcome_event_id(command.step_execution_id);
@@ -880,6 +924,21 @@ pub struct ServiceProc {
 impl ServiceProc {
     /// Spawns the service against the stack and waits for its health probe.
     pub async fn spawn(stack: &Stack, service_token: &str) -> TestResult<Self> {
+        // the connector/launcher doubles serve no HTTP run face, so the
+        // agent step's reconciliation reads a dead URL and the bounded
+        // event wait carries the completion — the real reconciliation is
+        // proven in the launcher's workflow_acceptance suite
+        Self::spawn_with_launcher(stack, service_token, "http://127.0.0.1:1").await
+    }
+
+    /// Spawns the service with an explicit launcher read URL — the generic
+    /// capability suites point it at the launcher read stub so the agent
+    /// step's reconciliation and text capture read a real HTTP face.
+    pub async fn spawn_with_launcher(
+        stack: &Stack,
+        service_token: &str,
+        launcher_url: &str,
+    ) -> TestResult<Self> {
         // a free port for the HTTP face
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = probe.local_addr()?.port();
@@ -893,11 +952,7 @@ impl ServiceProc {
             .env("WORKFLOWS_GUARD__IAM_URL", &stack.iam_base)
             .env("WORKFLOWS_GUARD__TOKEN_PUBLIC_KEY", &stack.public_key)
             .env("WORKFLOWS_IAM__SERVICE_TOKEN", service_token)
-            // the connector/launcher doubles serve no HTTP run face, so the
-            // agent step's reconciliation reads a dead URL and the bounded
-            // event wait carries the completion — the real reconciliation is
-            // proven in the launcher's workflow_acceptance suite
-            .env("WORKFLOWS_LAUNCHER__URL", "http://127.0.0.1:1")
+            .env("WORKFLOWS_LAUNCHER__URL", launcher_url)
             .env("WORKFLOWS_HTTP__BIND", &bind)
             .env("WORKFLOWS_GUARD__IAM_CONNECT_TIMEOUT_MS", "10000")
             .env("WORKFLOWS_GUARD__IAM_TIMEOUT_MS", "15000")
@@ -1180,4 +1235,74 @@ pub async fn nats_command(
         .into());
     }
     Ok(reply["outcome"].clone())
+}
+
+// ---------------------------------------------------------------------------
+// The generic capability suites: a stub of the launcher's HTTP read face.
+// ---------------------------------------------------------------------------
+
+/// A stub of the launcher's HTTP read face: serves `GET /v0/agents/{id}` (a
+/// terminal run record) and `GET /v0/agents/{id}/output` (a canned event
+/// stream), so the agent step's reconciliation and text capture read a real
+/// HTTP face while the launcher double serves the NATS create. The canned
+/// text is per-stub — `None` serves an output stream with no assistant text
+/// (the text-less terminal run).
+pub struct LauncherReadStub {
+    /// The base URL.
+    pub base: String,
+    /// The serve task.
+    _task: tokio::task::JoinHandle<()>,
+}
+
+impl LauncherReadStub {
+    /// Spawns the stub: every run reads `succeeded` with `text` as the last
+    /// assistant message.
+    pub async fn spawn(text: Option<String>) -> TestResult<Self> {
+        use axum::extract::Path;
+        use axum::response::IntoResponse;
+        let router = axum::Router::new()
+            .route(
+                "/v0/agents/{id}",
+                axum::routing::get(|Path(_id): Path<String>| async {
+                    axum::Json(serde_json::json!({
+                        "status": "succeeded",
+                        "exit_code": 0,
+                    }))
+                }),
+            )
+            .route(
+                "/v0/agents/{id}/output",
+                axum::routing::get(move |Path(_id): Path<String>| {
+                    let text = text.clone();
+                    async move {
+                        let mut frames = vec![
+                            serde_json::json!({ "seq": 1, "event": { "kind": "turn.started", "data": {}, "at": null } }).to_string(),
+                        ];
+                        if let Some(text) = text {
+                            frames.push(
+                                serde_json::json!({ "seq": 2, "event": { "kind": "agent_message", "data": { "content": text }, "at": null } }).to_string(),
+                            );
+                        }
+                        frames.push(
+                            serde_json::json!({ "seq": 3, "event": { "kind": "exit", "data": { "code": 0 }, "at": null } }).to_string(),
+                        );
+                        let body = frames.join("\n\n") + "\n\n";
+                        (
+                            [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                            body,
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        });
+        Ok(LauncherReadStub {
+            base: format!("http://{addr}"),
+            _task: task,
+        })
+    }
 }

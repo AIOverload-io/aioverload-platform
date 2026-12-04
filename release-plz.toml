@@ -1,0 +1,69 @@
+[workspace]
+# Git-only releases (org policy, unchanged): version bump + changelog PRs,
+# git tags, GitHub Releases. No crates.io publishing, ever (ADR-0024 §6).
+git_only = true
+publish = false
+
+# One section per crate: independent versions, per-crate tags
+# `aioverload-<crate>-v<version>` (correction 2: the placeholder is
+# `package`), crate-local changelogs. tools/xtask is repo tooling, not a
+# released crate — excluded below.
+[[package]]
+name = "aioverload-shared"
+git_tag_name = "{{ package }}-v{{ version }}"
+changelog_path = "crates/aioverload-shared/CHANGELOG.md"
+
+[[package]]
+name = "aioverload-events"
+git_tag_name = "{{ package }}-v{{ version }}"
+changelog_path = "crates/aioverload-events/CHANGELOG.md"
+
+[[package]]
+name = "aioverload-iam"
+git_tag_name = "{{ package }}-v{{ version }}"
+changelog_path = "crates/aioverload-iam/CHANGELOG.md"
+
+[[package]]
+name = "aioverload-iam-server"
+git_tag_name = "{{ package }}-v{{ version }}"
+changelog_path = "crates/aioverload-iam-server/CHANGELOG.md"
+
+[[package]]
+name = "aioverload-iam-cli"
+git_tag_name = "{{ package }}-v{{ version }}"
+changelog_path = "crates/aioverload-iam-cli/CHANGELOG.md"
+
+[[package]]
+name = "aioverload-sandbox"
+git_tag_name = "{{ package }}-v{{ version }}"
+changelog_path = "crates/aioverload-sandbox/CHANGELOG.md"
+
+[[package]]
+name = "aioverload-workflows"
+git_tag_name = "{{ package }}-v{{ version }}"
+changelog_path = "crates/aioverload-workflows/CHANGELOG.md"
+
+[[package]]
+name = "aioverload-connectors"
+git_tag_name = "{{ package }}-v{{ version }}"
+changelog_path = "crates/aioverload-connectors/CHANGELOG.md"
+
+[[package]]
+name = "aioverload-bridge"
+git_tag_name = "{{ package }}-v{{ version }}"
+changelog_path = "crates/aioverload-bridge/CHANGELOG.md"
+
+[[package]]
+name = "aioverload-harness"
+git_tag_name = "{{ package }}-v{{ version }}"
+changelog_path = "crates/aioverload-harness/CHANGELOG.md"
+
+[[package]]
+name = "aioverload-launcher"
+git_tag_name = "{{ package }}-v{{ version }}"
+changelog_path = "crates/aioverload-launcher/CHANGELOG.md"
+
+# Tooling, never released (version 0.0.0, publish = false in its manifest).
+[[package]]
+name = "xtask"
+release = false

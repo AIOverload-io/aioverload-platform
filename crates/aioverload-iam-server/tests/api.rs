@@ -2558,6 +2558,7 @@ fn session_message_contract() -> CommandContract {
         domain: "harness".to_string(),
         version: Version::V0,
         kind: "session".to_string(),
+        connector: None,
         verb: "message".to_string(),
         action: "harness.sessions.message".to_string(),
         resource_kind: "Session".to_string(),

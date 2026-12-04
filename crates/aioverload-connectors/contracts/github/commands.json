@@ -1,0 +1,102 @@
+{
+  "service": "github-connector",
+  "domain": "workflows",
+  "version": "v0",
+  "stream": {
+    "name": "CONNECTOR_GITHUB_CMD",
+    "retention": "workqueue",
+    "subjects": [
+      "workflows.v0.action.github.*.cmd.>"
+    ],
+    "durable": "github-connector",
+    "ack_wait_ms": 60000
+  },
+  "journal": {
+    "table": "connector_command_journal",
+    "lease_secs": 45
+  },
+  "handler": {
+    "hold_secs": 30,
+    "max_short_retry_after_secs": 5,
+    "body_bound_chars": 65536,
+    "marker": "<!-- aioverload:effect:<step_execution_id> -->",
+    "marker_search": "newest-first, per_page=100, at most 3 pages"
+  },
+  "outcome": {
+    "subject_pattern": "workflows.v0.action.github.<step_execution_id>.evt.completed",
+    "stream": "WORKFLOWS_EFFECTS"
+  },
+  "commands": [
+    {
+      "subject_filter": "workflows.v0.action.github.*.cmd.invoke",
+      "verb": "invoke",
+      "connector": "github",
+      "action": "workflows.action.invoke",
+      "resource_kind": "ConnectorAction",
+      "who": {
+        "roles": [],
+        "owner": false
+      },
+      "who_note": "any verified publisher — the guard authenticates the proof, authorizes against the committed baseline, audits every decision and journals idempotence; the confinement of who may publish the subject is the per-service exact NATS ACL of the operator-mode deployment (ADR-0022 §6).",
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "ActionCommand",
+        "description": "The action command: one step's call on a connector — the payload of\n`workflows.v0.action.<connector>.<step_execution_id>.cmd.invoke`.",
+        "type": "object",
+        "properties": {
+          "step_execution_id": {
+            "description": "The step execution this command serves — the effect's idempotence\nkey beside the envelope id.",
+            "type": "string",
+            "format": "uuid"
+          },
+          "execution_id": {
+            "description": "The execution the step belongs to.",
+            "type": "string"
+          },
+          "step_id": {
+            "description": "The definition step id.",
+            "type": "string"
+          },
+          "action": {
+            "description": "The connector call.",
+            "$ref": "#/$defs/ActionSpec"
+          },
+          "context": {
+            "description": "The execution view when the step ran."
+          }
+        },
+        "required": [
+          "step_execution_id",
+          "execution_id",
+          "step_id",
+          "action",
+          "context"
+        ],
+        "$defs": {
+          "ActionSpec": {
+            "description": "A deterministic connector call, as the definition data carries it: the\nconnector id, the operation on it, and free-form call parameters.",
+            "type": "object",
+            "properties": {
+              "connector": {
+                "description": "The connector id — one exact subject segment (`[a-z0-9_-]`).",
+                "type": "string"
+              },
+              "operation": {
+                "description": "The operation on the connector, e.g. `post-message`.",
+                "type": "string"
+              },
+              "params": {
+                "description": "Free-form call parameters.",
+                "default": null
+              }
+            },
+            "required": [
+              "connector",
+              "operation"
+            ]
+          }
+        }
+      }
+    }
+  ]
+}

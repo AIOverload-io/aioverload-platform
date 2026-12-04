@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Read a command's journal row.\nSELECT status, outcome, reserved_at FROM connector_command_journal WHERE command_id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "connector_command_journal",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "outcome",
+        "type_info": "Bytea",
+        "origin": {
+          "Table": {
+            "table": "connector_command_journal",
+            "name": "outcome"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "reserved_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "connector_command_journal",
+            "name": "reserved_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "9e3fd3b8525afc7bf7db124eadd39c3994c5c82bea119676932402778ad3d89f"
+}

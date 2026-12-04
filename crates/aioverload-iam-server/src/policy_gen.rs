@@ -75,7 +75,7 @@ mod tests {
 
     /// Where the committed contracts live.
     fn workspace_root() -> std::path::PathBuf {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../aioverload-iam")
     }
 
     #[test]

@@ -17,9 +17,10 @@ use uuid::Uuid;
 /// Everything a test can fail with.
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
-/// The workspace root, `..` from this crate's manifest.
+/// The crate root: the committed contracts moved into this crate with
+/// the monorepo flatten (ADR-0024 Round B), so no `..` anymore.
 fn workspace_root() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
 }
 
 /// Loads the committed Cedar contracts: the schema JSON and the baseline

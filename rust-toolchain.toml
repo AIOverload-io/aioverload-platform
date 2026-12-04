@@ -1,0 +1,5 @@
+[toolchain]
+# Deliberate platform MSRV pin (ADR-0010, ADR-0024 §1); a stable-toolchain
+# CI job is optional and never a replacement.
+channel = "1.97.1"
+components = ["rustfmt", "clippy"]

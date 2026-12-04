@@ -345,6 +345,10 @@ impl Stack {
             Arc::new(authority),
             policies,
             iam_audit,
+            // Unified-workspace adaptation (ADR-0024 Round B): iam-server's
+            // AppState::new gained `operator: Option<Arc<OperatorState>>`
+            // after the iam revision this suite was published against.
+            None,
         ));
         let contracts = aioverload_iam_server::openapi::contracts()?;
         let generated = policy_gen::generate(&contracts)?;

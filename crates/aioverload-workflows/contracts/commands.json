@@ -251,7 +251,7 @@
                 "type": "string"
               },
               "prompt": {
-                "description": "The task the harness runs.",
+                "description": "The task the harness runs; may carry `${dotted.path}` templates\nresolved against the execution view before the run is created\n(ADR-0022 §8).",
                 "type": "string"
               },
               "profile": {
@@ -269,11 +269,11 @@
             ]
           },
           "ActionSpec": {
-            "description": "A deterministic connector call.",
+            "description": "A deterministic connector call — the definition vocabulary. The wire\ntype lives in aioverload-events (ADR-0023 §4) with the identical JSON\nshape; [`From`] converts at the effects boundary. The step's command\nrides `workflows.v0.action.<connector>.<step_execution_id>.cmd.invoke` —\nthe connector segment scopes each connector to its own exact stream,\ndurable and transport ACLs (ADR-0022 §6). String values in `params` (and\nthe agent step's `prompt`) may reference the execution view with\n`${dotted.path}` templates: a whole-string reference substitutes the\ntyped value, an embedded one stringifies, `$${` escapes, and a missing\npath fails the step deterministically before any effect (ADR-0022 §8).",
             "type": "object",
             "properties": {
               "connector": {
-                "description": "The connector id, e.g. `slack`.",
+                "description": "The connector id — one exact subject segment (`[a-z0-9-]`).",
                 "type": "string"
               },
               "operation": {
@@ -281,7 +281,7 @@
                 "type": "string"
               },
               "params": {
-                "description": "Free-form call parameters.",
+                "description": "Free-form call parameters; strings may carry `${dotted.path}`\ntemplates resolved against the execution view before the command is\npublished.",
                 "default": null
               }
             },

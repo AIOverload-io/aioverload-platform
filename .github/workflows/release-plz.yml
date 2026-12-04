@@ -1,0 +1,48 @@
+name: release-plz
+
+on:
+  push:
+    branches: [main]
+
+# one release pipeline at a time; never cancel an in-flight release
+concurrency:
+  group: release-plz
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release-plz:
+    runs-on: ubuntu-latest
+    env:
+      # empty until the release GitHub App secrets are configured; gates the run
+      APP_ID: ${{ secrets.APP_ID }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      # the pinned toolchain from rust-toolchain.toml (MSRV 1.97.1), same as ci.yml
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      # The org policy forbids the built-in GITHUB_TOKEN from opening PRs, so
+      # releases run exclusively with the release App's installation token.
+      - name: App installation token
+        id: app-token
+        if: env.APP_ID != ''
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+      # Workspace mode: the root release-plz.toml drives independent per-crate
+      # git-only releases (tags aioverload-<crate>-v<version>, crate-local
+      # changelogs; xtask excluded). No crates.io publishing.
+      - name: release-plz
+        if: env.APP_ID != ''
+        uses: MarcoIeni/release-plz-action@main
+        env:
+          GITHUB_TOKEN: ${{ steps.app-token.outputs.token }}
+      - name: Notice when the release App is not configured yet
+        if: env.APP_ID == ''
+        run: echo "::notice::Release automation is paused until the APP_ID and APP_PRIVATE_KEY secrets are configured (see README)."

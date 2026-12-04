@@ -7,9 +7,9 @@ license = "Apache-2.0"
 description = "Durable workflow orchestration for AiOverload (ADR-0018): versioned WorkflowDefinitions as data, one generic DBOS interpreter, guarded dual-face HTTP + NATS API, approvals on iam, effects via guarded journaled NATS commands."
 
 [dependencies]
-aioverload-shared = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-shared.git" }
-aioverload-events = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-events.git" }
-aioverload-iam = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
+aioverload-shared = { version = "0.1.0", path = "../aioverload-shared" }
+aioverload-events = { version = "0.1.0", path = "../aioverload-events" }
+aioverload-iam = { version = "0.1.0", path = "../aioverload-iam" }
 async-nats = "0.50"
 axum = { version = "0.8", features = ["json"] }
 chrono = { version = "0.4", features = ["serde"] }
@@ -39,10 +39,7 @@ utoipa = { version = "5", features = ["chrono", "uuid"] }
 uuid = { version = "1", features = ["v5", "v7", "serde"] }
 
 [dev-dependencies]
-aioverload-iam-server = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
+aioverload-iam-server = { version = "0.1.0", path = "../aioverload-iam-server" }
 testcontainers = "0.27"
 testcontainers-modules = { version = "0.15", features = ["nats"] }
 tower = { version = "0.5", default-features = false, features = ["util"] }
-
-[profile.release]
-lto = "thin"

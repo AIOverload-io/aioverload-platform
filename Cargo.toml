@@ -1,0 +1,98 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/aioverload-shared",
+    "crates/aioverload-events",
+    "crates/aioverload-iam",
+    "crates/aioverload-iam-server",
+    "crates/aioverload-iam-cli",
+    "crates/aioverload-sandbox",
+    "crates/aioverload-workflows",
+    "crates/aioverload-connectors",
+    "crates/aioverload-bridge",
+    "crates/aioverload-harness",
+    "crates/aioverload-launcher",
+    "tools/xtask",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+
+# Carried from the iam workspace root and the sandbox crate manifest (thin
+# LTO for release builds); profiles apply only at the workspace root.
+[profile.release]
+lto = "thin"
+
+# Authoritative external version table (ADR-0024 §1). Covers every entry the
+# three iam crates inherit (correction 1: versions stay explicit per crate,
+# no version.workspace) plus the entries the other migrated crates declare
+# locally; members flip to `.workspace = true` inheritance per round.
+# Internal siblings are workspace path dependencies (ADR-0024 §2).
+[workspace.dependencies]
+aioverload-shared = { version = "0.1.0", path = "crates/aioverload-shared" }
+aioverload-events = { version = "0.1.0", path = "crates/aioverload-events" }
+aioverload-iam = { version = "0.1.0", path = "crates/aioverload-iam" }
+aioverload-iam-server = { version = "0.1.0", path = "crates/aioverload-iam-server" }
+aioverload-sandbox = { version = "0.1.0", path = "crates/aioverload-sandbox" }
+aioverload-workflows = { version = "0.1.0", path = "crates/aioverload-workflows" }
+aioverload-connectors = { version = "0.1.0", path = "crates/aioverload-connectors" }
+aioverload-bridge = { version = "0.1.0", path = "crates/aioverload-bridge" }
+aioverload-harness = { version = "0.1.0", path = "crates/aioverload-harness" }
+aioverload-launcher = { version = "0.1.0", path = "crates/aioverload-launcher" }
+argon2 = "0.5"
+async-nats = "0.50"
+axum = "0.8"
+base64 = "0.22"
+# One bollard line workspace-wide: testcontainers 0.27 (newest; modules 0.15
+# caps it) pins bollard ^0.20, and two same-major bollard-stubs pins cannot
+# coexist (Round B finding). Bump deliberately when testcontainers catches up.
+bollard = "0.20"
+cedar-policy = "4.15"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+dbos = "=0.6.0"
+figment = { version = "0.10", features = ["toml", "json", "env"] }
+futures = "0.3"
+futures-timer = "3"
+nkeys = "0.4"
+object_store = { version = "0.14", default-features = false, features = ["aws"] }
+opentelemetry = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
+opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace", "metrics"] }
+opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client"] }
+pasetors = "0.7"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rig-core = { version = "0.47.1", features = ["reqwest"] }
+rmcp = { version = "3.12.0", features = ["client", "server", "transport-child-process"] }
+schemars = { version = "1.2.3", features = ["uuid1", "chrono04"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "chrono",
+    "json",
+    "macros",
+    "migrate",
+    "postgres",
+    "runtime-tokio",
+    "tls-rustls",
+    "uuid",
+] }
+testcontainers = "0.27"
+testcontainers-modules = { version = "0.15", features = ["nats", "postgres"] }
+tokio = { version = "1", features = [
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+tower = { version = "0.5", features = ["util"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
+tracing-opentelemetry = { version = "0.34", default-features = false }
+utoipa = { version = "5", features = ["chrono", "uuid"] }
+uuid = { version = "1", features = ["v7", "serde"] }

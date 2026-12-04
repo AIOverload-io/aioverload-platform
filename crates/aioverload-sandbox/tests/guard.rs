@@ -387,6 +387,10 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
         tokens.clone(),
         policies,
         audit,
+        // Unified-workspace adaptation (ADR-0024 Round B): iam-server's
+        // AppState::new gained `operator: Option<Arc<OperatorState>>` after
+        // the iam revision this suite was published against.
+        None,
     ));
 
     // contracts -> Cedar schema + policies -> Postgres -> the store

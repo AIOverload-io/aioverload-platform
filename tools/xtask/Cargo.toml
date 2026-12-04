@@ -1,0 +1,10 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+publish = false
+description = "Monorepo task runner (ADR-0024 §5): affected-crates computation over the authoritative cargo metadata DAG. Std-only by design."
+
+[dependencies]

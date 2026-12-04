@@ -1,0 +1,39 @@
+{
+  "id": "github",
+  "version": 1,
+  "roles": [
+    "trigger",
+    "action"
+  ],
+  "configuration": [
+    "github.app_id",
+    "github.installations",
+    "github.triage_label",
+    "github.api_base",
+    "workflow.name",
+    "workflow.version"
+  ],
+  "credentials": [
+    {
+      "name": "github-app-private-key",
+      "env": "GITHUB_CONNECTOR_GITHUB__PRIVATE_KEY"
+    },
+    {
+      "name": "github-webhook-secret",
+      "env": "GITHUB_CONNECTOR_GITHUB__WEBHOOK_SECRET"
+    },
+    {
+      "name": "iam-service-token",
+      "env": "GITHUB_CONNECTOR_IAM__SERVICE_TOKEN"
+    }
+  ],
+  "trigger": {
+    "event": "issues",
+    "action": "labeled",
+    "label_config": "github.triage_label"
+  },
+  "action": {
+    "operation": "issue.comment",
+    "description": "Create one comment on the issue, deduplicated by the effect marker."
+  }
+}

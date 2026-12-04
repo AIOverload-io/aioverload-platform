@@ -1,0 +1,18 @@
+# Non-Cargo dependency edges for the affected-crates closure (ADR-0024 §4
+# correction 4): couplings `cargo metadata` cannot see (image builds,
+# fixture syncs). Format, one per line:
+#
+#   <dependent> -> <dependency>
+#
+# meaning: when <dependency> changes, <dependent> is affected too (the same
+# direction as a Cargo.toml dependency). Edges whose endpoints are not yet
+# workspace members are inert and skipped until those crates migrate.
+#
+# launcher's deployment acceptance tests build the bridge image from local
+# bridge source (tests/bridge.Dockerfile), so a bridge change affects
+# launcher:
+aioverload-launcher -> aioverload-bridge
+# sandbox's and workflows' OpenAPI tests read iam's committed contract
+# (../aioverload-iam/contracts/openapi.json), so an iam change affects both:
+aioverload-sandbox -> aioverload-iam
+aioverload-workflows -> aioverload-iam

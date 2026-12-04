@@ -341,6 +341,11 @@ async fn boot_stack() -> TestResult<Stack> {
         tokens.clone(),
         policies,
         audit,
+        // Unified-workspace adaptation (ADR-0024 Round B): iam-server's
+        // AppState::new gained `operator: Option<Arc<OperatorState>>` after
+        // the iam revision this suite was published against; the guard
+        // scenarios predate deployment credentials and run in legacy mode.
+        None,
     ));
 
     let contracts = aioverload_iam_server::openapi::contracts()?;
@@ -853,6 +858,7 @@ fn contracts(kind: &str) -> Vec<CommandContract> {
         domain: "sandbox".to_string(),
         version: Version::V0,
         kind: kind.to_string(),
+        connector: None,
         verb: verb.to_string(),
         action: action.to_string(),
         resource_kind: "Environment".to_string(),
@@ -2167,6 +2173,7 @@ fn ownership_contracts(kind: &str) -> Vec<CommandContract> {
         domain: "sandbox".to_string(),
         version: Version::V0,
         kind: kind.to_string(),
+        connector: None,
         verb: "exec".to_string(),
         action: format!("sandbox.{kind}.exec"),
         resource_kind: "Environment".to_string(),

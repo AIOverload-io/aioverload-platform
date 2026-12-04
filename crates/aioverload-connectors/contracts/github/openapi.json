@@ -1,0 +1,77 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "aioverload github-connector webhook ingress",
+    "version": "0.1.0",
+    "description": "The public vendor boundary of the github connector (ADR-0022 §4): exactly one job — verify the HMAC-SHA256 of the raw body against X-Hub-Signature-256, then map the delivery to an idempotent workflow start. Outside the IAM guard; GitHub holds no PASETO. GitHub does not automatically redeliver after a 502/timeout — re-delivery is manual or a new label."
+  },
+  "paths": {
+    "/webhooks/github": {
+      "post": {
+        "operationId": "github.webhook.receive",
+        "summary": "Receive one GitHub webhook delivery",
+        "security": [],
+        "parameters": [
+          {
+            "name": "X-GitHub-Delivery",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "The delivery id — stable across redeliveries; the replay protection rides it."
+          },
+          {
+            "name": "X-GitHub-Event",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "X-Hub-Signature-256",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "sha256=<hex HMAC-SHA256 of the raw body with the webhook secret>."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "ping, or a redelivery of a terminally ledgered delivery"
+          },
+          "202": {
+            "description": "filtered out (ignored) or started"
+          },
+          "400": {
+            "description": "malformed JSON after a valid signature, or a missing delivery id"
+          },
+          "401": {
+            "description": "missing or invalid signature"
+          },
+          "413": {
+            "description": "the raw body exceeds 1 MiB"
+          },
+          "502": {
+            "description": "the workflow start failed; GitHub marks the delivery failed (no automatic redelivery)"
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "github.healthz",
+        "summary": "The health probe",
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "ok"
+          }
+        }
+      }
+    }
+  }
+}

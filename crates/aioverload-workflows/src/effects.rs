@@ -1,19 +1,18 @@
 //! The action-effect client: how an `action` step reaches its connector
-//! (ADR-0018 §4). The step publishes a guarded, journaled command on
-//! `workflows.v0.action.<step_execution_id>.cmd.invoke` and waits for the
-//! correlated outcome event on the effects stream. The terminal connector
-//! is out of scope for this slice — the contract and the journal discipline
-//! are the real boundary, and the first real connector must reprove
-//! idempotence at assembly (ADR-0018 decision 7).
+//! (ADR-0018 §4, ADR-0022 §6). The step publishes a guarded, journaled
+//! command on `workflows.v0.action.<connector>.<step_execution_id>.cmd.invoke`
+//! — the connector segment scopes each connector to its own exact stream,
+//! durable and transport ACLs — and waits for the correlated outcome event
+//! on the effects stream.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use aioverload_events::SharedResult;
+use aioverload_events::action::{action_completed_subject, action_invoke_subject};
 use aioverload_events::bus::EventBus;
-use aioverload_events::command::{ProofMinter, command_subject};
+use aioverload_events::command::ProofMinter;
 use aioverload_events::events::EventEnvelope;
-use aioverload_events::subject::Version;
 use aioverload_shared::tracing;
 use serde_json::Value;
 use uuid::Uuid;
@@ -25,7 +24,7 @@ use crate::ids;
 /// The effects stream (Limits retention): the correlated outcome events.
 pub const EFFECTS_STREAM: &str = "WORKFLOWS_EFFECTS";
 /// The outcome event subject filter the effects stream captures.
-pub const EFFECTS_SUBJECTS: &str = "workflows.v0.action.*.evt.completed";
+pub const EFFECTS_SUBJECTS: &str = "workflows.v0.action.*.*.evt.completed";
 
 /// What the effect clients need: the bus, the proof minter (the service's
 /// own IAM credential) and the launcher run reader (the agent step's
@@ -114,6 +113,108 @@ impl LauncherReader {
             }
         }
     }
+
+    /// Reads the last assistant text of a terminal run through the launcher's
+    /// guarded output route (ADR-0022 §8) — the durable replay of the run's
+    /// recorded events, never a direct harness access. Bounded to 1 MiB; the
+    /// extracted text is capped at 8,000 chars. `None` when the launcher
+    /// cannot answer or the run recorded no assistant text (the step record
+    /// then omits `text`, and a `${…text}` template fails deterministically).
+    pub async fn run_output_text(&self, run_id: Uuid) -> Option<String> {
+        let response = self
+            .http
+            .get(format!("{}/v0/agents/{run_id}/output", self.base))
+            .bearer_auth(&self.token)
+            .send()
+            .await;
+        let mut response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(error = %error, %run_id, "the launcher output read failed; the step record omits the text");
+                return None;
+            }
+        };
+        if !response.status().is_success() {
+            tracing::warn!(status = %response.status(), %run_id, "the launcher output read was refused; the step record omits the text");
+            return None;
+        }
+        // the 1 MiB bound: read chunks until the cap, then stop
+        let mut body: Vec<u8> = Vec::new();
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    let remaining = OUTPUT_READ_BOUND.saturating_sub(body.len());
+                    if chunk.len() > remaining {
+                        body.extend_from_slice(&chunk[..remaining]);
+                        tracing::warn!(%run_id, "the run output exceeded the 1 MiB read bound; parsing the bounded prefix");
+                        break;
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(error = %error, %run_id, "the launcher output read failed mid-stream; the step record omits the text");
+                    return None;
+                }
+            }
+        }
+        let text = last_assistant_text(&body);
+        if text.is_none() {
+            tracing::warn!(%run_id, "the terminal run recorded no assistant text; the step record omits it");
+        }
+        text
+    }
+}
+
+/// The output read bound (ADR-0022 §8): 1 MiB of the event stream.
+const OUTPUT_READ_BOUND: usize = 1024 * 1024;
+/// The extracted assistant text cap (ADR-0022 §8): 8,000 chars.
+const ASSISTANT_TEXT_CAP: usize = 8_000;
+
+/// The last assistant text of a recorded run-event stream: the frames are
+/// JSON objects (`{"seq": …, "event": {"kind": …, "data": …}}`) separated by
+/// blank lines. Three recorded shapes carry assistant text: the canonical
+/// `item.completed` with a nested `agent_message` item (the codex
+/// vocabulary), the flat `item.completed` with `item_type: "agent_message"`
+/// and a top-level `text` (the claude adapter), and the platform harness's
+/// `agent_message` passthrough. A trailing partial frame (the read bound cut
+/// it) is dropped.
+///
+/// `shortcut: ACP harnesses stream assistant text as `item.updated` chunks
+/// (`agent_message_chunk`), which this parser does not reassemble — an ACP
+/// run's captured text is the last completed item, not the streamed reply;
+/// upgrade to chunk reassembly if an ACP harness becomes the triage driver.`
+fn last_assistant_text(body: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(body);
+    let mut last: Option<String> = None;
+    for frame in text.split("\n\n") {
+        let frame = frame.trim();
+        if frame.is_empty() {
+            continue;
+        }
+        let Ok(event) = serde_json::from_str::<serde_json::Value>(frame) else {
+            continue;
+        };
+        let data = &event["event"];
+        let candidate = match data["kind"].as_str() {
+            Some("item.completed")
+                if data["data"]["item"]["type"].as_str() == Some("agent_message") =>
+            {
+                data["data"]["item"]["text"].as_str()
+            }
+            Some("item.completed")
+                if data["data"]["item_type"].as_str() == Some("agent_message") =>
+            {
+                data["data"]["text"].as_str()
+            }
+            Some("agent_message") => data["data"]["content"].as_str(),
+            _ => None,
+        };
+        if let Some(candidate) = candidate {
+            last = Some(candidate.to_string());
+        }
+    }
+    last.map(|text| text.chars().take(ASSISTANT_TEXT_CAP).collect())
 }
 
 /// Publishes the action command for one step and waits for its correlated
@@ -138,18 +239,12 @@ pub async fn invoke_action(
     timeout: Duration,
 ) -> SharedResult<EffectOutcome> {
     let step_execution_id = ids::step_execution_id(execution_id, step_id);
-    let subject = command_subject(
-        "workflows",
-        Version::V0,
-        "action",
-        step_execution_id.to_string(),
-        "invoke",
-    )?;
+    let subject = action_invoke_subject(&action.connector, step_execution_id)?;
     let payload = ActionCommand {
         step_execution_id,
         execution_id: execution_id.to_string(),
         step_id: step_id.to_string(),
-        action: action.clone(),
+        action: action.clone().into(),
         context: context.clone(),
     };
     let mut envelope = EventEnvelope::new("workflows-service", payload);
@@ -165,7 +260,7 @@ pub async fn invoke_action(
         .get_stream(EFFECTS_STREAM)
         .await
         .map_err(|e| format!("the effects stream is unreachable: {e}"))?;
-    let filter = format!("workflows.v0.action.{step_execution_id}.evt.completed");
+    let filter = action_completed_subject(&action.connector, step_execution_id)?.to_string();
     let consumer = stream
         .create_consumer(async_nats::jetstream::consumer::pull::Config {
             filter_subject: filter.clone(),
@@ -187,4 +282,91 @@ pub async fn invoke_action(
     let envelope: EventEnvelope<EffectOutcome> = serde_json::from_slice(&message.payload)
         .map_err(|e| format!("the outcome envelope does not parse: {e}"))?;
     Ok(envelope.payload)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame(seq: i64, kind: &str, data: serde_json::Value) -> String {
+        serde_json::json!({ "seq": seq, "event": { "kind": kind, "data": data, "at": null } })
+            .to_string()
+    }
+
+    #[test]
+    fn the_last_assistant_text_wins_across_both_recorded_shapes() {
+        let body = [
+            frame(1, "thread.started", serde_json::json!({})),
+            frame(
+                2,
+                "item.completed",
+                serde_json::json!({
+                    "item": { "type": "agent_message", "text": "first codex answer" }
+                }),
+            ),
+            frame(
+                3,
+                "agent_message",
+                serde_json::json!({ "content": "the ours answer" }),
+            ),
+            frame(
+                4,
+                "item.completed",
+                serde_json::json!({
+                    "item": { "type": "command_execution", "command": "ls" }
+                }),
+            ),
+            frame(5, "exit", serde_json::json!({ "code": 0 })),
+        ]
+        .join("\n\n");
+        assert_eq!(
+            last_assistant_text(body.as_bytes()).as_deref(),
+            Some("the ours answer")
+        );
+    }
+
+    #[test]
+    fn the_flat_claude_item_completed_shape_is_read() {
+        let body = [
+            frame(
+                1,
+                "item.completed",
+                serde_json::json!({
+                    "item_type": "agent_message", "text": "the claude answer"
+                }),
+            ),
+            frame(2, "exit", serde_json::json!({ "code": 0 })),
+        ]
+        .join("\n\n");
+        assert_eq!(
+            last_assistant_text(body.as_bytes()).as_deref(),
+            Some("the claude answer")
+        );
+    }
+
+    #[test]
+    fn no_assistant_text_reads_as_none() {
+        let body = [
+            frame(1, "turn.started", serde_json::json!({})),
+            frame(2, "exit", serde_json::json!({ "code": 0 })),
+        ]
+        .join("\n\n");
+        assert_eq!(last_assistant_text(body.as_bytes()), None);
+        assert_eq!(last_assistant_text(b""), None);
+        // a trailing partial frame (the read bound cut it) is dropped
+        let mut truncated = frame(1, "agent_message", serde_json::json!({ "content": "kept" }));
+        truncated.push_str("\n\n{\"seq\":2,\"event\":{\"kind\":\"agent_mes");
+        assert_eq!(
+            last_assistant_text(truncated.as_bytes()).as_deref(),
+            Some("kept")
+        );
+    }
+
+    #[test]
+    fn the_text_is_capped_at_eight_thousand_chars() {
+        let long = "x".repeat(9_000);
+        let body = frame(1, "agent_message", serde_json::json!({ "content": long }));
+        let text = last_assistant_text(body.as_bytes()).expect("a text");
+        assert_eq!(text.chars().count(), 8_000);
+    }
 }

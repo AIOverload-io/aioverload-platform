@@ -103,23 +103,46 @@ pub enum StepKind {
 pub struct AgentSpec {
     /// The harness catalog id, e.g. `claude-code` or `ours`.
     pub harness: String,
-    /// The task the harness runs.
+    /// The task the harness runs; may carry `${dotted.path}` templates
+    /// resolved against the execution view before the run is created
+    /// (ADR-0022 §8).
     pub prompt: String,
     /// The launch profile to use; defaults to the harness id.
     #[serde(default)]
     pub profile: Option<String>,
 }
 
-/// A deterministic connector call.
+/// A deterministic connector call — the definition vocabulary. The wire
+/// type lives in aioverload-events (ADR-0023 §4) with the identical JSON
+/// shape; [`From`] converts at the effects boundary. The step's command
+/// rides `workflows.v0.action.<connector>.<step_execution_id>.cmd.invoke` —
+/// the connector segment scopes each connector to its own exact stream,
+/// durable and transport ACLs (ADR-0022 §6). String values in `params` (and
+/// the agent step's `prompt`) may reference the execution view with
+/// `${dotted.path}` templates: a whole-string reference substitutes the
+/// typed value, an embedded one stringifies, `$${` escapes, and a missing
+/// path fails the step deterministically before any effect (ADR-0022 §8).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, ToSchema)]
 pub struct ActionSpec {
-    /// The connector id, e.g. `slack`.
+    /// The connector id — one exact subject segment (`[a-z0-9-]`).
     pub connector: String,
     /// The operation on the connector, e.g. `post-message`.
     pub operation: String,
-    /// Free-form call parameters.
+    /// Free-form call parameters; strings may carry `${dotted.path}`
+    /// templates resolved against the execution view before the command is
+    /// published.
     #[serde(default)]
     pub params: Value,
+}
+
+impl From<ActionSpec> for aioverload_events::action::ActionSpec {
+    fn from(spec: ActionSpec) -> Self {
+        aioverload_events::action::ActionSpec {
+            connector: spec.connector,
+            operation: spec.operation,
+            params: spec.params,
+        }
+    }
 }
 
 /// The wait variants: a durable timer, or an external event on a topic.
@@ -258,6 +281,12 @@ impl WorkflowDefinition {
             }
             ids.push(step.id.clone());
             match &step.kind {
+                StepKind::Action { action } if !valid_segment(&action.connector) => {
+                    return Err(ValidationError(format!(
+                        "action step `{}` connector `{}` must be [a-z0-9-] — it rides the command subject",
+                        step.id, action.connector
+                    )));
+                }
                 StepKind::Condition { condition } => {
                     if condition.condition.path.is_empty() {
                         return Err(ValidationError(format!(

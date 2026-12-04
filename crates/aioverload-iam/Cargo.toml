@@ -1,7 +1,7 @@
 [package]
 name = "aioverload-iam"
 description = "IAM core library for the AiOverload platform: principals and delegation, PASETO v4 tokens, argon2id API keys, Cedar policies, the authorizer and the HTTP guard, scoped NATS credentials and audit events."
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true

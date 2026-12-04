@@ -1,0 +1,192 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # Affected-crates computation (ADR-0024 §4): PRs run the affected set,
+  # pushes to main run the full workspace (base is empty -> all).
+  # fetch-depth: 0 so the base diff is always available (correction 6).
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.affected.outputs.matrix }}
+      sqlx_matrix: ${{ steps.affected.outputs.sqlx_matrix }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Compute affected crates (cargo metadata DAG + non-Cargo edges)
+        id: affected
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "push" ]; then
+            base=""
+          else
+            base="${{ github.event.pull_request.base.sha }}"
+          fi
+          cargo xtask affected --base "$base"
+          echo "matrix=$(cargo xtask affected --base "$base" --format matrix)" >> "$GITHUB_OUTPUT"
+          echo "sqlx_matrix=$(cargo xtask affected --base "$base" --format sqlx-matrix)" >> "$GITHUB_OUTPUT"
+
+  # Workspace-wide cheap gates, every run.
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - run: cargo fmt --all -- --check
+
+  # Lockfile-wide audit on every PR (ADR-0024 §4); the committed
+  # .cargo/audit.toml carries the single org ignore list.
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit
+
+  # The orchestration tool itself (std-only, cheap): it computes the matrix,
+  # so its gates run on every PR.
+  tools:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the pinned toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p xtask --locked --all-targets -- -D warnings
+      - run: cargo test -p xtask --locked
+
+  # One matrix instance per (affected crate x feature configuration), from
+  # tools/ci-extras.json via xtask. Per-crate extras (test_args,
+  # doc_pre_clean, later sqlx) ride the matrix entry (correction 6).
+  crate:
+    needs: changes
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.matrix) }}
+    steps:
+      - if: matrix.crate == 'none'
+        run: echo "no crates affected"
+      - if: matrix.crate != 'none'
+        uses: actions/checkout@v5
+      - if: matrix.crate != 'none'
+        name: Install the pinned toolchain
+        run: rustup toolchain install
+      - if: matrix.crate != 'none'
+        uses: Swatinem/rust-cache@v2
+      - if: matrix.crate != 'none'
+        run: cargo clippy -p ${{ matrix.crate }} --locked --all-targets ${{ matrix.features }} -- -D warnings
+      # SQLX_OFFLINE=true only where the source CI set it (test step of the
+      # sqlx-owning crates); clippy/doc fall back to the committed cache.
+      # The launcher deployment suite composes real AgentDeployments whose
+      # bridge sidecar is the real bridge binary: build the image from LOCAL
+      # source with the workspace-root context (correction 4) before testing.
+      - if: matrix.crate != 'none' && matrix.bridge_image == 'true'
+        run: docker build -t aioverload-bridge:test -f crates/aioverload-launcher/tests/bridge.Dockerfile .
+      - if: matrix.crate != 'none'
+        run: cargo test -p ${{ matrix.crate }} --locked ${{ matrix.features }} ${{ matrix.test_args }}
+        env:
+          SQLX_OFFLINE: ${{ matrix.sqlx_offline == 'true' && 'true' || '' }}
+      # harness carries `cargo clean -p` before the doc gate (correction 6)
+      - if: matrix.crate != 'none' && matrix.doc_pre_clean == 'true'
+        run: cargo clean -p ${{ matrix.crate }}
+      - if: matrix.crate != 'none'
+        run: cargo doc -p ${{ matrix.crate }} --locked --no-deps ${{ matrix.features }}
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  # Online sqlx gate (ADR-0024 §4, correction 3): per affected sqlx-owning
+  # crate, boot its own schema on a fresh Postgres and verify its own
+  # committed .sqlx cache — no unified root cache, no offline masking.
+  sqlx:
+    needs: changes
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.changes.outputs.sqlx_matrix) }}
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - if: matrix.crate == 'none'
+        run: echo "no sqlx crates affected"
+      - if: matrix.crate != 'none'
+        uses: actions/checkout@v5
+      - if: matrix.crate != 'none'
+        name: Install the pinned toolchain
+        run: rustup toolchain install
+      - if: matrix.crate != 'none'
+        uses: Swatinem/rust-cache@v2
+      - if: matrix.crate != 'none'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: sqlx-cli@0.9.1
+      - if: matrix.crate != 'none'
+        name: Boot the crate's own schema (and the sandbox schema where required) and check its own cache
+        run: |
+          set -euo pipefail
+          # correction 3: launcher/harness compile their own AND the sandbox
+          # crate's query macros against one database holding both schemas,
+          # applied from the local crate paths. harness applies both via
+          # psql (both repos number migrations from 1); launcher applies the
+          # sandbox schema via psql, then its own via `sqlx migrate run`.
+          case "${{ matrix.crate }}" in
+            aioverload-iam-server) db=iam;       both=0 ;;
+            aioverload-sandbox)    db=sandbox;   both=0 ;;
+            aioverload-workflows)  db=workflows; both=0 ;;
+            aioverload-connectors) db=connectors; both=0 ;;
+            aioverload-harness)    db=harness;   both=1 ;;
+            aioverload-launcher)   db=launcher;  both=2 ;;
+            *) echo "no sqlx schema mapping for ${{ matrix.crate }}" >&2; exit 1 ;;
+          esac
+          export DATABASE_URL="postgres://postgres:postgres@127.0.0.1:5432/$db"
+          psql "postgres://postgres:postgres@127.0.0.1:5432/postgres" -c "CREATE DATABASE $db"
+          if [ "$both" = 1 ]; then
+            for f in crates/aioverload-sandbox/migrations/*.sql "crates/${{ matrix.crate }}"/migrations/*.sql; do
+              psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f "$f"
+            done
+          elif [ "$both" = 2 ]; then
+            for f in crates/aioverload-sandbox/migrations/*.sql; do
+              psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -q -f "$f"
+            done
+            sqlx migrate run --source "crates/${{ matrix.crate }}/migrations"
+          else
+            sqlx migrate run --source "crates/${{ matrix.crate }}/migrations"
+          fi
+          cd "crates/${{ matrix.crate }}"
+          cargo sqlx prepare --check
+
+  # Stable aggregate required check (correction 6): one name to require in
+  # branch protection, green when every needed job succeeded or was skipped.
+  ci-required:
+    name: ci-required
+    if: always()
+    needs: [changes, fmt, audit, tools, crate, sqlx]
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo '${{ toJSON(needs) }}' | jq -e 'all(.[]; .result == "success" or .result == "skipped")'
+        shell: bash

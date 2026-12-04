@@ -120,6 +120,135 @@ fn view(input: &InterpretInput, ctx: &BTreeMap<String, StepRecordOut>) -> Value 
     json!({ "input": input.input, "steps": ctx })
 }
 
+// ---------------------------------------------------------------------------
+// Minimal generic templating (ADR-0022 §8): `${dotted.path}` references in
+// `AgentSpec.prompt` and `ActionSpec.params`, resolved against the execution
+// view with the condition-path grammar. A whole-string reference substitutes
+// the typed JSON value; a reference embedded in prose stringifies; `$${`
+// escapes to a literal `${`; a missing path fails the step deterministically
+// before any publish or run. No expression language — no filters, functions
+// or conditionals.
+// ---------------------------------------------------------------------------
+
+/// One parsed piece of a template string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TemplatePart {
+    /// Literal text (escapes already resolved).
+    Lit(String),
+    /// A `${dotted.path}` reference.
+    Ref(String),
+}
+
+/// Walks a dotted path against the view; `None` when any segment is absent
+/// (a present `null` is a value, not a missing path).
+fn template_path<'a>(view: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut current = view;
+    for segment in path.split('.') {
+        current = current.get(segment)?;
+    }
+    Some(current)
+}
+
+/// Parses a template string into literal and reference parts.
+fn parse_template(template: &str) -> Result<Vec<TemplatePart>, String> {
+    let mut parts = Vec::new();
+    let mut literal = String::new();
+    let mut rest = template;
+    while let Some(at) = rest.find('$') {
+        literal.push_str(&rest[..at]);
+        let after = &rest[at..];
+        if let Some(escaped) = after.strip_prefix("$${") {
+            literal.push_str("${");
+            rest = escaped;
+        } else if let Some(reference) = after.strip_prefix("${") {
+            let end = reference
+                .find('}')
+                .ok_or_else(|| format!("the template `{template}` has an unterminated `${{`"))?;
+            let path = &reference[..end];
+            if path.is_empty() || path.split('.').any(str::is_empty) {
+                return Err(format!(
+                    "the template `{template}` has a malformed path `${{{path}}}`"
+                ));
+            }
+            if !literal.is_empty() {
+                parts.push(TemplatePart::Lit(std::mem::take(&mut literal)));
+            }
+            parts.push(TemplatePart::Ref(path.to_string()));
+            rest = &reference[end + 1..];
+        } else {
+            literal.push('$');
+            rest = &after[1..];
+        }
+    }
+    literal.push_str(rest);
+    if !literal.is_empty() {
+        parts.push(TemplatePart::Lit(literal));
+    }
+    Ok(parts)
+}
+
+/// Resolves one template string: a whole-string `${path}` substitutes the
+/// typed value; otherwise the parts concatenate, references stringified
+/// (strings raw, every other value as JSON).
+fn resolve_template(template: &str, view: &Value) -> Result<Value, String> {
+    let parts = parse_template(template)?;
+    if let [TemplatePart::Ref(path)] = parts.as_slice() {
+        return template_path(view, path).cloned().ok_or_else(|| {
+            format!("the template path `{path}` is missing from the execution view")
+        });
+    }
+    let mut out = String::new();
+    for part in parts {
+        match part {
+            TemplatePart::Lit(text) => out.push_str(&text),
+            TemplatePart::Ref(path) => {
+                let value = template_path(view, &path).ok_or_else(|| {
+                    format!("the template path `{path}` is missing from the execution view")
+                })?;
+                match value {
+                    Value::String(text) => out.push_str(text),
+                    other => out.push_str(
+                        &serde_json::to_string(other)
+                            .map_err(|e| format!("the template value at `{path}`: {e}"))?,
+                    ),
+                }
+            }
+        }
+    }
+    Ok(Value::String(out))
+}
+
+/// Resolves every string inside a params value, recursively; non-strings
+/// pass through untouched.
+fn resolve_templates(value: &Value, view: &Value) -> Result<Value, String> {
+    match value {
+        Value::String(text) => resolve_template(text, view),
+        Value::Array(items) => items
+            .iter()
+            .map(|item| resolve_templates(item, view))
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+        Value::Object(map) => map
+            .iter()
+            .map(|(key, item)| Ok((key.clone(), resolve_templates(item, view)?)))
+            .collect::<Result<serde_json::Map<_, _>, String>>()
+            .map(Value::Object),
+        other => Ok(other.clone()),
+    }
+}
+
+/// The deterministic pre-effect failure record of a step whose templates do
+/// not resolve: a business-terminal failure, never an engine retry.
+fn template_failure(step_id: &str, step_execution_id: Uuid, error: String) -> StepRecordOut {
+    StepRecordOut {
+        step_id: step_id.to_string(),
+        step_execution_id,
+        status: StepStatus::Failed,
+        output: json!({ "error": format!("the step's templates did not resolve: {error}") }),
+        attempt: 1,
+    }
+}
+
 /// Either keep running the step list, or stop the execution with a terminal
 /// business outcome.
 enum Flow {
@@ -525,6 +654,15 @@ async fn run_action_step(
                 let attempt = dbos::step_status()
                     .map(|status| status.current_attempt())
                     .unwrap_or(1);
+                // the params' templates resolve before anything is published:
+                // a missing path is a deterministic pre-effect failure
+                let mut action = action;
+                action.params = match resolve_templates(&action.params, &context) {
+                    Ok(params) => params,
+                    Err(error) => {
+                        return Ok(template_failure(&step_id, step_execution_id, error));
+                    }
+                };
                 let outcome = effects::invoke_action(
                     &deps,
                     &execution_id,
@@ -578,6 +716,7 @@ async fn run_agent_step(
     let workflow_execution_id = input.workflow_execution_id;
     let job_id = input.job_id;
     let correlation_id = input.correlation_id;
+    let prompt_view = view(input, ctx);
     let record = dbos::step_with(
         &format!("step:{step_id}"),
         StepOptions {
@@ -590,10 +729,22 @@ async fn run_agent_step(
             let agent = agent.clone();
             let execution_id = execution_id.clone();
             let step_id = step_id.clone();
+            let prompt_view = prompt_view.clone();
             async move {
                 let attempt = dbos::step_status()
                     .map(|status| status.current_attempt())
                     .unwrap_or(1);
+                // the prompt's templates resolve before any run is created:
+                // a missing path is a deterministic pre-effect failure
+                let mut agent = agent;
+                agent.prompt = match resolve_template(&agent.prompt, &prompt_view) {
+                    Ok(Value::String(prompt)) => prompt,
+                    Ok(other) => serde_json::to_string(&other)
+                        .map_err(|e| StepFailure(format!("the resolved prompt: {e}")))?,
+                    Err(error) => {
+                        return Ok(template_failure(&step_id, step_execution_id, error));
+                    }
+                };
                 let outcome = agent::run_agent(
                     &deps,
                     &agent,
@@ -607,10 +758,17 @@ async fn run_agent_step(
                 .await
                 .map_err(|e| StepFailure(format!("the agent run failed: {e}")))?;
                 let (status, output) = match outcome.outcome {
-                    aioverload_events::lifecycle::RunOutcome::Succeeded => (
-                        StepStatus::Success,
-                        json!({ "run_id": outcome.run_id, "exit_code": outcome.exit_code }),
-                    ),
+                    aioverload_events::lifecycle::RunOutcome::Succeeded => {
+                        // the step record carries the captured assistant text
+                        // when the run recorded one; a `${…text}` template
+                        // over a text-less run fails deterministically
+                        let mut output =
+                            json!({ "run_id": outcome.run_id, "exit_code": outcome.exit_code });
+                        if let Some(text) = &outcome.text {
+                            output["text"] = json!(text);
+                        }
+                        (StepStatus::Success, output)
+                    }
                     _ => (
                         StepStatus::Failed,
                         json!({ "error": "the agent run failed", "run_id": outcome.run_id, "exit_code": outcome.exit_code }),
@@ -701,4 +859,107 @@ pub async fn pin_input(
         job_id,
         input,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn template_view() -> Value {
+        json!({
+            "input": {"repository": "octo/hello", "issue_number": 7, "count": 3},
+            "steps": {"triage": {"status": "success", "output": {"text": "looks good", "run_id": "r-1"}}}
+        })
+    }
+
+    #[test]
+    fn template_resolution_whole_string_substitutes_the_typed_value() {
+        let view = template_view();
+        assert_eq!(
+            resolve_template("${input.issue_number}", &view).unwrap(),
+            json!(7)
+        );
+        assert_eq!(
+            resolve_template("${steps.triage.output.text}", &view).unwrap(),
+            json!("looks good")
+        );
+        // a present null is a value, not a missing path
+        let with_null = json!({"input": {"note": null}});
+        assert_eq!(
+            resolve_template("${input.note}", &with_null).unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn template_resolution_embedded_references_stringify() {
+        let view = template_view();
+        assert_eq!(
+            resolve_template(
+                "issue ${input.issue_number} on ${input.repository}: ${steps.triage.output.text}",
+                &view
+            )
+            .unwrap(),
+            json!("issue 7 on octo/hello: looks good")
+        );
+        // a non-string value embedded in prose renders as JSON
+        assert_eq!(
+            resolve_template("count=${input.count}", &view).unwrap(),
+            json!("count=3")
+        );
+    }
+
+    #[test]
+    fn template_resolution_escape_yields_a_literal_reference() {
+        let view = template_view();
+        assert_eq!(
+            resolve_template("$${input.issue_number}", &view).unwrap(),
+            json!("${input.issue_number}")
+        );
+        assert_eq!(
+            resolve_template("a $${x} and ${input.repository}", &view).unwrap(),
+            json!("a ${x} and octo/hello")
+        );
+        // a lone dollar is literal
+        assert_eq!(
+            resolve_template("cost: $5", &view).unwrap(),
+            json!("cost: $5")
+        );
+    }
+
+    #[test]
+    fn template_resolution_missing_path_fails_deterministically() {
+        let view = template_view();
+        let error =
+            resolve_template("${steps.triage.output.text}", &json!({"steps": {}})).unwrap_err();
+        assert!(error.contains("steps.triage.output.text"), "{error}");
+        let error = resolve_template("${input.ghost}", &view).unwrap_err();
+        assert!(error.contains("input.ghost"), "{error}");
+        // malformed templates are errors too, never silent literals
+        assert!(resolve_template("${input.", &view).is_err());
+        assert!(resolve_template("${}", &view).is_err());
+        assert!(resolve_template("${input..x}", &view).is_err());
+    }
+
+    #[test]
+    fn template_resolution_walks_params_recursively() {
+        let view = template_view();
+        let params = json!({
+            "repository": "${input.repository}",
+            "issue_number": "${input.issue_number}",
+            "body": "Triage: ${steps.triage.output.text}",
+            "nested": {"labels": ["${input.repository}"], "n": 1},
+            "untouched": true
+        });
+        assert_eq!(
+            resolve_templates(&params, &view).unwrap(),
+            json!({
+                "repository": "octo/hello",
+                "issue_number": 7,
+                "body": "Triage: looks good",
+                "nested": {"labels": ["octo/hello"], "n": 1},
+                "untouched": true
+            })
+        );
+    }
 }

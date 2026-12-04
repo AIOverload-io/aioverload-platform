@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Attach the outcome event subject to a reserved command — the handler\n-- knows it; a guard-level replay republishes the recorded outcome there.\nUPDATE connector_command_journal SET outcome_subject = $2 WHERE command_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0c87d16d6d6d83712b0a21c5c66e96cf344ee4d50e9b569787cc3e1983d13d3f"
+}

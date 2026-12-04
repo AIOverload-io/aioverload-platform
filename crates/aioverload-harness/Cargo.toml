@@ -7,13 +7,13 @@ license = "Apache-2.0"
 description = "The AiOverload agent runtime: the agent loop over rig providers, MCP tools, Cedar-gated tool calls, sessions with the codex event taxonomy, rollout session logs on object storage, and the guarded session API."
 
 [dependencies]
-aioverload-shared = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-shared.git", features = ["http", "objects"] }
-aioverload-events = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-events.git" }
-aioverload-iam = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
+aioverload-shared = { version = "0.1.0", path = "../aioverload-shared", features = ["http", "objects"] }
+aioverload-events = { version = "0.1.0", path = "../aioverload-events" }
+aioverload-iam = { version = "0.1.0", path = "../aioverload-iam" }
 # The built-in exec/file tools run inside the session's sandbox
 # environment through this client (FF2); every route but the public
 # infrastructure ones takes the caller's own bearer token.
-aioverload-sandbox = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-sandbox.git" }
+aioverload-sandbox = { version = "0.1.0", path = "../aioverload-sandbox" }
 axum = { version = "0.8", features = ["json"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
@@ -45,7 +45,7 @@ utoipa = { version = "5", features = ["chrono", "uuid"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
-aioverload-iam-server = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
+aioverload-iam-server = { version = "0.1.0", path = "../aioverload-iam-server" }
 # The command-face tests publish envelopes with a fresh Nats-Msg-Id per
 # republication (the honest-retry shape); the version matches the events
 # crate's own async-nats.
@@ -56,10 +56,7 @@ base64 = "0.22"
 # the launcher's common) — because testcontainers 0.27 pins bollard
 # 0.20 while the sandbox crate needs 0.22, and cargo cannot resolve the
 # two bollard-stubs pins.
-bollard = "0.22"
+bollard = "0.20"
 # Feature-unified with the aws build only for tests, where the rollout log
 # is exercised against an on-disk store (LocalFileSystem) instead of S3.
 object_store = { version = "0.14", features = ["fs"] }
-
-[profile.release]
-lto = "thin"

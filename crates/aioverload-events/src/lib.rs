@@ -19,6 +19,9 @@
 //!   contracts, the publisher proof publication (ADR-0016).
 //! - [`command_guard`]: the consumer-side command guard — proof verification,
 //!   delegation chain, Cedar decision, audit and idempotence, fail closed.
+//! - [`action`]: the generic action wire of ADR-0023 — `ActionCommand` /
+//!   `EffectOutcome` and the connector-segment subject helpers, so a
+//!   connector never imports the orchestrator.
 //! - [`schema`]: the JSON Schema contracts between producers and consumers, committed
 //!   under `contracts/schemas/` and diffed in CI.
 //!
@@ -70,6 +73,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod action;
 pub mod bus;
 pub mod command;
 pub mod command_guard;

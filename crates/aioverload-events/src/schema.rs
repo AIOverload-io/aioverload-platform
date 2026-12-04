@@ -94,16 +94,41 @@ pub fn command_reply_contract() -> SharedResult<EventContract> {
     })
 }
 
-/// All the event contracts of the crate: the envelope first, then the
-/// command reply, then the lifecycle events in registry order. This is
-/// exactly the set of files that must be committed under [`CONTRACTS_DIR`].
+/// The contracts of the generic action wire (ADR-0023 §4): the invoke
+/// command payload and the completed outcome payload every connector
+/// consumes and produces, named after the wire rather than one subject —
+/// the connector and step-execution segments vary, the payload contract
+/// does not.
 ///
 /// # Errors
 ///
-/// Same as [`envelope_contract`], [`command_reply_contract`] and
-/// [`lifecycle_contracts`].
+/// Returns an error if a schema cannot be serialized (cannot happen with
+/// JSON schemas, but the boundary stays honest).
+pub fn action_contracts() -> SharedResult<Vec<EventContract>> {
+    Ok(vec![
+        EventContract {
+            file_name: "action.command.schema.json".to_owned(),
+            schema_json: render(&schemars::schema_for!(crate::action::ActionCommand))?,
+        },
+        EventContract {
+            file_name: "action.outcome.schema.json".to_owned(),
+            schema_json: render(&schemars::schema_for!(crate::action::EffectOutcome))?,
+        },
+    ])
+}
+
+/// All the event contracts of the crate: the envelope first, then the
+/// command reply, then the action wire, then the lifecycle events in
+/// registry order. This is exactly the set of files that must be committed
+/// under [`CONTRACTS_DIR`].
+///
+/// # Errors
+///
+/// Same as [`envelope_contract`], [`command_reply_contract`],
+/// [`action_contracts`] and [`lifecycle_contracts`].
 pub fn contracts() -> SharedResult<Vec<EventContract>> {
     let mut all = vec![envelope_contract()?, command_reply_contract()?];
+    all.extend(action_contracts()?);
     all.extend(lifecycle_contracts()?);
     Ok(all)
 }
@@ -149,6 +174,8 @@ mod tests {
             [
                 "envelope.schema.json",
                 "command.reply.schema.json",
+                "action.command.schema.json",
+                "action.outcome.schema.json",
                 "sandbox.v0.env.created.schema.json",
                 "sandbox.v0.env.ready.schema.json",
                 "sandbox.v0.env.destroyed.schema.json",

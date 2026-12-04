@@ -40,6 +40,10 @@ pub struct AgentOutcome {
     pub outcome: RunOutcome,
     /// The harness exit code, when provided.
     pub exit_code: Option<i32>,
+    /// The last assistant text of the run, read through the launcher's
+    /// guarded output route after the terminal reconciliation (ADR-0022 §8);
+    /// `None` when the run recorded none.
+    pub text: Option<String>,
 }
 
 /// Runs one agent step: publish the create command, await the correlated
@@ -109,7 +113,7 @@ pub async fn run_agent(
         if let Some(view) = deps.launcher.run(run_id).await
             && let Some(outcome) = terminal_outcome(run_id, &view)
         {
-            return Ok(outcome);
+            return finish(deps, outcome).await;
         }
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
@@ -128,17 +132,33 @@ pub async fn run_agent(
                     serde_json::from_slice::<EventEnvelope<RunCompleted>>(&message.payload)
                     && envelope.payload.run_id == run_id
                 {
-                    return Ok(AgentOutcome {
-                        run_id,
-                        outcome: envelope.payload.outcome,
-                        exit_code: envelope.payload.exit_code,
-                    });
+                    return finish(
+                        deps,
+                        AgentOutcome {
+                            run_id,
+                            outcome: envelope.payload.outcome,
+                            exit_code: envelope.payload.exit_code,
+                            text: None,
+                        },
+                    )
+                    .await;
                 }
             }
             Ok(None) => return Err("the completion subscription ended".to_string().into()),
             Err(_elapsed) => { /* the slice expired: reconcile again */ }
         }
     }
+}
+
+/// Attaches the run's last assistant text to a terminal outcome (ADR-0022
+/// §8): the guarded output read replays the stored events of the terminal
+/// run; a run without assistant text completes with `text: None`.
+async fn finish(
+    deps: &crate::effects::EffectDeps,
+    mut outcome: AgentOutcome,
+) -> SharedResult<AgentOutcome> {
+    outcome.text = deps.launcher.run_output_text(outcome.run_id).await;
+    Ok(outcome)
 }
 
 /// Maps a terminal run record to the agent outcome; `None` while the run is
@@ -156,5 +176,6 @@ fn terminal_outcome(run_id: Uuid, view: &crate::effects::LauncherRunView) -> Opt
         run_id,
         outcome,
         exit_code: view.exit_code,
+        text: None,
     })
 }

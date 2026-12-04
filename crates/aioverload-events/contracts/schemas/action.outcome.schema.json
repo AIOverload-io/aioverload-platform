@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "EffectOutcome",
+  "description": "The outcome of an effect command: mirrored on the correlated outcome\nevent the waiting step reads.",
+  "type": "object",
+  "properties": {
+    "status": {
+      "description": "Success or deterministic error.",
+      "$ref": "#/$defs/EffectStatus"
+    },
+    "result": {
+      "description": "The effect's result data."
+    },
+    "error": {
+      "description": "Why it failed, when it did.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "status",
+    "result"
+  ],
+  "$defs": {
+    "EffectStatus": {
+      "description": "Whether the effect ran.",
+      "oneOf": [
+        {
+          "description": "The effect executed.",
+          "type": "string",
+          "const": "success"
+        },
+        {
+          "description": "The effect failed deterministically (no engine retry).",
+          "type": "string",
+          "const": "error"
+        }
+      ]
+    }
+  }
+}

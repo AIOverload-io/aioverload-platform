@@ -111,7 +111,8 @@ async fn main() {
 async fn run(args: Args) -> SharedResult<()> {
     // Contracts mode: generate the committed contracts and exit.
     if args.write_contracts {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        // contracts/ moved into the sibling iam crate with the flatten (ADR-0024 Round B)
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../aioverload-iam");
         let contracts = aioverload_iam_server::openapi::contracts()?;
         let generated = policy_gen::generate(&contracts)?;
         policy_gen::write_contracts(&root, &generated)?;

@@ -283,45 +283,12 @@ pub struct ExecutionCompleted {
     pub causation_id: Uuid,
 }
 
-/// The payload of a `workflows.v0.action.<step_execution_id>.cmd.invoke`
-/// command — the connector-facing effect contract. The terminal connector
-/// is out of scope for this slice; the contract is the real boundary.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, ToSchema)]
-pub struct ActionCommand {
-    /// The step execution this command serves — the effect's idempotence
-    /// key beside the envelope id.
-    pub step_execution_id: Uuid,
-    /// The execution the step belongs to.
-    pub execution_id: String,
-    /// The definition step id.
-    pub step_id: String,
-    /// The connector call.
-    pub action: crate::definition::ActionSpec,
-    /// The execution view when the step ran.
-    pub context: Value,
-}
-
-/// Whether the effect ran.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum EffectStatus {
-    /// The effect executed.
-    Success,
-    /// The effect failed deterministically (no engine retry).
-    Error,
-}
-
-/// The outcome of an effect command: mirrored on the correlated outcome
-/// event the waiting step reads.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, ToSchema)]
-pub struct EffectOutcome {
-    /// Success or deterministic error.
-    pub status: EffectStatus,
-    /// The effect's result data.
-    pub result: Value,
-    /// Why it failed, when it did.
-    pub error: Option<String>,
-}
+/// The action wire lives in aioverload-events (ADR-0023 §4): the command an
+/// `action` step publishes on
+/// `workflows.v0.action.<connector>.<step_execution_id>.cmd.invoke` and the
+/// outcome the connector mirrors on `…​.evt.completed`. Re-exported here so
+/// every workflows caller compiles against the one contract.
+pub use aioverload_events::action::{ActionCommand, EffectOutcome, EffectStatus};
 
 /// The payload of an `approval.decide` command (both faces share it).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, ToSchema)]

@@ -142,32 +142,89 @@ pub fn command_subject(
     )
 }
 
-/// The parsed parts of a command subject: the kind, the resource id and the
-/// verb of `<domain>.v0.<kind>.<resource_id>.cmd.<verb>`.
+/// Builds a connector command subject:
+/// `<domain>.v<version>.<kind>.<connector>.<resource_id>.cmd.<verb>` — the
+/// connector-segment form of [`command_subject`] (ADR-0022 §6, ADR-0023 §4):
+/// a domain whose commands are executed by per-connector consumers scopes
+/// each connector to its own exact subject subtree, so streams, durables and
+/// transport ACLs can be exact per service.
+///
+/// # Errors
+///
+/// Returns an error when a segment is empty or uses characters outside
+/// `[a-z0-9_-]` (the [`Subject`] rules).
+///
+/// # Examples
+///
+/// ```
+/// # use aioverload_events::command::connector_command_subject;
+/// # use aioverload_events::subject::Version;
+/// let subject = connector_command_subject("workflows", Version::V0, "action", "github", "01933b7e-0000-7000-8000-000000000000", "invoke")?;
+/// assert_eq!(
+///     subject.to_string(),
+///     "workflows.v0.action.github.01933b7e-0000-7000-8000-000000000000.cmd.invoke"
+/// );
+/// # Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+/// ```
+pub fn connector_command_subject(
+    domain: impl AsRef<str>,
+    version: Version,
+    kind: impl AsRef<str>,
+    connector: impl AsRef<str>,
+    resource_id: impl AsRef<str>,
+    verb: impl AsRef<str>,
+) -> SharedResult<Subject> {
+    Subject::new(
+        domain,
+        version,
+        format!(
+            "{}.{}.{}.cmd.{}",
+            kind.as_ref(),
+            connector.as_ref(),
+            resource_id.as_ref(),
+            verb.as_ref()
+        ),
+    )
+}
+
+/// The parsed parts of a command subject: the kind, the optional connector
+/// segment, the resource id and the verb of
+/// `<domain>.v0.<kind>.[<connector>.]<resource_id>.cmd.<verb>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSubjectParts {
     /// The resource kind segment, e.g. `env`.
     pub kind: String,
+    /// The connector segment of the connector form
+    /// ([`connector_command_subject`]), e.g. `github`; `None` for the plain
+    /// form.
+    pub connector: Option<String>,
     /// The resource id segment, e.g. an environment UUID.
     pub resource_id: String,
     /// The verb segment, e.g. `exec`.
     pub verb: String,
 }
 
-/// Parses a subject as a command subject. Returns `None` when the event part
-/// is not exactly `<kind>.<resource_id>.cmd.<verb>` — plain event subjects
-/// (`sandbox.v0.env.created`) and malformed commands are not commands.
+/// Parses a subject as a command subject, in either the plain form
+/// (`<kind>.<resource_id>.cmd.<verb>`) or the connector form
+/// (`<kind>.<connector>.<resource_id>.cmd.<verb>`). Returns `None` for
+/// anything else — plain event subjects (`sandbox.v0.env.created`) and
+/// malformed commands are not commands.
 #[must_use]
 pub fn parse_command_subject(subject: &Subject) -> Option<CommandSubjectParts> {
     let segments: Vec<&str> = subject.event().split('.').collect();
-    let [kind, resource_id, cmd, verb] = segments.as_slice() else {
-        return None;
+    let (kind, connector, resource_id, cmd, verb) = match segments.as_slice() {
+        [kind, resource_id, cmd, verb] => (kind, None, resource_id, cmd, verb),
+        [kind, connector, resource_id, cmd, verb] => {
+            (kind, Some(connector), resource_id, cmd, verb)
+        }
+        _ => return None,
     };
     if *cmd != "cmd" {
         return None;
     }
     Some(CommandSubjectParts {
         kind: (*kind).to_string(),
+        connector: connector.map(|connector| (*connector).to_string()),
         resource_id: (*resource_id).to_string(),
         verb: (*verb).to_string(),
     })
@@ -225,6 +282,11 @@ pub struct CommandContract {
     pub version: Version,
     /// The subject kind segment, e.g. `env`.
     pub kind: String,
+    /// The subject connector segment of the connector form
+    /// ([`connector_command_subject`]), e.g. `github`; `None` matches the
+    /// plain form only, `Some` the connector form with exactly that
+    /// connector — per-connector contracts stay exact (ADR-0022 §6).
+    pub connector: Option<String>,
     /// The subject verb segment, e.g. `exec`.
     pub verb: String,
     /// The action id the decision evaluates, e.g. `sandbox.env.exec`.
@@ -238,17 +300,18 @@ pub struct CommandContract {
 
 impl CommandContract {
     /// The subject filter matching every resource of this command:
-    /// `<domain>.v<version>.<kind>.*.cmd.<verb>`.
+    /// `<domain>.v<version>.<kind>.[<connector>.]*.cmd.<verb>`.
     ///
     /// # Errors
     ///
     /// Returns an error when the contract's segments do not form a valid
     /// filter — a construction-time bug, caught by [`CommandRegistry::new`].
     pub fn filter(&self) -> SharedResult<crate::subject::SubjectFilter> {
-        crate::subject::SubjectFilter::new(format!(
-            "{}.{}.{}.*.cmd.{}",
-            self.domain, self.version, self.kind, self.verb
-        ))
+        let event = match &self.connector {
+            Some(connector) => format!("{}.{}.*.cmd.{}", self.kind, connector, self.verb),
+            None => format!("{}.*.cmd.{}", self.kind, self.verb),
+        };
+        crate::subject::SubjectFilter::new(format!("{}.{}.{event}", self.domain, self.version))
     }
 }
 
@@ -292,16 +355,30 @@ impl CommandRegistry {
             }
             // Validates the charset of every segment (a probe resource id
             // stands in for the wildcard the registry matches).
-            command_subject(
-                &contract.domain,
-                contract.version,
-                &contract.kind,
-                "resource",
-                &contract.verb,
-            )?;
+            match &contract.connector {
+                Some(connector) => connector_command_subject(
+                    &contract.domain,
+                    contract.version,
+                    &contract.kind,
+                    connector,
+                    "resource",
+                    &contract.verb,
+                )?,
+                None => command_subject(
+                    &contract.domain,
+                    contract.version,
+                    &contract.kind,
+                    "resource",
+                    &contract.verb,
+                )?,
+            };
             let key = format!(
-                "{}.{}.{}.{}",
-                contract.domain, contract.version, contract.kind, contract.verb
+                "{}.{}.{}.{}.{}",
+                contract.domain,
+                contract.version,
+                contract.kind,
+                contract.connector.as_deref().unwrap_or(""),
+                contract.verb
             );
             if !seen.insert(key.clone()) {
                 return Err(format!("the command contract `{key}` is declared twice").into());
@@ -317,7 +394,9 @@ impl CommandRegistry {
     }
 
     /// Resolves a concrete subject to its contract and resource id; `None`
-    /// when the subject is not a command or no contract declares it.
+    /// when the subject is not a command or no contract declares it. The
+    /// connector segment must match exactly: a plain contract never resolves
+    /// a connector subject and vice versa.
     #[must_use]
     pub fn resolve(&self, subject: &Subject) -> Option<ResolvedCommand<'_>> {
         let parts = parse_command_subject(subject)?;
@@ -327,6 +406,7 @@ impl CommandRegistry {
                 contract.domain == subject.domain()
                     && contract.version == subject.version()
                     && contract.kind == parts.kind
+                    && contract.connector == parts.connector
                     && contract.verb == parts.verb
             })
             .map(|contract| ResolvedCommand {
@@ -971,8 +1051,9 @@ mod tests {
             "sandbox.v0.env.ready",
             "iam.v0.audit.allow",
             "sandbox.v0.env.created.cmd",        // no verb
-            "sandbox.v0.env.abc.cmd.exec.extra", // too many segments
+            "sandbox.v0.env.abc.cmd.exec.extra", // no .cmd. infix in either form
             "sandbox.v0.env.abc.notcmd.exec",    // no .cmd. infix
+            "sandbox.v0.env.a.b.c.cmd.exec",     // too many segments
         ] {
             let subject = Subject::parse(raw)?;
             assert!(
@@ -980,6 +1061,73 @@ mod tests {
                 "`{raw}` is not a command subject"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn connector_command_subjects_build_and_parse() -> SharedResult<()> {
+        let id = Uuid::now_v7();
+        let subject = connector_command_subject(
+            "workflows",
+            Version::V0,
+            "action",
+            "github",
+            id.to_string(),
+            "invoke",
+        )?;
+        assert_eq!(
+            subject.to_string(),
+            format!("workflows.v0.action.github.{id}.cmd.invoke")
+        );
+        let parts = parse_command_subject(&subject).expect("a connector command subject parses");
+        assert_eq!(parts.kind, "action");
+        assert_eq!(parts.connector.as_deref(), Some("github"));
+        assert_eq!(parts.resource_id, id.to_string());
+        assert_eq!(parts.verb, "invoke");
+
+        // the plain form still parses with no connector
+        let plain = command_subject("sandbox", Version::V0, "env", id.to_string(), "exec")?;
+        let parts = parse_command_subject(&plain).expect("the plain form parses");
+        assert_eq!(parts.connector, None);
+
+        // the connector segment must match exactly at the registry
+        let registry = CommandRegistry::new(vec![CommandContract {
+            domain: "workflows".to_string(),
+            version: Version::V0,
+            kind: "action".to_string(),
+            connector: Some("github".to_string()),
+            verb: "invoke".to_string(),
+            action: "workflows.action.invoke".to_string(),
+            resource_kind: "ConnectorAction".to_string(),
+            who: CommandWho::default(),
+        }])?;
+        let resolved = registry
+            .resolve(&subject)
+            .expect("the connector contract resolves");
+        assert_eq!(resolved.contract.resource_kind, "ConnectorAction");
+        assert_eq!(resolved.resource_id, id.to_string());
+        let other_connector = connector_command_subject(
+            "workflows",
+            Version::V0,
+            "action",
+            "gitlab",
+            id.to_string(),
+            "invoke",
+        )?;
+        assert!(
+            registry.resolve(&other_connector).is_none(),
+            "another connector never resolves"
+        );
+        let plain_action =
+            command_subject("workflows", Version::V0, "action", id.to_string(), "invoke")?;
+        assert!(
+            registry.resolve(&plain_action).is_none(),
+            "the plain form never resolves a connector contract"
+        );
+        assert_eq!(
+            registry.contracts()[0].filter()?.as_str(),
+            "workflows.v0.action.github.*.cmd.invoke"
+        );
         Ok(())
     }
 
@@ -997,6 +1145,7 @@ mod tests {
             domain: "sandbox".to_string(),
             version: Version::V0,
             kind: "env".to_string(),
+            connector: None,
             verb: verb.to_string(),
             action: action.to_string(),
             resource_kind: "Environment".to_string(),

@@ -7,10 +7,10 @@ license = "Apache-2.0"
 description = "Agent launcher for AiOverload: harness adapters as a committed catalog (universal ACP plus curated CLIs), the launch pipeline over iam, sandbox and the events backbone, run state in Postgres, artifacts in S3-compatible storage."
 
 [dependencies]
-aioverload-shared = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-shared.git", features = ["http", "objects"] }
-aioverload-events = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-events.git" }
-aioverload-iam = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
-aioverload-sandbox = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-sandbox.git" }
+aioverload-shared = { version = "0.1.0", path = "../aioverload-shared", features = ["http", "objects"] }
+aioverload-events = { version = "0.1.0", path = "../aioverload-events" }
+aioverload-iam = { version = "0.1.0", path = "../aioverload-iam" }
+aioverload-sandbox = { version = "0.1.0", path = "../aioverload-sandbox" }
 agent-client-protocol = "5.6.1"
 async-nats = "0.50"
 axum = { version = "0.8", features = ["json"] }
@@ -39,7 +39,7 @@ utoipa = { version = "5", features = ["chrono", "uuid"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
-aioverload-harness = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-harness.git" }
+aioverload-harness = { version = "0.1.0", path = "../aioverload-harness" }
 # The workflow acceptance suite drives the REAL workflows service (ADR-0018)
 # through the real launcher. Git-only like every org dependency; the
 # publication order is events → iam → workflows → bridge → launcher — both
@@ -50,13 +50,13 @@ aioverload-harness = { version = "0.1.0", git = "https://github.com/AIOverload-i
 # at the sibling checkouts, now removed, and the suite resumes once workflows
 # is published and the Git lock is regenerated; the order is documented in
 # the suite's header.
-aioverload-workflows = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-workflows.git" }
-aioverload-iam-server = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
+aioverload-workflows = { version = "0.1.0", path = "../aioverload-workflows" }
+aioverload-iam-server = { version = "0.1.0", path = "../aioverload-iam-server" }
 # The integration tests start real Postgres and NATS containers through
 # bollard itself — the org's precedent (the sandbox's full-stack test) —
 # because testcontainers 0.27/0.28 pins an older bollard than the sandbox
 # crate (0.22) and cargo cannot resolve the two bollard-stubs pins.
-bollard = "0.22"
+bollard = "0.20"
 # The ACL NATS of the deployment suite uploads its server config into the
 # scratch image before start (no shell in it): tar for the archive, bytes
 # for bollard's body.
@@ -71,6 +71,3 @@ nkeys = "0.4"
 # instead of S3 — the same pattern the harness repo's tests use.
 object_store = { version = "0.14", features = ["fs"] }
 tower = { version = "0.5", features = ["util"] }
-
-[profile.release]
-lto = "thin"

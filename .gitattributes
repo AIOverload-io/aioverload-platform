@@ -1,0 +1,5 @@
+# The repository normalizes to LF. sqlx offline-cache hashes, shell scripts
+# and Docker builds are line-ending sensitive; blobs are LF, so worktrees
+# must be LF too on every host (core.autocrlf=true on Windows would
+# otherwise check out CRLF and silently change compile-time query hashes).
+* text=auto eol=lf

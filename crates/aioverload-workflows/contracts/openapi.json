@@ -725,42 +725,9 @@
   },
   "components": {
     "schemas": {
-      "ActionCommand": {
-        "type": "object",
-        "description": "The payload of a `workflows.v0.action.<step_execution_id>.cmd.invoke`\ncommand — the connector-facing effect contract. The terminal connector\nis out of scope for this slice; the contract is the real boundary.",
-        "required": [
-          "step_execution_id",
-          "execution_id",
-          "step_id",
-          "action",
-          "context"
-        ],
-        "properties": {
-          "action": {
-            "$ref": "#/components/schemas/ActionSpec",
-            "description": "The connector call."
-          },
-          "context": {
-            "description": "The execution view when the step ran."
-          },
-          "execution_id": {
-            "type": "string",
-            "description": "The execution the step belongs to."
-          },
-          "step_execution_id": {
-            "type": "string",
-            "format": "uuid",
-            "description": "The step execution this command serves — the effect's idempotence\nkey beside the envelope id."
-          },
-          "step_id": {
-            "type": "string",
-            "description": "The definition step id."
-          }
-        }
-      },
       "ActionSpec": {
         "type": "object",
-        "description": "A deterministic connector call.",
+        "description": "A deterministic connector call — the definition vocabulary. The wire\ntype lives in aioverload-events (ADR-0023 §4) with the identical JSON\nshape; [`From`] converts at the effects boundary. The step's command\nrides `workflows.v0.action.<connector>.<step_execution_id>.cmd.invoke` —\nthe connector segment scopes each connector to its own exact stream,\ndurable and transport ACLs (ADR-0022 §6). String values in `params` (and\nthe agent step's `prompt`) may reference the execution view with\n`${dotted.path}` templates: a whole-string reference substitutes the\ntyped value, an embedded one stringifies, `$${` escapes, and a missing\npath fails the step deterministically before any effect (ADR-0022 §8).",
         "required": [
           "connector",
           "operation"
@@ -768,14 +735,14 @@
         "properties": {
           "connector": {
             "type": "string",
-            "description": "The connector id, e.g. `slack`."
+            "description": "The connector id — one exact subject segment (`[a-z0-9-]`)."
           },
           "operation": {
             "type": "string",
             "description": "The operation on the connector, e.g. `post-message`."
           },
           "params": {
-            "description": "Free-form call parameters."
+            "description": "Free-form call parameters; strings may carry `${dotted.path}`\ntemplates resolved against the execution view before the command is\npublished."
           }
         }
       },
@@ -845,7 +812,7 @@
           },
           "prompt": {
             "type": "string",
-            "description": "The task the harness runs."
+            "description": "The task the harness runs; may carry `${dotted.path}` templates\nresolved against the execution view before the run is created\n(ADR-0022 §8)."
           }
         }
       },
@@ -1063,38 +1030,6 @@
             "minimum": 0
           }
         }
-      },
-      "EffectOutcome": {
-        "type": "object",
-        "description": "The outcome of an effect command: mirrored on the correlated outcome\nevent the waiting step reads.",
-        "required": [
-          "status",
-          "result"
-        ],
-        "properties": {
-          "error": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "Why it failed, when it did."
-          },
-          "result": {
-            "description": "The effect's result data."
-          },
-          "status": {
-            "$ref": "#/components/schemas/EffectStatus",
-            "description": "Success or deterministic error."
-          }
-        }
-      },
-      "EffectStatus": {
-        "type": "string",
-        "description": "Whether the effect ran.",
-        "enum": [
-          "success",
-          "error"
-        ]
       },
       "ErrorDto": {
         "type": "object",

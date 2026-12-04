@@ -1,0 +1,109 @@
+{
+  "aioverload-shared": {
+    "feature_configs": [
+      "",
+      "--features http,objects"
+    ],
+    "test_args": "",
+    "doc_pre_clean": false,
+    "sqlx_offline": false,
+    "sqlx": false
+  },
+  "aioverload-events": {
+    "feature_configs": [
+      ""
+    ],
+    "test_args": "",
+    "doc_pre_clean": false,
+    "sqlx_offline": false,
+    "sqlx": false
+  },
+  "aioverload-iam": {
+    "feature_configs": [
+      ""
+    ],
+    "test_args": "",
+    "doc_pre_clean": false,
+    "sqlx_offline": false,
+    "sqlx": false
+  },
+  "aioverload-iam-server": {
+    "feature_configs": [
+      ""
+    ],
+    "test_args": "",
+    "doc_pre_clean": false,
+    "sqlx_offline": true,
+    "sqlx": true,
+    "note": "SQLX_OFFLINE=true on the test step only (source CI behavior; clippy/doc fall back to the committed cache); online gate boots the iam schema and runs sqlx prepare --check against crates/aioverload-iam-server/.sqlx"
+  },
+  "aioverload-iam-cli": {
+    "feature_configs": [
+      ""
+    ],
+    "test_args": "",
+    "doc_pre_clean": false,
+    "sqlx_offline": false,
+    "sqlx": false
+  },
+  "aioverload-sandbox": {
+    "feature_configs": [
+      ""
+    ],
+    "test_args": "",
+    "doc_pre_clean": false,
+    "sqlx_offline": true,
+    "sqlx": true,
+    "note": "same pattern as iam-server; own schema from crates/aioverload-sandbox/migrations, cache at crates/aioverload-sandbox/.sqlx"
+  },
+  "aioverload-workflows": {
+    "feature_configs": [
+      ""
+    ],
+    "test_args": "-- --test-threads=2",
+    "doc_pre_clean": false,
+    "sqlx_offline": true,
+    "sqlx": true,
+    "note": "--test-threads=2 carried verbatim (correction 6); own schema from crates/aioverload-workflows/migrations"
+  },
+  "aioverload-connectors": {
+    "feature_configs": [
+      ""
+    ],
+    "test_args": "-- --test-threads=2",
+    "doc_pre_clean": false,
+    "sqlx_offline": true,
+    "sqlx": true,
+    "note": "the acceptance composes the real workflows/launcher/sandbox/harness in process (A12) and boots real Postgres/NATS containers through bollard; --test-threads=2 like the workflows suite; own schema from crates/aioverload-connectors/migrations, cache at crates/aioverload-connectors/.sqlx"
+  },
+  "aioverload-harness": {
+    "feature_configs": [
+      ""
+    ],
+    "test_args": "",
+    "doc_pre_clean": true,
+    "sqlx_offline": false,
+    "sqlx": true,
+    "note": "cargo clean -p before the doc gate (correction 6); online sqlx boots BOTH the sandbox and own schemas from local crate paths (correction 3); test step relies on the committed-cache fallback exactly like the source CI"
+  },
+  "aioverload-bridge": {
+    "feature_configs": [
+      ""
+    ],
+    "test_args": "",
+    "doc_pre_clean": false,
+    "sqlx_offline": false,
+    "sqlx": false
+  },
+  "aioverload-launcher": {
+    "feature_configs": [
+      ""
+    ],
+    "test_args": "",
+    "doc_pre_clean": false,
+    "sqlx_offline": true,
+    "sqlx": true,
+    "bridge_image": true,
+    "note": "pre-test step builds aioverload-bridge:test from the workspace-root context (tests/bridge.Dockerfile, correction 4); online sqlx boots BOTH the sandbox and own schemas; SQLX_OFFLINE on the test step as in the source CI"
+  }
+}

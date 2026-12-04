@@ -85,6 +85,7 @@ pub fn contracts() -> Vec<CommandContract> {
                 domain: DOMAIN.to_string(),
                 version: Version::V0,
                 kind: kind.to_string(),
+                connector: None,
                 verb: verb.to_string(),
                 action: action.to_string(),
                 resource_kind: resource_kind.to_string(),

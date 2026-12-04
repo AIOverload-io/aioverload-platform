@@ -1,0 +1,7 @@
+# Docker build context for the workspace-root image builds
+# (crates/aioverload-launcher/tests/bridge.Dockerfile): keep the context
+# small; everything cargo needs (all member manifests, sources, the
+# committed .sqlx caches for offline macros, the lock) stays in.
+.git
+target
+**/target

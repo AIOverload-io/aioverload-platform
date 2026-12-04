@@ -1,0 +1,68 @@
+[package]
+name = "aioverload-connectors"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+description = "Vendor-boundary connectors for the AiOverload platform (ADR-0023): a vendor-neutral library (webhook ingress, delivery ledger, command journal, action consumer) plus vendor modules and independently deployable binaries — the first vendor is GitHub. Connectors never import the orchestrator or its engine; they speak the guarded, journaled NATS action wire of aioverload-events."
+
+[dependencies]
+aioverload-shared = { version = "0.1.0", path = "../aioverload-shared" }
+aioverload-events = { version = "0.1.0", path = "../aioverload-events" }
+aioverload-iam = { version = "0.1.0", path = "../aioverload-iam" }
+async-nats = "0.50"
+axum = { version = "0.8", features = ["json"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+# The webhook HMAC (ADR-0022 §4) — MIT/Apache-2.0, already in the lock
+# transitively.
+hmac = "0.12"
+# The App JWT (ADR-0022 §2): the rust_crypto backend — pure-Rust RSA, so
+# neither ring nor aws-lc-rs enters the tree; use_pem parses the App key.
+# Version 12 is the current rust_crypto backend (rsa 0.10, crypto-bigint
+# 0.7 — clears RUSTSEC-2023-0071 and RUSTSEC-2026-0387); the ADR's "10"
+# pinned the then-current major, the intent is the backend.
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto", "use_pem"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+schemars = { version = "1.2.3", features = ["uuid1", "chrono04"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "chrono",
+    "json",
+    "macros",
+    "migrate",
+    "postgres",
+    "runtime-tokio",
+    "tls-rustls",
+    "uuid",
+] }
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+uuid = { version = "1", features = ["v5", "v7", "serde"] }
+
+[dev-dependencies]
+aioverload-iam-server = { version = "0.1.0", path = "../aioverload-iam-server" }
+# The acceptance drives the REAL services composed in process (ADR-0023 §5):
+# the workflows engine (the generic segmented subjects, templating and
+# launcher-output capture) for every test, and the launcher, sandbox and
+# harness for the A12 real-launcher acceptance.
+aioverload-workflows = { version = "0.1.0", path = "../aioverload-workflows" }
+aioverload-launcher = { version = "0.1.0", path = "../aioverload-launcher" }
+aioverload-sandbox = { version = "0.1.0", path = "../aioverload-sandbox" }
+aioverload-harness = { version = "0.1.0", path = "../aioverload-harness" }
+# The integration tests start real Postgres and NATS containers through
+# bollard itself — the org's precedent (the sandbox's full-stack test) —
+# on the one workspace bollard line (0.20).
+bollard = "0.20"
+# To tar a build context for the image build, and to read the multiplexed
+# stream for bollard's body.
+bytes = "1"
+tar = "0.4"
+tower = { version = "0.5", default-features = false, features = ["util"] }
+# The A12 harness rollout log lands on an on-disk store (the launcher's
+# integrated-test pattern).
+object_store = { version = "0.14", features = ["fs"] }
+# The A12 test installs a subscriber to surface the in-process daemons' logs.
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

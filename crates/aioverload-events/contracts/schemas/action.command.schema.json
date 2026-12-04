@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ActionCommand",
+  "description": "The action command: one step's call on a connector — the payload of\n`workflows.v0.action.<connector>.<step_execution_id>.cmd.invoke`.",
+  "type": "object",
+  "properties": {
+    "step_execution_id": {
+      "description": "The step execution this command serves — the effect's idempotence\nkey beside the envelope id.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "execution_id": {
+      "description": "The execution the step belongs to.",
+      "type": "string"
+    },
+    "step_id": {
+      "description": "The definition step id.",
+      "type": "string"
+    },
+    "action": {
+      "description": "The connector call.",
+      "$ref": "#/$defs/ActionSpec"
+    },
+    "context": {
+      "description": "The execution view when the step ran."
+    }
+  },
+  "required": [
+    "step_execution_id",
+    "execution_id",
+    "step_id",
+    "action",
+    "context"
+  ],
+  "$defs": {
+    "ActionSpec": {
+      "description": "A deterministic connector call, as the definition data carries it: the\nconnector id, the operation on it, and free-form call parameters.",
+      "type": "object",
+      "properties": {
+        "connector": {
+          "description": "The connector id — one exact subject segment (`[a-z0-9_-]`).",
+          "type": "string"
+        },
+        "operation": {
+          "description": "The operation on the connector, e.g. `post-message`.",
+          "type": "string"
+        },
+        "params": {
+          "description": "Free-form call parameters.",
+          "default": null
+        }
+      },
+      "required": [
+        "connector",
+        "operation"
+      ]
+    }
+  }
+}
