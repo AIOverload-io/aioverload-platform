@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Renewal records the fresh JWT exp (the revocation-pruning horizon). No row\n-- returned means the binding was revoked concurrently — the renewal must fail.\nUPDATE deployment_credentials\nSET expires_at = $2\nWHERE deployment_id = $1 AND revoked_at IS NULL\nRETURNING deployment_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "deployment_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_credentials",
+            "name": "deployment_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a59c414d96617df24bb0cda265806844c15c56d2a09be33897004c805aa58765"
+}

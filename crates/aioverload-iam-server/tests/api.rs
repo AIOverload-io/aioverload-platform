@@ -142,12 +142,18 @@ async fn start_api_with(
     let tokens = Arc::new(TokenAuthority::generate()?);
     let policies = Arc::new(PolicyStore::new());
     let audit = Arc::new(ServerAudit::new(store.clone(), publisher));
+    let operator = config
+        .operator
+        .as_ref()
+        .map(|operator| operator.build().map(Arc::new))
+        .transpose()?;
     let state = Arc::new(AppState::new(
         config,
         store.pool().clone(),
         tokens,
         policies,
         audit,
+        operator,
     ));
 
     // Contracts → Cedar schema + policies → Postgres → the policy store.

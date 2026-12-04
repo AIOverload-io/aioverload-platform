@@ -146,12 +146,23 @@ async fn run(args: Args) -> SharedResult<()> {
     let tokens = token_authority(&config)?;
     let policies = Arc::new(aioverload_iam::policy::PolicyStore::new());
     let audit = Arc::new(ServerAudit::new(store.clone(), publisher));
+    // The operator custody is validated config: build it at boot, never on
+    // the request path (ADR-0021).
+    let operator = config
+        .operator
+        .as_ref()
+        .map(|operator| operator.build().map(Arc::new))
+        .transpose()?;
+    if operator.is_some() {
+        tracing::info!("operator mode: per-deployment credentials are live");
+    }
     let state = Arc::new(AppState::new(
         config,
         store.pool().clone(),
         tokens,
         policies,
         audit,
+        operator,
     ));
 
     // Contracts → Cedar schema + baseline policies → Postgres → policy store.

@@ -175,6 +175,23 @@
           }
         }
       },
+      "DeploymentCredential": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "owner": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              },
+              "required": false
+            }
+          }
+        }
+      },
       "NatsCredentials": {
         "shape": {
           "type": "Record",
@@ -291,6 +308,51 @@
           ],
           "resourceTypes": [
             "Delegation"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.deployment_credential.provision": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "DeploymentCredential"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.deployment_credential.renew": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "DeploymentCredential"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.deployment_credential.revoke": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "DeploymentCredential"
           ],
           "context": {
             "type": "RequestContext"

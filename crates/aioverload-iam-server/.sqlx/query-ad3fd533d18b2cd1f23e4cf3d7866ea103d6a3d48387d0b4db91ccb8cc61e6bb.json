@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- First writer wins: no row returned means the binding was already revoked;\n-- the original revocation time is never moved.\nUPDATE deployment_credentials\nSET revoked_at = now()\nWHERE deployment_id = $1 AND revoked_at IS NULL\nRETURNING revoked_at\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revoked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "deployment_credentials",
+            "name": "revoked_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "ad3fd533d18b2cd1f23e4cf3d7866ea103d6a3d48387d0b4db91ccb8cc61e6bb"
+}

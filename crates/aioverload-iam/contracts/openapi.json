@@ -402,6 +402,202 @@
         }
       }
     },
+    "/v0/deployment-credentials": {
+      "post": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Provisions one deployment credential: binds the deployment id\nfirst-writer-wins and returns the minted secrets exactly once.",
+        "description": "The guard proves the caller is signed in; the handler derives the owner —\nthe caller (d1), the owner a `deployment-provisioner` names (the\nNATS-originated service path), or the delegation's delegator (d2) — and\ncomputes the exact subjects server-side. A duplicate deployment id is a\nconflict: the freshly minted secrets are dropped, never replayed.",
+        "operationId": "provision_deployment_credential",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProvisionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The binding and the minted credential, shown once",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProvisionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The shape or the coordinates are invalid"
+          },
+          "401": {
+            "description": "No or invalid bearer token"
+          },
+          "403": {
+            "description": "Not the owner, the delegator or a deployment provisioner"
+          },
+          "409": {
+            "description": "A credential already exists for this deployment id"
+          },
+          "503": {
+            "description": "Operator credentials are not configured on this server"
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.deployment_credential.provision",
+          "access": "signed_in",
+          "resource": {
+            "kind": "DeploymentCredential",
+            "selector": {
+              "from": "caller"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin",
+              "deployment-provisioner"
+            ],
+            "self_resource": true
+          }
+        }
+      }
+    },
+    "/v0/deployment-credentials/{id}/renew": {
+      "post": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Renews one deployment credential by possession proof. Public because the\nproof authenticates: the current JWT names the binding's stable user key\nand the seed signature proves possession of it — rate-limited per origin,\naudited, and bounded by a timestamp skew window. An expired-but-unrevoked\nJWT may renew (revocation is the cut, ADR-0021 §4); the fresh JWT keeps\nthe same stable user public key and no seed ever travels back.",
+        "operationId": "renew_deployment_credential",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The deployment id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RenewRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The fresh JWT on the same stable user key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RenewResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The proof is malformed"
+          },
+          "403": {
+            "description": "The proof does not verify, is stale, or the credential was revoked"
+          },
+          "404": {
+            "description": "No such deployment credential"
+          },
+          "429": {
+            "description": "Too many attempts from this origin"
+          },
+          "503": {
+            "description": "Operator credentials are not configured on this server"
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.deployment_credential.renew",
+          "access": "public",
+          "publicBecause": "the possession proof authenticates: the current user JWT plus a stable-seed signature over the deployment id and a fresh timestamp, verified against the stored binding; requests are rate-limited per origin and every attempt is audited; an expired-but-unrevoked JWT may renew — revocation is the cut (ADR-0021 §4)",
+          "resource": {
+            "kind": "DeploymentCredential",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/deployment-credentials/{id}/revoke": {
+      "post": {
+        "tags": [
+          "deployments"
+        ],
+        "summary": "Revokes one deployment credential: the binding (and the d2 delegation)\nfirst — the guard-level cut — then the account `revocations` push, the\ntransport cut. Idempotent and repairing: re-revoking an already-revoked\nbinding retries the push, so a failed transport cut is repaired by\ncalling revoke again. A push failure is honest: `502`, the binding stays\nrevoked, and the message says exactly what did and did not happen.",
+        "description": "The who-contract is the owner gate (the binding's owner — the d2\ndelegator — or an org admin) plus the `deployment-provisioner` service\narm, so the NATS-originated path can clean up what it provisioned.",
+        "operationId": "revoke_deployment_credential",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The deployment id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The credential, revoked — idempotent: an already-revoked credential answers the same state"
+          },
+          "401": {
+            "description": "No or invalid bearer token"
+          },
+          "403": {
+            "description": "Not the owner, an org admin or a deployment provisioner"
+          },
+          "502": {
+            "description": "Revoked in IAM, but the transport revocation could not be pushed; retry to repair"
+          },
+          "503": {
+            "description": "Operator credentials are not configured on this server"
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.deployment_credential.revoke",
+          "access": "signed_in",
+          "resource": {
+            "kind": "DeploymentCredential",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin",
+              "deployment-provisioner"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
     "/v0/nats-credentials": {
       "post": {
         "tags": [
@@ -1303,6 +1499,139 @@
           }
         }
       },
+      "ProvisionRequest": {
+        "type": "object",
+        "description": "A provision request: the launcher-generated deployment id and its\ncoordinates. The owner is derived, never asserted: d1 binds the verified\ncaller (a `deployment-provisioner` service may name the owner it verified\nout of band); d2 derives owner and agent from the delegation alone.",
+        "required": [
+          "deployment_id",
+          "shape"
+        ],
+        "properties": {
+          "delegation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "d2 only: the delegation the agent identity derives from."
+          },
+          "deployment_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The launcher-generated deployment id; bound first-writer-wins."
+          },
+          "owner_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "d1 service path only: the owner the provisioning service verified.\nMust match the delegation's delegator for d2; never an `agent_id`."
+          },
+          "session_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "d2 only: the harness session coordinate the subjects are computed from."
+          },
+          "shape": {
+            "type": "string",
+            "description": "The deployment shape: `d1` or `d2`."
+          }
+        }
+      },
+      "ProvisionResponse": {
+        "type": "object",
+        "description": "A minted deployment credential: the secrets travel to the caller exactly\nonce and are never persisted, logged or audited — the hand-written\n[`Debug`](std::fmt::Debug) redacts them.",
+        "required": [
+          "deployment_id",
+          "user_public_key",
+          "jwt",
+          "seed",
+          "expires_at"
+        ],
+        "properties": {
+          "api_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "d2 only: the agent's API key (`aio_<uuid>_<secret>`) — shown exactly\nonce; the platform never sees an org-admin call for it (ADR-0021 §3)."
+          },
+          "deployment_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The bound deployment id."
+          },
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the user JWT expires."
+          },
+          "jwt": {
+            "type": "string",
+            "description": "The account-signed user JWT."
+          },
+          "seed": {
+            "type": "string",
+            "description": "The user nkey seed — shown exactly once, held in bridge memory only."
+          },
+          "user_public_key": {
+            "type": "string",
+            "description": "The stable user nkey public key (the JWT subject across renewals)."
+          }
+        }
+      },
+      "RenewRequest": {
+        "type": "object",
+        "description": "A renewal request: the possession proof. The current user JWT (expired is\nfine — revocation is the cut) plus the stable-seed signature over\n[`aioverload_iam::nats_creds::renewal_signing_input`]. The JWT and the\nsignature are bearer material inside the proof window: redacted from\n[`Debug`](std::fmt::Debug).",
+        "required": [
+          "jwt",
+          "timestamp",
+          "signature"
+        ],
+        "properties": {
+          "jwt": {
+            "type": "string",
+            "description": "The current user JWT of the deployment."
+          },
+          "signature": {
+            "type": "string",
+            "description": "The base64url nkey signature over the domain-separated\n`deployment_id` + `timestamp` bytes."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The caller's unix timestamp; must sit within the accepted skew."
+          }
+        }
+      },
+      "RenewResponse": {
+        "type": "object",
+        "description": "A renewed credential: a fresh JWT on the same stable user key. No seed —\nthe holder keeps it. The JWT is redacted from [`Debug`](std::fmt::Debug).",
+        "required": [
+          "jwt",
+          "expires_at",
+          "user_public_key"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the fresh JWT expires."
+          },
+          "jwt": {
+            "type": "string",
+            "description": "The fresh account-signed user JWT."
+          },
+          "user_public_key": {
+            "type": "string",
+            "description": "The stable user nkey public key — unchanged across renewals."
+          }
+        }
+      },
       "RolesResponse": {
         "type": "object",
         "description": "The roles a principal holds after a change.",
@@ -1389,6 +1718,10 @@
     {
       "name": "auth",
       "description": "The doors in: exchange, delegations, NATS credentials, command proofs"
+    },
+    {
+      "name": "deployments",
+      "description": "Per-deployment NATS credentials: provision, renew, revoke (ADR-0021)"
     },
     {
       "name": "admin",

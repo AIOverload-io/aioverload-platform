@@ -871,6 +871,17 @@ pub async fn mint_nats_credentials(
     Authenticated(caller): Authenticated,
     Query(target): Query<NatsCredentialsQuery>,
 ) -> Response {
+    // ADR-0021: on an operator-mode deployment the legacy self-signed shape is
+    // invalid — the server refuses it at CONNECT — so minting it would be a
+    // silent lie. The route is honestly retired; the deployment routes are
+    // the credential path. Without an operator the legacy behavior stands
+    // (the non-operator mode).
+    if state.operator.is_some() {
+        return error_json(
+            StatusCode::GONE,
+            "the legacy self-signed mint is retired on operator-mode deployments; use POST /v0/deployment-credentials (ADR-0021)",
+        );
+    }
     let target_id = target.principal_id.unwrap_or(caller.id);
     let row = state.store.principal(target_id).await.unwrap_or_else(|error| {
         tracing::error!(error = %error, principal = %target_id, "the principal could not be loaded");

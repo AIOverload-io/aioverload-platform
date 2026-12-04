@@ -23,8 +23,11 @@
 //! - [`guard`]: the HTTP guard middleware — each route declares its
 //!   action/resource contract; a route without one is denied; every decision
 //!   is audited.
-//! - [`nats_creds`]: scoped NATS credentials — a fresh nkey and an account
-//!   JWT whose subject permissions derive from the principal's scopes.
+//! - [`nats_creds`]: scoped NATS credentials — the legacy self-signed account
+//!   JWT, and the operator-mode user JWT signed by an account signing key;
+//!   both derive their subject permissions from the principal's scopes.
+//! - [`operator`]: operator-mode custody — the account-JWT build/rebuild, the
+//!   least-privilege SYS push with bounded retry, and the bootstrap material.
 //! - [`audit`]: audit events — allow, deny, delegated, revoked — published
 //!   on `iam.v0.audit.*` through the [`aioverload_events`] bus.
 //!
@@ -91,6 +94,7 @@ pub mod audit;
 pub mod authorizer;
 pub mod guard;
 pub mod nats_creds;
+pub mod operator;
 pub mod policy;
 pub mod policy_gen;
 pub mod principal;

@@ -23,6 +23,7 @@ utoipa = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+async-nats = "0.50"
 base64 = { workspace = true }
 cedar-policy = { workspace = true }
 reqwest = { workspace = true }

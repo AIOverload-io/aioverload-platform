@@ -220,6 +220,74 @@ pub struct CedarPolicyRow {
     pub enabled: bool,
 }
 
+/// One deployment-credential binding (ADR-0021): public metadata only —
+/// never a seed, a JWT or an API key.
+#[derive(Debug, sqlx::FromRow)]
+pub struct DeploymentCredentialRow {
+    /// The launcher-generated deployment id (the binding key).
+    pub deployment_id: Uuid,
+    /// The verified owner: the caller (d1) or the delegation's delegator (d2).
+    pub owner_id: Uuid,
+    /// The deployment shape: `d1` or `d2`.
+    pub shape: String,
+    /// d2: the delegation the agent identity derived from.
+    pub delegation_id: Option<Uuid>,
+    /// d2: the agent principal, derived from the delegation.
+    pub agent_id: Option<Uuid>,
+    /// d2: the harness session coordinate the subjects were computed from.
+    pub session_id: Option<Uuid>,
+    /// The stable user nkey public key (the user JWT subject).
+    pub user_public_key: String,
+    /// The exact server-computed publish allow list.
+    pub publish_subjects: Vec<String>,
+    /// The exact server-computed subscribe allow list.
+    pub subscribe_subjects: Vec<String>,
+    /// When the binding was created.
+    pub created_at: DateTime<Utc>,
+    /// The exp of the last minted user JWT — the revocation-pruning horizon.
+    pub expires_at: DateTime<Utc>,
+    /// When the binding was revoked, when it was.
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// A revoked binding, for the account-JWT rebuild.
+#[derive(Debug, sqlx::FromRow)]
+pub struct DeploymentRevocationRow {
+    /// The revoked binding's stable user nkey public key.
+    pub user_public_key: String,
+    /// When the binding was revoked.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// The exp of the last minted user JWT: the entry is pruned once past.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// A new binding to record, with its optional d2 agent API key — written in
+/// one transaction so a failure never leaves a half-provisioned deployment.
+pub struct NewDeploymentCredential {
+    /// The launcher-generated deployment id.
+    pub deployment_id: Uuid,
+    /// The verified owner.
+    pub owner_id: Uuid,
+    /// `d1` or `d2`.
+    pub shape: String,
+    /// d2: the delegation.
+    pub delegation_id: Option<Uuid>,
+    /// d2: the agent principal.
+    pub agent_id: Option<Uuid>,
+    /// d2: the harness session coordinate.
+    pub session_id: Option<Uuid>,
+    /// The stable user nkey public key.
+    pub user_public_key: String,
+    /// The exact publish allow list.
+    pub publish_subjects: Vec<String>,
+    /// The exact subscribe allow list.
+    pub subscribe_subjects: Vec<String>,
+    /// The exp of the minted user JWT.
+    pub expires_at: DateTime<Utc>,
+    /// d2: the agent API key `(id, name, argon2id hash)` — never plaintext.
+    pub api_key: Option<(Uuid, String, String)>,
+}
+
 /// One NATS subject grant of a scope, by direction.
 #[derive(Debug, sqlx::FromRow)]
 pub struct ScopeSubjectRow {
@@ -479,6 +547,139 @@ impl Store {
             .map_err(|e| format!("failed to load the delegation `{id}`: {e}").into())
     }
 
+    /// Records a deployment-credential binding first-writer-wins, with the d2
+    /// agent API key in the same transaction: `true` when this call created
+    /// the binding, `false` on a duplicate deployment id (the caller answers
+    /// a conflict — the minted secrets are dropped, never replayed).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the transaction fails.
+    pub async fn create_deployment_credential(
+        &self,
+        new: &NewDeploymentCredential,
+    ) -> SharedResult<bool> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("failed to open the provisioning transaction: {e}"))?;
+        let inserted = sqlx::query_file!(
+            "queries/deployment_credential_create.sql",
+            new.deployment_id,
+            new.owner_id,
+            new.shape,
+            new.delegation_id,
+            new.agent_id,
+            new.session_id,
+            new.user_public_key,
+            &new.publish_subjects,
+            &new.subscribe_subjects,
+            new.expires_at,
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| format!("failed to record the deployment credential: {e}"))?;
+        if inserted.is_none() {
+            // A duplicate: roll the key back with the binding.
+            tx.rollback()
+                .await
+                .map_err(|e| format!("failed to roll back the duplicate provision: {e}"))?;
+            return Ok(false);
+        }
+        if let Some((key_id, name, hash)) = &new.api_key {
+            let agent_id = new
+                .agent_id
+                .ok_or_else(|| "an agent api key requires the d2 agent id".to_string())?;
+            sqlx::query_file!("queries/api_key_create.sql", key_id, agent_id, name, hash)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| format!("failed to store the agent api key: {e}"))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| format!("failed to commit the provisioning transaction: {e}"))?;
+        Ok(true)
+    }
+
+    /// Loads one deployment-credential binding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn deployment_credential(
+        &self,
+        deployment_id: Uuid,
+    ) -> SharedResult<Option<DeploymentCredentialRow>> {
+        sqlx::query_file_as!(
+            DeploymentCredentialRow,
+            "queries/deployment_credential_get.sql",
+            deployment_id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            format!("failed to load the deployment credential `{deployment_id}`: {e}").into()
+        })
+    }
+
+    /// Revokes one deployment-credential binding, first writer wins: the
+    /// revocation time when this call revoked it, `None` when it was already
+    /// revoked — a duplicate call is an idempotent no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn revoke_deployment_credential(
+        &self,
+        deployment_id: Uuid,
+    ) -> SharedResult<Option<DateTime<Utc>>> {
+        let revoked = sqlx::query_file!("queries/deployment_credential_revoke.sql", deployment_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| {
+                format!("failed to revoke the deployment credential `{deployment_id}`: {e}")
+            })?;
+        Ok(revoked.and_then(|row| row.revoked_at))
+    }
+
+    /// Records the fresh JWT exp at renewal; `false` when the binding was
+    /// revoked concurrently — the renewal must then fail.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn touch_deployment_credential_expiry(
+        &self,
+        deployment_id: Uuid,
+        expires_at: DateTime<Utc>,
+    ) -> SharedResult<bool> {
+        let touched = sqlx::query_file!(
+            "queries/deployment_credential_touch_expiry.sql",
+            deployment_id,
+            expires_at
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("failed to record the renewal of `{deployment_id}`: {e}"))?;
+        Ok(touched.is_some())
+    }
+
+    /// Every revoked binding, for the account-JWT rebuild.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn deployment_revocations(&self) -> SharedResult<Vec<DeploymentRevocationRow>> {
+        sqlx::query_file_as!(
+            DeploymentRevocationRow,
+            "queries/deployment_credential_revocations.sql"
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("failed to list the deployment revocations: {e}").into())
+    }
+
     /// Loads one delegation as the introspection route surfaces it.
     ///
     /// # Errors
@@ -719,6 +920,21 @@ impl aioverload_iam::resource::AttributeResolver for Store {
                     Ok(Some(aioverload_iam::ResourceAttributes::owned_by([
                         row.delegator_id,
                         row.agent_id,
+                    ])))
+                }
+                // A deployment credential's owner is the verified owner the
+                // binding recorded — the caller (d1) or the delegation's
+                // delegator (d2) — resolved fresh from the store, never from
+                // client input.
+                "DeploymentCredential" => {
+                    let id: Uuid = id
+                        .parse()
+                        .map_err(|_| format!("the resource id `{id}` is not a uuid"))?;
+                    let Some(row) = self.deployment_credential(id).await? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(aioverload_iam::ResourceAttributes::owned_by([
+                        row.owner_id
                     ])))
                 }
                 other => {

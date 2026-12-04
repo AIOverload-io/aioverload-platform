@@ -21,7 +21,7 @@ use aioverload_iam::guard::RouteContract;
 use aioverload_shared::SharedResult;
 use utoipa::OpenApi;
 
-use crate::{admin, http};
+use crate::{admin, deployment_credentials, http};
 
 /// The extension key carrying each route's action/resource contract.
 pub const CONTRACT_EXTENSION: &str = "x-aioverload-contract";
@@ -42,6 +42,9 @@ pub const CONTRACT_EXTENSION: &str = "x-aioverload-contract";
         http::revoke_delegation,
         http::mint_nats_credentials,
         http::mint_command_proof,
+        deployment_credentials::provision_deployment_credential,
+        deployment_credentials::renew_deployment_credential,
+        deployment_credentials::revoke_deployment_credential,
         admin::list_principals,
         admin::create_principal,
         admin::read_principal,
@@ -58,6 +61,10 @@ pub const CONTRACT_EXTENSION: &str = "x-aioverload-contract";
         http::NatsCredentialsResponse,
         http::CommandProofRequest,
         http::CommandProofResponse,
+        deployment_credentials::ProvisionRequest,
+        deployment_credentials::ProvisionResponse,
+        deployment_credentials::RenewRequest,
+        deployment_credentials::RenewResponse,
         admin::PrincipalSummary,
         admin::CreatePrincipalRequest,
         admin::PrincipalDetail,
@@ -71,6 +78,7 @@ pub const CONTRACT_EXTENSION: &str = "x-aioverload-contract";
     )),
     tags(
         (name = "auth", description = "The doors in: exchange, delegations, NATS credentials, command proofs"),
+        (name = "deployments", description = "Per-deployment NATS credentials: provision, renew, revoke (ADR-0021)"),
         (name = "admin", description = "Principal, role and API-key administration, the audit query"),
     )
 )]
@@ -184,8 +192,8 @@ mod tests {
         let contracts = contracts()?;
         assert_eq!(
             contracts.len(),
-            12,
-            "the twelve planned endpoints carry twelve contracts"
+            15,
+            "the fifteen planned endpoints carry fifteen contracts"
         );
         for contract in &contracts {
             assert!(!contract.action.is_empty(), "{:?}", contract.path);
@@ -213,6 +221,9 @@ mod tests {
                 "POST /v0/command-proofs",
                 "POST /v0/delegations",
                 "POST /v0/delegations/{id}/revoke",
+                "POST /v0/deployment-credentials",
+                "POST /v0/deployment-credentials/{id}/renew",
+                "POST /v0/deployment-credentials/{id}/revoke",
                 "POST /v0/nats-credentials",
                 "POST /v0/principals",
                 "POST /v0/principals/{id}/roles",
@@ -225,17 +236,25 @@ mod tests {
     #[test]
     fn public_routes_are_declared_public() -> SharedResult<()> {
         let contracts = contracts()?;
+        let public: Vec<&str> = contracts
+            .iter()
+            .filter(|contract| contract.access == aioverload_iam::guard::Access::Public)
+            .map(|contract| contract.path.as_str())
+            .collect();
+        // The exchange must work before anyone is authenticated; the renewal
+        // authenticates by possession proof (ADR-0021 §4).
+        assert_eq!(
+            public,
+            [
+                "/v0/deployment-credentials/{id}/renew",
+                "/v0/tokens/exchange"
+            ]
+        );
         let exchange = contracts
             .iter()
             .find(|contract| contract.path == "/v0/tokens/exchange")
             .expect("the exchange route is declared");
         assert_eq!(exchange.access, aioverload_iam::guard::Access::Public);
-        assert!(
-            contracts
-                .iter()
-                .filter(|contract| contract.path != "/v0/tokens/exchange")
-                .all(|contract| contract.access == aioverload_iam::guard::Access::SignedIn)
-        );
         Ok(())
     }
 

@@ -188,6 +188,138 @@ fn default_creds_ttl() -> u64 {
     86_400
 }
 
+/// A config secret: deserialized from the plain string, never rendered —
+/// `Debug` prints `<redacted>`.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RedactedSeed(pub String);
+
+impl std::fmt::Debug for RedactedSeed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// Operator-mode deployment credentials (ADR-0021). When this section is
+/// absent the server runs in legacy mode: the `/v0/deployment-credentials`
+/// routes answer honestly that operator credentials are not configured, and
+/// the legacy self-signed mint keeps its historical behavior. When present,
+/// the legacy mint is retired and the deployment routes are live.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OperatorConfig {
+    /// The operator-mode NATS URL the account claims are pushed to.
+    pub url: String,
+    /// The platform account public key every deployment user belongs to.
+    pub account_public_key: String,
+    /// The account signing seed: signs the deployment user JWTs.
+    pub account_signing_seed: RedactedSeed,
+    /// The operator seed: signs the account JWT rebuilds, nothing else.
+    pub operator_seed: RedactedSeed,
+    /// The SYS account seed: mints the least-privilege push users.
+    pub sys_account_seed: RedactedSeed,
+    /// How long a deployment user JWT lives, in seconds.
+    #[serde(default = "default_deployment_user_ttl")]
+    pub user_ttl_seconds: u64,
+    /// Account-push retries after the first attempt.
+    #[serde(default = "default_push_retries")]
+    pub push_retries: u32,
+    /// Delay between account-push attempts, in milliseconds.
+    #[serde(default = "default_push_retry_delay_ms")]
+    pub push_retry_delay_ms: u64,
+    /// How many renewal attempts each origin IP may make per minute.
+    #[serde(default = "default_renew_rate_limit")]
+    pub renew_rate_limit_per_minute: u32,
+    /// The accepted clock skew of a renewal proof timestamp, in seconds.
+    #[serde(default = "default_renew_max_skew")]
+    pub renew_max_skew_seconds: i64,
+}
+
+/// The default deployment user JWT ttl: fifteen minutes (ADR-0019 §4).
+fn default_deployment_user_ttl() -> u64 {
+    900
+}
+
+/// The default account-push retry count.
+fn default_push_retries() -> u32 {
+    3
+}
+
+/// The default account-push retry delay: half a second.
+fn default_push_retry_delay_ms() -> u64 {
+    500
+}
+
+/// The default renewal rate limit.
+fn default_renew_rate_limit() -> u32 {
+    30
+}
+
+/// The default renewal proof clock skew: five minutes.
+fn default_renew_max_skew() -> i64 {
+    300
+}
+
+impl OperatorConfig {
+    /// Builds the validated runtime custody and settings — at boot, never on
+    /// the request path.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the invalid setting; never echoes a seed.
+    pub fn build(&self) -> SharedResult<OperatorState> {
+        let custody = aioverload_iam::operator::OperatorCustody::new(
+            &self.account_public_key,
+            &self.account_signing_seed.0,
+            &self.operator_seed.0,
+            &self.sys_account_seed.0,
+        )?;
+        if self.user_ttl_seconds == 0
+            || chrono::Duration::from_std(Duration::from_secs(self.user_ttl_seconds)).is_err()
+        {
+            return Err(format!(
+                "operator.user_ttl_seconds = {} is out of range; a deployment user JWT lives at least one second",
+                self.user_ttl_seconds
+            )
+            .into());
+        }
+        if self.renew_max_skew_seconds < 0 {
+            return Err("operator.renew_max_skew_seconds must not be negative".into());
+        }
+        Ok(OperatorState {
+            url: self.url.clone(),
+            custody,
+            user_ttl: Duration::from_secs(self.user_ttl_seconds),
+            push_retries: self.push_retries,
+            push_retry_delay: Duration::from_millis(self.push_retry_delay_ms),
+            renew_max_skew_seconds: self.renew_max_skew_seconds,
+            renew_rate: RateLimiter::new(self.renew_rate_limit_per_minute.max(1)),
+            push_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+}
+
+/// The runtime operator state: the validated custody, the renewal limiter
+/// and the push serialization.
+pub struct OperatorState {
+    /// The operator-mode NATS URL the account claims are pushed to.
+    pub url: String,
+    /// The validated key custody.
+    pub custody: aioverload_iam::operator::OperatorCustody,
+    /// How long a deployment user JWT lives.
+    pub user_ttl: Duration,
+    /// Account-push retries after the first attempt.
+    pub push_retries: u32,
+    /// Delay between account-push attempts.
+    pub push_retry_delay: Duration,
+    /// The accepted clock skew of a renewal proof timestamp, in seconds.
+    pub renew_max_skew_seconds: i64,
+    /// The renewal rate limiter.
+    pub renew_rate: RateLimiter,
+    /// Serializes the account-JWT rebuild+push so two concurrent revocations
+    /// cannot lose one revocation between the database read and the push.
+    pub push_lock: tokio::sync::Mutex<()>,
+}
+
 /// Command proof configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommandProofConfig {
@@ -260,6 +392,9 @@ pub struct Config {
     /// NATS credentials minting.
     #[serde(default)]
     pub nats_creds: NatsCredsConfig,
+    /// Operator-mode deployment credentials (ADR-0021); absent = legacy mode.
+    #[serde(default)]
+    pub operator: Option<OperatorConfig>,
     /// Command proofs.
     #[serde(default)]
     pub command_proof: CommandProofConfig,
@@ -326,6 +461,11 @@ impl Config {
                 self.command_proof.max_ttl_seconds
             )
             .into());
+        }
+        // The operator section must build: a broken custody fails the boot,
+        // never a request.
+        if let Some(operator) = &self.operator {
+            operator.build()?;
         }
         Ok(())
     }
@@ -438,6 +578,8 @@ pub struct AppState {
     pub hasher: aioverload_iam::apikey::KeyHasher,
     /// The exchange rate limiter.
     pub rate: RateLimiter,
+    /// The operator-mode deployment credentials state; `None` = legacy mode.
+    pub operator: Option<Arc<OperatorState>>,
 }
 
 impl AppState {
@@ -449,6 +591,7 @@ impl AppState {
         tokens: Arc<TokenAuthority>,
         policies: Arc<PolicyStore>,
         audit: Arc<ServerAudit>,
+        operator: Option<Arc<OperatorState>>,
     ) -> Self {
         let authorizer = Arc::new(Authorizer::new(policies.clone()));
         let rate = RateLimiter::new(config.exchange.rate_limit_per_minute.max(1));
@@ -461,6 +604,7 @@ impl AppState {
             audit,
             hasher: aioverload_iam::apikey::KeyHasher::new(),
             rate,
+            operator,
         }
     }
 }

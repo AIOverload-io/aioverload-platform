@@ -40,6 +40,20 @@ permit(principal,
     resource is AiOverload::Delegation)
 when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
 
+// iam.deployment_credential.provision
+@id("iam.deployment_credential.provision")
+permit(principal,
+    action == AiOverload::Action::"iam.deployment_credential.provision",
+    resource is AiOverload::DeploymentCredential)
+when { principal.roles.contains("org-admin") || principal.roles.contains("deployment-provisioner") || resource.id == principal.id };
+
+// iam.deployment_credential.revoke
+@id("iam.deployment_credential.revoke")
+permit(principal,
+    action == AiOverload::Action::"iam.deployment_credential.revoke",
+    resource is AiOverload::DeploymentCredential)
+when { principal.roles.contains("org-admin") || principal.roles.contains("deployment-provisioner") || resource.owner.contains(principal.id) };
+
 // iam.nats.mint
 @id("iam.nats.mint")
 permit(principal,

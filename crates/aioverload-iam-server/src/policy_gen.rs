@@ -79,15 +79,19 @@ mod tests {
     }
 
     #[test]
-    fn the_document_generates_a_schema_and_twelve_policies() -> SharedResult<()> {
+    fn the_document_generates_a_schema_and_fifteen_actions() -> SharedResult<()> {
         let contracts = crate::openapi::contracts()?;
         let generated = generate(&contracts)?;
         // one action per contract, one policy per signed-in contract
         let actions = generated.schema[NAMESPACE]["actions"]
             .as_object()
             .expect("the actions section is an object");
-        assert_eq!(actions.len(), 12);
-        assert_eq!(generated.policies.len(), 11, "the exchange is public");
+        assert_eq!(actions.len(), 15);
+        assert_eq!(
+            generated.policies.len(),
+            13,
+            "the exchange and the renewal are public"
+        );
 
         // The delegation read is owner-gated: its kind declares the owner
         // attribute and its policy carries the owner clause.
@@ -123,6 +127,42 @@ mod tests {
             ),
             "the revoke policy joins the admin and owner arms: {revoke:?}"
         );
+
+        // The deployment credential revoke is owner-gated with the service
+        // arm: the binding's owner (the d2 delegator), an org admin, or the
+        // least-privilege deployment provisioner (ADR-0021).
+        let credential = generated.schema[NAMESPACE]["entityTypes"]["DeploymentCredential"]
+            .as_object()
+            .expect("the DeploymentCredential entity type");
+        assert!(
+            credential["shape"]["attributes"]
+                .as_object()
+                .expect("the DeploymentCredential shape")
+                .contains_key("owner"),
+            "the binding kind declares the owner attribute: {credential:?}"
+        );
+        let revoke = generated
+            .policies
+            .iter()
+            .find(|policy| policy.id == "iam.deployment_credential.revoke")
+            .expect("the credential revoke policy");
+        assert!(
+            revoke
+                .cedar
+                .contains("principal.roles.contains(\"deployment-provisioner\")")
+                && revoke
+                    .cedar
+                    .contains("resource.owner.contains(principal.id)"),
+            "the revoke policy joins the service, admin and owner arms: {revoke:?}"
+        );
+        // The renewal is public: an action, never a policy.
+        assert!(
+            generated
+                .policies
+                .iter()
+                .all(|policy| policy.id != "iam.deployment_credential.renew"),
+            "the possession-proved renewal has no Cedar policy"
+        );
         Ok(())
     }
 
@@ -156,7 +196,7 @@ mod tests {
         let generated = generate(&contracts)?;
         let store = aioverload_iam::policy::PolicyStore::new();
         store.reload(&generated.schema, &generated.policies)?;
-        assert_eq!(store.snapshot().policy_count(), 11);
+        assert_eq!(store.snapshot().policy_count(), 13);
         Ok(())
     }
 

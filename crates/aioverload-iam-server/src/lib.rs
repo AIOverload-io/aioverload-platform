@@ -1,6 +1,7 @@
 //! The deployable IAM API: token exchange, delegations, NATS credentials,
-//! command proofs, principal, role and API-key administration, the audit
-//! query — all behind the guard, deny by default — plus the committed
+//! command proofs, per-deployment credentials (provision, possession renewal,
+//! revocation — ADR-0021), principal, role and API-key administration, the
+//! audit query — all behind the guard, deny by default — plus the committed
 //! OpenAPI contract and the Cedar policy generator that turns route
 //! contracts into the authorization data.
 //!
@@ -11,6 +12,7 @@
 
 pub mod admin;
 pub mod db;
+pub mod deployment_credentials;
 pub mod http;
 pub mod openapi;
 pub mod policy_gen;
@@ -78,7 +80,7 @@ pub fn build_guard(state: &AppState) -> SharedResult<Arc<Guard>> {
     ))
 }
 
-/// The whole API behind the guard: the twelve planned routes plus the public
+/// The whole API behind the guard: the fifteen planned routes plus the public
 /// OpenAPI document. A route mounted here without a declared contract is
 /// denied by the guard before any handler logic runs.
 ///
@@ -119,6 +121,18 @@ pub fn router_with_extra(
         .route(
             "/v0/command-proofs",
             axum::routing::post(http::mint_command_proof),
+        )
+        .route(
+            "/v0/deployment-credentials",
+            axum::routing::post(deployment_credentials::provision_deployment_credential),
+        )
+        .route(
+            "/v0/deployment-credentials/{id}/renew",
+            axum::routing::post(deployment_credentials::renew_deployment_credential),
+        )
+        .route(
+            "/v0/deployment-credentials/{id}/revoke",
+            axum::routing::post(deployment_credentials::revoke_deployment_credential),
         )
         .route("/v0/principals", get(admin::list_principals))
         .route(

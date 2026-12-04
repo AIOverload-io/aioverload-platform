@@ -1,0 +1,160 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT deployment_id, owner_id, shape, delegation_id, agent_id, session_id,\n       user_public_key, publish_subjects, subscribe_subjects, created_at,\n       expires_at, revoked_at\nFROM deployment_credentials\nWHERE deployment_id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "deployment_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_credentials",
+            "name": "deployment_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_credentials",
+            "name": "owner_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "shape",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployment_credentials",
+            "name": "shape"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "delegation_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_credentials",
+            "name": "delegation_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "agent_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_credentials",
+            "name": "agent_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "session_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "deployment_credentials",
+            "name": "session_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "user_public_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployment_credentials",
+            "name": "user_public_key"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "publish_subjects",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "deployment_credentials",
+            "name": "publish_subjects"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "subscribe_subjects",
+        "type_info": "TextArray",
+        "origin": {
+          "Table": {
+            "table": "deployment_credentials",
+            "name": "subscribe_subjects"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "deployment_credentials",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "deployment_credentials",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "revoked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "deployment_credentials",
+            "name": "revoked_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "c2d4e0ee977446026dad0ef956b9edf1ba05a1419bf3e10c7713ab6b0f1fc92d"
+}
