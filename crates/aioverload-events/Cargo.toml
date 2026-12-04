@@ -12,6 +12,7 @@ async-nats = "0.50.0"
 chrono = { version = "0.4.45", features = ["serde"] }
 futures = "0.3.34"
 futures-timer = "3.0.4"
+nkeys = "0.4"
 schemars = { version = "1.2.3", features = ["uuid1", "chrono04"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
@@ -22,6 +23,7 @@ uuid = { version = "1.26.1", features = ["v7", "serde"] }
 aioverload-iam = { git = "https://github.com/AIOverload-io/aioverload-iam.git" }
 aioverload-iam-server = { git = "https://github.com/AIOverload-io/aioverload-iam.git" }
 axum = { version = "0.8", features = ["json"] }
+base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 testcontainers = "0.27.3"
 testcontainers-modules = { version = "0.15.0", features = ["nats"] }

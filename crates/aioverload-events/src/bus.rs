@@ -3,11 +3,13 @@
 //! [`EventBus::connect`] is the only entry point to NATS in the platform. It accepts a
 //! plain URL for local development and, through [`BusOptions`], everything a
 //! production service needs — the nkeys credentials file that IAM issues per
-//! principal, so subject-scoped credentials plug in without touching this crate, and
-//! an explicit user/password pair for servers with static credentials or an
+//! principal, so subject-scoped credentials plug in without touching this crate, an
+//! explicit user/password pair for servers with static credentials or an
 //! `authorization` block (the async-nats client ignores `user:password` userinfo in
 //! the URL, so the pair is a first-class option, validated at connect time and never
-//! logged).
+//! logged), and an in-memory [`AuthCredential`] for operator-mode (account JWT)
+//! servers, whose material a renewal loop can swap at runtime so a client dropped at
+//! JWT expiry recovers on reconnect without a rebuild or a file.
 //!
 //! Reconnects are handled by the client itself: it reconnects indefinitely with backoff
 //! and re-establishes subscriptions, buffering publishes while disconnected. The
@@ -25,6 +27,7 @@
 //!   consumer's payload type, each with the concrete subject it arrived on.
 
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use aioverload_shared::tracing;
@@ -61,6 +64,74 @@ pub struct InitialConnectRetry {
     pub delay: Duration,
 }
 
+/// An in-memory NATS authentication credential for operator-mode (account JWT)
+/// servers: the current user JWT plus the user nkey seed that signs the server
+/// nonce.
+///
+/// The handle is cheap to clone and every clone shares the same slot: the
+/// credential owner (for example a bridge renewal loop) swaps in a fresh JWT
+/// with [`AuthCredential::update`] and every later connect attempt — the
+/// async-nats auth callback runs on each one, reconnects included —
+/// authenticates with the current material. A client dropped at JWT expiry
+/// therefore recovers on its own once the slot holds a fresh JWT, with no
+/// client rebuild and nothing written to disk. Neither the JWT nor the seed
+/// ever appears in `Debug`, logs or errors.
+#[derive(Clone)]
+pub struct AuthCredential {
+    material: Arc<RwLock<AuthMaterial>>,
+}
+
+struct AuthMaterial {
+    jwt: String,
+    seed: String,
+}
+
+impl AuthCredential {
+    /// A credential holding the given user JWT and the user nkey seed that
+    /// signs the server nonce.
+    #[must_use]
+    pub fn new(jwt: impl Into<String>, seed: impl Into<String>) -> Self {
+        AuthCredential {
+            material: Arc::new(RwLock::new(AuthMaterial {
+                jwt: jwt.into(),
+                seed: seed.into(),
+            })),
+        }
+    }
+
+    /// Replaces the in-memory material; the next connect attempt uses it.
+    pub fn update(&self, jwt: impl Into<String>, seed: impl Into<String>) {
+        let mut material = self.material.write().unwrap_or_else(|e| e.into_inner());
+        material.jwt = jwt.into();
+        material.seed = seed.into();
+    }
+
+    /// The current material, cloned out of the lock so no guard crosses an
+    /// await point.
+    fn current(&self) -> (String, String) {
+        let material = self.material.read().unwrap_or_else(|e| e.into_inner());
+        (material.jwt.clone(), material.seed.clone())
+    }
+
+    /// Builds the async-nats auth payload for one connect attempt: the current
+    /// JWT plus the server nonce signed with the current seed.
+    fn auth_for(&self, nonce: &[u8]) -> Result<nats::Auth, nats::AuthError> {
+        let (jwt, seed) = self.current();
+        let key_pair = nkeys::KeyPair::from_seed(&seed).map_err(nats::AuthError::new)?;
+        let signature = key_pair.sign(nonce).map_err(nats::AuthError::new)?;
+        let mut auth = nats::Auth::new();
+        auth.jwt = Some(jwt);
+        auth.signature = Some(signature);
+        Ok(auth)
+    }
+}
+
+impl std::fmt::Debug for AuthCredential {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AuthCredential { jwt: <redacted>, seed: <redacted> }")
+    }
+}
+
 /// Options for connecting the bus to NATS.
 ///
 /// Built from a URL with [`BusOptions::new`], then refined with the `with_*` methods:
@@ -90,6 +161,10 @@ pub struct BusOptions {
     ///
     /// [`Debug`]: std::fmt::Debug
     pub password: Option<String>,
+    /// In-memory user JWT credential for operator-mode servers, set through
+    /// [`BusOptions::with_auth_credential`]. Off by default; mutually exclusive
+    /// with `credentials_file` and the user/password pair.
+    pub auth_credential: Option<AuthCredential>,
     /// Client name, used for observability and server-side connection listings.
     pub name: Option<String>,
     /// Timeout for request-reply calls; see [`crate::rpc`].
@@ -107,6 +182,7 @@ impl std::fmt::Debug for BusOptions {
             .field("credentials_file", &self.credentials_file)
             .field("username", &self.username)
             .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .field("auth_credential", &self.auth_credential)
             .field("name", &self.name)
             .field("request_timeout", &self.request_timeout)
             .field("initial_connect_retry", &self.initial_connect_retry)
@@ -124,6 +200,7 @@ impl BusOptions {
             credentials_file: None,
             username: None,
             password: None,
+            auth_credential: None,
             name: None,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             initial_connect_retry: None,
@@ -134,6 +211,19 @@ impl BusOptions {
     #[must_use]
     pub fn with_credentials_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.credentials_file = Some(path.into());
+        self
+    }
+
+    /// Sets the in-memory user JWT credential for an operator-mode (account
+    /// resolver) server. The async-nats auth callback reads the current
+    /// material on every connect attempt, so updating the credential after a
+    /// drop at JWT expiry lets the same client reconnect — no rebuild, no
+    /// credentials file, nothing on disk. Mutually exclusive with
+    /// [`BusOptions::with_credentials_file`] and
+    /// [`BusOptions::with_user_and_password`]; off by default.
+    #[must_use]
+    pub fn with_auth_credential(mut self, credential: AuthCredential) -> Self {
+        self.auth_credential = Some(credential);
         self
     }
 
@@ -183,6 +273,17 @@ impl BusOptions {
     /// Validates the credential fields and returns the user/password pair to
     /// authenticate with, if any. Errors name the problem, never the secret.
     fn credentials(&self) -> SharedResult<Option<(&str, &str)>> {
+        if self.auth_credential.is_some()
+            && (self.credentials_file.is_some()
+                || self.username.is_some()
+                || self.password.is_some())
+        {
+            return Err(
+                "ambiguous NATS credentials: an auth credential cannot be combined \
+                        with a credentials file or a user/password pair; choose one"
+                    .into(),
+            );
+        }
         match (&self.username, &self.password) {
             (Some(username), Some(password)) => {
                 if self.credentials_file.is_some() {
@@ -264,9 +365,21 @@ impl EventBus {
                 user_password = user_password.is_some(),
                 "connecting to NATS"
             );
-            let mut nats_options = nats::ConnectOptions::new()
-                .request_timeout(Some(options.request_timeout))
-                .max_reconnects(None);
+            let mut nats_options = match &options.auth_credential {
+                // The auth callback runs on every connect attempt, reconnects
+                // included, so a credential refreshed in memory after a drop
+                // at JWT expiry is picked up without rebuilding the client.
+                Some(credential) => {
+                    let credential = credential.clone();
+                    nats::ConnectOptions::with_auth_callback(move |nonce| {
+                        let credential = credential.clone();
+                        async move { credential.auth_for(&nonce) }
+                    })
+                }
+                None => nats::ConnectOptions::new(),
+            }
+            .request_timeout(Some(options.request_timeout))
+            .max_reconnects(None);
             if let Some(name) = &options.name {
                 nats_options = nats_options.name(name);
             }
@@ -644,5 +757,101 @@ mod tests {
             message.contains("after 1 retries"),
             "the retry ran (the dial error is not an auth refusal): {message}"
         );
+    }
+
+    #[test]
+    fn the_auth_credential_debug_is_redacted() {
+        let credential = AuthCredential::new("jwt-bearer-value", "SU-seed-value");
+        let debug = format!("{credential:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains("jwt-bearer-value"), "{debug}");
+        assert!(!debug.contains("SU-seed-value"), "{debug}");
+
+        let options = BusOptions::new("nats://127.0.0.1:4222").with_auth_credential(credential);
+        let debug = format!("{options:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains("jwt-bearer-value"), "{debug}");
+        assert!(!debug.contains("SU-seed-value"), "{debug}");
+    }
+
+    #[test]
+    fn an_auth_credential_excludes_every_other_credential() {
+        let credential = AuthCredential::new("jwt", "seed");
+        assert!(
+            BusOptions::new("nats://127.0.0.1:4222")
+                .with_auth_credential(credential.clone())
+                .credentials()
+                .expect("an auth credential alone is valid")
+                .is_none()
+        );
+
+        let with_file = BusOptions::new("nats://127.0.0.1:4222")
+            .with_auth_credential(credential.clone())
+            .with_credentials_file("/run/secrets/nats.creds");
+        let error = with_file
+            .credentials()
+            .expect_err("credential and file together");
+        assert!(error.to_string().contains("ambiguous"), "{error}");
+
+        let with_pair = BusOptions::new("nats://127.0.0.1:4222")
+            .with_auth_credential(credential)
+            .with_user_and_password("bridge", PASSWORD);
+        let error = with_pair
+            .credentials()
+            .expect_err("credential and pair together");
+        assert!(error.to_string().contains("ambiguous"), "{error}");
+        assert!(!error.to_string().contains(PASSWORD), "{error}");
+    }
+
+    #[tokio::test]
+    async fn connect_rejects_an_ambiguous_auth_credential_before_dialing() {
+        // Port 1 is never a NATS server: reaching it would surface a connection
+        // error, so the validation message proves the check ran first.
+        let error = EventBus::connect(
+            BusOptions::new("nats://127.0.0.1:1")
+                .with_auth_credential(AuthCredential::new("jwt", "seed"))
+                .with_user_and_password("bridge", PASSWORD),
+        )
+        .await
+        .err()
+        .expect("ambiguous credentials must fail before dialing");
+        assert!(error.to_string().contains("ambiguous"), "{error}");
+        assert!(!error.to_string().contains(PASSWORD), "{error}");
+    }
+
+    #[test]
+    fn the_auth_callback_signs_with_the_current_material() {
+        let user = nkeys::KeyPair::new_user();
+        let seed = user.seed().expect("a user seed");
+        let credential = AuthCredential::new("jwt-one", seed.clone());
+
+        let auth = credential.auth_for(b"nonce-one").expect("auth payload");
+        assert_eq!(auth.jwt.as_deref(), Some("jwt-one"));
+        let verifier = nkeys::KeyPair::from_public_key(&user.public_key()).expect("user key");
+        verifier
+            .verify(b"nonce-one", &auth.signature.clone().expect("a signature"))
+            .expect("the nonce signature verifies against the user key");
+
+        // After an update the very next attempt uses the new material.
+        let renewed = nkeys::KeyPair::new_user();
+        let renewed_seed = renewed.seed().expect("a renewed user seed");
+        credential.update("jwt-two", renewed_seed);
+        let auth = credential.auth_for(b"nonce-two").expect("auth payload");
+        assert_eq!(auth.jwt.as_deref(), Some("jwt-two"));
+        let verifier =
+            nkeys::KeyPair::from_public_key(&renewed.public_key()).expect("renewed user key");
+        verifier
+            .verify(b"nonce-two", &auth.signature.clone().expect("a signature"))
+            .expect("the renewed signature verifies against the renewed key");
+    }
+
+    #[test]
+    fn a_bad_seed_fails_the_auth_callback_without_leaking_it() {
+        let credential = AuthCredential::new("jwt", "not-a-seed");
+        let error = credential
+            .auth_for(b"nonce")
+            .err()
+            .expect("a bad seed must fail the auth payload");
+        assert!(!error.to_string().contains("not-a-seed"), "{error}");
     }
 }
