@@ -128,12 +128,24 @@ pub struct BridgeConfig {
     pub nats_url: Secret,
     /// The NATS user for user/password authentication, set together with
     /// `nats_password` — the explicit path, because async-nats ignores
-    /// `user:password` URL userinfo. The bridge's scoped credential
-    /// (ADR-0019 §4) rides these.
+    /// `user:password` URL userinfo. The legacy/dev alternative to the
+    /// per-deployment JWT (ADR-0021): kept for stacks without an operator.
     pub nats_user: Option<String>,
     /// The NATS password, paired with `nats_user`. Memory only, redacted
     /// from `Debug`.
     pub nats_password: Option<Secret>,
+    /// The deployment's account-signed user JWT (ADR-0021), injected at
+    /// composition — the production bus credential. Memory only, redacted
+    /// from `Debug`; the renewal loop swaps fresh JWTs into the shared
+    /// in-memory credential, never onto disk.
+    pub nats_jwt: Option<Secret>,
+    /// The stable user nkey seed paired with `nats_jwt`: signs the server
+    /// nonce at every connect and the possession proof at every renewal.
+    /// Memory only, redacted from `Debug`.
+    pub nats_seed: Option<Secret>,
+    /// When `nats_jwt` expires — the renewal schedule is derived from it
+    /// (renew at half-life). Required with the JWT.
+    pub nats_jwt_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     /// The platform token public key (base64) the guard verifies proofs
     /// with.
     pub token_public_key: String,
@@ -181,6 +193,9 @@ impl fmt::Debug for BridgeConfig {
             .field("nats_url", &redact_nats_url(self.nats_url.expose()))
             .field("nats_user", &self.nats_user)
             .field("nats_password", &self.nats_password.as_ref().map(|_| "***"))
+            .field("nats_jwt", &self.nats_jwt.as_ref().map(|_| "***"))
+            .field("nats_seed", &self.nats_seed.as_ref().map(|_| "***"))
+            .field("nats_jwt_expires_at", &self.nats_jwt_expires_at)
             .field("token_public_key", &self.token_public_key)
             .field("stream", &self.stream)
             .field("evt_stream", &self.evt_stream)
@@ -280,6 +295,17 @@ impl BridgeConfig {
             nats_url: Secret::new(required("BRIDGE_NATS_URL")?),
             nats_user: optional("BRIDGE_NATS_USER"),
             nats_password: optional("BRIDGE_NATS_PASSWORD").map(Secret::new),
+            nats_jwt: optional("BRIDGE_NATS_JWT").map(Secret::new),
+            nats_seed: optional("BRIDGE_NATS_SEED").map(Secret::new),
+            nats_jwt_expires_at: optional("BRIDGE_NATS_JWT_EXPIRES_AT")
+                .map(|value| {
+                    value.parse::<chrono::DateTime<chrono::Utc>>().map_err(|e| {
+                        format!(
+                            "the `BRIDGE_NATS_JWT_EXPIRES_AT` environment variable is not an RFC 3339 timestamp: {e}"
+                        )
+                    })
+                })
+                .transpose()?,
             token_public_key: required("BRIDGE_TOKEN_PUBLIC_KEY")?,
             stream: optional("BRIDGE_STREAM").unwrap_or_else(|| DEFAULT_STREAM.to_string()),
             evt_stream: optional("BRIDGE_EVT_STREAM")
@@ -347,6 +373,26 @@ impl BridgeConfig {
                 "`BRIDGE_NATS_USER` and `BRIDGE_NATS_PASSWORD` must be set together".into(),
             );
         }
+        // the per-deployment JWT credential (ADR-0021): JWT, seed and expiry
+        // travel together, and the legacy static pair is the alternative,
+        // never a companion
+        let jwt_parts = [
+            self.nats_jwt.is_some(),
+            self.nats_seed.is_some(),
+            self.nats_jwt_expires_at.is_some(),
+        ];
+        if jwt_parts.iter().any(|part| *part) && !jwt_parts.iter().all(|part| *part) {
+            return Err(
+                "`BRIDGE_NATS_JWT`, `BRIDGE_NATS_SEED` and `BRIDGE_NATS_JWT_EXPIRES_AT` must be set together"
+                    .into(),
+            );
+        }
+        if self.nats_jwt.is_some() && self.nats_user.is_some() {
+            return Err(
+                "the per-deployment JWT (`BRIDGE_NATS_JWT`) and the legacy static pair (`BRIDGE_NATS_USER`/`BRIDGE_NATS_PASSWORD`) are alternatives — set one, never both"
+                    .into(),
+            );
+        }
         if self.boot_retries > 0 && self.boot_retry_delay.is_zero() {
             return Err(
                 "a positive `BRIDGE_BOOT_RETRIES` needs a non-zero `BRIDGE_BOOT_RETRY_DELAY_MS`"
@@ -360,6 +406,7 @@ impl BridgeConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
 
     /// A D2 config, for the redaction tests.
     fn d2_config() -> BridgeConfig {
@@ -376,6 +423,9 @@ mod tests {
             nats_url: Secret::new("nats://bridge-a:s3cr3t-password@nats:4222"),
             nats_user: Some("bridge-a".to_string()),
             nats_password: Some(Secret::new("s3cr3t-password")),
+            nats_jwt: None,
+            nats_seed: None,
+            nats_jwt_expires_at: None,
             token_public_key: "cHVibGljLWtleQ==".to_string(),
             stream: DEFAULT_STREAM.to_string(),
             evt_stream: DEFAULT_EVT_STREAM.to_string(),
@@ -478,6 +528,58 @@ mod tests {
         config.nats_user = None;
         config.nats_password = None;
         assert!(config.validate().is_ok(), "no credential at all is valid");
+    }
+
+    /// The per-deployment JWT credential (ADR-0021): JWT, seed and expiry
+    /// travel together, and the legacy static pair is an alternative, never
+    /// a companion.
+    #[test]
+    fn the_jwt_credential_is_validated() {
+        let jwt_config = || {
+            let mut config = d2_config();
+            config.nats_user = None;
+            config.nats_password = None;
+            config.nats_jwt = Some(Secret::new("eyJhbGciOiJqd3QifQ.test.jwt"));
+            config.nats_seed = Some(Secret::new("SUATESTSEED"));
+            config.nats_jwt_expires_at = Some(Utc::now() + chrono::Duration::minutes(15));
+            config
+        };
+        assert!(jwt_config().validate().is_ok(), "the full triple validates");
+
+        let mut config = jwt_config();
+        config.nats_seed = None;
+        assert!(config.validate().is_err(), "a JWT without its seed fails");
+        let mut config = jwt_config();
+        config.nats_jwt_expires_at = None;
+        assert!(
+            config.validate().is_err(),
+            "a JWT without its expiry fails — the renewal schedule needs it"
+        );
+        let mut config = jwt_config();
+        config.nats_user = Some("bridge-a".to_string());
+        config.nats_password = Some(Secret::new("s3cr3t-password"));
+        assert!(
+            config.validate().is_err(),
+            "the JWT and the legacy pair are mutually exclusive"
+        );
+    }
+
+    /// The JWT and the seed never appear in Debug output.
+    #[test]
+    fn the_jwt_credential_is_redacted() {
+        let mut config = d2_config();
+        config.nats_user = None;
+        config.nats_password = None;
+        config.nats_jwt = Some(Secret::new("eyJhbGciOiJqd3QifQ.test.jwt"));
+        config.nats_seed = Some(Secret::new("SUATESTSEED"));
+        config.nats_jwt_expires_at = Some(Utc::now() + chrono::Duration::minutes(15));
+        let rendered = format!("{config:?}");
+        assert!(!rendered.contains("eyJhbGciOiJqd3QifQ"), "{rendered}");
+        assert!(!rendered.contains("SUATESTSEED"), "{rendered}");
+        assert!(
+            rendered.contains("nats_jwt_expires_at"),
+            "the expiry is no secret and stays visible: {rendered}"
+        );
     }
 
     /// The normal configuration opts into the bounded boot retry: a bridge

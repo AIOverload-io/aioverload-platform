@@ -696,3 +696,555 @@ async fn a_zero_boot_delay_is_rejected_before_any_attempt() -> TestResult<()> {
     );
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// The bus credential (ADR-0021): the possession-proof renewal loop over the
+// events crate's shared in-memory AuthCredential.
+// ---------------------------------------------------------------------------
+
+use aioverload_bridge::credentials::BusCredentialManager;
+use aioverload_events::bus::AuthCredential;
+use futures::StreamExt;
+
+/// One renewal the fake iam saw. The timestamp and signature are verified
+/// at request time (the fake enforces the real contract); only the
+/// presented JWT is kept for later assertions.
+#[derive(Clone, Debug)]
+struct SeenRenewal {
+    /// The presented current JWT.
+    jwt: String,
+}
+
+/// How the renewal fake mints the fresh JWT.
+enum RenewMint {
+    /// Real account-signed user JWTs from the operator custody.
+    Real {
+        /// The operator custody (the test holds the platform's keys).
+        custody: Arc<aioverload_iam::operator::OperatorCustody>,
+        /// The binding's owner.
+        owner_id: Uuid,
+        /// The binding's exact subjects.
+        scope: aioverload_iam::nats_creds::NatsScope,
+        /// The fresh JWT's lifetime.
+        ttl: Duration,
+    },
+}
+
+/// The renewal fake's shared state.
+struct RenewFakeState {
+    /// Every renewal seen, in order.
+    renewals: Mutex<Vec<SeenRenewal>>,
+    /// Every renewal *attempt*, refused ones included — the backoff tests
+    /// count attempts, not only successes.
+    attempts: Mutex<usize>,
+    /// Refuse the next N renewal attempts (403), deterministically.
+    refuse_next: Mutex<usize>,
+    /// Refuse renewals (403 — the revoked/invalid shape) while now < t.
+    refuse_until: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    /// The binding's stable user public key: the presented JWT must name it
+    /// and the possession proof must verify against it — the fake enforces
+    /// the real contract, so its 200 is the proof the bridge signed right.
+    user_public_key: String,
+    /// The fresh-JWT mint.
+    mint: RenewMint,
+}
+
+/// The fake iam of the renewal route:
+/// `POST /v0/deployment-credentials/:id/renew`, honoring the
+/// possession-proof contract for real.
+struct RenewFakeIam {
+    /// The base URL.
+    base: String,
+    /// The shared state.
+    state: Arc<RenewFakeState>,
+    /// The serving task.
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RenewFakeIam {
+    /// Boots the fake on an ephemeral port.
+    async fn boot(user_public_key: &str, mint: RenewMint) -> TestResult<Self> {
+        use axum::extract::{Path, State};
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use axum::{Json, Router};
+
+        let state = Arc::new(RenewFakeState {
+            renewals: Mutex::new(Vec::new()),
+            attempts: Mutex::new(0),
+            refuse_next: Mutex::new(0),
+            refuse_until: Mutex::new(None),
+            user_public_key: user_public_key.to_string(),
+            mint,
+        });
+
+        async fn renew(
+            State(state): State<Arc<RenewFakeState>>,
+            Path(id): Path<Uuid>,
+            Json(body): Json<Value>,
+        ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+            let jwt = body["jwt"].as_str().unwrap_or_default().to_string();
+            let timestamp = body["timestamp"].as_i64().unwrap_or_default();
+            let signature = body["signature"].as_str().unwrap_or_default().to_string();
+            *state.attempts.lock().unwrap_or_else(|p| p.into_inner()) += 1;
+            {
+                let mut refuse_next = state.refuse_next.lock().unwrap_or_else(|p| p.into_inner());
+                if *refuse_next > 0 {
+                    *refuse_next -= 1;
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        Json(json!({ "error": "the possession proof is invalid or stale" })),
+                    ));
+                }
+            }
+            if let Some(until) = *state.refuse_until.lock().unwrap_or_else(|p| p.into_inner())
+                && chrono::Utc::now() < until
+            {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "the possession proof is invalid or stale" })),
+                ));
+            }
+            // the real contract: the JWT names the binding's key, and the
+            // proof verifies against it
+            let names_key = aioverload_iam::nats_creds::decode_jwt_claims(&jwt)
+                .ok()
+                .and_then(|claims| claims["sub"].as_str().map(str::to_string))
+                .is_some_and(|sub| sub == state.user_public_key);
+            let proof_valid = aioverload_iam::nats_creds::verify_renewal_proof(
+                &state.user_public_key,
+                id,
+                timestamp,
+                &signature,
+            )
+            .is_ok();
+            if !names_key || !proof_valid {
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "the possession proof is invalid or stale" })),
+                ));
+            }
+            state
+                .renewals
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(SeenRenewal { jwt });
+            let (jwt, expires_at) = match &state.mint {
+                RenewMint::Real {
+                    custody,
+                    owner_id,
+                    scope,
+                    ttl,
+                } => {
+                    let minted = custody
+                        .mint_deployment_user(
+                            *owner_id,
+                            aioverload_iam::nats_creds::UserIdentity::Public(
+                                &state.user_public_key,
+                            ),
+                            scope,
+                            *ttl,
+                        )
+                        .map_err(|e| {
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({ "error": e.to_string() })),
+                            )
+                        })?;
+                    (minted.user_jwt, minted.expires_at)
+                }
+            };
+            Ok(Json(json!({
+                "jwt": jwt,
+                "expires_at": expires_at,
+                "user_public_key": state.user_public_key,
+            })))
+        }
+
+        let app = Router::new()
+            .route("/v0/deployment-credentials/{id}/renew", post(renew))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok(RenewFakeIam {
+            base: format!("http://{addr}"),
+            state,
+            task,
+        })
+    }
+
+    /// Every renewal the fake saw.
+    fn renewals(&self) -> Vec<SeenRenewal> {
+        self.state
+            .renewals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    /// How many renewal attempts the fake saw, refused ones included.
+    fn attempt_count(&self) -> usize {
+        *self
+            .state
+            .attempts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Refuses renewals until the given instant (the expired-JWT path: the
+    /// cut lands first, the renewal after it must still work).
+    fn refuse_until(&self, until: chrono::DateTime<chrono::Utc>) {
+        *self
+            .state
+            .refuse_until
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(until);
+    }
+
+    /// Refuses the next N renewal attempts, deterministically.
+    fn refuse_next(&self, count: usize) {
+        *self
+            .state
+            .refuse_next
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = count;
+    }
+}
+
+impl Drop for RenewFakeIam {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// A provisioned test credential: the custody, the stable identity, the
+/// initial JWT and its expiry.
+struct TestDeploymentCredential {
+    /// The operator custody (the test holds the platform's keys).
+    custody: Arc<aioverload_iam::operator::OperatorCustody>,
+    /// The binding's owner.
+    owner_id: Uuid,
+    /// The binding's exact subjects.
+    scope: aioverload_iam::nats_creds::NatsScope,
+    /// The stable user public key.
+    user_public_key: String,
+    /// The stable user seed.
+    user_seed: String,
+    /// The initial user JWT.
+    user_jwt: String,
+    /// When the initial JWT expires.
+    expires_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Mints one deployment credential with the real operator custody — no
+/// server involved; the mint is pure.
+fn mint_test_credential(ttl: Duration) -> TestResult<TestDeploymentCredential> {
+    let material = aioverload_iam::operator::generate_bootstrap()?;
+    let custody = Arc::new(material.custody()?);
+    let owner_id = Uuid::now_v7();
+    let scope = aioverload_iam::nats_creds::NatsScope::empty()
+        .publishing("bridge.v0.deployment.>.evt.>")
+        .subscribing("bridge.v0.deployment.>.cmd.>");
+    let minted = custody.mint_deployment_user(
+        owner_id,
+        aioverload_iam::nats_creds::UserIdentity::Fresh,
+        &scope,
+        ttl,
+    )?;
+    Ok(TestDeploymentCredential {
+        custody,
+        owner_id,
+        scope,
+        user_public_key: minted.user_public_key,
+        user_seed: minted.user_seed.expect("a fresh mint carries the seed"),
+        user_jwt: minted.user_jwt,
+        expires_at: minted.expires_at,
+    })
+}
+
+/// A renewal presents the current JWT and a possession proof the real
+/// verifier accepts, and the next renewal presents the fresh JWT — the
+/// manager tracks the rotated credential.
+#[tokio::test]
+async fn the_bus_credential_renews_with_a_possession_proof() -> TestResult<()> {
+    let credential = mint_test_credential(Duration::from_secs(60))?;
+    let fake = RenewFakeIam::boot(
+        &credential.user_public_key,
+        RenewMint::Real {
+            custody: credential.custody.clone(),
+            owner_id: credential.owner_id,
+            scope: credential.scope.clone(),
+            ttl: Duration::from_secs(3600),
+        },
+    )
+    .await?;
+    let slot = AuthCredential::new(credential.user_jwt.clone(), credential.user_seed.clone());
+    let client = IamClient::new(
+        &fake.base,
+        Duration::from_millis(500),
+        Duration::from_millis(1000),
+    )?;
+    let manager = BusCredentialManager::new(
+        client,
+        Uuid::now_v7(),
+        slot,
+        Secret::new(credential.user_seed.clone()),
+        &credential.user_jwt,
+        credential.expires_at,
+    );
+
+    manager.renew_once().await?;
+    let renewed_expiry = manager.expires_at();
+    assert!(
+        renewed_expiry > credential.expires_at,
+        "the fresh JWT's later expiry replaces the schedule: {renewed_expiry} vs {}",
+        credential.expires_at
+    );
+    let seen = fake.renewals();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0].jwt, credential.user_jwt,
+        "the first renewal presents the initial JWT"
+    );
+
+    // the second renewal presents the fresh JWT — the manager tracks the
+    // rotated credential (the same update the shared slot received)
+    manager.renew_once().await?;
+    let seen = fake.renewals();
+    assert_eq!(seen.len(), 2);
+    assert_ne!(
+        seen[1].jwt, credential.user_jwt,
+        "the second renewal presents the renewed JWT, not the initial one"
+    );
+    Ok(())
+}
+
+/// A refused renewal keeps the current JWT and the loop retries after a
+/// bounded backoff until iam serves again — the credential never rotates on
+/// a failure.
+#[tokio::test]
+async fn a_refused_renewal_keeps_the_current_jwt_and_the_loop_retries() -> TestResult<()> {
+    let credential = mint_test_credential(Duration::from_secs(4))?;
+    let fake = RenewFakeIam::boot(
+        &credential.user_public_key,
+        RenewMint::Real {
+            custody: credential.custody.clone(),
+            owner_id: credential.owner_id,
+            scope: credential.scope.clone(),
+            ttl: Duration::from_secs(3600),
+        },
+    )
+    .await?;
+    // the first half-life renewal is refused deterministically; the loop
+    // backs off and a later retry succeeds
+    fake.refuse_next(1);
+    let slot = AuthCredential::new(credential.user_jwt.clone(), credential.user_seed.clone());
+    let client = IamClient::new(
+        &fake.base,
+        Duration::from_millis(500),
+        Duration::from_millis(1000),
+    )?;
+    let manager = BusCredentialManager::new(
+        client,
+        Uuid::now_v7(),
+        slot,
+        Secret::new(credential.user_seed.clone()),
+        &credential.user_jwt,
+        credential.expires_at,
+    );
+    let renewal = manager.spawn_renewal();
+
+    wait_for(
+        "the retried renewal to succeed",
+        Duration::from_secs(15),
+        || !fake.renewals().is_empty() && manager.expires_at() > credential.expires_at,
+    )
+    .await?;
+    let seen = fake.renewals();
+    assert!(
+        fake.attempt_count() >= 2,
+        "the loop retried after the refusal: {} attempt(s)",
+        fake.attempt_count()
+    );
+    assert!(
+        seen.iter()
+            .all(|renewal| renewal.jwt == credential.user_jwt),
+        "the successful renewal presented the initial JWT — a refusal never rotated it"
+    );
+    renewal.abort();
+    Ok(())
+}
+
+/// The real recovery: on an operator-mode server the expired JWT's
+/// connection is cut by the server; the renewal loop — refused until after
+/// the expiry, so the cut really lands — renews with the expired JWT
+/// (expired-but-unrevoked may renew, ADR-0021 §4) and the same bus recovers
+/// through the shared in-memory slot. No rebuild, nothing on disk.
+#[tokio::test]
+async fn the_bus_recovers_from_an_expired_disconnect_through_a_renewal() -> TestResult<()> {
+    let docker = bollard::Docker::connect_with_defaults()
+        .map_err(|e| format!("no container engine: {e}"))?
+        .negotiate_version()
+        .await
+        .map_err(|e| format!("no engine version: {e}"))?;
+    let mut cleanup = Cleanup::new(docker.clone());
+
+    let material = aioverload_iam::operator::generate_bootstrap()?;
+    let custody = Arc::new(material.custody()?);
+    let resolver_dir = "/tmp/nats-resolver";
+    let nats = start_operator_nats(
+        &docker,
+        &format!("bridge-test-operator-{}", Uuid::now_v7().simple()),
+        &material.render_server_config(resolver_dir),
+        resolver_dir,
+        &[(
+            material.sys_account_public_key.clone(),
+            material.sys_account_jwt.clone(),
+        )],
+    )
+    .await?;
+    cleanup.track(&nats.name);
+    let nats_url = format!("nats://127.0.0.1:{}", nats.port);
+
+    // the platform account joins the resolver, as production provisioning
+    // pushes it
+    let account_jwt = custody.build_account_jwt(&std::collections::BTreeMap::new())?;
+    aioverload_iam::operator::push_account_jwt(
+        &nats_url,
+        &custody,
+        &account_jwt,
+        3,
+        Duration::from_millis(200),
+    )
+    .await?;
+
+    // the deployment credential: six seconds of life
+    let owner_id = Uuid::now_v7();
+    let deployment_id = Uuid::now_v7();
+    let scope = aioverload_iam::nats_creds::NatsScope::empty()
+        .publishing("spike.v0.>")
+        .subscribing("spike.v0.>");
+    let minted = custody.mint_deployment_user(
+        owner_id,
+        aioverload_iam::nats_creds::UserIdentity::Fresh,
+        &scope,
+        Duration::from_secs(6),
+    )?;
+    let user_seed = minted
+        .user_seed
+        .clone()
+        .expect("a fresh mint carries the seed");
+
+    // the renewal fake refuses until two seconds past the initial expiry:
+    // the server cuts the connection first, and the successful renewal
+    // presents the expired JWT
+    let fake = RenewFakeIam::boot(
+        &minted.user_public_key,
+        RenewMint::Real {
+            custody: custody.clone(),
+            owner_id,
+            scope: scope.clone(),
+            ttl: Duration::from_secs(3600),
+        },
+    )
+    .await?;
+    fake.refuse_until(minted.expires_at + chrono::Duration::seconds(2));
+
+    let slot = AuthCredential::new(minted.user_jwt.clone(), user_seed.clone());
+    let bus = aioverload_events::EventBus::connect(
+        aioverload_events::BusOptions::new(&nats_url).with_auth_credential(slot.clone()),
+    )
+    .await?;
+    let filter = aioverload_events::subject::SubjectFilter::new("spike.v0.>")?;
+    let mut events = bus.subscribe::<serde_json::Value>(&filter).await?;
+    let subject = aioverload_events::subject::Subject::new(
+        "spike",
+        aioverload_events::subject::Version::V0,
+        "ping",
+    )?;
+    bus.publish(
+        &subject,
+        &aioverload_events::EventEnvelope::new("test", serde_json::json!({ "n": 1 })),
+    )
+    .await?;
+    tokio::time::timeout(Duration::from_secs(10), events.next())
+        .await
+        .expect("the pre-expiry publish arrives")
+        .expect("the stream stays open")?;
+
+    let client = IamClient::new(
+        &fake.base,
+        Duration::from_millis(500),
+        Duration::from_millis(1000),
+    )?;
+    let manager = BusCredentialManager::new(
+        client,
+        deployment_id,
+        slot,
+        Secret::new(user_seed),
+        &minted.user_jwt,
+        minted.expires_at,
+    );
+    let renewal = manager.spawn_renewal();
+
+    // the server cuts the expired connection
+    wait_for(
+        "the server to close the expired connection",
+        Duration::from_secs(20),
+        || bus.connection_state() != async_nats::connection::State::Connected,
+    )
+    .await?;
+    // the renewal with the expired JWT lands; the same bus recovers
+    wait_for(
+        "the bus to recover through the renewed credential",
+        Duration::from_secs(30),
+        || bus.connection_state() == async_nats::connection::State::Connected,
+    )
+    .await?;
+    bus.publish(
+        &subject,
+        &aioverload_events::EventEnvelope::new("test", serde_json::json!({ "n": 2 })),
+    )
+    .await?;
+    let received = tokio::time::timeout(Duration::from_secs(10), events.next())
+        .await
+        .expect("the post-recovery publish arrives")
+        .expect("the stream survives the reconnect")?;
+    assert_eq!(received.envelope.payload["n"], 2);
+
+    let seen = fake.renewals();
+    assert!(
+        seen.iter().any(|renewal| renewal.jwt == minted.user_jwt),
+        "the successful renewal presented the expired initial JWT"
+    );
+    renewal.abort();
+    Ok(())
+}
+
+/// The manager's Debug never prints the JWT or the seed.
+#[test]
+fn the_bus_credential_manager_debug_redacts_everything() {
+    let credential = mint_test_credential(Duration::from_secs(60)).expect("the mint");
+    let slot = AuthCredential::new(credential.user_jwt.clone(), credential.user_seed.clone());
+    let client = IamClient::new(
+        "http://127.0.0.1:8080",
+        Duration::from_millis(100),
+        Duration::from_millis(100),
+    )
+    .expect("the client builds");
+    let manager = BusCredentialManager::new(
+        client,
+        Uuid::now_v7(),
+        slot,
+        Secret::new(credential.user_seed.clone()),
+        &credential.user_jwt,
+        credential.expires_at,
+    );
+    let rendered = format!("{manager:?}");
+    assert!(!rendered.contains(&credential.user_jwt), "{rendered}");
+    assert!(!rendered.contains(&credential.user_seed), "{rendered}");
+    assert!(rendered.contains("***"), "the redaction marker shows");
+}

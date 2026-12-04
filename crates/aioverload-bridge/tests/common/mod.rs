@@ -207,6 +207,103 @@ pub async fn wait_nats_ready(addr: &str) -> TestResult<()> {
     Err(format!("the NATS server at {addr} never became ready: {last}").into())
 }
 
+/// Starts an operator-mode NATS (ADR-0021): the rendered server config and
+/// the resolver-seed account JWTs upload into the scratch image before
+/// start (no shell in it — the tar pattern), the client port published for
+/// the in-process probes. `resolver_dir` is the config's resolver directory;
+/// each `(account_public_key, account_jwt)` pair lands in it as
+/// `<public_key>.jwt`, exactly the full-resolver layout.
+pub async fn start_operator_nats(
+    docker: &bollard::Docker,
+    name: &str,
+    config: &str,
+    resolver_dir: &str,
+    resolver_seed_jwts: &[(String, String)],
+) -> TestResult<Container> {
+    let mut pull = docker.create_image(
+        Some(
+            bollard::query_parameters::CreateImageOptionsBuilder::default()
+                .from_image(NATS_IMAGE)
+                .build(),
+        ),
+        None,
+        None,
+    );
+    while let Some(progress) = pull.next().await {
+        progress.map_err(|e| format!("pulling {NATS_IMAGE} failed: {e}"))?;
+    }
+    docker
+        .create_container(
+            Some(
+                bollard::query_parameters::CreateContainerOptionsBuilder::default()
+                    .name(name)
+                    .build(),
+            ),
+            bollard::models::ContainerCreateBody {
+                image: Some(NATS_IMAGE.into()),
+                cmd: Some(vec!["--config".into(), "/nats.conf".into()]),
+                host_config: Some(bollard::models::HostConfig {
+                    port_bindings: Some(
+                        std::iter::once((
+                            "4222/tcp".to_string(),
+                            Some(vec![bollard::models::PortBinding {
+                                host_ip: Some("127.0.0.1".into()),
+                                host_port: None,
+                            }]),
+                        ))
+                        .collect(),
+                    ),
+                    ..bollard::models::HostConfig::default()
+                }),
+                ..bollard::models::ContainerCreateBody::default()
+            },
+        )
+        .await
+        .map_err(|e| format!("creating the operator NATS container failed: {e}"))?;
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut append = |path: &str, content: &str| -> TestResult<()> {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, path, content.as_bytes())?;
+        Ok(())
+    };
+    append("nats.conf", config)?;
+    let resolver_prefix = resolver_dir.trim_start_matches('/');
+    for (public_key, jwt) in resolver_seed_jwts {
+        append(&format!("{resolver_prefix}/{public_key}.jwt"), jwt)?;
+    }
+    let archive = builder.into_inner()?;
+    docker
+        .upload_to_container(
+            name,
+            Some(
+                bollard::query_parameters::UploadToContainerOptionsBuilder::default()
+                    .path("/")
+                    .build(),
+            ),
+            bollard::body_full(bytes::Bytes::from(archive)),
+        )
+        .await
+        .map_err(|e| format!("uploading the NATS config failed: {e}"))?;
+    docker.start_container(name, None).await?;
+    let inspect = docker.inspect_container(name, None).await?;
+    let port = inspect
+        .network_settings
+        .as_ref()
+        .and_then(|settings| settings.ports.clone())
+        .and_then(|ports| ports.get("4222/tcp").cloned())
+        .and_then(|bindings| bindings.and_then(|bindings| bindings.first().cloned()))
+        .and_then(|binding| binding.host_port)
+        .ok_or("the operator NATS container has no published port")?;
+    wait_nats_ready(&format!("127.0.0.1:{port}")).await?;
+    Ok(Container {
+        name: name.to_string(),
+        port,
+    })
+}
+
 /// One readiness attempt: dial, read the first line, expect the INFO
 /// banner the server sends before any auth.
 async fn nats_info_banner(addr: &str) -> Result<(), String> {
@@ -358,6 +455,10 @@ pub async fn boot_iam_with_token_ttl(
         Arc::new(authority),
         policies,
         iam_audit,
+        // legacy mode: the deployment-credential routes answer honestly
+        // unconfigured — the bridge's renewal tests drive a contract-honoring
+        // fake, and the real operator-mode iam is the launcher slice's stack
+        None,
     ));
     let contracts = aioverload_iam_server::openapi::contracts()?;
     let generated = policy_gen::generate(&contracts)?;

@@ -31,6 +31,7 @@
 
 use std::sync::Arc;
 
+use aioverload_events::bus::AuthCredential;
 use aioverload_shared::SharedResult;
 use aioverload_shared::cli::CommonArgs;
 use aioverload_shared::tracing;
@@ -73,15 +74,39 @@ async fn run() -> SharedResult<()> {
     tracing::info!(config = ?config, "the bridge configuration loaded");
 
     // the event backbone is mandatory: the command face, the emitted
-    // events and the audit trail all travel on it. The scoped credential
-    // rides the explicit user/password pair when the composition injected
-    // one (async-nats ignores URL userinfo — the pair is the only path).
-    // The initial connect rides the bounded boot retry: the bridge may be
-    // composed before its bus networking is wired.
+    // events and the audit trail all travel on it. The per-deployment
+    // account-signed user JWT (ADR-0021) rides the events crate's shared
+    // in-memory credential — the auth callback reads the current material
+    // on every connect attempt, so the renewal loop's swap recovers a
+    // dropped client with no rebuild. The legacy static pair
+    // (`BRIDGE_NATS_USER`/`BRIDGE_NATS_PASSWORD`) remains the explicit
+    // dev/alternative path for stacks without an operator (async-nats
+    // ignores URL userinfo — the pair is the only legacy path).
     let mut bus_options = aioverload_events::BusOptions::new(config.nats_url.expose().to_string())
         .with_name(face::SERVICE)
         .with_initial_connect_retry(config.boot_retries, config.boot_retry_delay);
-    if let (Some(user), Some(password)) = (&config.nats_user, &config.nats_password) {
+    let mut bus_credential_manager = None;
+    if let (Some(jwt), Some(seed), Some(expires_at)) = (
+        &config.nats_jwt,
+        &config.nats_seed,
+        config.nats_jwt_expires_at,
+    ) {
+        let credential = AuthCredential::new(jwt.expose().to_string(), seed.expose().to_string());
+        bus_options = bus_options.with_auth_credential(credential.clone());
+        let manager = credentials::BusCredentialManager::new(
+            credentials::IamClient::new(
+                &config.iam_url,
+                config.iam_connect_timeout,
+                config.iam_timeout,
+            )?,
+            config.deployment_id,
+            credential,
+            seed.clone(),
+            jwt.expose(),
+            expires_at,
+        );
+        bus_credential_manager = Some(manager);
+    } else if let (Some(user), Some(password)) = (&config.nats_user, &config.nats_password) {
         bus_options = bus_options.with_user_and_password(user.clone(), password.expose());
     }
     let bus = aioverload_events::EventBus::connect(bus_options)
@@ -125,6 +150,12 @@ async fn run() -> SharedResult<()> {
 
     // the relay of the configured shape
     let mut tasks = Vec::new();
+    // the bus is up: the per-deployment credential renews at half-life from
+    // here on — a client dropped at JWT expiry recovers through the shared
+    // in-memory slot, no rebuild, nothing on disk (ADR-0021 §6)
+    if let Some(manager) = &bus_credential_manager {
+        tasks.push(manager.spawn_renewal());
+    }
     let relay = match config.shape {
         Shape::D1 => {
             let relay = relay::AgentRelay::new(

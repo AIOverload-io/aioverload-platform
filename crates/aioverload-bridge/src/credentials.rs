@@ -37,6 +37,7 @@ use std::fmt;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
+use aioverload_events::bus::AuthCredential;
 use aioverload_events::command::{BoxFuture, ProofMinter};
 use aioverload_events::subject::Subject;
 use aioverload_shared::SharedResult;
@@ -261,6 +262,49 @@ impl IamClient {
             .json::<MintedProof>()
             .await
             .map_err(|e| format!("the proof mint answer does not parse: {e}").into())
+    }
+
+    /// Renews the deployment's bus credential through iam's **public**
+    /// possession-proof route (ADR-0021 §4): the current JWT plus the
+    /// stable-seed signature authenticate — no bearer, so a D1 bridge (which
+    /// holds no IAM API key) renews exactly like a D2 one. An
+    /// expired-but-unrevoked JWT may renew; revocation is the cut.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when iam refuses (a revoked credential, a stale or
+    /// invalid proof) or cannot be reached. The error never carries the JWT,
+    /// the seed or the signature.
+    pub async fn renew_deployment_credential(
+        &self,
+        deployment_id: Uuid,
+        jwt: &str,
+        timestamp: i64,
+        signature: &str,
+    ) -> SharedResult<RenewedBusCredential> {
+        let url = self
+            .base
+            .join(&format!("v0/deployment-credentials/{deployment_id}/renew"))
+            .map_err(|e| format!("the iam renewal URL does not build: {e}"))?;
+        let response = self
+            .http
+            .post(url)
+            .json(&RenewBusRequest {
+                jwt,
+                timestamp,
+                signature,
+            })
+            .send()
+            .await
+            .map_err(|e| format!("the credential renewal could not reach iam: {e}"))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("the credential renewal was refused ({status})").into());
+        }
+        response
+            .json::<RenewedBusCredential>()
+            .await
+            .map_err(|e| format!("the credential renewal answer does not parse: {e}").into())
     }
 }
 
@@ -523,6 +567,227 @@ impl ProofMinter for TokenManager {
                 .mint_proof(&self.token(), &subject.to_string(), payload_hash, None)
                 .await?;
             Ok(minted.proof)
+        })
+    }
+}
+
+/// A renewed bus credential, as iam's public renewal route answers it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RenewedBusCredential {
+    /// The fresh account-signed user JWT.
+    pub jwt: String,
+    /// When the fresh JWT expires.
+    pub expires_at: DateTime<Utc>,
+    /// The stable user nkey public key — unchanged across renewals.
+    pub user_public_key: String,
+}
+
+/// The renewal request of the public possession-proof route (ADR-0021 §4).
+#[derive(Debug, Clone, Serialize)]
+struct RenewBusRequest<'a> {
+    /// The current user JWT (expired is fine — revocation is the cut).
+    jwt: &'a str,
+    /// The caller's unix timestamp, within the server's accepted skew.
+    timestamp: i64,
+    /// The base64url stable-seed signature over the domain-separated
+    /// deployment id and timestamp.
+    signature: &'a str,
+}
+
+/// The current bus credential's schedule — the JWT itself lives in the
+/// events [`AuthCredential`] slot and in this struct's `jwt` for the next
+/// renewal's presentation; neither is ever printed.
+#[derive(Clone)]
+struct CurrentBusCredential {
+    /// The current user JWT, presented at the next renewal.
+    jwt: String,
+    /// When the current JWT was issued (the renewal's answer time).
+    issued_at: DateTime<Utc>,
+    /// When the current JWT expires.
+    expires_at: DateTime<Utc>,
+}
+
+impl fmt::Debug for CurrentBusCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CurrentBusCredential")
+            .field("jwt", &"***")
+            .field("issued_at", &self.issued_at)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// The deployment's bus credential in memory (ADR-0021): the account-signed
+/// user JWT and its stable seed ride the events crate's shared
+/// [`AuthCredential`] slot, so the bus's auth callback reads the current
+/// material on every connect attempt — a client dropped at JWT expiry
+/// recovers on its own once the slot holds a fresh JWT, with no rebuild and
+/// nothing on disk. The renewal loop re-mints at half-life through iam's
+/// **public** possession-proof route: the current JWT plus a stable-seed
+/// signature authenticate, so a D1 bridge still holds no IAM API key. The
+/// D2 harness-proof credential ([`TokenManager`]) is a separate instrument,
+/// unchanged.
+pub struct BusCredentialManager {
+    /// The iam client.
+    client: IamClient,
+    /// The deployment the credential belongs to.
+    deployment_id: Uuid,
+    /// The shared in-memory credential the bus authenticates with.
+    credential: AuthCredential,
+    /// The stable user nkey seed — signs nonces and renewal proofs.
+    seed: Secret,
+    /// The current JWT and its schedule.
+    current: RwLock<CurrentBusCredential>,
+}
+
+impl fmt::Debug for BusCredentialManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BusCredentialManager")
+            .field("client", &self.client)
+            .field("deployment_id", &self.deployment_id)
+            .field("credential", &self.credential)
+            .field("seed", &"***")
+            .field(
+                "current",
+                &self
+                    .current
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()),
+            )
+            .finish()
+    }
+}
+
+impl BusCredentialManager {
+    /// Builds the manager over the injected material: the shared credential
+    /// slot the bus already authenticates with, the stable seed, the initial
+    /// JWT (presented at the first renewal) and its expiry (the renewal
+    /// schedule derives from it).
+    #[must_use]
+    pub fn new(
+        client: IamClient,
+        deployment_id: Uuid,
+        credential: AuthCredential,
+        seed: Secret,
+        initial_jwt: &str,
+        expires_at: DateTime<Utc>,
+    ) -> Arc<Self> {
+        Arc::new(BusCredentialManager {
+            client,
+            deployment_id,
+            credential,
+            seed,
+            current: RwLock::new(CurrentBusCredential {
+                jwt: initial_jwt.to_string(),
+                issued_at: Utc::now(),
+                expires_at,
+            }),
+        })
+    }
+
+    /// When the current JWT expires.
+    #[must_use]
+    pub fn expires_at(&self) -> DateTime<Utc> {
+        self.current
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .expires_at
+    }
+
+    /// When the renewal loop re-mints: half the current JWT's lifetime,
+    /// from its issue.
+    fn renewal_at(&self) -> DateTime<Utc> {
+        let current = self
+            .current
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let lifetime = current.expires_at - current.issued_at;
+        current.issued_at + lifetime / 2
+    }
+
+    /// One renewal: sign the possession proof with the stable seed, present
+    /// the current JWT, and on success swap the fresh JWT into the shared
+    /// slot — the same bus credential, updated in memory. The seed never
+    /// travels; the fresh JWT replaces the old one in the slot only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the proof cannot be built or iam refuses or is
+    /// unreachable — the current JWT stands until it expires, and the loop
+    /// retries after a bounded backoff. The error never carries the JWT or
+    /// the seed.
+    pub async fn renew_once(&self) -> SharedResult<()> {
+        let jwt = self
+            .current
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .jwt
+            .clone();
+        let timestamp = Utc::now().timestamp();
+        let signature = aioverload_iam::nats_creds::sign_renewal_proof(
+            self.seed.expose(),
+            self.deployment_id,
+            timestamp,
+        )?;
+        let renewed = self
+            .client
+            .renew_deployment_credential(self.deployment_id, &jwt, timestamp, &signature)
+            .await?;
+        self.credential
+            .update(renewed.jwt.clone(), self.seed.expose().to_string());
+        *self
+            .current
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = CurrentBusCredential {
+            jwt: renewed.jwt,
+            issued_at: Utc::now(),
+            expires_at: renewed.expires_at,
+        };
+        Ok(())
+    }
+
+    /// Spawns the renewal loop: sleep until half-life, re-mint, repeat. A
+    /// failed renewal keeps the current JWT and retries after a bounded
+    /// backoff; a revoked credential never renews again — the transport cut
+    /// is the server's (ADR-0021 §7), the loop's refusals are logged and
+    /// retried until the process ends. The loop ends when the manager is
+    /// dropped (the task holds a weak reference).
+    pub fn spawn_renewal(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                let wait = (manager.renewal_at() - Utc::now())
+                    .to_std()
+                    .unwrap_or(Duration::ZERO);
+                drop(manager);
+                tokio::time::sleep(wait).await;
+                let Some(manager) = weak.upgrade() else {
+                    return;
+                };
+                match manager.renew_once().await {
+                    Ok(()) => {
+                        tracing::info!(
+                            expires_at = %manager.expires_at(),
+                            "the bus credential renewed its user JWT"
+                        );
+                    }
+                    Err(error) => {
+                        let retry = (manager.expires_at() - Utc::now())
+                            .to_std()
+                            .unwrap_or(Duration::ZERO);
+                        let retry = (retry / 4).max(Duration::from_secs(1));
+                        tracing::warn!(
+                            error = %error,
+                            retry_in = ?retry,
+                            "the bus credential renewal failed; the current JWT stands until it expires"
+                        );
+                        tokio::time::sleep(retry).await;
+                    }
+                }
+            }
         })
     }
 }
