@@ -1,0 +1,183 @@
+{
+  "service": "bridge",
+  "protocol": "aioverload-wire",
+  "protocol_version": 1,
+  "framing": "json-lines",
+  "description": "The one agent-facing wire protocol (ADR-0019 §2): versioned JSON-lines frames over the agent-dialed connection. The agent dials the bridge and opens with `hello`; `message`/`stop` flow bridge → agent, `output`/`done`/`error`/`stopped` flow back. One frame per line; a line over the byte cap, an unknown frame or a version mismatch is a protocol error.",
+  "frame_schema": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "Frame",
+    "description": "One wire frame; see the [module documentation](self) for the protocol.",
+    "oneOf": [
+      {
+        "description": "The agent's first frame: protocol version, deployment id, agent alias.",
+        "type": "object",
+        "properties": {
+          "frame": {
+            "type": "string",
+            "const": "hello"
+          },
+          "protocol": {
+            "description": "The wire protocol version the agent speaks.",
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "deployment_id": {
+            "description": "The deployment the agent was composed into.",
+            "type": "string",
+            "format": "uuid"
+          },
+          "agent": {
+            "description": "The agent alias from the deployment composition.",
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "frame",
+          "protocol",
+          "deployment_id",
+          "agent"
+        ]
+      },
+      {
+        "description": "Bridge → agent: one user message, keyed by the command id.",
+        "type": "object",
+        "properties": {
+          "frame": {
+            "type": "string",
+            "const": "message"
+          },
+          "command_id": {
+            "description": "The platform command this message belongs to.",
+            "type": "string",
+            "format": "uuid"
+          },
+          "content": {
+            "description": "The message text.",
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "frame",
+          "command_id",
+          "content"
+        ]
+      },
+      {
+        "description": "Agent → bridge: one chunk of the turn's output.",
+        "type": "object",
+        "properties": {
+          "frame": {
+            "type": "string",
+            "const": "output"
+          },
+          "command_id": {
+            "description": "The platform command this output belongs to.",
+            "type": "string",
+            "format": "uuid"
+          },
+          "chunk": {
+            "description": "The output chunk.",
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "frame",
+          "command_id",
+          "chunk"
+        ]
+      },
+      {
+        "description": "Agent → bridge: the turn for `command_id` completed.",
+        "type": "object",
+        "properties": {
+          "frame": {
+            "type": "string",
+            "const": "done"
+          },
+          "command_id": {
+            "description": "The platform command that completed.",
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "frame",
+          "command_id"
+        ]
+      },
+      {
+        "description": "Either direction: a turn failure (with the command id) or a protocol\nfailure (without one — the connection closes).",
+        "type": "object",
+        "properties": {
+          "frame": {
+            "type": "string",
+            "const": "error"
+          },
+          "command_id": {
+            "description": "The platform command that failed, when the error belongs to one.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "reason": {
+            "description": "Why it failed.",
+            "type": "string"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "frame",
+          "reason"
+        ]
+      },
+      {
+        "description": "Bridge → agent: gracefully stop the turn for `command_id`.",
+        "type": "object",
+        "properties": {
+          "frame": {
+            "type": "string",
+            "const": "stop"
+          },
+          "command_id": {
+            "description": "The platform command to stop.",
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "frame",
+          "command_id"
+        ]
+      },
+      {
+        "description": "Agent → bridge: the turn for `command_id` stopped.",
+        "type": "object",
+        "properties": {
+          "frame": {
+            "type": "string",
+            "const": "stopped"
+          },
+          "command_id": {
+            "description": "The platform command that stopped.",
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "frame",
+          "command_id"
+        ]
+      }
+    ]
+  }
+}

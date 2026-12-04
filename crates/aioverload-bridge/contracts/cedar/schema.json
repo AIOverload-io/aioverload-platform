@@ -1,0 +1,182 @@
+{
+  "AiOverload": {
+    "commonTypes": {
+      "RequestContext": {
+        "type": "Record",
+        "attributes": {
+          "actor_id": {
+            "type": "String"
+          },
+          "actor_kind": {
+            "type": "String"
+          },
+          "source": {
+            "type": "String"
+          },
+          "method": {
+            "type": "String"
+          },
+          "path": {
+            "type": "String"
+          }
+        }
+      }
+    },
+    "entityTypes": {
+      "Human": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "name": {
+              "type": "String"
+            },
+            "kind": {
+              "type": "String"
+            },
+            "roles": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "scopes": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "disabled": {
+              "type": "Boolean"
+            },
+            "delegator_id": {
+              "type": "String",
+              "required": false
+            }
+          }
+        }
+      },
+      "Machine": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "name": {
+              "type": "String"
+            },
+            "kind": {
+              "type": "String"
+            },
+            "roles": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "scopes": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "disabled": {
+              "type": "Boolean"
+            },
+            "delegator_id": {
+              "type": "String",
+              "required": false
+            }
+          }
+        }
+      },
+      "Agent": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "name": {
+              "type": "String"
+            },
+            "kind": {
+              "type": "String"
+            },
+            "roles": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "scopes": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "disabled": {
+              "type": "Boolean"
+            },
+            "delegator_id": {
+              "type": "String",
+              "required": false
+            }
+          }
+        }
+      },
+      "BridgeDeployment": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "owner": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              },
+              "required": false
+            }
+          }
+        }
+      }
+    },
+    "actions": {
+      "bridge.deployments.message": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "BridgeDeployment"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "bridge.deployments.stop": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "BridgeDeployment"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      }
+    }
+  }
+}
