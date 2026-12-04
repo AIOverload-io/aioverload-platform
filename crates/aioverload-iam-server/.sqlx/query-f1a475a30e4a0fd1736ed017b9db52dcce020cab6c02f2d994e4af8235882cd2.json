@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Whether any principal holds the org-admin role yet.\nSELECT EXISTS (\n    SELECT 1 FROM principal_roles WHERE role = 'org-admin'\n) AS has_admin\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "has_admin",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f1a475a30e4a0fd1736ed017b9db52dcce020cab6c02f2d994e4af8235882cd2"
+}

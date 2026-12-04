@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Grant scopes to a principal; unknown scopes fail the foreign key.\nINSERT INTO principal_scopes (principal_id, scope)\nSELECT $1::uuid, s\nFROM unnest($2::text[]) AS s\nON CONFLICT DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "651819005d5a3ce6e678f1b9a84ec3922b3bba9b73d293e42cd6ced2c9f6132b"
+}

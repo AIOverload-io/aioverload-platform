@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Every revoked binding, for the account-JWT rebuild: the entry stays while\n-- the last minted JWT (expires_at) could still be unexpired, and is pruned\n-- by the caller afterwards.\nSELECT user_public_key, revoked_at, expires_at\nFROM deployment_credentials\nWHERE revoked_at IS NOT NULL\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "user_public_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "deployment_credentials",
+            "name": "user_public_key"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "revoked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "deployment_credentials",
+            "name": "revoked_at"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "deployment_credentials",
+            "name": "expires_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "1c1fd80138312d6ed5e9e1726527c216537d6b6665e4424001a3367568960916"
+}

@@ -1,0 +1,454 @@
+{
+  "AiOverload": {
+    "commonTypes": {
+      "RequestContext": {
+        "type": "Record",
+        "attributes": {
+          "actor_id": {
+            "type": "String"
+          },
+          "actor_kind": {
+            "type": "String"
+          },
+          "source": {
+            "type": "String"
+          },
+          "method": {
+            "type": "String"
+          },
+          "path": {
+            "type": "String"
+          }
+        }
+      }
+    },
+    "entityTypes": {
+      "Human": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "name": {
+              "type": "String"
+            },
+            "kind": {
+              "type": "String"
+            },
+            "roles": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "scopes": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "disabled": {
+              "type": "Boolean"
+            },
+            "delegator_id": {
+              "type": "String",
+              "required": false
+            }
+          }
+        }
+      },
+      "Machine": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "name": {
+              "type": "String"
+            },
+            "kind": {
+              "type": "String"
+            },
+            "roles": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "scopes": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "disabled": {
+              "type": "Boolean"
+            },
+            "delegator_id": {
+              "type": "String",
+              "required": false
+            }
+          }
+        }
+      },
+      "Agent": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "name": {
+              "type": "String"
+            },
+            "kind": {
+              "type": "String"
+            },
+            "roles": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "scopes": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "disabled": {
+              "type": "Boolean"
+            },
+            "delegator_id": {
+              "type": "String",
+              "required": false
+            }
+          }
+        }
+      },
+      "ApiKey": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            }
+          }
+        }
+      },
+      "Audit": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            }
+          }
+        }
+      },
+      "CommandProof": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            }
+          }
+        }
+      },
+      "Delegation": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "owner": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              },
+              "required": false
+            }
+          }
+        }
+      },
+      "DeploymentCredential": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "owner": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              },
+              "required": false
+            }
+          }
+        }
+      },
+      "NatsCredentials": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            }
+          }
+        }
+      },
+      "Principal": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            }
+          }
+        }
+      },
+      "Token": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            }
+          }
+        }
+      }
+    },
+    "actions": {
+      "iam.apikey.create": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "ApiKey"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.audit.query": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Audit"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.command_proof.mint": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "CommandProof"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.delegation.create": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Delegation"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.delegation.read": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Delegation"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.delegation.revoke": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Delegation"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.deployment_credential.provision": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "DeploymentCredential"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.deployment_credential.renew": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "DeploymentCredential"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.deployment_credential.revoke": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "DeploymentCredential"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.nats.mint": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "NatsCredentials"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.principal.list": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Principal"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.principal.create": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Principal"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.principal.read": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Principal"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.role.assign": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Principal"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.token.exchange": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Token"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      }
+    }
+  }
+}

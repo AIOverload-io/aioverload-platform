@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Revoke one delegation, first writer wins: an already-revoked delegation\n-- keeps its original revocation time, so a duplicate call is an idempotent\n-- no-op (no row returned) and the recorded revocation never moves.\nUPDATE delegations\nSET revoked_at = now()\nWHERE id = $1\n  AND revoked_at IS NULL\nRETURNING revoked_at\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revoked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "delegations",
+            "name": "revoked_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "253ecabe4f40802d8cf76e99bd64159845bf70c2f986e5956c97c0d9151a0d45"
+}

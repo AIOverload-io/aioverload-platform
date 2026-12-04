@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Record a delegation: the strictly smaller subset, with its expiry.\nINSERT INTO delegations (id, agent_id, delegator_id, scopes, expires_at)\nVALUES ($1, $2, $3, $4, $5)\nRETURNING issued_at\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "issued_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "delegations",
+            "name": "issued_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "TextArray",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "dbd06bb9fc946ff4f0aa851a1acd9ff51273e8d68c78f563873139e7d6710419"
+}

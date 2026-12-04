@@ -1,0 +1,980 @@
+//! The IAM store, SQL-first: queries live in `queries/*.sql`, compile-time
+//! checked against the schema with the sqlx offline cache committed under
+//! `server/.sqlx/` — types resolved at build time, no ORM.
+//!
+//! The Rust way of the sqlc philosophy: the query is the source of truth.
+//! [`Store`] wraps the pool with typed functions, and implements the guard's
+//! [`aioverload_iam::guard::PrincipalSource`] so fresh principal data reaches every
+//! decision.
+
+use aioverload_iam::audit::BoxFuture;
+use aioverload_iam::guard::{DelegationRecord, PrincipalRecord, PrincipalSource};
+use aioverload_iam::principal::PrincipalKind;
+use aioverload_shared::tracing;
+use aioverload_shared::tracing::instrument::Instrument;
+use chrono::{DateTime, Utc};
+use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use uuid::Uuid;
+
+use aioverload_shared::SharedResult;
+
+/// Runs the embedded migrations against the database.
+///
+/// # Errors
+///
+/// Returns an error when the database is unreachable or a migration fails.
+pub async fn migrate(pool: &PgPool) -> SharedResult<()> {
+    sqlx::migrate!("./migrations")
+        .run(pool)
+        .await
+        .map_err(|e| format!("failed to run the IAM migrations: {e}"))?;
+    Ok(())
+}
+
+/// Connects a pool with the platform's sane defaults.
+///
+/// # Errors
+///
+/// Returns an error when the database is unreachable.
+pub async fn connect(url: &str) -> SharedResult<PgPool> {
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(url)
+        .await
+        .map_err(|e| format!("failed to connect to the IAM database: {e}"))?;
+    Ok(pool)
+}
+
+/// One principal with fresh roles and scopes, as the guard loads it.
+#[derive(Debug, sqlx::FromRow)]
+pub struct PrincipalRow {
+    /// The principal id.
+    pub id: Uuid,
+    /// The kind, as stored.
+    pub kind: String,
+    /// The name.
+    pub name: String,
+    /// Whether disabled.
+    pub disabled: bool,
+    /// Fresh roles; the aggregate is nullable in Postgres, empty when NULL.
+    pub roles: Option<Vec<String>>,
+    /// Fresh scopes (agents: their active delegation's scopes); nullable
+    /// aggregate, empty when NULL.
+    pub scopes: Option<Vec<String>>,
+}
+
+impl PrincipalRow {
+    /// Parses the stored kind into the platform enum.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stored kind is not one of the three.
+    pub fn kind(&self) -> Result<PrincipalKind, String> {
+        self.kind
+            .parse()
+            .map_err(|e| format!("the stored principal kind of `{}` is invalid: {e}", self.id))
+    }
+
+    /// Converts into the guard's record type.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stored kind is invalid.
+    pub fn into_record(self) -> SharedResult<PrincipalRecord> {
+        Ok(PrincipalRecord {
+            id: self.id,
+            kind: self.kind()?,
+            name: self.name,
+            roles: self.roles.unwrap_or_default(),
+            scopes: self.scopes.unwrap_or_default(),
+            disabled: self.disabled,
+        })
+    }
+}
+
+/// A principal by name, with its password hash, for the exchange door.
+#[derive(Debug, sqlx::FromRow)]
+pub struct PrincipalByNameRow {
+    /// The principal id.
+    pub id: Uuid,
+    /// The kind, as stored.
+    pub kind: String,
+    /// The name.
+    pub name: String,
+    /// Whether disabled.
+    pub disabled: bool,
+    /// The argon2id PHC string, when the principal has a password.
+    pub password_hash: Option<String>,
+    /// Fresh roles; nullable aggregate, empty when NULL.
+    pub roles: Option<Vec<String>>,
+    /// Fresh scopes; nullable aggregate, empty when NULL.
+    pub scopes: Option<Vec<String>>,
+}
+
+/// A principal summary, for listings.
+#[derive(Debug, sqlx::FromRow)]
+pub struct PrincipalSummaryRow {
+    /// The principal id.
+    pub id: Uuid,
+    /// The kind, as stored.
+    pub kind: String,
+    /// The name.
+    pub name: String,
+    /// Whether disabled.
+    pub disabled: bool,
+    /// When the principal was created.
+    pub created_at: DateTime<Utc>,
+}
+
+/// One stored API key: never the plaintext, only its argon2id hash.
+#[derive(Debug, sqlx::FromRow)]
+pub struct ApiKeyRow {
+    /// The key id.
+    pub id: Uuid,
+    /// The principal the key belongs to.
+    pub principal_id: Uuid,
+    /// The key name.
+    pub name: String,
+    /// The stored argon2id PHC string.
+    pub hash: String,
+    /// When the key was created.
+    pub created_at: DateTime<Utc>,
+    /// When the key was last used successfully.
+    pub last_used_at: Option<DateTime<Utc>>,
+    /// When the key was revoked.
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// One delegation record, for the guard's chain check.
+#[derive(Debug, sqlx::FromRow)]
+pub struct DelegationRow {
+    /// The delegation id.
+    pub id: Uuid,
+    /// The agent.
+    pub agent_id: Uuid,
+    /// The delegator.
+    pub delegator_id: Uuid,
+    /// The delegator's stored kind.
+    pub delegator_kind: String,
+    /// The granted scopes.
+    pub scopes: Vec<String>,
+    /// When the delegation expires.
+    pub expires_at: DateTime<Utc>,
+    /// When the delegation was revoked.
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// One delegation summary, for principal reads.
+#[derive(Debug, sqlx::FromRow)]
+pub struct DelegationSummaryRow {
+    /// The delegation id.
+    pub id: Uuid,
+    /// The agent.
+    pub agent_id: Uuid,
+    /// The delegator.
+    pub delegator_id: Uuid,
+    /// The granted scopes.
+    pub scopes: Vec<String>,
+    /// When it was issued.
+    pub issued_at: DateTime<Utc>,
+    /// When it expires.
+    pub expires_at: DateTime<Utc>,
+    /// When it was revoked.
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// One persisted audit event.
+#[derive(Debug, sqlx::FromRow)]
+pub struct AuditRow {
+    /// The audit id (the decision id).
+    pub id: Uuid,
+    /// When it occurred.
+    pub occurred_at: DateTime<Utc>,
+    /// The kind, as stored.
+    pub kind: String,
+    /// The action.
+    pub action: String,
+    /// The resource.
+    pub resource: String,
+    /// The principal, when known.
+    pub principal_id: Option<Uuid>,
+    /// The reason, when recorded.
+    pub reason: Option<String>,
+    /// The emitting source.
+    pub source: String,
+    /// The context (actor, origin, method, path, ...).
+    pub context: serde_json::Value,
+}
+
+/// One stored Cedar policy.
+#[derive(Debug, sqlx::FromRow)]
+pub struct CedarPolicyRow {
+    /// The policy id.
+    pub id: String,
+    /// The Cedar source.
+    pub policy_text: String,
+    /// Whether generated from route contracts.
+    pub generated: bool,
+    /// Whether enabled.
+    pub enabled: bool,
+}
+
+/// One deployment-credential binding (ADR-0021): public metadata only —
+/// never a seed, a JWT or an API key.
+#[derive(Debug, sqlx::FromRow)]
+pub struct DeploymentCredentialRow {
+    /// The launcher-generated deployment id (the binding key).
+    pub deployment_id: Uuid,
+    /// The verified owner: the caller (d1) or the delegation's delegator (d2).
+    pub owner_id: Uuid,
+    /// The deployment shape: `d1` or `d2`.
+    pub shape: String,
+    /// d2: the delegation the agent identity derived from.
+    pub delegation_id: Option<Uuid>,
+    /// d2: the agent principal, derived from the delegation.
+    pub agent_id: Option<Uuid>,
+    /// d2: the harness session coordinate the subjects were computed from.
+    pub session_id: Option<Uuid>,
+    /// The stable user nkey public key (the user JWT subject).
+    pub user_public_key: String,
+    /// The exact server-computed publish allow list.
+    pub publish_subjects: Vec<String>,
+    /// The exact server-computed subscribe allow list.
+    pub subscribe_subjects: Vec<String>,
+    /// When the binding was created.
+    pub created_at: DateTime<Utc>,
+    /// The exp of the last minted user JWT — the revocation-pruning horizon.
+    pub expires_at: DateTime<Utc>,
+    /// When the binding was revoked, when it was.
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// A revoked binding, for the account-JWT rebuild.
+#[derive(Debug, sqlx::FromRow)]
+pub struct DeploymentRevocationRow {
+    /// The revoked binding's stable user nkey public key.
+    pub user_public_key: String,
+    /// When the binding was revoked.
+    pub revoked_at: Option<DateTime<Utc>>,
+    /// The exp of the last minted user JWT: the entry is pruned once past.
+    pub expires_at: DateTime<Utc>,
+}
+
+/// A new binding to record, with its optional d2 agent API key — written in
+/// one transaction so a failure never leaves a half-provisioned deployment.
+pub struct NewDeploymentCredential {
+    /// The launcher-generated deployment id.
+    pub deployment_id: Uuid,
+    /// The verified owner.
+    pub owner_id: Uuid,
+    /// `d1` or `d2`.
+    pub shape: String,
+    /// d2: the delegation.
+    pub delegation_id: Option<Uuid>,
+    /// d2: the agent principal.
+    pub agent_id: Option<Uuid>,
+    /// d2: the harness session coordinate.
+    pub session_id: Option<Uuid>,
+    /// The stable user nkey public key.
+    pub user_public_key: String,
+    /// The exact publish allow list.
+    pub publish_subjects: Vec<String>,
+    /// The exact subscribe allow list.
+    pub subscribe_subjects: Vec<String>,
+    /// The exp of the minted user JWT.
+    pub expires_at: DateTime<Utc>,
+    /// d2: the agent API key `(id, name, argon2id hash)` — never plaintext.
+    pub api_key: Option<(Uuid, String, String)>,
+}
+
+/// One NATS subject grant of a scope, by direction.
+#[derive(Debug, sqlx::FromRow)]
+pub struct ScopeSubjectRow {
+    /// `publish` or `subscribe`.
+    pub direction: String,
+    /// The NATS subject (wildcards allowed).
+    pub subject: String,
+}
+
+/// The IAM store over Postgres.
+#[derive(Clone)]
+pub struct Store {
+    pool: PgPool,
+}
+
+impl Store {
+    /// Wraps a connected pool.
+    #[must_use]
+    pub fn new(pool: PgPool) -> Self {
+        Store { pool }
+    }
+
+    /// The underlying pool, for host wiring (migrations at boot, transactions).
+    #[must_use]
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// Loads one principal by id with fresh roles and scopes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn principal(&self, id: Uuid) -> SharedResult<Option<PrincipalRow>> {
+        sqlx::query_file_as!(PrincipalRow, "queries/principal_get.sql", id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to load the principal `{id}`: {e}").into())
+    }
+
+    /// Loads one principal by name, with its password hash.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn principal_by_name(&self, name: &str) -> SharedResult<Option<PrincipalByNameRow>> {
+        sqlx::query_file_as!(
+            PrincipalByNameRow,
+            "queries/principal_get_by_name.sql",
+            name
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("failed to load the principal `{name}`: {e}").into())
+    }
+
+    /// Lists every principal, light.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn principals(&self) -> SharedResult<Vec<PrincipalSummaryRow>> {
+        sqlx::query_file_as!(PrincipalSummaryRow, "queries/principals_list.sql")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to list the principals: {e}").into())
+    }
+
+    /// Creates a principal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the insert fails (duplicate name, invalid kind).
+    pub async fn create_principal(
+        &self,
+        id: Uuid,
+        kind: &str,
+        name: &str,
+        disabled: bool,
+        password_hash: Option<&str>,
+        delegator_id: Option<Uuid>,
+    ) -> SharedResult<DateTime<Utc>> {
+        let created = sqlx::query_file!(
+            "queries/principal_create.sql",
+            id,
+            kind,
+            name,
+            disabled,
+            password_hash,
+            delegator_id
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| format!("failed to create the principal `{name}`: {e}"))?;
+        Ok(created.created_at)
+    }
+
+    /// Grants roles to a principal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the insert fails (unknown role).
+    pub async fn grant_roles(&self, principal_id: Uuid, roles: &[String]) -> SharedResult<()> {
+        if roles.is_empty() {
+            return Ok(());
+        }
+        sqlx::query_file!("queries/principal_roles_grant.sql", principal_id, roles)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("failed to grant the roles: {e}"))?;
+        Ok(())
+    }
+
+    /// Revokes roles from a principal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the delete fails.
+    pub async fn revoke_roles(&self, principal_id: Uuid, roles: &[String]) -> SharedResult<()> {
+        if roles.is_empty() {
+            return Ok(());
+        }
+        sqlx::query_file!("queries/principal_roles_revoke.sql", principal_id, roles)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("failed to revoke the roles: {e}"))?;
+        Ok(())
+    }
+
+    /// Lists the roles of a principal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn roles(&self, principal_id: Uuid) -> SharedResult<Vec<String>> {
+        let rows = sqlx::query_file!("queries/principal_roles_list.sql", principal_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to list the roles: {e}"))?;
+        Ok(rows.into_iter().map(|row| row.role).collect())
+    }
+
+    /// Grants scopes to a principal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the insert fails (unknown scope).
+    pub async fn grant_scopes(&self, principal_id: Uuid, scopes: &[String]) -> SharedResult<()> {
+        if scopes.is_empty() {
+            return Ok(());
+        }
+        sqlx::query_file!("queries/principal_scopes_grant.sql", principal_id, scopes)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("failed to grant the scopes: {e}"))?;
+        Ok(())
+    }
+
+    /// Creates an API key row from its hash.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the insert fails.
+    pub async fn create_api_key(
+        &self,
+        id: Uuid,
+        principal_id: Uuid,
+        name: &str,
+        hash: &str,
+    ) -> SharedResult<DateTime<Utc>> {
+        let created = sqlx::query_file!("queries/api_key_create.sql", id, principal_id, name, hash)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| format!("failed to store the api key: {e}"))?;
+        Ok(created.created_at)
+    }
+
+    /// Loads an API key by id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn api_key(&self, id: Uuid) -> SharedResult<Option<ApiKeyRow>> {
+        sqlx::query_file_as!(ApiKeyRow, "queries/api_key_get.sql", id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to load the api key `{id}`: {e}").into())
+    }
+
+    /// Records the last use of an API key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn touch_api_key(&self, id: Uuid) -> SharedResult<()> {
+        sqlx::query_file!("queries/api_key_touch.sql", id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("failed to touch the api key `{id}`: {e}"))?;
+        Ok(())
+    }
+
+    /// Records a delegation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the insert fails.
+    pub async fn create_delegation(
+        &self,
+        id: Uuid,
+        agent_id: Uuid,
+        delegator_id: Uuid,
+        scopes: &[String],
+        expires_at: DateTime<Utc>,
+    ) -> SharedResult<DateTime<Utc>> {
+        let created = sqlx::query_file!(
+            "queries/delegation_create.sql",
+            id,
+            agent_id,
+            delegator_id,
+            scopes,
+            expires_at
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| format!("failed to record the delegation: {e}"))?;
+        Ok(created.issued_at)
+    }
+
+    /// Revokes one delegation, first writer wins: the revocation time when
+    /// this call revoked it, `None` when it was already revoked — the
+    /// original revocation is never moved, so a duplicate call is an
+    /// idempotent no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn revoke_delegation(&self, id: Uuid) -> SharedResult<Option<DateTime<Utc>>> {
+        let revoked = sqlx::query_file!("queries/delegation_revoke.sql", id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to revoke the delegation `{id}`: {e}"))?;
+        // A returned row always carries the fresh timestamp (the column was
+        // just set); no row means the delegation was already revoked.
+        Ok(revoked.and_then(|row| row.revoked_at))
+    }
+
+    /// Loads a delegation with its delegator's kind, for the chain check.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn delegation(&self, id: Uuid) -> SharedResult<Option<DelegationRow>> {
+        sqlx::query_file_as!(DelegationRow, "queries/delegation_get.sql", id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to load the delegation `{id}`: {e}").into())
+    }
+
+    /// Records a deployment-credential binding first-writer-wins, with the d2
+    /// agent API key in the same transaction: `true` when this call created
+    /// the binding, `false` on a duplicate deployment id (the caller answers
+    /// a conflict — the minted secrets are dropped, never replayed).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the transaction fails.
+    pub async fn create_deployment_credential(
+        &self,
+        new: &NewDeploymentCredential,
+    ) -> SharedResult<bool> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("failed to open the provisioning transaction: {e}"))?;
+        let inserted = sqlx::query_file!(
+            "queries/deployment_credential_create.sql",
+            new.deployment_id,
+            new.owner_id,
+            new.shape,
+            new.delegation_id,
+            new.agent_id,
+            new.session_id,
+            new.user_public_key,
+            &new.publish_subjects,
+            &new.subscribe_subjects,
+            new.expires_at,
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| format!("failed to record the deployment credential: {e}"))?;
+        if inserted.is_none() {
+            // A duplicate: roll the key back with the binding.
+            tx.rollback()
+                .await
+                .map_err(|e| format!("failed to roll back the duplicate provision: {e}"))?;
+            return Ok(false);
+        }
+        if let Some((key_id, name, hash)) = &new.api_key {
+            let agent_id = new
+                .agent_id
+                .ok_or_else(|| "an agent api key requires the d2 agent id".to_string())?;
+            sqlx::query_file!("queries/api_key_create.sql", key_id, agent_id, name, hash)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| format!("failed to store the agent api key: {e}"))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|e| format!("failed to commit the provisioning transaction: {e}"))?;
+        Ok(true)
+    }
+
+    /// Loads one deployment-credential binding.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn deployment_credential(
+        &self,
+        deployment_id: Uuid,
+    ) -> SharedResult<Option<DeploymentCredentialRow>> {
+        sqlx::query_file_as!(
+            DeploymentCredentialRow,
+            "queries/deployment_credential_get.sql",
+            deployment_id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            format!("failed to load the deployment credential `{deployment_id}`: {e}").into()
+        })
+    }
+
+    /// Revokes one deployment-credential binding, first writer wins: the
+    /// revocation time when this call revoked it, `None` when it was already
+    /// revoked — a duplicate call is an idempotent no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn revoke_deployment_credential(
+        &self,
+        deployment_id: Uuid,
+    ) -> SharedResult<Option<DateTime<Utc>>> {
+        let revoked = sqlx::query_file!("queries/deployment_credential_revoke.sql", deployment_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| {
+                format!("failed to revoke the deployment credential `{deployment_id}`: {e}")
+            })?;
+        Ok(revoked.and_then(|row| row.revoked_at))
+    }
+
+    /// Records the fresh JWT exp at renewal; `false` when the binding was
+    /// revoked concurrently — the renewal must then fail.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn touch_deployment_credential_expiry(
+        &self,
+        deployment_id: Uuid,
+        expires_at: DateTime<Utc>,
+    ) -> SharedResult<bool> {
+        let touched = sqlx::query_file!(
+            "queries/deployment_credential_touch_expiry.sql",
+            deployment_id,
+            expires_at
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("failed to record the renewal of `{deployment_id}`: {e}"))?;
+        Ok(touched.is_some())
+    }
+
+    /// Every revoked binding, for the account-JWT rebuild.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn deployment_revocations(&self) -> SharedResult<Vec<DeploymentRevocationRow>> {
+        sqlx::query_file_as!(
+            DeploymentRevocationRow,
+            "queries/deployment_credential_revocations.sql"
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("failed to list the deployment revocations: {e}").into())
+    }
+
+    /// Loads one delegation as the introspection route surfaces it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn introspection(
+        &self,
+        id: Uuid,
+    ) -> SharedResult<Option<DelegationIntrospectionRow>> {
+        sqlx::query_file_as!(
+            DelegationIntrospectionRow,
+            "queries/delegation_introspect.sql",
+            id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("failed to load the delegation `{id}`: {e}").into())
+    }
+
+    /// The delegations that concern a principal (received and granted).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn delegations_for(
+        &self,
+        principal_id: Uuid,
+    ) -> SharedResult<Vec<DelegationSummaryRow>> {
+        sqlx::query_file_as!(
+            DelegationSummaryRow,
+            "queries/delegations_for_principal.sql",
+            principal_id
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("failed to list the delegations: {e}").into())
+    }
+
+    /// Persists one audit event; the durable trail fails closed with the
+    /// guard. Idempotent on the event id: duplicate ids (a subscriber echo,
+    /// an at-least-once redelivery) are silently already on the trail;
+    /// every other store error still fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the insert fails.
+    pub async fn insert_audit(&self, event: &aioverload_iam::AuditEvent) -> SharedResult<()> {
+        let context = serde_json::to_value(&event.context)
+            .map_err(|e| format!("the audit context cannot be serialized: {e}"))?;
+        sqlx::query_file!(
+            "queries/audit_insert.sql",
+            event.decision_id,
+            event.occurred_at,
+            event.kind.to_string(),
+            event.action,
+            event.resource,
+            event.principal_id,
+            event.reason,
+            event.source,
+            context,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("failed to persist the audit event: {e}"))?;
+        Ok(())
+    }
+
+    /// The audit trail with optional filters, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn audit(
+        &self,
+        kind: Option<&str>,
+        principal_id: Option<Uuid>,
+        action: Option<&str>,
+        since: Option<DateTime<Utc>>,
+        limit: i64,
+        offset: i64,
+    ) -> SharedResult<Vec<AuditRow>> {
+        sqlx::query_file_as!(
+            AuditRow,
+            "queries/audit_list.sql",
+            kind,
+            principal_id,
+            action,
+            since,
+            limit,
+            offset
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("failed to query the audit trail: {e}").into())
+    }
+
+    /// Stores the generated Cedar schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the upsert fails.
+    pub async fn put_cedar_schema(&self, schema: &serde_json::Value) -> SharedResult<()> {
+        sqlx::query_file!("queries/cedar_schema_put.sql", schema)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("failed to store the cedar schema: {e}"))?;
+        Ok(())
+    }
+
+    /// The stored Cedar schema, when one was generated.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn cedar_schema(&self) -> SharedResult<Option<serde_json::Value>> {
+        let row = sqlx::query_file!("queries/cedar_schema_get.sql")
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to load the cedar schema: {e}"))?;
+        Ok(row.map(|row| row.schema))
+    }
+
+    /// Upserts one Cedar policy (generated or manual).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the upsert fails.
+    pub async fn put_cedar_policy(
+        &self,
+        id: &str,
+        policy_text: &str,
+        generated: bool,
+    ) -> SharedResult<()> {
+        sqlx::query_file!(
+            "queries/cedar_policy_upsert.sql",
+            id,
+            policy_text,
+            generated
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("failed to store the cedar policy `{id}`: {e}"))?;
+        Ok(())
+    }
+
+    /// Drops generated policies with no contract behind them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the delete fails.
+    pub async fn delete_stale_generated_policies(&self, keep: &[String]) -> SharedResult<()> {
+        sqlx::query_file!("queries/cedar_policies_delete_stale_generated.sql", keep)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("failed to drop the stale generated policies: {e}"))?;
+        Ok(())
+    }
+
+    /// Every enabled Cedar policy, for the hot-reloadable store.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn cedar_policies(&self) -> SharedResult<Vec<CedarPolicyRow>> {
+        sqlx::query_file_as!(CedarPolicyRow, "queries/cedar_policies_load.sql")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to load the cedar policies: {e}").into())
+    }
+
+    /// The NATS subjects a set of scopes grants, by direction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn scope_subjects(&self, scopes: &[String]) -> SharedResult<Vec<ScopeSubjectRow>> {
+        sqlx::query_file_as!(ScopeSubjectRow, "queries/scope_subjects_for.sql", scopes)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to resolve the scope subjects: {e}").into())
+    }
+
+    /// Whether any principal holds the org-admin role yet.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn has_org_admin(&self) -> SharedResult<bool> {
+        let row = sqlx::query_file!("queries/has_org_admin.sql")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| format!("failed to check for the org-admin role: {e}"))?;
+        Ok(row.has_admin.unwrap_or(false))
+    }
+}
+
+/// One delegation as the introspection route surfaces it: the parties, the
+/// scopes, the whole lifetime.
+#[derive(Debug, sqlx::FromRow)]
+pub struct DelegationIntrospectionRow {
+    /// The delegation id.
+    pub id: Uuid,
+    /// The agent the delegation was minted for.
+    pub agent_id: Uuid,
+    /// The delegator.
+    pub delegator_id: Uuid,
+    /// The granted scopes — the strictly smaller subset.
+    pub scopes: Vec<String>,
+    /// When the delegation was issued.
+    pub issued_at: DateTime<Utc>,
+    /// When the delegation expires.
+    pub expires_at: DateTime<Utc>,
+    /// When the delegation was revoked, when it was.
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+impl aioverload_iam::resource::AttributeResolver for Store {
+    fn resolve(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> BoxFuture<'_, SharedResult<Option<aioverload_iam::ResourceAttributes>>> {
+        // The trait's returned future borrows only this store; the kind and
+        // id travel in as owned copies.
+        let kind = kind.to_string();
+        let id = id.to_string();
+        Box::pin(async move {
+            match kind.as_str() {
+                // A delegation's owners are its two parties: the delegator
+                // who minted it and the agent who holds it.
+                "Delegation" => {
+                    let id: Uuid = id
+                        .parse()
+                        .map_err(|_| format!("the resource id `{id}` is not a uuid"))?;
+                    let Some(row) = self.introspection(id).await? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(aioverload_iam::ResourceAttributes::owned_by([
+                        row.delegator_id,
+                        row.agent_id,
+                    ])))
+                }
+                // A deployment credential's owner is the verified owner the
+                // binding recorded — the caller (d1) or the delegation's
+                // delegator (d2) — resolved fresh from the store, never from
+                // client input.
+                "DeploymentCredential" => {
+                    let id: Uuid = id
+                        .parse()
+                        .map_err(|_| format!("the resource id `{id}` is not a uuid"))?;
+                    let Some(row) = self.deployment_credential(id).await? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(aioverload_iam::ResourceAttributes::owned_by([
+                        row.owner_id
+                    ])))
+                }
+                other => {
+                    Err(format!("no resource attributes are served for kind `{other}`").into())
+                }
+            }
+        })
+    }
+}
+
+impl PrincipalSource for Store {
+    fn load(&self, id: Uuid) -> BoxFuture<'_, SharedResult<Option<PrincipalRecord>>> {
+        Box::pin(async move {
+            let row = self.principal(id).await?;
+            row.map(|row| row.into_record()).transpose()
+        })
+    }
+
+    fn delegation(&self, id: Uuid) -> BoxFuture<'_, SharedResult<Option<DelegationRecord>>> {
+        Box::pin(
+            async move {
+                let row = self.delegation(id).await?;
+                row.map(|row| {
+                    let delegator_kind: PrincipalKind =
+                        row.delegator_kind.parse().map_err(|e: String| {
+                            format!("the stored delegator kind is invalid: {e}")
+                        })?;
+                    Ok(DelegationRecord {
+                        id: row.id,
+                        agent_id: row.agent_id,
+                        delegator_id: row.delegator_id,
+                        delegator_kind,
+                        scopes: row.scopes,
+                        expires_at: row.expires_at,
+                        revoked: row.revoked_at.is_some(),
+                    })
+                })
+                .transpose()
+            }
+            .instrument(tracing::debug_span!("iam.store.delegation", delegation = %id)),
+        )
+    }
+}
