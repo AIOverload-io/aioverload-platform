@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "AgentLaunched",
+  "description": "Payload of the `agent.v0.launched` lifecycle event.",
+  "type": "object",
+  "properties": {
+    "agent_id": {
+      "description": "Id of the launched agent.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "env_id": {
+      "description": "Environment the harness runs in, when there is one.",
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "uuid"
+    },
+    "harness": {
+      "description": "Harness profile used, from the adapter registry.",
+      "type": "string"
+    },
+    "launched_by": {
+      "description": "Principal that launched the agent.",
+      "type": "string",
+      "format": "uuid"
+    },
+    "metadata": {
+      "description": "Free-form extension data.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    }
+  },
+  "required": [
+    "agent_id",
+    "harness",
+    "launched_by"
+  ]
+}
