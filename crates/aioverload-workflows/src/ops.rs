@@ -1,0 +1,519 @@
+//! The operation layer both faces share (ADR-0013): one implementation of
+//! publish/start/signal/cancel/query/decide, called by the HTTP handlers
+//! and the NATS command handler alike — the faces can never drift apart.
+
+use std::sync::Arc;
+
+use uuid::Uuid;
+
+use crate::contracts::{
+    ApprovalDecision, DecideApprovalRequest, ExecutionDetail, ExecutionStarted, ExecutionView,
+    PublishedDefinition, SignalRequest, StartExecutionRequest, StartedExecution,
+};
+use crate::definition::WorkflowDefinition;
+use crate::engine::{self, Engine};
+use crate::events::Events;
+use crate::interpreter;
+use crate::store::Store;
+
+/// The operations, over the shared state.
+pub struct Ops {
+    /// The own-state store.
+    pub store: Store,
+    /// The engine boundary.
+    pub engine: Engine,
+    /// The lifecycle events publisher.
+    pub events: Events,
+}
+
+/// Why an operation refused.
+#[derive(Debug)]
+pub enum OpError {
+    /// The named resource does not exist.
+    NotFound(String),
+    /// The id exists with different content, or the decision conflicts.
+    Conflict(String),
+    /// The request is malformed.
+    BadRequest(String),
+    /// Any other failure.
+    Internal(String),
+}
+
+impl std::fmt::Display for OpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpError::NotFound(message) => write!(f, "{message}"),
+            OpError::Conflict(message) => write!(f, "{message}"),
+            OpError::BadRequest(message) => write!(f, "{message}"),
+            OpError::Internal(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for OpError {}
+
+fn internal(error: impl std::fmt::Display) -> OpError {
+    OpError::Internal(error.to_string())
+}
+
+impl Ops {
+    /// Assembles the operations over shared state.
+    #[must_use]
+    pub fn new(store: Store, engine: Engine, events: Events) -> Arc<Self> {
+        Arc::new(Ops {
+            store,
+            engine,
+            events,
+        })
+    }
+
+    /// Publishes a new immutable definition version.
+    ///
+    /// # Errors
+    ///
+    /// Validation, conflict or store failures.
+    pub async fn publish_definition(
+        &self,
+        definition: &WorkflowDefinition,
+        published_by: Uuid,
+    ) -> Result<PublishedDefinition, OpError> {
+        self.store
+            .publish_definition(definition, published_by)
+            .await
+            .map_err(|e| {
+                let message = e.to_string();
+                if message.contains("already published") {
+                    OpError::Conflict(message)
+                } else if message.contains("invalid workflow definition") {
+                    OpError::BadRequest(message)
+                } else {
+                    internal(message)
+                }
+            })
+    }
+
+    /// Starts an execution of a published definition; idempotent by
+    /// execution id.
+    ///
+    /// # Errors
+    ///
+    /// Unknown definition, invalid input, conflict or engine failures.
+    pub async fn start_execution(
+        &self,
+        request: &StartExecutionRequest,
+        starter: Uuid,
+    ) -> Result<StartedExecution, OpError> {
+        let definition = self
+            .store
+            .get_definition(&request.name, request.version)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| {
+                OpError::BadRequest(format!(
+                    "no definition `{}` version {}",
+                    request.name, request.version
+                ))
+            })?;
+        let execution_id = request
+            .execution_id
+            .clone()
+            .unwrap_or_else(|| Uuid::now_v7().to_string());
+        // the execution id is the WorkflowExecution's id (ADR-0017): a UUID,
+        // so it can ride the launcher run face's workflow_execution_id
+        // coordinate; the engine's child sub-executions derive composite ids
+        // from it
+        execution_id.parse::<Uuid>().map_err(|_| {
+            OpError::BadRequest(format!("the execution id `{execution_id}` must be a UUID"))
+        })?;
+        let correlation_id = request.correlation_id.unwrap_or_else(Uuid::now_v7);
+        let causation_id = request.causation_id.unwrap_or(correlation_id);
+        // WorkflowExecution↔Job cardinality (ADR-0017): one Job owns exactly
+        // one execution; the unique index is the atomic backstop. A retry of
+        // the SAME job + SAME execution falls through to the claim/replay
+        // path below; only a DIFFERENT execution for the job conflicts.
+        if let Some(job_id) = request.job_id
+            && let Some(existing) = self
+                .store
+                .execution_for_job(job_id)
+                .await
+                .map_err(internal)?
+            && existing != execution_id
+        {
+            return Err(OpError::Conflict(format!(
+                "the job `{job_id}` already owns the execution `{existing}`; a new full-execution request creates a new job"
+            )));
+        }
+        let input_hash = aioverload_events::command::payload_hash(
+            serde_json::to_string(&request.input)
+                .map_err(|e| internal(format!("the input does not serialize: {e}")))?
+                .as_bytes(),
+        );
+        let pinned = interpreter::pin_input(
+            &self.store,
+            &execution_id,
+            &definition,
+            request.input.clone(),
+            request.job_id,
+            correlation_id,
+            causation_id,
+        )
+        .await
+        .map_err(|e| OpError::BadRequest(e.to_string()))?;
+        // The projection claim comes FIRST: a concurrent start with
+        // different content conflicts before the engine ever sees it, and a
+        // crash between the claim and the engine start is healed by the
+        // replay path below (which re-runs the idempotent engine start and
+        // the idempotent approval registration).
+        let claimed = self
+            .store
+            .insert_execution(&crate::store::ExecutionInsert {
+                execution_id: execution_id.clone(),
+                definition_name: definition.name.clone(),
+                definition_version: definition.version,
+                owner_id: starter,
+                job_id: request.job_id,
+                correlation_id,
+                causation_id,
+                input_hash: input_hash.clone(),
+            })
+            .await
+            .map_err(|e| {
+                let message = e.to_string();
+                if message.contains("executions_job_id_key") {
+                    OpError::Conflict(format!(
+                        "the job `{}` already owns an execution; a new full-execution request creates a new job",
+                        request.job_id.unwrap_or_default()
+                    ))
+                } else {
+                    internal(message)
+                }
+            })?;
+        if !claimed {
+            let row = self
+                .store
+                .get_execution(&execution_id)
+                .await
+                .map_err(internal)?
+                .ok_or_else(|| internal("the execution row vanished"))?;
+            if row.input_hash != input_hash
+                || row.definition_name != definition.name
+                || row.definition_version != definition.version as i32
+            {
+                return Err(OpError::Conflict(format!(
+                    "the execution id `{execution_id}` exists with different content"
+                )));
+            }
+            // The replay path re-runs the idempotent steps, so a crash that
+            // left the engine start or the approval registration undone is
+            // healed by the redelivery.
+            self.engine.start(pinned).await.map_err(internal)?;
+            for (step_id, approver) in definition.approvals() {
+                self.store
+                    .register_approval(&execution_id, &step_id, approver)
+                    .await
+                    .map_err(internal)?;
+            }
+            return Ok(StartedExecution {
+                execution_id,
+                name: definition.name,
+                version: definition.version,
+                replayed: true,
+            });
+        }
+        // The engine start is idempotent by execution id (ReturnExisting),
+        // so a redelivery never doubles the workflow.
+        self.engine.start(pinned).await.map_err(internal)?;
+        for (step_id, approver) in definition.approvals() {
+            self.store
+                .register_approval(&execution_id, &step_id, approver)
+                .await
+                .map_err(internal)?;
+        }
+        self.events
+            .started(&ExecutionStarted {
+                execution_id: execution_id.clone(),
+                name: definition.name.clone(),
+                version: definition.version,
+                owner_id: starter,
+                job_id: request.job_id,
+                correlation_id,
+                causation_id,
+            })
+            .await;
+        Ok(StartedExecution {
+            execution_id,
+            name: definition.name,
+            version: definition.version,
+            replayed: false,
+        })
+    }
+
+    /// Signals an execution: an external event for a waiting `wait` event
+    /// step.
+    ///
+    /// # Errors
+    ///
+    /// Unknown execution or engine failures.
+    pub async fn signal_execution(
+        &self,
+        execution_id: &str,
+        request: &SignalRequest,
+        idempotency_key: Option<String>,
+    ) -> Result<(), OpError> {
+        // The topic rule is the definition's own segment rule ([a-z0-9-]):
+        // it is what a `wait` event step may declare, and it makes the
+        // reserved `approval:<step>` topics unsignalable — an approval is
+        // decided only through the guarded decide operation, never forged
+        // through a signal.
+        if !crate::definition::valid_segment(&request.topic) {
+            return Err(OpError::BadRequest(format!(
+                "the signal topic `{}` must be [a-z0-9-]",
+                request.topic
+            )));
+        }
+        self.require_execution(execution_id).await?;
+        self.engine
+            .signal(
+                execution_id,
+                &request.topic,
+                &request.payload,
+                idempotency_key,
+            )
+            .await
+            .map_err(internal)
+    }
+
+    /// Cancels an execution and its children.
+    ///
+    /// # Errors
+    ///
+    /// Unknown execution or engine failures.
+    pub async fn cancel_execution(&self, execution_id: &str) -> Result<(), OpError> {
+        self.require_execution(execution_id).await?;
+        self.engine.cancel(execution_id).await.map_err(internal)
+    }
+
+    /// The execution view: the projection plus the engine's authoritative
+    /// status and outcome.
+    ///
+    /// # Errors
+    ///
+    /// Unknown execution or read failures.
+    pub async fn execution_view(&self, execution_id: &str) -> Result<ExecutionView, OpError> {
+        let row = self
+            .store
+            .get_execution(execution_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| OpError::NotFound(format!("no execution `{execution_id}`")))?;
+        let engine = self
+            .engine
+            .execution(execution_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| OpError::NotFound(format!("no execution `{execution_id}`")))?;
+        Ok(engine::execution_view(execution_id, &row, &engine))
+    }
+
+    /// The full execution detail: the view, the step journal and the
+    /// children, from the engine's authoritative store.
+    ///
+    /// # Errors
+    ///
+    /// Unknown execution or read failures.
+    pub async fn execution_detail(&self, execution_id: &str) -> Result<ExecutionDetail, OpError> {
+        let view = self.execution_view(execution_id).await?;
+        let steps = self.engine.steps(execution_id).await.map_err(internal)?;
+        let row = self
+            .store
+            .get_execution(execution_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| OpError::NotFound(format!("no execution `{execution_id}`")))?;
+        let children = self
+            .engine
+            .children(execution_id)
+            .await
+            .map_err(internal)?
+            .into_iter()
+            .map(|(child_id, child_engine)| ExecutionView {
+                execution_id: child_id,
+                name: child_engine.definition_name.clone(),
+                version: child_engine.definition_version,
+                owner_id: None,
+                job_id: row.job_id,
+                correlation_id: child_engine.correlation_id,
+                causation_id: child_engine.causation_id,
+                status: child_engine.status.clone(),
+                outcome: child_engine.outcome.clone(),
+                created_at: child_engine.created_at,
+            })
+            .collect();
+        Ok(ExecutionDetail {
+            view,
+            steps,
+            children,
+        })
+    }
+
+    /// Decides a pending approval. The caller's principal has already been
+    /// verified by the guard (fresh owner resolution); the decision is
+    /// recorded and delivered to the waiting execution.
+    ///
+    /// # Errors
+    ///
+    /// Unknown execution, no pending approval, a conflicting decision, or
+    /// engine failures.
+    pub async fn decide_approval(
+        &self,
+        execution_id: &str,
+        request: &DecideApprovalRequest,
+        decider: Uuid,
+        _idempotency_key: Option<String>,
+    ) -> Result<ApprovalDecision, OpError> {
+        self.require_execution(execution_id).await?;
+        // The delivery key is deterministic per decision, so a retry — a
+        // redelivery, or a replay after a crash between the SQL decision and
+        // the engine send — re-sends the signal without ever duplicating it
+        // in the engine (the send is idempotent by this key).
+        let delivery_key = format!("approval-{}-{}", execution_id, request.step_id);
+        let decided = self
+            .store
+            .decide_approval(
+                execution_id,
+                &request.step_id,
+                request.approved,
+                decider,
+                request.comment.as_deref(),
+            )
+            .await
+            .map_err(internal)?;
+        let decision = match decided {
+            Some(decision) => decision,
+            None => {
+                // No pending task: an idempotent replay of the same decision
+                // by the same principal succeeds — and re-sends the signal,
+                // healing a crash that recorded the decision but never woke
+                // the workflow; anything else conflicts.
+                return match self
+                    .store
+                    .decided_approval(execution_id, &request.step_id)
+                    .await
+                    .map_err(internal)?
+                {
+                    Some((approved, decided_by))
+                        if approved == request.approved && decided_by == decider =>
+                    {
+                        self.deliver_approval(
+                            execution_id,
+                            &request.step_id,
+                            approved,
+                            decided_by,
+                            request.comment.clone(),
+                            &delivery_key,
+                        )
+                        .await?;
+                        Ok(ApprovalDecision {
+                            execution_id: execution_id.to_string(),
+                            step_id: request.step_id.clone(),
+                            approved,
+                            decided_by,
+                            comment: request.comment.clone(),
+                        })
+                    }
+                    _ => Err(OpError::Conflict(format!(
+                        "no pending approval `{}` on execution `{execution_id}`",
+                        request.step_id
+                    ))),
+                };
+            }
+        };
+        self.deliver_approval(
+            execution_id,
+            &decision.step_id,
+            decision.approved,
+            decision.decided_by,
+            decision.comment.clone(),
+            &delivery_key,
+        )
+        .await?;
+        Ok(decision)
+    }
+
+    /// Delivers a recorded decision to the waiting execution, idempotent by
+    /// the deterministic delivery key.
+    async fn deliver_approval(
+        &self,
+        execution_id: &str,
+        step_id: &str,
+        approved: bool,
+        decided_by: Uuid,
+        comment: Option<String>,
+        delivery_key: &str,
+    ) -> Result<(), OpError> {
+        let topic = format!("approval:{step_id}");
+        let signal = crate::contracts::ApprovalSignal {
+            step_id: step_id.to_string(),
+            approved,
+            decided_by,
+            comment,
+        };
+        self.engine
+            .send_message(
+                execution_id,
+                &topic,
+                &signal,
+                Some(delivery_key.to_string()),
+            )
+            .await
+            .map_err(internal)
+    }
+
+    /// The shared existence check.
+    async fn require_execution(&self, execution_id: &str) -> Result<(), OpError> {
+        self.store
+            .get_execution(execution_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| OpError::NotFound(format!("no execution `{execution_id}`")))?;
+        Ok(())
+    }
+
+    /// Lists executions (the projection, enriched with the engine status).
+    ///
+    /// # Errors
+    ///
+    /// Read failures.
+    pub async fn list_executions(&self) -> Result<Vec<ExecutionView>, OpError> {
+        let rows = sqlx::query_file!("queries/execution_list.sql")
+            .fetch_all(self.store.pool())
+            .await
+            .map_err(internal)?;
+        let mut views = Vec::new();
+        for row in rows {
+            let engine = self
+                .engine
+                .execution(&row.execution_id)
+                .await
+                .map_err(internal)?;
+            let Some(engine) = engine else {
+                continue;
+            };
+            views.push(engine::execution_view(
+                &row.execution_id,
+                &crate::store::ExecutionRow {
+                    definition_name: row.definition_name,
+                    definition_version: row.definition_version,
+                    owner_id: row.owner_id,
+                    job_id: row.job_id,
+                    correlation_id: row.correlation_id,
+                    causation_id: row.causation_id,
+                    input_hash: row.input_hash,
+                    created_at: row.created_at,
+                },
+                &engine,
+            ));
+        }
+        Ok(views)
+    }
+}

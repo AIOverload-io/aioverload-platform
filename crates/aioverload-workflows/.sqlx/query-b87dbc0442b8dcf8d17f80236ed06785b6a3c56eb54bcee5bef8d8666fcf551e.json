@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Record the outcome of a reserved command.\nUPDATE command_journal SET status = 'completed', outcome = $2, completed_at = now()\nWHERE command_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b87dbc0442b8dcf8d17f80236ed06785b6a3c56eb54bcee5bef8d8666fcf551e"
+}

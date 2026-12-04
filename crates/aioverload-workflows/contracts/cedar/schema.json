@@ -1,0 +1,314 @@
+{
+  "AiOverload": {
+    "commonTypes": {
+      "RequestContext": {
+        "type": "Record",
+        "attributes": {
+          "actor_id": {
+            "type": "String"
+          },
+          "actor_kind": {
+            "type": "String"
+          },
+          "source": {
+            "type": "String"
+          },
+          "method": {
+            "type": "String"
+          },
+          "path": {
+            "type": "String"
+          }
+        }
+      }
+    },
+    "entityTypes": {
+      "Human": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "name": {
+              "type": "String"
+            },
+            "kind": {
+              "type": "String"
+            },
+            "roles": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "scopes": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "disabled": {
+              "type": "Boolean"
+            },
+            "delegator_id": {
+              "type": "String",
+              "required": false
+            }
+          }
+        }
+      },
+      "Machine": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "name": {
+              "type": "String"
+            },
+            "kind": {
+              "type": "String"
+            },
+            "roles": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "scopes": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "disabled": {
+              "type": "Boolean"
+            },
+            "delegator_id": {
+              "type": "String",
+              "required": false
+            }
+          }
+        }
+      },
+      "Agent": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "name": {
+              "type": "String"
+            },
+            "kind": {
+              "type": "String"
+            },
+            "roles": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "scopes": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              }
+            },
+            "disabled": {
+              "type": "Boolean"
+            },
+            "delegator_id": {
+              "type": "String",
+              "required": false
+            }
+          }
+        }
+      },
+      "Approval": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "owner": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              },
+              "required": false
+            }
+          }
+        }
+      },
+      "WorkflowDefinition": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            }
+          }
+        }
+      },
+      "WorkflowExecution": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "owner": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              },
+              "required": false
+            }
+          }
+        }
+      }
+    },
+    "actions": {
+      "workflows.definitions.list": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "WorkflowDefinition"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workflows.definitions.publish": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "WorkflowDefinition"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workflows.definitions.read": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "WorkflowDefinition"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workflows.executions.list": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "WorkflowExecution"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workflows.executions.start": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "WorkflowExecution"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workflows.executions.get": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "WorkflowExecution"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workflows.approvals.decide": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Approval"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workflows.executions.cancel": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "WorkflowExecution"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workflows.executions.signal": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "WorkflowExecution"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      }
+    }
+  }
+}

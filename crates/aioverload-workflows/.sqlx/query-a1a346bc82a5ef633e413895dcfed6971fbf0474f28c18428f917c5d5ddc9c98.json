@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The already-recorded decision of an approval task, when decided.\nSELECT decision, decided_by FROM approval_tasks\nWHERE execution_id = $1 AND step_id = $2 AND status = 'decided'\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "decision",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "approval_tasks",
+            "name": "decision"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "decided_by",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "approval_tasks",
+            "name": "decided_by"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      true,
+      true
+    ]
+  },
+  "hash": "a1a346bc82a5ef633e413895dcfed6971fbf0474f28c18428f917c5d5ddc9c98"
+}
