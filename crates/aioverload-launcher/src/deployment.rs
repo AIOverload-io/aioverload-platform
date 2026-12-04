@@ -1,29 +1,36 @@
-//! The AgentDeployment composition (ADR-0017, ADR-0019): one deployed agent
-//! composed from a harness profile, a sandbox manifest with its bridge
-//! sidecar, and the per-deployment identity — ridden by the existing run
-//! create/stop faces, no new launcher face.
+//! The AgentDeployment composition (ADR-0017, ADR-0019, ADR-0021): one
+//! deployed agent composed from a harness profile, a sandbox manifest with
+//! its bridge sidecar, and the per-deployment credential — ridden by the
+//! existing run create/stop faces, no new launcher face.
 //!
 //! The composition, per shape:
 //!
 //! - **D2 (own harness)**: the caller provides the `X→D` delegation (the
-//!   route is self-resource, so only the owner delegates); the launcher
-//!   provisions `D`'s API key through the admin route with a **transient
-//!   org-admin token, never persisted**, exchanges it naming the delegation
-//!   (the chained exchange → `on_behalf_of = X`), creates the harness
-//!   session with that credential so the harness records `X` as owner, and
-//!   injects `owner_id`, the session id, the delegation id and `D`'s key
-//!   into the bridge spec — the bridge alone holds the credential.
+//!   route is self-resource, so only the owner delegates); iam's provision
+//!   route derives the owner (the delegator) and the agent identity from
+//!   the delegation alone and creates the agent's API key itself — no
+//!   org-admin call happens anywhere (ADR-0021 §3). The launcher exchanges
+//!   that key naming the delegation (the chained exchange →
+//!   `on_behalf_of = X`), creates the harness session with that credential
+//!   so the harness records `X` as owner, and injects `owner_id`, the
+//!   session id, the delegation id and `D`'s key into the bridge spec —
+//!   the bridge alone holds the credential.
 //! - **D1 (external agent)**: the agent runs in the environment; the bridge
-//!   is a sidecar the agent dials. The bridge holds no iam credential, so
-//!   no key is provisioned. The agent learns its deployment id from its
-//!   primary toolset's environment (`DEPLOYMENT_ID`, injected at creation —
-//!   non-secret metadata, never a credential).
+//!   is a sidecar the agent dials. The agent learns its deployment id from
+//!   its primary toolset's environment (`DEPLOYMENT_ID`, injected at
+//!   creation — non-secret metadata, never a credential).
+//!
+//! Both shapes provision one account-signed NATS user JWT per deployment
+//! through iam's `POST /v0/deployment-credentials` (ADR-0021): the JWT, its
+//! stable seed and its expiry are injected into the bridge spec — the
+//! bridge renews the JWT at half-life by possession proof, and the stop
+//! revokes it. The static scoped pair of the local slice is retired.
 //!
 //! Two invariants hold unconditionally: the deployment record stores **no
-//! secret material** (re-composition re-provisions a fresh key), and a
-//! secret-bearing environment (one whose manifest carries a bridge spec) is
-//! created **exclusively through the sandbox HTTP face** — never the NATS
-//! command face, so no credential ever enters JetStream.
+//! secret material** (re-composition re-provisions a fresh credential), and
+//! a secret-bearing environment (one whose manifest carries a bridge spec)
+//! is created **exclusively through the sandbox HTTP face** — never the
+//! NATS command face, so no credential ever enters JetStream.
 
 use std::collections::BTreeMap;
 
@@ -37,22 +44,21 @@ use aioverload_shared::SharedResult;
 use crate::launch::{LaunchRequest, Launcher};
 use crate::state::{DeploymentRecord, DeploymentShape, RunRecord};
 
-/// The deployment request: the shape and the D2 identity coordinates. The
+/// The deployment request: the shape and the D2 identity coordinate. The
 /// bridge image and command come from the launcher configuration — the
 /// bridge holds the deployment credential, so it is platform-pinned
-/// infrastructure, never caller-supplied.
+/// infrastructure, never caller-supplied. The D2 agent identity is derived
+/// by iam from the delegation alone (ADR-0021 §3) — a caller-supplied
+/// `agent_id` is rejected by the contract's `deny_unknown_fields`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentSpec {
     /// The deployment shape.
     pub shape: DeploymentShape,
-    /// D2: the caller-provided `X→D` delegation the bridge's chained
-    /// exchange names.
+    /// D2: the caller-provided `X→D` delegation the deployment derives its
+    /// agent identity and owner from.
     #[serde(default)]
     pub delegation_id: Option<Uuid>,
-    /// D2: the deployment principal (D).
-    #[serde(default)]
-    pub agent_id: Option<Uuid>,
 }
 
 impl Launcher {
@@ -112,6 +118,7 @@ impl Launcher {
                 entry.kind.as_str(),
                 &request.prompt,
                 false,
+                None,
             )
             .await?;
         self.live.open(run_id);
@@ -159,144 +166,183 @@ impl Launcher {
             .ok_or("the launch request carries no deployment spec")?;
         let deployment_id = Uuid::now_v7();
         let session_id = (spec.shape == DeploymentShape::D2).then(Uuid::now_v7);
-
-        // D2: provision the deployment credential — D's API key through the
-        // admin route with a transient org-admin token, then the chained
-        // exchange naming the caller-provided delegation. The key and the
-        // token live in memory only.
-        let (d_token, api_key_plaintext) = match spec.shape {
-            DeploymentShape::D2 => {
-                let delegation_id = spec
-                    .delegation_id
-                    .ok_or("a d2 deployment requires the caller-provided delegation_id")?;
-                let agent_id = spec
-                    .agent_id
-                    .ok_or("a d2 deployment requires the deployment principal agent_id")?;
-                let service_token = self
-                    .config
-                    .sandbox
-                    .service_token
-                    .clone()
-                    .ok_or("a d2 deployment requires the launcher's service token to provision the deployment key")?;
-                let api_key = self
-                    .iam
-                    .create_api_key(
-                        &service_token,
-                        agent_id,
-                        &format!("deployment-{deployment_id}"),
-                    )
-                    .await
-                    .map_err(|e| format!("provisioning the deployment key failed: {e}"))?;
-                let exchanged = self
-                    .iam
-                    .exchange_api_key(&api_key.plaintext, delegation_id)
-                    .await
-                    .map_err(|e| format!("the deployment credential exchange failed: {e}"))?;
-                (Some(exchanged.token), Some(api_key.plaintext))
-            }
-            DeploymentShape::D1 => (None, None),
-        };
-
-        // the bridge spec: the bridge-only environment carries the
-        // deployment's coordinates and, for D2, its credential — injected
-        // into the bridge container only
-        let bridge_spec = BridgeSpec {
-            image: self.config.deployment.bridge_image.clone(),
-            command: self.config.deployment.bridge_command.clone(),
-            env: self.bridge_env(
-                deployment_id,
-                caller_id,
-                spec.shape,
-                session_id,
-                spec.delegation_id,
-                api_key_plaintext.as_deref(),
+        let delegation_id = match spec.shape {
+            DeploymentShape::D2 => Some(
+                spec.delegation_id
+                    .ok_or("a d2 deployment requires the caller-provided delegation_id")?,
             ),
+            DeploymentShape::D1 => None,
         };
-        let mut manifest = crate::config::profile_manifest(profile, run_id, caller_id)
-            .map_err(|e| format!("the profile's manifest is invalid: {e}"))?;
-        manifest.bridge = Some(bridge_spec);
-        // D1: the agent learns its deployment id from its own container
-        // environment at startup — the platform-generated id, injected into
-        // the primary toolset's env (ADR-0020's per-toolset follow-up).
-        // Non-secret metadata, never a credential; the id is the launcher's
-        // own and the insert overwrites, so the caller cannot choose a
-        // different one. D2 injects nothing: its agent is the harness
-        // session, not a process in the environment.
-        if spec.shape == DeploymentShape::D1 {
-            let primary = manifest
-                .toolsets
-                .first()
-                .cloned()
-                .ok_or("the deployment profile declares no toolset")?;
-            manifest
-                .toolset_env
-                .entry(primary)
-                .or_default()
-                .insert("DEPLOYMENT_ID".to_string(), deployment_id.to_string());
-        }
 
-        // the environment is secret-bearing (it carries the bridge spec):
-        // it is created exclusively through the sandbox HTTP face, never
-        // the NATS command face — no credential enters JetStream
-        let env = self
-            .create_env_http(caller_token, &manifest)
-            .await
-            .map_err(|e| format!("the deployment's environment failed: {e}"))?;
-
-        // D2: the harness session is created with the deployment credential
-        // (the chained exchange's token), so the harness records the owner
-        if let (DeploymentShape::D2, Some(d_token), Some(session_id)) =
-            (spec.shape, d_token.as_deref(), session_id)
-        {
-            self.create_deployment_session(d_token, session_id, env.env_id, profile, entry)
-                .await
-                .map_err(|e| format!("the deployment's session failed: {e}"))?;
-        }
-
-        // the record: the ids of what the deployment composes, never the
-        // secret material
-        self.store
-            .create_deployment(&DeploymentRecord {
+        // both shapes: one account-signed NATS user credential per
+        // deployment, provisioned through iam (ADR-0021) — the owner and,
+        // for D2, the agent identity derive from the delegation inside iam,
+        // and iam creates the agent's API key itself: no org-admin call
+        // happens anywhere. The JWT, its stable seed and its expiry are
+        // injected into the bridge spec below; the launcher never persists
+        // them.
+        let credential = self
+            .iam
+            .provision_deployment_credential(
+                caller_token,
                 deployment_id,
-                run_id,
-                owner_id: caller_id,
-                shape: spec.shape,
-                env_id: Some(env.env_id),
+                spec.shape.as_str(),
+                delegation_id,
                 session_id,
-                agent_id: spec.agent_id,
-                delegation_id: spec.delegation_id,
-                created_at: chrono::Utc::now(),
-            })
-            .await?;
+            )
+            .await
+            .map_err(|e| format!("provisioning the deployment credential failed: {e}"))?;
 
-        // the run enters `running`: the deployment is live
-        self.store
-            .mark_spawned(run_id, Some(env.env_id), session_id)
-            .await?;
-        let run = self
-            .store
-            .run(run_id)
-            .await?
-            .ok_or("the run vanished at its deployment")?;
-        self.events.launched(&run).await;
+        // everything after the provision revokes the credential on failure:
+        // a failed composition must not leave a live credential behind
+        // (best effort — the revoke is idempotent, and the JWT's short ttl
+        // bounds what a failed revoke leaves)
+        let composed: SharedResult<RunRecord> = async {
+            // D2: the chained exchange of the provisioned API key — the
+            // session creation and the monitor ride its token, held in
+            // memory only
+            let d_token = match spec.shape {
+                DeploymentShape::D2 => {
+                    let api_key = credential
+                        .api_key
+                        .as_deref()
+                        .ok_or("iam returned no api key for a d2 deployment")?;
+                    let exchanged = self
+                        .iam
+                        .exchange_api_key(api_key, delegation_id.expect("a d2 deployment has a delegation"))
+                        .await
+                        .map_err(|e| format!("the deployment credential exchange failed: {e}"))?;
+                    Some(exchanged.token)
+                }
+                DeploymentShape::D1 => None,
+            };
 
-        // D2: the monitor drives the session with the deployment credential
-        // (held in memory for the monitor's lifetime, never persisted)
-        if let (DeploymentShape::D2, Some(d_token), Some(session_id)) =
-            (spec.shape, d_token, session_id)
-        {
-            let monitor = self.clone();
-            let prompt = request.prompt.clone();
-            tokio::spawn(async move {
-                if let Err(error) = monitor
-                    .monitor_deployment(run_id, d_token, session_id, &prompt)
+            // the bridge spec: the bridge-only environment carries the
+            // deployment's coordinates, its per-deployment NATS credential
+            // and, for D2, its API key — injected into the bridge container
+            // only
+            let bridge_spec = BridgeSpec {
+                image: self.config.deployment.bridge_image.clone(),
+                command: self.config.deployment.bridge_command.clone(),
+                env: self.bridge_env(
+                    deployment_id,
+                    caller_id,
+                    spec.shape,
+                    session_id,
+                    delegation_id,
+                    credential.api_key.as_deref(),
+                    &credential,
+                ),
+            };
+            let mut manifest = crate::config::profile_manifest(profile, run_id, caller_id)
+                .map_err(|e| format!("the profile's manifest is invalid: {e}"))?;
+            manifest.bridge = Some(bridge_spec);
+            // D1: the agent learns its deployment id from its own container
+            // environment at startup — the platform-generated id, injected
+            // into the primary toolset's env (ADR-0020's per-toolset
+            // follow-up). Non-secret metadata, never a credential; the id is
+            // the launcher's own and the insert overwrites, so the caller
+            // cannot choose a different one. D2 injects nothing: its agent
+            // is the harness session, not a process in the environment.
+            if spec.shape == DeploymentShape::D1 {
+                let primary = manifest
+                    .toolsets
+                    .first()
+                    .cloned()
+                    .ok_or("the deployment profile declares no toolset")?;
+                manifest
+                    .toolset_env
+                    .entry(primary)
+                    .or_default()
+                    .insert("DEPLOYMENT_ID".to_string(), deployment_id.to_string());
+            }
+
+            // the environment is secret-bearing (it carries the bridge
+            // spec): it is created exclusively through the sandbox HTTP
+            // face, never the NATS command face — no credential enters
+            // JetStream
+            let env = self
+                .create_env_http(caller_token, &manifest)
+                .await
+                .map_err(|e| format!("the deployment's environment failed: {e}"))?;
+
+            // D2: the harness session is created with the deployment
+            // credential (the chained exchange's token), so the harness
+            // records the owner
+            if let (DeploymentShape::D2, Some(d_token), Some(session_id)) =
+                (spec.shape, d_token.as_deref(), session_id)
+            {
+                self.create_deployment_session(d_token, session_id, env.env_id, profile, entry)
+                    .await
+                    .map_err(|e| format!("the deployment's session failed: {e}"))?;
+            }
+
+            // the record: the ids of what the deployment composes, never
+            // the secret material. The D2 agent identity derives inside iam
+            // from the delegation (ADR-0021 §3) — the launcher never learns
+            // it, so the record carries none.
+            self.store
+                .create_deployment(&DeploymentRecord {
+                    deployment_id,
+                    run_id,
+                    owner_id: caller_id,
+                    shape: spec.shape,
+                    env_id: Some(env.env_id),
+                    session_id,
+                    agent_id: None,
+                    delegation_id,
+                    created_at: chrono::Utc::now(),
+                })
+                .await?;
+
+            // the run enters `running`: the deployment is live
+            self.store
+                .mark_spawned(run_id, Some(env.env_id), session_id)
+                .await?;
+            let run = self
+                .store
+                .run(run_id)
+                .await?
+                .ok_or("the run vanished at its deployment")?;
+            self.events.launched(&run).await;
+
+            // D2: the monitor drives the session with the deployment
+            // credential (held in memory for the monitor's lifetime, never
+            // persisted)
+            if let (DeploymentShape::D2, Some(d_token), Some(session_id)) =
+                (spec.shape, d_token, session_id)
+            {
+                let monitor = self.clone();
+                let prompt = request.prompt.clone();
+                tokio::spawn(async move {
+                    if let Err(error) = monitor
+                        .monitor_deployment(run_id, d_token, session_id, &prompt)
+                        .await
+                    {
+                        tracing::error!(error = %error, run = %run_id, "monitoring the deployment failed");
+                    }
+                });
+            }
+            Ok(run)
+        }
+        .await;
+        match composed {
+            Err(error) => {
+                if let Err(revoke_error) = self
+                    .iam
+                    .revoke_deployment_credential(caller_token, deployment_id)
                     .await
                 {
-                    tracing::error!(error = %error, run = %run_id, "monitoring the deployment failed");
+                    tracing::warn!(
+                        error = %revoke_error,
+                        deployment = %deployment_id,
+                        "the failed composition's credential revoke failed; the JWT's short ttl bounds it"
+                    );
                 }
-            });
+                Err(error)
+            }
+            ok => ok,
         }
-        Ok(run)
     }
 
     /// The D2 deployment's monitoring half: one `message` command carries
@@ -470,6 +516,55 @@ impl Launcher {
         }
     }
 
+    /// The credential half of a deployment stop (ADR-0021 §7): after the
+    /// bounded graceful bridge stop — never before it, so the stop command
+    /// stays reachable — revoke the deployment credential (and, for D2, its
+    /// delegation: the chained exchange dies with it) and push the
+    /// transport revocation. Best effort, honestly: a refused or
+    /// unreachable iam never blocks the forced cleanup that follows — the
+    /// R0 destroy is the cut that never depends on the credential. One
+    /// retry: the route is idempotent, and a 502 means revoked-in-IAM with
+    /// the transport push failed, which a second call repairs.
+    pub async fn revoke_deployment_credential(
+        &self,
+        deployment_id: Uuid,
+        caller_token: Option<&str>,
+    ) {
+        let token = caller_token
+            .map(str::to_string)
+            .or_else(|| self.config.sandbox.service_token.clone());
+        let Some(token) = token else {
+            tracing::warn!(
+                deployment = %deployment_id,
+                "no credential for the deployment credential revoke: the forced cleanup proceeds"
+            );
+            return;
+        };
+        for attempt in 0..2 {
+            match self
+                .iam
+                .revoke_deployment_credential(&token, deployment_id)
+                .await
+            {
+                Ok(()) => return,
+                Err(error) if attempt == 0 => {
+                    tracing::warn!(
+                        error = %error,
+                        deployment = %deployment_id,
+                        "the deployment credential revoke failed; retrying once"
+                    );
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        deployment = %deployment_id,
+                        "the deployment credential revoke failed; the forced cleanup proceeds — the transport cut may lag until the JWT expires"
+                    );
+                }
+            }
+        }
+    }
+
     /// Creates the deployment's environment through the sandbox HTTP face —
     /// the ADR-0013 documented synchronous exception for secret-bearing
     /// manifests. A manifest carrying a bridge spec holds the deployment
@@ -523,10 +618,14 @@ impl Launcher {
             .await
     }
 
-    /// The bridge-only environment of one deployment (ADR-0019 §4): the
-    /// coordinates every bridge needs, plus — for D2 only — the session id,
-    /// the delegation id and the deployment key. The key is the only secret,
-    /// and it lives here and nowhere else in the deployment group.
+    /// The bridge-only environment of one deployment (ADR-0019 §4,
+    /// ADR-0021): the coordinates every bridge needs, the per-deployment
+    /// account-signed NATS credential (JWT + stable seed + expiry — the
+    /// bridge renews it at half-life by possession proof), plus — for D2
+    /// only — the session id, the delegation id and the deployment key. The
+    /// key and the seed are the only secrets, and they live here and
+    /// nowhere else in the deployment group.
+    #[allow(clippy::too_many_arguments)]
     fn bridge_env(
         &self,
         deployment_id: Uuid,
@@ -535,6 +634,7 @@ impl Launcher {
         session_id: Option<Uuid>,
         delegation_id: Option<Uuid>,
         api_key: Option<&str>,
+        credential: &crate::launch::DeploymentCredential,
     ) -> BTreeMap<String, String> {
         let mut env = BTreeMap::new();
         env.insert(
@@ -558,16 +658,16 @@ impl Launcher {
         if let Some(nats_url) = nats_url {
             env.insert("BRIDGE_NATS_URL".to_string(), nats_url.clone());
         }
-        // the scoped bus credential, when the deployment bus enforces ACLs:
-        // the explicit pair (async-nats ignores URL userinfo), injected into
-        // the bridge only — like every other BRIDGE_* value
-        if let (Some(user), Some(password)) = (
-            &self.config.deployment.nats_user,
-            &self.config.deployment.nats_password,
-        ) {
-            env.insert("BRIDGE_NATS_USER".to_string(), user.clone());
-            env.insert("BRIDGE_NATS_PASSWORD".to_string(), password.clone());
-        }
+        // the per-deployment bus credential (ADR-0021): the account-signed
+        // user JWT, its stable seed and its expiry — injected into the
+        // bridge only, like every other BRIDGE_* value. The static scoped
+        // pair of the local slice is retired.
+        env.insert("BRIDGE_NATS_JWT".to_string(), credential.jwt.clone());
+        env.insert("BRIDGE_NATS_SEED".to_string(), credential.seed.clone());
+        env.insert(
+            "BRIDGE_NATS_JWT_EXPIRES_AT".to_string(),
+            credential.expires_at.to_rfc3339(),
+        );
         env.insert(
             "BRIDGE_TOKEN_PUBLIC_KEY".to_string(),
             self.config.guard.token_public_key.clone(),

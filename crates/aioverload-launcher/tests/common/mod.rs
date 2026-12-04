@@ -573,18 +573,77 @@ struct Datastores {
     harness_db_url: String,
     sandbox_db_url: String,
     nats_url: String,
+    /// The operator-mode material, when the stack boots operator-mode
+    /// (ADR-0021 — the deployment suite).
+    operator: Option<OperatorFixture>,
+}
+
+impl Datastores {
+    /// The bus options for an in-process service: the plain URL without an
+    /// operator; with one, a fixture-minted wide-scope service credential —
+    /// the platform services' own authentication, distinct from the
+    /// per-deployment credentials the deployment suite proves.
+    fn service_bus_options(&self) -> TestResult<aioverload_events::BusOptions> {
+        let options = aioverload_events::BusOptions::new(self.nats_url.clone());
+        match &self.operator {
+            Some(operator) => Ok(options.with_auth_credential(operator.service_credential()?)),
+            None => Ok(options),
+        }
+    }
+}
+
+/// How the stack's NATS boots.
+enum NatsBoot {
+    /// A plain JetStream NATS, no authentication (every suite but the
+    /// deployment one).
+    Plain,
+    /// The ACL-enforcing config (the in-process stack rides its
+    /// `no_auth_user`).
+    Acl(String),
+    /// Operator mode with a full resolver (ADR-0021): the fixture generates
+    /// the platform material with iam's own bootstrap, seeds the SYS
+    /// account, pushes the platform account JWT, and every connection —
+    /// services and bridges alike — authenticates with an account-signed
+    /// user JWT.
+    Operator,
+}
+
+/// The operator-mode material of a stack (ADR-0021): generated at boot,
+/// shared by the iam operator config and the service bus credentials. The
+/// seeds never leave the fixture.
+pub struct OperatorFixture {
+    /// The bootstrap material (its Debug redacts the seeds).
+    pub material: aioverload_iam::operator::BootstrapMaterial,
+    /// The runtime custody: mints the service users, pushes account JWTs.
+    pub custody: std::sync::Arc<aioverload_iam::operator::OperatorCustody>,
+}
+
+impl OperatorFixture {
+    /// One wide-scope service credential for an in-process service bus. A
+    /// fresh user per call; the TTL outlives the test.
+    pub fn service_credential(&self) -> TestResult<aioverload_events::bus::AuthCredential> {
+        let minted = self.custody.mint_deployment_user(
+            Uuid::now_v7(),
+            aioverload_iam::nats_creds::UserIdentity::Fresh,
+            &aioverload_iam::nats_creds::NatsScope::empty()
+                .publishing(">")
+                .subscribing(">"),
+            Duration::from_secs(3600),
+        )?;
+        Ok(aioverload_events::bus::AuthCredential::new(
+            minted.user_jwt,
+            minted.user_seed.expect("a fresh mint carries the seed"),
+        ))
+    }
 }
 
 /// Boots the Postgres and NATS containers and creates the per-service
 /// databases. Every started container is pushed into `started` first, so
-/// a boot failure lets the caller clean up. `nats_acl` replaces the plain
-/// NATS with an ACL-enforcing one (the deployment suite: the in-process
-/// stack rides the config's `no_auth_user`, the bridges authenticate with
-/// their scoped credential).
+/// a boot failure lets the caller clean up.
 async fn boot_datastores(
     docker: &bollard::Docker,
     started: &mut Vec<Container>,
-    nats_acl: Option<&str>,
+    nats_boot: NatsBoot,
 ) -> TestResult<Datastores> {
     let run = format!("{}-{}", std::process::id(), Uuid::now_v7().simple());
     let postgres = start_container(
@@ -597,11 +656,12 @@ async fn boot_datastores(
     )
     .await?;
     started.push(postgres);
-    let nats = match nats_acl {
-        Some(config) => {
-            start_acl_nats(docker, &format!("launcher-test-nats-{run}"), config).await?
+    let mut operator = None;
+    let nats = match nats_boot {
+        NatsBoot::Acl(config) => {
+            start_acl_nats(docker, &format!("launcher-test-nats-{run}"), &config).await?
         }
-        None => {
+        NatsBoot::Plain => {
             start_container(
                 docker,
                 &format!("launcher-test-nats-{run}"),
@@ -611,6 +671,36 @@ async fn boot_datastores(
                 vec!["-js".into()],
             )
             .await?
+        }
+        NatsBoot::Operator => {
+            let material = aioverload_iam::operator::generate_bootstrap()?;
+            let custody = std::sync::Arc::new(material.custody()?);
+            let resolver_dir = "/tmp/nats-resolver";
+            let nats = start_operator_nats(
+                docker,
+                &format!("launcher-test-nats-{run}"),
+                &material.render_server_config(resolver_dir),
+                resolver_dir,
+                &[(
+                    material.sys_account_public_key.clone(),
+                    material.sys_account_jwt.clone(),
+                )],
+            )
+            .await?;
+            // the platform account joins the resolver, exactly the push
+            // production provisioning performs
+            let nats_url = format!("nats://127.0.0.1:{}", nats.port);
+            let account_jwt = custody.build_account_jwt(&std::collections::BTreeMap::new())?;
+            aioverload_iam::operator::push_account_jwt(
+                &nats_url,
+                &custody,
+                &account_jwt,
+                5,
+                Duration::from_millis(250),
+            )
+            .await?;
+            operator = Some(OperatorFixture { material, custody });
+            nats
         }
     };
     started.push(nats);
@@ -661,6 +751,117 @@ async fn boot_datastores(
         harness_db_url: format!("{base}/harness"),
         sandbox_db_url: format!("{base}/sandbox"),
         nats_url: format!("nats://127.0.0.1:{}", started[1].port),
+        operator,
+    })
+}
+
+/// Starts the operator-mode NATS for the deployment suite (ADR-0021): the
+/// rendered server config and the resolver-seed account JWTs upload into
+/// the scratch image before start (no shell in it — the tar pattern), the
+/// client port published for the in-process stack. Each
+/// `(account_public_key, account_jwt)` pair lands in the resolver directory
+/// as `<public_key>.jwt`, the full-resolver layout.
+async fn start_operator_nats(
+    docker: &bollard::Docker,
+    name: &str,
+    config: &str,
+    resolver_dir: &str,
+    resolver_seed_jwts: &[(String, String)],
+) -> TestResult<Container> {
+    use futures::StreamExt;
+    let mut pull = docker.create_image(
+        Some(
+            bollard::query_parameters::CreateImageOptionsBuilder::default()
+                .from_image("nats:2.12.4")
+                .build(),
+        ),
+        None,
+        None,
+    );
+    while let Some(progress) = pull.next().await {
+        progress.map_err(|e| format!("pulling nats:2.12.4 failed: {e}"))?;
+    }
+    docker
+        .create_container(
+            Some(
+                bollard::query_parameters::CreateContainerOptionsBuilder::default()
+                    .name(name)
+                    .build(),
+            ),
+            bollard::models::ContainerCreateBody {
+                image: Some("nats:2.12.4".into()),
+                cmd: Some(vec!["--config".into(), "/nats.conf".into()]),
+                labels: Some(
+                    [(
+                        aioverload_sandbox::isolation::LABEL_MANAGED.to_string(),
+                        "false".to_string(),
+                    )]
+                    .into(),
+                ),
+                host_config: Some(bollard::models::HostConfig {
+                    port_bindings: Some(
+                        std::iter::once((
+                            "4222/tcp".to_string(),
+                            Some(vec![bollard::models::PortBinding {
+                                host_ip: Some("127.0.0.1".into()),
+                                host_port: None,
+                            }]),
+                        ))
+                        .collect(),
+                    ),
+                    ..bollard::models::HostConfig::default()
+                }),
+                ..bollard::models::ContainerCreateBody::default()
+            },
+        )
+        .await
+        .map_err(|e| format!("creating the operator NATS container failed: {e}"))?;
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut append = |path: &str, content: &str| -> TestResult<()> {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append_data(&mut header, path, content.as_bytes())?;
+        Ok(())
+    };
+    append("nats.conf", config)?;
+    let resolver_prefix = resolver_dir.trim_start_matches('/');
+    for (public_key, jwt) in resolver_seed_jwts {
+        append(&format!("{resolver_prefix}/{public_key}.jwt"), jwt)?;
+    }
+    let archive = builder.into_inner()?;
+    docker
+        .upload_to_container(
+            name,
+            Some(
+                bollard::query_parameters::UploadToContainerOptionsBuilder::default()
+                    .path("/")
+                    .build(),
+            ),
+            bollard::body_full(bytes::Bytes::from(archive)),
+        )
+        .await
+        .map_err(|e| format!("uploading the NATS config failed: {e}"))?;
+    docker
+        .start_container(name, None)
+        .await
+        .map_err(|e| format!("starting the operator NATS container failed: {e}"))?;
+    let inspect = docker
+        .inspect_container(name, None)
+        .await
+        .map_err(|e| format!("inspecting the operator NATS container failed: {e}"))?;
+    let port = inspect
+        .network_settings
+        .as_ref()
+        .and_then(|settings| settings.ports.clone())
+        .and_then(|ports| ports.get("4222/tcp").cloned())
+        .and_then(|bindings| bindings.and_then(|bindings| bindings.first().cloned()))
+        .and_then(|binding| binding.host_port)
+        .ok_or("the operator NATS container has no published port")?;
+    Ok(Container {
+        name: name.to_string(),
+        port,
     })
 }
 
@@ -698,22 +899,53 @@ async fn boot_iam(datastores: &Datastores) -> TestResult<IamParts> {
     config.policy.reload_seconds = 3600;
     config.exchange.rate_limit_per_minute = 1000;
     config.nats.url = Some(datastores.nats_url.clone());
+    // operator mode (ADR-0021): the deployment-credential routes go live,
+    // with the fixture's material as the custody. The user TTL is short so
+    // the deployment suite observes the bridge's half-life renewal within
+    // a scenario.
+    if let Some(operator) = &datastores.operator {
+        config.operator = Some(aioverload_iam_server::state::OperatorConfig {
+            url: datastores.nats_url.clone(),
+            account_public_key: operator.material.account_public_key.clone(),
+            account_signing_seed: aioverload_iam_server::state::RedactedSeed(
+                operator.material.account_signing_seed.clone(),
+            ),
+            operator_seed: aioverload_iam_server::state::RedactedSeed(
+                operator.material.operator_seed.clone(),
+            ),
+            sys_account_seed: aioverload_iam_server::state::RedactedSeed(
+                operator.material.sys_account_seed.clone(),
+            ),
+            user_ttl_seconds: 20,
+            push_retries: 3,
+            push_retry_delay_ms: 500,
+            renew_rate_limit_per_minute: 1000,
+            renew_max_skew_seconds: 300,
+        });
+    }
     config.validate()?;
 
     let authority = Arc::new(authority);
     let publisher = aioverload_iam::audit::AuditPublisher::new(
-        aioverload_events::EventBus::connect(datastores.nats_url.as_str()).await?,
+        aioverload_events::EventBus::connect(datastores.service_bus_options()?).await?,
         SERVICE_NAME,
     );
     let tokens = authority.clone();
     let policies = Arc::new(aioverload_iam::policy::PolicyStore::new());
     let audit = Arc::new(ServerAudit::new(store.clone(), Some(publisher)));
+    let operator_state = config
+        .operator
+        .as_ref()
+        .map(|operator| operator.build())
+        .transpose()?
+        .map(Arc::new);
     let state = Arc::new(IamState::new(
         config,
         store.pool().clone(),
         tokens,
         policies,
         audit,
+        operator_state,
     ));
 
     let contracts = aioverload_iam_server::openapi::contracts()?;
@@ -852,7 +1084,7 @@ async fn boot_launcher(
     launcher_store: aioverload_launcher::state::Store,
     iam_base: &str,
     signing_public: &str,
-    nats_url: &str,
+    datastores: &Datastores,
     object_store: Arc<aioverload_shared::object_store::memory::InMemory>,
 ) -> TestResult<(
     String,
@@ -861,7 +1093,7 @@ async fn boot_launcher(
 )> {
     let registry =
         aioverload_launcher::config::HarnessRegistry::assemble(&launcher_config.catalog)?;
-    let bus = aioverload_events::EventBus::connect(nats_url).await?;
+    let bus = aioverload_events::EventBus::connect(datastores.service_bus_options()?).await?;
     let guard_state = launcher_guard(iam_base, signing_public, &launcher_store, &bus)?;
     let read_timeouts = (Duration::from_secs(2), Duration::from_secs(5));
     let iam_client =
@@ -956,12 +1188,11 @@ pub async fn boot_stack(
     bin_dir: Option<&std::path::Path>,
     serve_commands: bool,
 ) -> TestResult<Stack> {
-    let datastores = boot_datastores(docker, started, None).await?;
+    let datastores = boot_datastores(docker, started, NatsBoot::Plain).await?;
     let iam = boot_iam(&datastores).await?;
     let iam_base = iam.iam_base.clone();
     let signing_public = iam.signing_public.clone();
     let launcher_db_url = datastores.launcher_db_url.clone();
-    let nats_url = datastores.nats_url.clone();
 
     // --- the stub sandbox: the sandbox API's contract, local execution --
     let stubs = StubControls::default();
@@ -982,7 +1213,7 @@ pub async fn boot_stack(
 
     let mut launcher_config = test_config(
         &iam_base,
-        &nats_url,
+        &datastores.nats_url,
         &sandbox_base,
         &harness_base,
         &signing_public,
@@ -998,7 +1229,7 @@ pub async fn boot_stack(
         launcher_store.clone(),
         &iam_base,
         &signing_public,
-        &nats_url,
+        &datastores,
         object_store.clone(),
     )
     .await?;
@@ -1019,8 +1250,8 @@ pub async fn boot_stack(
         stubs,
         iam_pool: iam.iam_pool,
         authority: iam.authority,
-        nats_url: nats_url.clone(),
-        bus: EventBus::connect(&nats_url).await?,
+        nats_url: datastores.nats_url.clone(),
+        bus: EventBus::connect(datastores.service_bus_options()?).await?,
         signing_public: signing_public.clone(),
         launcher_db_url: launcher_db_url.clone(),
         daemon,
@@ -1718,17 +1949,17 @@ async fn serve_router(router: axum::Router) -> TestResult<ServedRouter> {
 /// journaled there).
 async fn boot_real_sandbox(
     iam: &IamParts,
-    nats_url: &str,
-    sandbox_db_url: &str,
+    datastores: &Datastores,
 ) -> TestResult<(ServedRouter, Option<tokio::task::JoinHandle<()>>)> {
-    let bus = aioverload_events::EventBus::connect(nats_url).await?;
+    let bus = aioverload_events::EventBus::connect(datastores.service_bus_options()?).await?;
     let events = aioverload_sandbox::events::EnvEvents::connected(bus.clone());
     let orchestrator = aioverload_sandbox::orchestrator::Orchestrator::connect(
         aioverload_sandbox::toolsets::ToolsetCatalog::with_extras(Vec::new())?,
         aioverload_sandbox::services::ServiceCatalog::with_extras(Vec::new())?,
     )
     .await?;
-    let idem_store = aioverload_sandbox::store::Store::connect_and_migrate(sandbox_db_url).await?;
+    let idem_store =
+        aioverload_sandbox::store::Store::connect_and_migrate(&datastores.sandbox_db_url).await?;
 
     let (schema, policies) = aioverload_sandbox::guard::committed_cedar()?;
     let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
@@ -1823,8 +2054,7 @@ pub const MODEL_KEY_ENV: &str = "LAUNCHER_ITEST_MODEL_KEY";
 /// Returns the served router and the rollout log's directory.
 async fn boot_real_harness(
     iam: &IamParts,
-    nats_url: &str,
-    db_url: &str,
+    datastores: &Datastores,
     sandbox_base: &str,
     model: &IntegratedModel,
 ) -> TestResult<(
@@ -1840,11 +2070,11 @@ async fn boot_real_harness(
     // other thread of this process reads the environment.
     unsafe { std::env::set_var(MODEL_KEY_ENV, "integrated-test-key") };
 
-    let pool = aioverload_harness::session::connect(db_url).await?;
+    let pool = aioverload_harness::session::connect(&datastores.harness_db_url).await?;
     aioverload_harness::session::migrate(&pool).await?;
     let store = aioverload_harness::session::SessionStore::new(pool);
 
-    let bus = aioverload_events::EventBus::connect(nats_url).await?;
+    let bus = aioverload_events::EventBus::connect(datastores.service_bus_options()?).await?;
     let rollout_dir =
         std::env::temp_dir().join(format!("launcher-itest-rollout-{}", Uuid::now_v7()));
     std::fs::create_dir_all(&rollout_dir)?;
@@ -1984,7 +2214,7 @@ pub async fn boot_integrated_stack(
         transport,
         harness_transport,
         None,
-        None,
+        false,
     )
     .await
 }
@@ -2000,20 +2230,22 @@ pub async fn boot_integrated_stack_with(
     transport: aioverload_launcher::config::SandboxTransport,
     harness_transport: aioverload_launcher::config::HarnessTransport,
     tweak: Option<&dyn Fn(&mut aioverload_launcher::config::LauncherConfig)>,
-    nats_acl: Option<&str>,
+    operator: bool,
 ) -> TestResult<Stack> {
-    let datastores = boot_datastores(docker, started, nats_acl).await?;
-    let iam = boot_iam(&datastores).await?;
-    let (sandbox, sandbox_command_task) =
-        boot_real_sandbox(&iam, &datastores.nats_url, &datastores.sandbox_db_url).await?;
-    let (harness, rollout_dir, harness_store, harness_command_task) = boot_real_harness(
-        &iam,
-        &datastores.nats_url,
-        &datastores.harness_db_url,
-        &sandbox.base,
-        model,
+    let datastores = boot_datastores(
+        docker,
+        started,
+        if operator {
+            NatsBoot::Operator
+        } else {
+            NatsBoot::Plain
+        },
     )
     .await?;
+    let iam = boot_iam(&datastores).await?;
+    let (sandbox, sandbox_command_task) = boot_real_sandbox(&iam, &datastores).await?;
+    let (harness, rollout_dir, harness_store, harness_command_task) =
+        boot_real_harness(&iam, &datastores, &sandbox.base, model).await?;
 
     // --- the launcher over the same bus and the real services ---------
     let launcher_pool = aioverload_launcher::state::connect(&datastores.launcher_db_url).await?;
@@ -2058,7 +2290,7 @@ pub async fn boot_integrated_stack_with(
         launcher_store.clone(),
         &iam.iam_base,
         &iam.signing_public,
-        &datastores.nats_url,
+        &datastores,
         object_store.clone(),
     )
     .await?;
@@ -2080,7 +2312,7 @@ pub async fn boot_integrated_stack_with(
         iam_pool: iam.iam_pool,
         authority: iam.authority,
         nats_url: datastores.nats_url.clone(),
-        bus: EventBus::connect(&datastores.nats_url).await?,
+        bus: EventBus::connect(datastores.service_bus_options()?).await?,
         signing_public: iam.signing_public.clone(),
         launcher_db_url: datastores.launcher_db_url.clone(),
         daemon,

@@ -46,6 +46,30 @@
               "null"
             ],
             "default": null
+          },
+          "job_id": {
+            "description": "The Job the run belongs to (ADR-0017): the workflow references of an\nagent step. All three are required together; absent, an ordinary\nlaunch. Coordinates only — the launcher holds no orchestration logic.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "workflow_execution_id": {
+            "description": "The workflow execution the run belongs to (ADR-0017); required\ntogether with `job_id` and `step_execution_id`.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "step_execution_id": {
+            "description": "The agent step's execution id (ADR-0017); required together with\n`job_id` and `workflow_execution_id`.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
           }
         },
         "additionalProperties": false,

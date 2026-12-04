@@ -140,6 +140,19 @@ pub struct CreateRunCommand {
     /// The launch profile to use; defaults to the harness id.
     #[serde(default)]
     pub profile: Option<String>,
+    /// The Job the run belongs to (ADR-0017): the workflow references of an
+    /// agent step. All three are required together; absent, an ordinary
+    /// launch. Coordinates only — the launcher holds no orchestration logic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<Uuid>,
+    /// The workflow execution the run belongs to (ADR-0017); required
+    /// together with `job_id` and `step_execution_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_execution_id: Option<Uuid>,
+    /// The agent step's execution id (ADR-0017); required together with
+    /// `job_id` and `workflow_execution_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_execution_id: Option<Uuid>,
 }
 
 /// The `stop` command payload: empty — the subject names the run.
@@ -701,6 +714,9 @@ impl CommandHandler {
                     profile: command.profile,
                     run_id: Some(run_id),
                     deployment: None,
+                    job_id: command.job_id,
+                    workflow_execution_id: command.workflow_execution_id,
+                    step_execution_id: command.step_execution_id,
                 };
                 let outcome = self
                     .launcher

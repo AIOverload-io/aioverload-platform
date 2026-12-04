@@ -347,6 +347,9 @@ async fn face_scenario(stack: &Stack) -> TestResult<()> {
         profile: None,
         run_id: Some(crashed_run),
         deployment: None,
+        job_id: None,
+        workflow_execution_id: None,
+        step_execution_id: None,
     };
     let hash = create_request_hash(crashed_run, alice.principal_id, &request);
     sqlx::query(
@@ -367,6 +370,7 @@ async fn face_scenario(stack: &Stack) -> TestResult<()> {
             "ours",
             "the crashed face launch",
             false,
+            None,
         )
         .await?;
     let mut crashed_envelope = EventEnvelope::new(

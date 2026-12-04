@@ -100,6 +100,7 @@ impl From<crate::launch::CommandError> for ApiError {
             crate::launch::CommandError::Conflict(message)
             | crate::launch::CommandError::InProgress(message) => ApiError::Conflict(message),
             crate::launch::CommandError::Failed(message) => ApiError::Internal(message),
+            crate::launch::CommandError::Invalid(message) => ApiError::BadRequest(message),
         }
     }
 }

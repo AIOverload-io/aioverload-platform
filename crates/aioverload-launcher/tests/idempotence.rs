@@ -379,6 +379,9 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         profile: None,
         run_id: Some(run_id),
         deployment: None,
+        job_id: None,
+        workflow_execution_id: None,
+        step_execution_id: None,
     };
     let hash = create_request_hash(run_id, alice.principal_id, &request);
     seed_crashed_command(stack, run_id, run_id, "create", &hash).await?;
@@ -391,6 +394,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             "ours",
             "the crashed launch",
             false,
+            None,
         )
         .await?;
     let (status, body) = launch_with_id(stack, &alice.token, run_id, "the crashed launch").await;
@@ -430,6 +434,9 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         profile: None,
         run_id: Some(run_id),
         deployment: None,
+        job_id: None,
+        workflow_execution_id: None,
+        step_execution_id: None,
     };
     let hash = create_request_hash(run_id, alice.principal_id, &request);
     seed_crashed_command(stack, run_id, run_id, "create", &hash).await?;
@@ -442,6 +449,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             "ours",
             "the adopted launch",
             false,
+            None,
         )
         .await?;
     assert!(
@@ -470,6 +478,9 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         profile: None,
         run_id: Some(run_id),
         deployment: None,
+        job_id: None,
+        workflow_execution_id: None,
+        step_execution_id: None,
     };
     let hash = create_request_hash(run_id, alice.principal_id, &request);
     seed_crashed_command(stack, run_id, run_id, "create", &hash).await?;

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- One run with every recorded field.\nSELECT id, owner_id, harness, harness_kind, prompt, status, env_id, session_id,\n       agent_id, delegation_id, exit_code, error, created_at, updated_at,\n       started_at, finished_at\nFROM runs\nWHERE id = $1\n",
+  "query": "-- One run with every recorded field.\nSELECT id, owner_id, harness, harness_kind, prompt, status, env_id, session_id,\n       agent_id, delegation_id, exit_code, error, created_at, updated_at,\n       started_at, finished_at, job_id, workflow_execution_id, step_execution_id\nFROM runs\nWHERE id = $1\n",
   "describe": {
     "columns": [
       {
@@ -178,6 +178,39 @@
             "name": "finished_at"
           }
         }
+      },
+      {
+        "ordinal": 16,
+        "name": "job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "workflow_execution_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "workflow_execution_id"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "step_execution_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "step_execution_id"
+          }
+        }
       }
     ],
     "parameters": {
@@ -201,8 +234,11 @@
       false,
       false,
       true,
+      true,
+      true,
+      true,
       true
     ]
   },
-  "hash": "4b9349bdbbf38dcd81d68eb4c0b4352cef841d9300dc5fab98b5305f2fa0c619"
+  "hash": "2dfd3c24b31c7ac00c9dc24ce1058f9544259bbc47aea3d57e05a2f44999eb2d"
 }

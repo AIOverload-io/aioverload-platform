@@ -40,6 +40,17 @@ uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
 aioverload-harness = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-harness.git" }
+# The workflow acceptance suite drives the REAL workflows service (ADR-0018)
+# through the real launcher. Git-only like every org dependency; the
+# publication order is events → iam → workflows → bridge → launcher — both
+# workflows and bridge precede the launcher, so the launcher CI resolves the
+# published workflows SHA. Until the workflows repo is published the git
+# dependency cannot be locked (Cargo.lock carries no aioverload-workflows
+# entry yet): local verification used untracked temporary overrides pointing
+# at the sibling checkouts, now removed, and the suite resumes once workflows
+# is published and the Git lock is regenerated; the order is documented in
+# the suite's header.
+aioverload-workflows = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-workflows.git" }
 aioverload-iam-server = { version = "0.1.0", git = "https://github.com/AIOverload-io/aioverload-iam.git" }
 # The integration tests start real Postgres and NATS containers through
 # bollard itself — the org's precedent (the sandbox's full-stack test) —
@@ -51,6 +62,10 @@ bollard = "0.22"
 # for bollard's body.
 bytes = "1"
 tar = "0.4"
+# The raw-socket JWT probe of the deployment suite signs the server nonce
+# with the probed credential's seed — the same nkeys async-nats 0.50 pins,
+# so no new tree.
+nkeys = "0.4"
 # Feature-unified with the aws build only for tests, where the harness's
 # rollout log is exercised against an on-disk store (LocalFileSystem)
 # instead of S3 — the same pattern the harness repo's tests use.

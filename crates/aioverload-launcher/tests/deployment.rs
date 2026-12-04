@@ -1,11 +1,14 @@
-//! The AgentDeployment slice (ADR-0017, ADR-0019): two real deployments —
-//! one **D1** (an external agent in the environment, the bridge a sidecar
-//! it dials) and one **D2** (the platform's own harness, the session owned
-//! by the deployment owner through the chained delegation) — composed
-//! through the real launcher against the real iam, sandbox, harness and
-//! the real bridge container image.
+//! The AgentDeployment slice (ADR-0017, ADR-0019, ADR-0021): two real
+//! deployments — one **D1** (an external agent in the environment, the
+//! bridge a sidecar it dials) and one **D2** (the platform's own harness,
+//! the session owned by the deployment owner through the chained
+//! delegation) — composed through the real launcher against the real iam,
+//! sandbox, harness and the real bridge container image, on an
+//! **operator-mode NATS** with one account-signed credential per
+//! deployment.
 //!
-//! The journey, per shape: compose through `POST /v0/agents`, wire the
+//! The journey, per shape: compose through `POST /v0/agents` (iam provisions
+//! the deployment credential — no org-admin call anywhere), wire the
 //! deployment's bus network (the shared NATS and an iam forwarder join it —
 //! the platform-infra attachment a controller owns in production) — the
 //! bridge, started by the sandbox at environment creation, waits out the
@@ -14,9 +17,13 @@
 //! `message` relays to the agent (D1) or the harness session (D2), `output`
 //! events flow back, a foreign principal is denied, the agent side holds no
 //! credential and no route to NATS, a duplicate command replays without a
-//! second turn, and the stop is graceful through the bridge with the forced
-//! R0 cleanup independent of it — proven once more with the bridge already
-//! dead.
+//! second turn, the bridge renews its user JWT at half-life, and the stop is
+//! graceful through the bridge, then the credential revoke, then the forced
+//! R0 cleanup independent of both — proven once more with the bridge already
+//! dead. A separate scenario proves the transport cut: revoking one
+//! deployment's credential disconnects its bridge live while the other's
+//! keeps working, and a credential of one deployment is refused on the
+//! other's subjects by the server itself.
 //!
 //! Prerequisite — the `aioverload-bridge:test` image, a Docker fixture
 //! (never a Cargo dependency): build it from a checkout of the public
@@ -58,66 +65,40 @@ const ANSWER: &str = "the deployment answer";
 const IAM_BUS_ALIAS: &str = "iam-bus";
 /// The NATS alias on every bus network.
 const NATS_BUS_ALIAS: &str = "nats";
-/// The scoped NATS user every bridge of the suite authenticates as. Its
-/// grants confine it to the bridge subtree (plus the D2 harness leg and
-/// the audit trail); the per-deployment exact ACL matrix is the bridge
-/// lane's own proof — here one confined user proves the scoped
-/// authentication over an ACL-enforcing bus.
-const BRIDGE_NATS_USER: &str = "bridge";
 
-/// The ACL server config of the suite's bus: the in-process stack connects
-/// credential-less and is mapped to the unrestricted `platform` user
-/// (`no_auth_user`); the bridges authenticate as the confined
-/// [`BRIDGE_NATS_USER`]. The bridge's JetStream grants name exactly what
-/// the committed bridge calls (the bridge lane's measured set), wildcarded
-/// over the deployment id.
-fn nats_acl_config(bridge_password: &str) -> String {
-    format!(
-        r#"port: 4222
-no_auth_user: "platform"
-authorization {{
-  timeout: 2
-  users: [
-    {{user: "platform", password: "platform-{bridge_password}"}},
-    {{user: "{BRIDGE_NATS_USER}", password: "{bridge_password}", permissions: {{
-      publish: {{allow: [
-        "bridge.v0.deployment.*.evt.>",
-        "iam.v0.audit.>",
-        "harness.v0.session.*.cmd.>",
-        "$JS.API.STREAM.INFO.BRIDGE_CMD",
-        "$JS.API.STREAM.INFO.BRIDGE_EVT",
-        "$JS.API.CONSUMER.INFO.BRIDGE_CMD.>",
-        "$JS.API.CONSUMER.CREATE.BRIDGE_CMD.>",
-        "$JS.API.CONSUMER.MSG.NEXT.BRIDGE_CMD.>"
-      ]}},
-      subscribe: {{allow: [
-        "bridge.v0.deployment.*.cmd.>",
-        "harness.v0.session.*.evt.>",
-        "_INBOX.>"
-      ]}}
-    }}}}
-  ]
-}}
-"#
-    )
-}
-
-/// A raw-socket NATS probe: connects with the scoped credential and reads
-/// the server's own `-ERR` lines — async clients surface permission
+/// A raw-socket NATS probe with a per-deployment JWT credential (ADR-0021):
+/// connects presenting the user JWT and the server-nonce signature, then
+/// reads the server's own `-ERR` lines — async clients surface permission
 /// violations asynchronously, the PING/PONG flush makes them exact.
-async fn scoped_probe(nats_port: &str, password: &str, frame: &str) -> TestResult<Option<String>> {
+async fn jwt_probe(
+    nats_port: &str,
+    jwt: &str,
+    seed: &str,
+    frame: &str,
+) -> TestResult<Option<String>> {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let mut stream =
         tokio::net::TcpStream::connect(("127.0.0.1", nats_port.parse::<u16>()?)).await?;
     let (read, mut write) = stream.split();
     let mut lines = BufReader::new(read).lines();
-    // the server greets with INFO; CONNECT + PING answers +OK then PONG
+    // the server greets with INFO carrying the nonce; CONNECT presents the
+    // JWT plus the nonce signature, then PING answers +OK then PONG
     // (verbose) — read until the PONG so no stale line pollutes the verdict
-    let _info = lines.next_line().await?;
+    let info = lines
+        .next_line()
+        .await?
+        .ok_or("the server sent no INFO banner")?;
+    let nonce = serde_json::from_str::<Value>(info.trim_start_matches("INFO "))
+        .ok()
+        .and_then(|banner| banner["nonce"].as_str().map(str::to_string))
+        .ok_or("the INFO banner carries no nonce")?;
+    let key_pair = nkeys::KeyPair::from_seed(seed)?;
+    let signature =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key_pair.sign(nonce.as_bytes())?);
     write
         .write_all(
             format!(
-                "CONNECT {{\"user\":\"{BRIDGE_NATS_USER}\",\"pass\":\"{password}\",\"verbose\":true}}\r\nPING\r\n"
+                "CONNECT {{\"jwt\":\"{jwt}\",\"sig\":\"{signature}\",\"verbose\":true}}\r\nPING\r\n"
             )
             .as_bytes(),
         )
@@ -126,7 +107,9 @@ async fn scoped_probe(nats_port: &str, password: &str, frame: &str) -> TestResul
         match lines.next_line().await?.as_deref() {
             Some("PONG") => break,
             Some(line) if line.starts_with("-ERR") => {
-                return Err(format!("the scoped credential was refused outright: {line}").into());
+                return Err(
+                    format!("the deployment credential was refused outright: {line}").into(),
+                );
             }
             Some(_) => continue,
             None => return Err("the probe connection ended at the handshake".into()),
@@ -1182,7 +1165,36 @@ except Exception:
     )
     .await?;
 
-    // --- the stop: graceful through the bridge, forced cleanup after -----
+    // --- the renewal: the bridge re-minted its user JWT at half-life -----
+    // the deployment user TTL is 20s in this stack and the scenario has run
+    // longer than that: the bridge's renewal loop must have renewed through
+    // iam's possession-proof route — the audit trail is the honest surface
+    poll(
+        "the bridge's credential renewal on the audit trail",
+        Duration::from_secs(60),
+        async || {
+            let response = stack
+                .client()
+                .get(format!("{}/v0/audit?limit=500", stack.iam_base))
+                .bearer_auth(&stack.admin.token)
+                .send()
+                .await?;
+            let audit: Value = response.json().await?;
+            let renewed = audit["entries"].as_array().is_some_and(|entries| {
+                entries.iter().any(|entry| {
+                    entry["action"].as_str() == Some("iam.deployment_credential.renew")
+                        && entry["resource"]
+                            .as_str()
+                            .is_some_and(|resource| resource.contains(&deployment_id.to_string()))
+                })
+            });
+            Ok(renewed.then_some(()))
+        },
+    )
+    .await?;
+
+    // --- the stop: graceful through the bridge, then the credential
+    // revoke, then the forced cleanup --------------------------------------
     let response = stack
         .client()
         .post(format!("{}/v0/agents/{run_id}/stop", stack.launcher_base))
@@ -1237,10 +1249,6 @@ async fn scenario_d2(stack: &Stack, forwarder: &str, model: &AnswerModel) -> Tes
         response.text().await?
     );
     let delegation: Value = response.json().await?;
-    let agent_id: Uuid = delegation["agent_id"]
-        .as_str()
-        .expect("the agent id")
-        .parse()?;
     let delegation_id: Uuid = delegation["delegation_id"]
         .as_str()
         .expect("the delegation id")
@@ -1253,10 +1261,12 @@ async fn scenario_d2(stack: &Stack, forwarder: &str, model: &AnswerModel) -> Tes
         .json(&json!({
             "harness": "ours",
             "prompt": "the d2 deployment's first prompt",
+            // the agent identity derives from the delegation inside iam
+            // (ADR-0021 §3) — a caller-supplied agent_id is rejected by the
+            // contract
             "deployment": {
                 "shape": "d2",
                 "delegation_id": delegation_id,
-                "agent_id": agent_id,
             },
         }))
         .send()
@@ -1290,15 +1300,41 @@ async fn scenario_d2(stack: &Stack, forwarder: &str, model: &AnswerModel) -> Tes
         "the chained exchange's on-behalf-of makes the harness record the owner"
     );
 
-    // the record carries the coordinates, never the credential
+    // the record carries the coordinates, never the credential — and no
+    // agent id: the launcher never learns the identity iam derived from the
+    // delegation (ADR-0021 §3)
     let record = stack
         .store
         .deployment(deployment_id)
         .await?
         .expect("the deployment record");
-    assert_eq!(record.agent_id, Some(agent_id));
+    assert_eq!(record.agent_id, None);
     assert_eq!(record.delegation_id, Some(delegation_id));
     assert_eq!(record.session_id, Some(session_id));
+
+    // no org-admin provisioning happened anywhere: the agent's API key was
+    // created by iam inside the provision route, so the audit trail holds
+    // no api-key creation at all (the suite boots a fresh iam database)
+    let response = stack
+        .client()
+        .get(format!("{}/v0/audit?limit=500", stack.iam_base))
+        .bearer_auth(&stack.admin.token)
+        .send()
+        .await?;
+    let audit: Value = response.json().await?;
+    let apikey_creations = audit["entries"]
+        .as_array()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter(|entry| entry["action"].as_str() == Some("iam.apikey.create"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(
+        apikey_creations, 0,
+        "no org-admin API-key provisioning call happened: {audit}"
+    );
 
     // --- the wiring and the bridge boot ----------------------------------
     wire_and_boot_bridge(stack, forwarder, env_id, deployment_id).await?;
@@ -1579,42 +1615,124 @@ async fn scenario_idempotent_compose(stack: &Stack) -> TestResult<()> {
     Ok(())
 }
 
-/// The scoped-authentication proof over the ACL bus: both bridges ran
-/// their whole relay authenticated as the confined `bridge` user (the
-/// scenarios above are the positive proof); here the server's own `-ERR`
-/// lines prove the credential is confined — a publish and a subscribe
-/// outside the bridge subtree are refused by name.
-async fn scenario_scoped_bus(stack: &Stack, bridge_password: &str) -> TestResult<()> {
+/// Provisions a throwaway D1 credential through iam's real route — the
+/// cross-denial probes authenticate with exactly what a bridge holds,
+/// without touching a running deployment's bridge-only material.
+async fn provision_probe_credential(
+    stack: &Stack,
+    token: &str,
+    deployment_id: Uuid,
+) -> TestResult<(String, String)> {
+    let response = stack
+        .client()
+        .post(format!("{}/v0/deployment-credentials", stack.iam_base))
+        .bearer_auth(token)
+        .json(&json!({ "deployment_id": deployment_id, "shape": "d1" }))
+        .send()
+        .await?;
+    let status = response.status();
+    let body: Value = response.json().await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CREATED,
+        "the probe credential provisions: {body}"
+    );
+    Ok((
+        body["jwt"].as_str().expect("the jwt").to_string(),
+        body["seed"].as_str().expect("the seed").to_string(),
+    ))
+}
+
+/// The per-deployment confinement proof on the operator-mode bus
+/// (ADR-0021): two IAM-provisioned deployment credentials, and the server's
+/// own `-ERR` lines prove each is confined to its own deployment subtree —
+/// a publish on the other deployment's subjects and a subscribe outside the
+/// bridge subtree are refused by name, while the own subtree works.
+async fn scenario_cross_denial(stack: &Stack) -> TestResult<()> {
+    let alice = stack.exchange_password(ALICE_NAME, ALICE_PASSWORD).await?;
     let port = stack
         .nats_url
         .rsplit(':')
         .next()
         .ok_or("the nats URL carries no port")?
         .to_string();
-    let foreign_publish = scoped_probe(
+    let deployment_a = Uuid::now_v7();
+    let deployment_b = Uuid::now_v7();
+    let (jwt_a, seed_a) = provision_probe_credential(stack, &alice.token, deployment_a).await?;
+    let (jwt_b, seed_b) = provision_probe_credential(stack, &alice.token, deployment_b).await?;
+
+    // the positive control: A publishes on its own event subtree
+    let own = jwt_probe(
         &port,
-        bridge_password,
+        &jwt_a,
+        &seed_a,
+        &format!("PUB bridge.v0.deployment.{deployment_a}.evt.status 2\r\nhi"),
+    )
+    .await?;
+    assert_eq!(own, None, "A publishes on its own subtree: {own:?}");
+
+    // A's credential is refused on B's subjects — publish and subscribe
+    let cross_publish = jwt_probe(
+        &port,
+        &jwt_a,
+        &seed_a,
+        &format!("PUB bridge.v0.deployment.{deployment_b}.evt.status 2\r\nhi"),
+    )
+    .await?;
+    assert!(
+        cross_publish
+            .as_deref()
+            .is_some_and(|line| line.contains("Permissions Violation")),
+        "A's credential is refused on B's subjects by the server: {cross_publish:?}"
+    );
+    let cross_subscribe = jwt_probe(
+        &port,
+        &jwt_a,
+        &seed_a,
+        &format!("SUB bridge.v0.deployment.{deployment_b}.cmd.> 1"),
+    )
+    .await?;
+    assert!(
+        cross_subscribe
+            .as_deref()
+            .is_some_and(|line| line.contains("Permissions Violation")),
+        "A's credential cannot subscribe to B's commands: {cross_subscribe:?}"
+    );
+    // and B's credential is refused on A's — the denial is symmetric
+    let cross_back = jwt_probe(
+        &port,
+        &jwt_b,
+        &seed_b,
+        &format!("PUB bridge.v0.deployment.{deployment_a}.evt.status 2\r\nhi"),
+    )
+    .await?;
+    assert!(
+        cross_back
+            .as_deref()
+            .is_some_and(|line| line.contains("Permissions Violation")),
+        "B's credential is refused on A's subjects by the server: {cross_back:?}"
+    );
+
+    // outside the bridge subtree entirely: refused by name
+    let foreign = jwt_probe(
+        &port,
+        &jwt_a,
+        &seed_a,
         &format!("PUB launcher.v0.run.{}.cmd.create 2\r\nhi", Uuid::now_v7()),
     )
     .await?;
     assert!(
-        foreign_publish
+        foreign
             .as_deref()
             .is_some_and(|line| line.contains("Permissions Violation")),
-        "a publish outside the bridge subtree is refused by the server: {foreign_publish:?}"
+        "a publish outside the bridge subtree is refused by the server: {foreign:?}"
     );
-    let foreign_subscribe = scoped_probe(&port, bridge_password, "SUB launcher.v0.> 1").await?;
-    assert!(
-        foreign_subscribe
-            .as_deref()
-            .is_some_and(|line| line.contains("Permissions Violation")),
-        "a subscribe outside the bridge subtree is refused by the server: {foreign_subscribe:?}"
-    );
-    // the platform pre-creates the streams: the bridge may INFO them,
-    // never CREATE them
-    let stream_create = scoped_probe(
+    // the platform pre-creates the streams: a deployment credential may
+    // INFO them, never CREATE them
+    let stream_create = jwt_probe(
         &port,
-        bridge_password,
+        &jwt_a,
+        &seed_a,
         "PUB $JS.API.STREAM.CREATE.BRIDGE_CMD 2\r\nhi",
     )
     .await?;
@@ -1622,9 +1740,174 @@ async fn scenario_scoped_bus(stack: &Stack, bridge_password: &str) -> TestResult
         stream_create
             .as_deref()
             .is_some_and(|line| line.contains("Permissions Violation")),
-        "the bridge cannot create streams: {stream_create:?}"
+        "a deployment credential cannot create streams: {stream_create:?}"
     );
-    println!("the bridge credential is confined to the bridge subtree (server-enforced)");
+    println!("the per-deployment credentials are confined to their own subtrees (server-enforced)");
+    Ok(())
+}
+
+/// The transport cut (ADR-0021 §7): revoking one deployment's credential
+/// disconnects its bridge live while the other deployment keeps working —
+/// and the stop after a revoke still cleans up (the revoke is idempotent).
+async fn scenario_revoke(stack: &Stack, forwarder: &str) -> TestResult<()> {
+    let alice = stack.exchange_password(ALICE_NAME, ALICE_PASSWORD).await?;
+
+    // two live D1 deployments
+    let mut deployments = Vec::new();
+    for name in ["revoke-a", "revoke-b"] {
+        let response = stack
+            .client()
+            .post(format!("{}/v0/agents", stack.launcher_base))
+            .bearer_auth(&alice.token)
+            .json(&json!({
+                "harness": "ours",
+                "profile": "d1",
+                "prompt": format!("the {name} deployment"),
+                "deployment": { "shape": "d1" },
+            }))
+            .send()
+            .await?;
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::CREATED,
+            "the {name} composition is accepted: {}",
+            response.text().await?
+        );
+        let dto: Value = response.json().await?;
+        let run_id: Uuid = dto["id"].as_str().expect("the run id").parse()?;
+        let env_id: Uuid = dto["env_id"].as_str().expect("the env id").parse()?;
+        let deployment_id: Uuid = dto["deployment_id"]
+            .as_str()
+            .expect("the deployment id")
+            .parse()?;
+        wire_and_boot_bridge(stack, forwarder, env_id, deployment_id).await?;
+        // the agent dials its bridge: the status subscription precedes the
+        // start so the one-shot `agent_connected` cannot be missed
+        let mut statuses = tap(stack, deployment_id, "status").await?;
+        start_agent(stack, &alice.token, env_id).await?;
+        await_status(&mut statuses, "agent_connected", Duration::from_secs(60)).await?;
+        deployments.push((run_id, env_id, deployment_id));
+    }
+    let (_, _env_a, deployment_a) = deployments[0];
+    let (_, _env_b, deployment_b) = deployments[1];
+
+    // both agents answer before the cut
+    let mut replies_a = tap(stack, deployment_a, "reply").await?;
+    let mut replies_b = tap(stack, deployment_b, "reply").await?;
+    let alice_minter = minter(stack, &alice.token);
+    let before_a = Uuid::now_v7();
+    publish_bridge(
+        stack,
+        &alice_minter,
+        deployment_a,
+        "message",
+        before_a,
+        json!({ "content": "before the cut" }),
+    )
+    .await?;
+    let reply = await_reply(&mut replies_a, before_a, Duration::from_secs(60)).await?;
+    assert!(
+        reply["outcome"]["Ok"].is_object(),
+        "A answers before the cut: {reply}"
+    );
+
+    // the explicit revoke of A — the immediate cut, separate from any stop
+    let response = stack
+        .client()
+        .post(format!(
+            "{}/v0/deployment-credentials/{deployment_a}/revoke",
+            stack.iam_base
+        ))
+        .bearer_auth(&alice.token)
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::NO_CONTENT,
+        "the revoke is accepted: {}",
+        response.text().await?
+    );
+
+    // B keeps working — the full roundtrip also gives the transport push
+    // its bounded moment to land
+    let after_b = Uuid::now_v7();
+    publish_bridge(
+        stack,
+        &alice_minter,
+        deployment_b,
+        "message",
+        after_b,
+        json!({ "content": "after the cut" }),
+    )
+    .await?;
+    let reply = await_reply(&mut replies_b, after_b, Duration::from_secs(60)).await?;
+    assert!(
+        reply["outcome"]["Ok"].is_object(),
+        "B keeps working after A's revocation: {reply}"
+    );
+
+    // A's bridge is cut: a new command sits unanswered
+    let after_a = Uuid::now_v7();
+    publish_bridge(
+        stack,
+        &alice_minter,
+        deployment_a,
+        "message",
+        after_a,
+        json!({ "content": "after the cut" }),
+    )
+    .await?;
+    let cut = await_reply(&mut replies_a, after_a, Duration::from_secs(10)).await;
+    assert!(
+        cut.is_err(),
+        "A's revoked bridge never answers again: {cut:?}"
+    );
+
+    // the audit trail holds the revocation
+    let response = stack
+        .client()
+        .get(format!("{}/v0/audit?limit=500", stack.iam_base))
+        .bearer_auth(&stack.admin.token)
+        .send()
+        .await?;
+    let audit: Value = response.json().await?;
+    let revoked = audit["entries"].as_array().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry["action"].as_str() == Some("iam.deployment_credential.revoke")
+                && entry["resource"]
+                    .as_str()
+                    .is_some_and(|resource| resource.contains(&deployment_a.to_string()))
+        })
+    });
+    assert!(revoked, "the revocation is on the audit trail: {audit}");
+
+    // the stops still clean everything: A's graceful leg finds a cut
+    // bridge (bounded), the idempotent revoke repairs/no-ops, the forced
+    // destroy proceeds regardless
+    for (run_id, env_id, _) in deployments {
+        let response = stack
+            .client()
+            .post(format!("{}/v0/agents/{run_id}/stop", stack.launcher_base))
+            .bearer_auth(&alice.token)
+            .send()
+            .await?;
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::OK,
+            "the stop is accepted: {}",
+            response.text().await?
+        );
+        poll(
+            "a revoked deployment's disappearance",
+            Duration::from_secs(60),
+            async || {
+                let leftovers = env_leftovers(&stack.docker, env_id).await?;
+                Ok(leftovers.is_empty().then_some(leftovers))
+            },
+        )
+        .await?;
+    }
+    println!("the revocation cut A live while B kept working; both cleaned up");
     Ok(())
 }
 
@@ -1691,6 +1974,27 @@ async fn scenario_dead_bridge(stack: &Stack, forwarder: &str) -> TestResult<()> 
         },
     )
     .await?;
+    // the stop order held even with the bridge dead: the graceful leg
+    // warned, the credential revoke landed, the forced destroy proceeded
+    let response = stack
+        .client()
+        .get(format!("{}/v0/audit?limit=500", stack.iam_base))
+        .bearer_auth(&stack.admin.token)
+        .send()
+        .await?;
+    let audit: Value = response.json().await?;
+    let revoked = audit["entries"].as_array().is_some_and(|entries| {
+        entries.iter().any(|entry| {
+            entry["action"].as_str() == Some("iam.deployment_credential.revoke")
+                && entry["resource"]
+                    .as_str()
+                    .is_some_and(|resource| resource.contains(&deployment_id.to_string()))
+        })
+    });
+    assert!(
+        revoked,
+        "the stop revoked the dead bridge's credential: {audit}"
+    );
     println!("the forced cleanup ran with the bridge dead — nothing is left");
     Ok(())
 }
@@ -1726,13 +2030,9 @@ async fn the_deployment_slice() -> TestResult<()> {
             return Err(error);
         }
     };
-    let bridge_password: String = Uuid::now_v7().simple().to_string();
-    let nats_acl = nats_acl_config(&bridge_password);
     let tweak = |config: &mut aioverload_launcher::config::LauncherConfig| {
         config.deployment.bridge_image = bridge_image.clone();
         config.deployment.nats_url = Some(format!("nats://{NATS_BUS_ALIAS}:4222"));
-        config.deployment.nats_user = Some(BRIDGE_NATS_USER.to_string());
-        config.deployment.nats_password = Some(bridge_password.clone());
         config.deployment.iam_url = Some(format!("http://{IAM_BUS_ALIAS}:8080"));
         let mut d1 = aioverload_launcher::config::HarnessProfile::default();
         d1.manifest.toolsets = vec!["python-uv".to_string()];
@@ -1749,7 +2049,11 @@ async fn the_deployment_slice() -> TestResult<()> {
         aioverload_launcher::config::SandboxTransport::Http,
         aioverload_launcher::config::HarnessTransport::Nats,
         Some(&tweak),
-        Some(&nats_acl),
+        // operator-mode NATS (ADR-0021): every connection authenticates
+        // with an account-signed user JWT — the services with
+        // fixture-minted credentials, the bridges with their
+        // per-deployment ones
+        true,
     )
     .await;
     let mut stack = match boot {
@@ -1789,7 +2093,8 @@ async fn the_deployment_slice() -> TestResult<()> {
             scenario_d1(&stack, &forwarder).await?;
             scenario_idempotent_compose(&stack).await?;
             scenario_d2(&stack, &forwarder, &model).await?;
-            scenario_scoped_bus(&stack, &bridge_password).await?;
+            scenario_cross_denial(&stack).await?;
+            scenario_revoke(&stack, &forwarder).await?;
             scenario_dead_bridge(&stack, &forwarder).await?;
             Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
         }

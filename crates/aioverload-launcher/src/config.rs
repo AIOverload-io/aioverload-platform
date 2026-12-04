@@ -101,31 +101,20 @@ pub struct DeploymentConfig {
     /// `events.nats_url` when unset.
     #[serde(default)]
     pub nats_url: Option<String>,
-    /// The NATS user injected into bridge specs, set together with
-    /// `nats_password` when the deployment bus enforces ACLs (ADR-0019 §4 —
-    /// the bridge's scoped credential rides the explicit pair, because
-    /// async-nats ignores URL userinfo).
-    #[serde(default)]
-    pub nats_user: Option<String>,
-    /// The NATS password, paired with `nats_user`. Redacted from `Debug`.
-    #[serde(default)]
-    pub nats_password: Option<String>,
     /// The iam URL injected into bridge specs; defaults to `iam.url` when
     /// unset.
     #[serde(default)]
     pub iam_url: Option<String>,
 }
 
-/// A formatted config is a log line: the password never shows; the unset
-/// state stays visible.
+/// A formatted config is a log line: the URLs may carry credentials and
+/// never show; the unset state stays visible.
 impl std::fmt::Debug for DeploymentConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeploymentConfig")
             .field("bridge_image", &self.bridge_image)
             .field("bridge_command", &self.bridge_command)
             .field("nats_url", &self.nats_url.as_ref().map(|_| "<redacted>"))
-            .field("nats_user", &self.nats_user)
-            .field("nats_password", &self.nats_password.as_ref().map(|_| "***"))
             .field("iam_url", &self.iam_url)
             .finish()
     }

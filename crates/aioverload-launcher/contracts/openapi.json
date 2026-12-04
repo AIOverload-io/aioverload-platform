@@ -447,26 +447,18 @@
       },
       "DeploymentSpec": {
         "type": "object",
-        "description": "The deployment request: the shape and the D2 identity coordinates. The\nbridge image and command come from the launcher configuration — the\nbridge holds the deployment credential, so it is platform-pinned\ninfrastructure, never caller-supplied.",
+        "description": "The deployment request: the shape and the D2 identity coordinate. The\nbridge image and command come from the launcher configuration — the\nbridge holds the deployment credential, so it is platform-pinned\ninfrastructure, never caller-supplied. The D2 agent identity is derived\nby iam from the delegation alone (ADR-0021 §3) — a caller-supplied\n`agent_id` is rejected by the contract's `deny_unknown_fields`.",
         "required": [
           "shape"
         ],
         "properties": {
-          "agent_id": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "format": "uuid",
-            "description": "D2: the deployment principal (D)."
-          },
           "delegation_id": {
             "type": [
               "string",
               "null"
             ],
             "format": "uuid",
-            "description": "D2: the caller-provided `X→D` delegation the bridge's chained\nexchange names."
+            "description": "D2: the caller-provided `X→D` delegation the deployment derives its\nagent identity and owner from."
           },
           "shape": {
             "$ref": "#/components/schemas/DeploymentShape",
@@ -559,6 +551,14 @@
             "type": "string",
             "description": "The harness catalog id, e.g. `claude-code` or `ours`."
           },
+          "job_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The Job the run belongs to (ADR-0017): the workflow references of an\nagent step. All three of `job_id`, `workflow_execution_id` and\n`step_execution_id` are required together; absent, an ordinary\nlaunch. Coordinates only — the launcher holds no orchestration logic."
+          },
           "profile": {
             "type": [
               "string",
@@ -577,6 +577,22 @@
             ],
             "format": "uuid",
             "description": "The caller-generated run id for idempotent get-or-create\n(ADR-0016): the same id with the same content replays the run —\nno second delegation, environment or session — and different\ncontent is a conflict. Absent, the launch is a plain creation."
+          },
+          "step_execution_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The agent step's execution id (ADR-0017); required together with\n`job_id` and `workflow_execution_id`."
+          },
+          "workflow_execution_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The workflow execution the run belongs to (ADR-0017); required\ntogether with `job_id` and `step_execution_id`."
           }
         },
         "additionalProperties": false
@@ -718,6 +734,14 @@
             "format": "uuid",
             "description": "The run id."
           },
+          "job_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The Job the run belongs to (ADR-0017), for an agent step's run."
+          },
           "owner_id": {
             "type": "string",
             "format": "uuid",
@@ -747,10 +771,26 @@
             "$ref": "#/components/schemas/RunStatus",
             "description": "The pipeline state."
           },
+          "step_execution_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The agent step's execution id (ADR-0017)."
+          },
           "updated_at": {
             "type": "string",
             "format": "date-time",
             "description": "When the run last changed."
+          },
+          "workflow_execution_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The workflow execution the run belongs to (ADR-0017)."
           }
         }
       },

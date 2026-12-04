@@ -123,6 +123,45 @@ pub struct LaunchRequest {
     /// created with the deployment credential. Absent, a plain launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deployment: Option<crate::deployment::DeploymentSpec>,
+    /// The Job the run belongs to (ADR-0017): the workflow references of an
+    /// agent step. All three of `job_id`, `workflow_execution_id` and
+    /// `step_execution_id` are required together; absent, an ordinary
+    /// launch. Coordinates only — the launcher holds no orchestration logic.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<Uuid>,
+    /// The workflow execution the run belongs to (ADR-0017); required
+    /// together with `job_id` and `step_execution_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_execution_id: Option<Uuid>,
+    /// The agent step's execution id (ADR-0017); required together with
+    /// `job_id` and `workflow_execution_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_execution_id: Option<Uuid>,
+}
+
+impl LaunchRequest {
+    /// The workflow coordinates, when the launch is an agent step's run:
+    /// all three or none (ADR-0017). The ids are validated UUIDs by type.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when only some of the three are present.
+    pub fn workflow_coordinates(&self) -> Result<Option<(Uuid, Uuid, Uuid)>, String> {
+        match (
+            self.job_id,
+            self.workflow_execution_id,
+            self.step_execution_id,
+        ) {
+            (None, None, None) => Ok(None),
+            (Some(job_id), Some(workflow_execution_id), Some(step_execution_id)) => {
+                Ok(Some((job_id, workflow_execution_id, step_execution_id)))
+            }
+            _ => Err(
+                "job_id, workflow_execution_id and step_execution_id are required together"
+                    .to_string(),
+            ),
+        }
+    }
 }
 
 /// How long a crashed create blocks its run id before a redelivery
@@ -179,6 +218,8 @@ pub enum CommandError {
     /// The command failed; terminal failures replay this same error
     /// (`500`).
     Failed(String),
+    /// The request is malformed (`400`).
+    Invalid(String),
 }
 
 impl std::fmt::Display for CommandError {
@@ -187,7 +228,8 @@ impl std::fmt::Display for CommandError {
             CommandError::NotFound(message)
             | CommandError::Conflict(message)
             | CommandError::InProgress(message)
-            | CommandError::Failed(message) => f.write_str(message),
+            | CommandError::Failed(message)
+            | CommandError::Invalid(message) => f.write_str(message),
         }
     }
 }
@@ -210,9 +252,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// The canonical hash of a create: the same run id with a different owner,
-/// harness, profile, prompt or deployment spec is a conflict, and this is
-/// what proves it. Public for reconciliation tooling (and the tests that
-/// seed crashed creators).
+/// harness, profile, prompt, deployment spec or workflow coordinates is a
+/// conflict, and this is what proves it. Public for reconciliation tooling
+/// (and the tests that seed crashed creators).
 #[must_use]
 pub fn create_request_hash(run_id: Uuid, owner_id: Uuid, request: &LaunchRequest) -> String {
     let canonical = serde_json::json!({
@@ -223,6 +265,9 @@ pub fn create_request_hash(run_id: Uuid, owner_id: Uuid, request: &LaunchRequest
         "profile": request.profile.clone().unwrap_or_else(|| request.harness.clone()),
         "prompt": request.prompt,
         "deployment": request.deployment,
+        "job_id": request.job_id,
+        "workflow_execution_id": request.workflow_execution_id,
+        "step_execution_id": request.step_execution_id,
     });
     sha256_hex(&serde_json::to_vec(&canonical).unwrap_or_default())
 }
@@ -252,27 +297,8 @@ pub struct Delegation {
     pub scopes: Vec<String>,
 }
 
-/// Minted NATS credentials for the harness agent — the wire shape of iam's
-/// `POST /v0/nats-credentials` response. The credentials file is delivered
-/// into the environment and never persisted by the launcher (secrets never
-/// touch the store).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NatsCredentials {
-    /// The principal the credentials belong to.
-    pub principal_id: Uuid,
-    /// The account public key (nkey).
-    pub account_public_key: String,
-    /// The account nkey seed — shown exactly once.
-    pub account_seed: String,
-    /// The scoped account JWT.
-    pub account_jwt: String,
-    /// The standard NATS credentials file content.
-    pub credentials_file: String,
-    /// When the credentials expire.
-    pub expires_at: DateTime<Utc>,
-}
-
-/// The launcher's iam client: delegation minting and NATS credentials.
+/// The launcher's iam client: delegation minting and the per-deployment
+/// credential lifecycle (ADR-0021).
 #[derive(Debug, Clone)]
 pub struct IamClient {
     base: reqwest::Url,
@@ -338,50 +364,77 @@ impl IamClient {
         Self::parse(response, "the delegation").await
     }
 
-    /// Mints NATS credentials for the agent, with the agent's own token —
-    /// the self half of the mint route's self-or-org-admin contract.
+    /// Provisions the deployment's NATS credential (ADR-0021): one binding
+    /// per launcher-generated deployment id, first-writer-wins. The owner is
+    /// derived by iam, never asserted: D1 binds the caller (the verified
+    /// owner), D2 derives owner and agent from the `delegation_id` alone —
+    /// and iam creates the agent's API key itself, so no org-admin call
+    /// happens anywhere. The returned secrets are shown exactly once: they
+    /// are injected into the bridge spec and never persisted.
     ///
     /// # Errors
     ///
-    /// Returns an error when iam is unreachable, refuses the mint or
-    /// answers a malformed body.
-    pub async fn mint_nats_credentials(&self, agent_token: &str) -> SharedResult<NatsCredentials> {
-        let url = self.url(&["v0", "nats-credentials"])?;
+    /// Returns an error when iam is unreachable, refuses the provision (a
+    /// foreign or revoked delegation, a duplicate deployment id) or answers
+    /// a malformed body.
+    pub async fn provision_deployment_credential(
+        &self,
+        caller_token: &str,
+        deployment_id: Uuid,
+        shape: &str,
+        delegation_id: Option<Uuid>,
+        session_id: Option<Uuid>,
+    ) -> SharedResult<DeploymentCredential> {
+        let url = self.url(&["v0", "deployment-credentials"])?;
         let response = self
             .http
             .post(url)
-            .bearer_auth(agent_token)
+            .bearer_auth(caller_token)
+            .json(&serde_json::json!({
+                "deployment_id": deployment_id,
+                "shape": shape,
+                "delegation_id": delegation_id,
+                "session_id": session_id,
+            }))
             .send()
             .await
             .map_err(|e| format!("the iam API is unreachable: {e}"))?;
-        Self::parse(response, "the NATS credentials").await
+        Self::parse(response, "the deployment credential").await
     }
 
-    /// Provisions an API key for a principal with a transient org-admin
-    /// token — the deployment credential's root (ADR-0019 §4). The plaintext
-    /// is shown exactly once and never persisted by the launcher: it is
-    /// injected into the bridge container only.
+    /// Revokes the deployment's credential (and, for D2, its delegation):
+    /// the guard-level cut plus the transport push. Idempotent and
+    /// repairing — a 502 means revoked in IAM but the transport push failed,
+    /// and calling again retries the push.
     ///
     /// # Errors
     ///
-    /// Returns an error when iam is unreachable, refuses the creation or
-    /// answers a malformed body.
-    pub async fn create_api_key(
+    /// Returns an error when iam is unreachable or answers anything but
+    /// 204/502 — the caller decides whether a retry repairs.
+    pub async fn revoke_deployment_credential(
         &self,
-        admin_token: &str,
-        principal_id: Uuid,
-        name: &str,
-    ) -> SharedResult<ApiKey> {
-        let url = self.url(&["v0", "api-keys"])?;
+        caller_token: &str,
+        deployment_id: Uuid,
+    ) -> SharedResult<()> {
+        let url = self.url(&[
+            "v0",
+            "deployment-credentials",
+            &deployment_id.to_string(),
+            "revoke",
+        ])?;
         let response = self
             .http
             .post(url)
-            .bearer_auth(admin_token)
-            .json(&serde_json::json!({ "principal_id": principal_id, "name": name }))
+            .bearer_auth(caller_token)
             .send()
             .await
             .map_err(|e| format!("the iam API is unreachable: {e}"))?;
-        Self::parse(response, "the API key").await
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body = response.text().await.unwrap_or_default();
+        Err(format!("iam refused the deployment credential revocation: {status} {body}").into())
     }
 
     /// Exchanges an API key for a token, naming the delegation the agent
@@ -430,27 +483,37 @@ impl IamClient {
     }
 }
 
-/// An API key as iam's `POST /v0/api-keys` returns it — the plaintext is
-/// shown exactly once, held in memory only, never persisted.
+/// A provisioned deployment credential as iam's
+/// `POST /v0/deployment-credentials` returns it (ADR-0021) — the JWT, the
+/// seed and the D2 API key are shown exactly once, held in memory only,
+/// never persisted.
 #[derive(Clone, Serialize, Deserialize)]
-pub struct ApiKey {
-    /// The key id.
-    pub id: Uuid,
-    /// The principal the key belongs to.
-    pub principal_id: Uuid,
-    /// The key name.
-    pub name: String,
-    /// The plaintext key — never persisted, never logged.
-    pub plaintext: String,
+pub struct DeploymentCredential {
+    /// The bound deployment id.
+    pub deployment_id: Uuid,
+    /// The stable user nkey public key (the JWT subject across renewals).
+    pub user_public_key: String,
+    /// The account-signed user JWT.
+    pub jwt: String,
+    /// The user nkey seed — injected into the bridge container only.
+    pub seed: String,
+    /// When the user JWT expires.
+    pub expires_at: DateTime<Utc>,
+    /// D2 only: the agent's API key, created by iam itself — no org-admin
+    /// call happens anywhere.
+    #[serde(default)]
+    pub api_key: Option<String>,
 }
 
-impl std::fmt::Debug for ApiKey {
+impl std::fmt::Debug for DeploymentCredential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ApiKey")
-            .field("id", &self.id)
-            .field("principal_id", &self.principal_id)
-            .field("name", &self.name)
-            .field("plaintext", &"***")
+        f.debug_struct("DeploymentCredential")
+            .field("deployment_id", &self.deployment_id)
+            .field("user_public_key", &self.user_public_key)
+            .field("jwt", &"***")
+            .field("seed", &"***")
+            .field("expires_at", &self.expires_at)
+            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
             .finish()
     }
 }
@@ -946,6 +1009,11 @@ impl Launcher {
         caller_id: Uuid,
         request: &LaunchRequest,
     ) -> Result<OpOutcome<RunRecord>, CommandError> {
+        // the workflow coordinates are all-or-none (ADR-0017); an ordinary
+        // launch carries none
+        request
+            .workflow_coordinates()
+            .map_err(CommandError::Invalid)?;
         let Some(run_id) = request.run_id else {
             return self
                 .launch_pipeline(Uuid::now_v7(), caller_token, caller_id, request)
@@ -1142,6 +1210,9 @@ impl Launcher {
         // keeps the HTTP leg
         let service_driven = self.service_driven(caller_token);
         let sandbox_leg = self.sandbox_leg(service_driven);
+        let workflow = request
+            .workflow_coordinates()
+            .map_err(|e| format!("the workflow coordinates are invalid: {e}"))?;
         self.store
             .create_run(
                 run_id,
@@ -1150,6 +1221,7 @@ impl Launcher {
                 entry.kind.as_str(),
                 &request.prompt,
                 service_driven,
+                workflow,
             )
             .await?;
         self.live.open(run_id);
@@ -1200,24 +1272,11 @@ impl Launcher {
             .mark_minted(run_id, delegation.agent_id, delegation.delegation_id)
             .await?;
 
-        // 2. the agent's NATS credentials, minted with the agent's own
-        //    token (the self half of iam's self-or-org-admin contract) —
-        //    they ride into the environment for the harness to publish on
-        let nats_credentials = match self.iam.mint_nats_credentials(&delegation.token).await {
-            Ok(credentials) => Some(credentials),
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    run = %run_id,
-                    "minting the agent's NATS credentials failed; the harness runs without bus credentials"
-                );
-                None
-            }
-        };
-
-        // 3. the environment, created with the caller's token so the
+        // 2. the environment, created with the caller's token so the
         //    caller owns it (the NATS leg mints the create proof from the
-        //    same token; the HTTP leg presents it as the bearer)
+        //    same token; the HTTP leg presents it as the bearer). No
+        //    credential material ever rides into the environment
+        //    (ADR-0021 §2): the agent reads nothing it could publish with.
         let manifest = crate::config::profile_manifest(profile, run_id, caller_id)
             .map_err(|e| format!("the profile's manifest is invalid: {e}"))?;
         let env = match sandbox_leg.create_env(caller_token, &manifest).await {
@@ -1232,8 +1291,8 @@ impl Launcher {
             }
         };
 
-        // 4. provisioning: the runner script, the payloads, the harness
-        //    credentials, the profile's setup commands
+        // 3. provisioning: the runner script, the payloads, the profile's
+        //    setup commands
         if let Err(error) = self
             .setup(
                 &sandbox_leg,
@@ -1242,7 +1301,6 @@ impl Launcher {
                 entry,
                 profile,
                 &request.prompt,
-                nats_credentials.as_ref(),
             )
             .await
         {
@@ -1480,10 +1538,10 @@ impl Launcher {
         Ok(run)
     }
 
-    /// Provisioning: the runner script, the payloads and the harness's
-    /// NATS credentials into the workspace, then the profile's setup
-    /// commands.
-    #[allow(clippy::too_many_arguments)]
+    /// Provisioning: the runner script and the payloads into the workspace,
+    /// then the profile's setup commands. No credential material ever rides
+    /// into the environment (ADR-0021 §2 — the classic `nats.creds` drop is
+    /// removed: nothing the agent can read may publish on the bus).
     async fn setup(
         &self,
         sandbox_leg: &SandboxLeg,
@@ -1492,7 +1550,6 @@ impl Launcher {
         entry: &crate::config::HarnessEntry,
         profile: &crate::config::HarnessProfile,
         prompt: &str,
-        nats: Option<&NatsCredentials>,
     ) -> SharedResult<()> {
         use base64::Engine;
         let engine = base64::engine::general_purpose::STANDARD;
@@ -1535,12 +1592,6 @@ impl Launcher {
                     content_base64: engine.encode(followup),
                 });
             }
-        }
-        if let Some(nats) = nats {
-            files.push(aioverload_sandbox::http::FilePayload {
-                path: format!("{}/nats.creds", harnesses::LAUNCHER_DIR),
-                content_base64: engine.encode(&nats.credentials_file),
-            });
         }
         sandbox_leg.copy_in(caller_token, env_id, files).await?;
         for command in &profile.setup_commands {
@@ -1979,6 +2030,12 @@ impl Launcher {
         if let Some(deployment) = self.store.deployment_for_run(run_id).await? {
             self.stop_deployment_via_bridge(deployment.deployment_id, caller_token)
                 .await;
+            // ADR-0021 §7: the credential revoke (and the transport push)
+            // follows the graceful leg — revoking first would make the
+            // stop command unreachable — and the forced destroy below runs
+            // regardless of the revoke's outcome
+            self.revoke_deployment_credential(deployment.deployment_id, caller_token)
+                .await;
         } else if let Some(session_id) = run.session_id {
             self.stop_harness_session(session_id).await;
         }
@@ -2353,6 +2410,67 @@ pub fn shlex_split(command: &str) -> Option<Vec<String>> {
 mod tests {
     use super::*;
 
+    fn launch_request(job_id: Option<Uuid>) -> LaunchRequest {
+        LaunchRequest {
+            harness: "ours".to_string(),
+            prompt: "the task".to_string(),
+            profile: None,
+            run_id: None,
+            deployment: None,
+            job_id,
+            workflow_execution_id: job_id,
+            step_execution_id: job_id,
+        }
+    }
+
+    #[test]
+    fn workflow_coordinates_are_all_or_none() {
+        let ordinary = launch_request(None);
+        assert_eq!(ordinary.workflow_coordinates(), Ok(None));
+        let job = Uuid::now_v7();
+        let mut coordinated = launch_request(Some(job));
+        assert_eq!(
+            coordinated.workflow_coordinates(),
+            Ok(Some((job, job, job))),
+            "all three set: the coordinates are accepted"
+        );
+        coordinated.step_execution_id = None;
+        assert!(
+            coordinated.workflow_coordinates().is_err(),
+            "a missing coordinate is rejected"
+        );
+        coordinated.workflow_execution_id = None;
+        assert!(
+            coordinated.workflow_coordinates().is_err(),
+            "only one coordinate is rejected"
+        );
+    }
+
+    #[test]
+    fn the_create_hash_covers_the_coordinates() {
+        let run_id = Uuid::now_v7();
+        let owner = Uuid::now_v7();
+        let job = Uuid::now_v7();
+        let ordinary = launch_request(None);
+        let coordinated = launch_request(Some(job));
+        assert_ne!(
+            create_request_hash(run_id, owner, &ordinary),
+            create_request_hash(run_id, owner, &coordinated),
+            "the coordinates change the canonical hash"
+        );
+        assert_eq!(
+            create_request_hash(run_id, owner, &coordinated),
+            create_request_hash(run_id, owner, &coordinated),
+            "the same coordinates hash identically (replay)"
+        );
+        let other_job = launch_request(Some(Uuid::now_v7()));
+        assert_ne!(
+            create_request_hash(run_id, owner, &coordinated),
+            create_request_hash(run_id, owner, &other_job),
+            "changed coordinates conflict"
+        );
+    }
+
     #[test]
     fn setup_commands_split_into_words_or_refuse() {
         assert_eq!(
@@ -2409,6 +2527,9 @@ mod tests {
             updated_at: Utc::now(),
             started_at: Some(Utc::now()),
             finished_at: Some(Utc::now()),
+            job_id: None,
+            workflow_execution_id: None,
+            step_execution_id: None,
         };
         // best effort with no bus: completes, never panics
         events.launched(&run).await;

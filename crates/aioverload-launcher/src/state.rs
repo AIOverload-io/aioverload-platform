@@ -176,6 +176,15 @@ pub struct RunRecord {
     /// When the run reached a terminal state.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<DateTime<Utc>>,
+    /// The Job the run belongs to (ADR-0017), for an agent step's run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<Uuid>,
+    /// The workflow execution the run belongs to (ADR-0017).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workflow_execution_id: Option<Uuid>,
+    /// The agent step's execution id (ADR-0017).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_execution_id: Option<Uuid>,
 }
 
 impl RunRecord {
@@ -414,6 +423,7 @@ impl Store {
     /// # Errors
     ///
     /// Returns an error when the insert fails.
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_run(
         &self,
         id: Uuid,
@@ -422,7 +432,16 @@ impl Store {
         harness_kind: &str,
         prompt: &str,
         service_owned_env: bool,
+        workflow: Option<(Uuid, Uuid, Uuid)>,
     ) -> SharedResult<()> {
+        let (job_id, workflow_execution_id, step_execution_id) = match workflow {
+            Some((job_id, workflow_execution_id, step_execution_id)) => (
+                Some(job_id),
+                Some(workflow_execution_id),
+                Some(step_execution_id),
+            ),
+            None => (None, None, None),
+        };
         sqlx::query_file!(
             "queries/run_create.sql",
             id as Uuid,
@@ -430,7 +449,10 @@ impl Store {
             harness as &str,
             harness_kind as &str,
             prompt as &str,
-            service_owned_env as bool
+            service_owned_env as bool,
+            job_id as Option<Uuid>,
+            workflow_execution_id as Option<Uuid>,
+            step_execution_id as Option<Uuid>
         )
         .execute(&self.pool)
         .await
@@ -1108,6 +1130,9 @@ struct RunRow {
     updated_at: DateTime<Utc>,
     started_at: Option<DateTime<Utc>>,
     finished_at: Option<DateTime<Utc>>,
+    job_id: Option<Uuid>,
+    workflow_execution_id: Option<Uuid>,
+    step_execution_id: Option<Uuid>,
 }
 
 impl RunRow {
@@ -1135,6 +1160,9 @@ impl RunRow {
             updated_at: self.updated_at,
             started_at: self.started_at,
             finished_at: self.finished_at,
+            job_id: self.job_id,
+            workflow_execution_id: self.workflow_execution_id,
+            step_execution_id: self.step_execution_id,
         })
     }
 }
@@ -1207,6 +1235,9 @@ mod tests {
             updated_at: Utc::now(),
             started_at: Some(Utc::now()),
             finished_at: None,
+            job_id: None,
+            workflow_execution_id: None,
+            step_execution_id: None,
         };
         let metadata = run_metadata(&run);
         assert_eq!(
