@@ -1,0 +1,263 @@
+//! The daemon's layered configuration: defaults <- file <- env
+//! (`WORKITEMS_`) <- `--set`, assembled by [`aioverload_shared::config`].
+//! Secrets (the service credential) come from the environment, never from
+//! committed files.
+
+use aioverload_shared::SharedResult;
+use serde::{Deserialize, Serialize};
+
+/// Default bind address of the daemon.
+pub const DEFAULT_BIND: &str = "127.0.0.1:8905";
+/// The default story-refinement workflow name.
+pub const DEFAULT_STORY_WORKFLOW: &str = "story-refinement";
+/// The default story-refinement workflow version.
+pub const DEFAULT_STORY_WORKFLOW_VERSION: u32 = 1;
+/// The default reconciler sweep interval, in seconds.
+pub const DEFAULT_RECONCILE_INTERVAL_SECS: u64 = 15;
+
+/// The daemon's full configuration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct WorkitemsConfig {
+    /// Where the daemon serves the HTTP API.
+    #[serde(default)]
+    pub http: HttpConfig,
+    /// The event backbone.
+    #[serde(default)]
+    pub events: EventsConfig,
+    /// The own-state store.
+    #[serde(default)]
+    pub db: DbConfig,
+    /// The guard settings: the iam API and the token public key.
+    #[serde(default)]
+    pub guard: GuardConfig,
+    /// The service's own iam credential.
+    #[serde(default)]
+    pub iam: IamConfig,
+    /// The workflows service: the start client and the execution reader.
+    #[serde(default)]
+    pub workflows: WorkflowsConfig,
+    /// The story-refinement workflow binding.
+    #[serde(default)]
+    pub story_workflow: StoryWorkflowConfig,
+    /// The reconciler.
+    #[serde(default)]
+    pub reconcile: ReconcileConfig,
+}
+
+/// The HTTP face.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpConfig {
+    /// The bind address.
+    #[serde(default = "default_bind")]
+    pub bind: String,
+}
+
+fn default_bind() -> String {
+    DEFAULT_BIND.to_string()
+}
+
+impl Default for HttpConfig {
+    fn default() -> Self {
+        HttpConfig {
+            bind: default_bind(),
+        }
+    }
+}
+
+/// The event backbone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct EventsConfig {
+    /// The NATS URL; required — the audit trail is not optional.
+    #[serde(default)]
+    pub nats_url: Option<String>,
+}
+
+/// The Postgres database.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct DbConfig {
+    /// The database URL.
+    #[serde(default)]
+    pub url: String,
+}
+
+/// The guard settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GuardConfig {
+    /// The iam API base URL.
+    #[serde(default)]
+    pub iam_url: String,
+    /// The platform token public key (base64).
+    #[serde(default)]
+    pub token_public_key: String,
+    /// The iam read connect timeout, in milliseconds.
+    #[serde(default = "default_iam_connect_timeout")]
+    pub iam_connect_timeout_ms: u64,
+    /// The iam read timeout, in milliseconds.
+    #[serde(default = "default_iam_timeout")]
+    pub iam_timeout_ms: u64,
+}
+
+// A manual Default, not derived: the shared config loader serializes
+// `T::default()` as its base layer, so a derived Default would pin the
+// timeouts at 0 and the serde field defaults above would never apply.
+impl Default for GuardConfig {
+    fn default() -> Self {
+        GuardConfig {
+            iam_url: String::new(),
+            token_public_key: String::new(),
+            iam_connect_timeout_ms: default_iam_connect_timeout(),
+            iam_timeout_ms: default_iam_timeout(),
+        }
+    }
+}
+
+fn default_iam_connect_timeout() -> u64 {
+    2_000
+}
+
+fn default_iam_timeout() -> u64 {
+    5_000
+}
+
+/// The service's own iam credential.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct IamConfig {
+    /// The service token: the start commands mint proofs with it, the
+    /// delegation introspection and the execution reads present it. A
+    /// secret — never committed, never logged.
+    #[serde(default)]
+    pub service_token: Option<String>,
+}
+
+impl std::fmt::Debug for IamConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IamConfig")
+            .field(
+                "service_token",
+                &self.service_token.as_ref().map(|_| "(redacted)"),
+            )
+            .finish()
+    }
+}
+
+/// The workflows service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct WorkflowsConfig {
+    /// The workflows HTTP base URL (the authoritative execution read).
+    #[serde(default)]
+    pub url: String,
+}
+
+/// The story-refinement workflow binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StoryWorkflowConfig {
+    /// The definition name.
+    #[serde(default = "default_story_workflow")]
+    pub name: String,
+    /// The definition version.
+    #[serde(default = "default_story_workflow_version")]
+    pub version: u32,
+}
+
+fn default_story_workflow() -> String {
+    DEFAULT_STORY_WORKFLOW.to_string()
+}
+
+fn default_story_workflow_version() -> u32 {
+    DEFAULT_STORY_WORKFLOW_VERSION
+}
+
+impl Default for StoryWorkflowConfig {
+    fn default() -> Self {
+        StoryWorkflowConfig {
+            name: default_story_workflow(),
+            version: default_story_workflow_version(),
+        }
+    }
+}
+
+/// The reconciler.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconcileConfig {
+    /// The sweep interval, in seconds.
+    #[serde(default = "default_reconcile_interval")]
+    pub interval_secs: u64,
+}
+
+fn default_reconcile_interval() -> u64 {
+    DEFAULT_RECONCILE_INTERVAL_SECS
+}
+
+impl Default for ReconcileConfig {
+    fn default() -> Self {
+        ReconcileConfig {
+            interval_secs: default_reconcile_interval(),
+        }
+    }
+}
+
+impl WorkitemsConfig {
+    /// Loads the layered configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a layer is malformed.
+    pub fn load(
+        file: Option<&std::path::Path>,
+        overrides: &[(String, String)],
+    ) -> SharedResult<Self> {
+        aioverload_shared::config::load(aioverload_shared::config::ConfigRequest {
+            file,
+            env_prefix: "WORKITEMS_",
+            overrides,
+        })
+    }
+
+    /// Validates the assembled configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns one clear error naming the missing piece.
+    pub fn validate(&self) -> SharedResult<()> {
+        if self.events.nats_url.is_none() {
+            return Err(
+                "events.nats_url is required: the guard's audit trail travels on the event bus"
+                    .into(),
+            );
+        }
+        if self.db.url.trim().is_empty() {
+            return Err("db.url is required: the own state lives in Postgres".into());
+        }
+        if self.guard.iam_url.trim().is_empty() {
+            return Err("guard.iam_url is required: fresh principals are read from iam".into());
+        }
+        if self.guard.token_public_key.trim().is_empty() {
+            return Err(
+                "guard.token_public_key is required: tokens and proofs verify against iam's public key"
+                    .into(),
+            );
+        }
+        if self.iam.service_token.is_none() {
+            return Err(
+                "iam.service_token is required: the start commands mint proofs with the service's own credential"
+                    .into(),
+            );
+        }
+        if self.workflows.url.trim().is_empty() {
+            return Err(
+                "workflows.url is required: the reconciler reads the authoritative execution state"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+}

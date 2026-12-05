@@ -1,0 +1,1133 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "AiOverload Workitems",
+    "description": "The agent-native work-item service: the provider-neutral WorkItem domain (Epic→Story hierarchy, status machines, delegation-validated assignment, agent proposals, activity history) with dual guarded faces. v0 is unstable.",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "this service"
+    }
+  ],
+  "paths": {
+    "/v0/items": {
+      "post": {
+        "tags": [
+          "items"
+        ],
+        "summary": "Creates a work item.",
+        "operationId": "create_item",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateItemRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The item was created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A hierarchy invariant is violated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.items.create",
+          "access": "signed_in",
+          "resource": {
+            "kind": "WorkItem",
+            "selector": {
+              "from": "literal",
+              "id": "new"
+            }
+          },
+          "who": {
+            "roles": [],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/items/{id}": {
+      "get": {
+        "tags": [
+          "items"
+        ],
+        "summary": "Reads one item with its proposals and activity.",
+        "operationId": "read_item",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The item id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The item detail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ItemDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.items.get",
+          "access": "signed_in",
+          "resource": {
+            "kind": "WorkItem",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/items/{id}/assign": {
+      "post": {
+        "tags": [
+          "items"
+        ],
+        "summary": "Assigns an item to an agent.",
+        "operationId": "assign_item",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The item id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssignItemRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The item was assigned and the refinement started",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkItem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard or the delegation validation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The item is not ready, or was assigned concurrently",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.items.assign",
+          "access": "signed_in",
+          "resource": {
+            "kind": "WorkItem",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/items/{id}/decide": {
+      "post": {
+        "tags": [
+          "items"
+        ],
+        "summary": "Decides a proposal: approve → `done`, reject → `ready`. The caller must\nbe a **human** AND the reporter owner or org-admin (ADR-0025 §7) — a\nmachine reporter, a machine admin and the assigned agent are all refused.",
+        "operationId": "decide_item",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The item id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecideRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The decision was recorded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkItem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard, or the caller is not a human",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The item is not in review, or a conflicting decision stands",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.items.decide",
+          "access": "signed_in",
+          "resource": {
+            "kind": "WorkItem",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/items/{id}/edit": {
+      "post": {
+        "tags": [
+          "items"
+        ],
+        "summary": "Edits an item's mutable fields.",
+        "operationId": "edit_item",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The item id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EditItemRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The item was edited",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkItem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.items.edit",
+          "access": "signed_in",
+          "resource": {
+            "kind": "WorkItem",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/items/{id}/reparent": {
+      "post": {
+        "tags": [
+          "items"
+        ],
+        "summary": "Re-parents an item.",
+        "operationId": "reparent_item",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The item id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReparentRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The item was re-parented",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkItem"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A hierarchy invariant is violated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.items.edit",
+          "access": "signed_in",
+          "resource": {
+            "kind": "WorkItem",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/items/{id}/transition": {
+      "post": {
+        "tags": [
+          "items"
+        ],
+        "summary": "A manual status transition.",
+        "operationId": "transition_item",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The item id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TransitionRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The transition was recorded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkItem"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The transition is not allowed, or the item changed concurrently",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.items.transition",
+          "access": "signed_in",
+          "resource": {
+            "kind": "WorkItem",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Activity": {
+        "type": "object",
+        "description": "One activity row: an append-only record of a state change or decision.",
+        "required": [
+          "id",
+          "work_item_id",
+          "kind",
+          "detail",
+          "created_at"
+        ],
+        "properties": {
+          "actor_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "Who did it, when a principal did."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it happened."
+          },
+          "detail": {
+            "description": "The structured detail."
+          },
+          "id": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The activity id."
+          },
+          "kind": {
+            "type": "string",
+            "description": "What happened, e.g. `created`, `assigned`, `status_changed`,\n`proposal_recorded`, `decided`, `analysis_failed`."
+          },
+          "work_item_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The item it belongs to."
+          }
+        }
+      },
+      "AssignItemRequest": {
+        "type": "object",
+        "description": "`POST /v0/items/{id}/assign` — assign an item to an agent.",
+        "required": [
+          "assignee_id",
+          "delegation_id"
+        ],
+        "properties": {
+          "assignee_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The agent principal to assign."
+          },
+          "delegation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The delegation reference — validated through iam introspection\n(active, `agent_id == assignee`, `delegator == reporter`), never a\nbearer."
+          }
+        }
+      },
+      "CreateItemRequest": {
+        "type": "object",
+        "description": "`POST /v0/items` — create a work item.",
+        "required": [
+          "type_name",
+          "title"
+        ],
+        "properties": {
+          "acceptance_criteria": {
+            "type": "string",
+            "description": "The acceptance criteria."
+          },
+          "description": {
+            "type": "string",
+            "description": "The description."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The item id, when the caller supplies one (the NATS face's subject\nid, for idempotence); generated when absent."
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The parent item (required for a story, forbidden for an epic)."
+          },
+          "title": {
+            "type": "string",
+            "description": "The title."
+          },
+          "type_name": {
+            "type": "string",
+            "description": "The type name (`epic` or `story`)."
+          }
+        }
+      },
+      "DecideRequest": {
+        "type": "object",
+        "description": "`POST /v0/items/{id}/decide` — the human decision on a proposal.",
+        "required": [
+          "approved"
+        ],
+        "properties": {
+          "approved": {
+            "type": "boolean",
+            "description": "Approve (`done`) or reject (`ready`)."
+          },
+          "comment": {
+            "type": "string",
+            "description": "An optional comment."
+          }
+        }
+      },
+      "EditItemRequest": {
+        "type": "object",
+        "description": "`POST /v0/items/{id}/edit` — edit an item's mutable fields.",
+        "required": [
+          "title"
+        ],
+        "properties": {
+          "acceptance_criteria": {
+            "type": "string",
+            "description": "The acceptance criteria."
+          },
+          "description": {
+            "type": "string",
+            "description": "The description."
+          },
+          "title": {
+            "type": "string",
+            "description": "The title."
+          }
+        }
+      },
+      "ErrorDto": {
+        "type": "object",
+        "description": "One API error body.",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string",
+            "description": "The human-readable error."
+          }
+        }
+      },
+      "ItemAssigned": {
+        "type": "object",
+        "description": "`workitems.v0.item.assigned` — an item was assigned to an agent.",
+        "required": [
+          "work_item_id",
+          "assignee_id",
+          "assignment_seq",
+          "job_id"
+        ],
+        "properties": {
+          "assignee_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The assignee agent."
+          },
+          "assignment_seq": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The new assignment counter."
+          },
+          "job_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The Job the assignment started."
+          },
+          "work_item_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The item id (the correlation root)."
+          }
+        }
+      },
+      "ItemCreated": {
+        "type": "object",
+        "description": "`workitems.v0.item.created` — an item was created.",
+        "required": [
+          "work_item_id",
+          "type_name",
+          "reporter_id"
+        ],
+        "properties": {
+          "reporter_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The reporter."
+          },
+          "type_name": {
+            "type": "string",
+            "description": "The type name."
+          },
+          "work_item_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The item id (the correlation root)."
+          }
+        }
+      },
+      "ItemDetail": {
+        "type": "object",
+        "description": "The item detail: the item, its proposals and its activity.",
+        "required": [
+          "item",
+          "proposals",
+          "activity"
+        ],
+        "properties": {
+          "activity": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Activity"
+            },
+            "description": "Its activity history."
+          },
+          "item": {
+            "$ref": "#/components/schemas/WorkItem",
+            "description": "The item."
+          },
+          "proposals": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Proposal"
+            },
+            "description": "Its proposals."
+          }
+        }
+      },
+      "ItemStatusChanged": {
+        "type": "object",
+        "description": "`workitems.v0.item.status_changed` — an item's status changed.",
+        "required": [
+          "work_item_id",
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "The previous status."
+          },
+          "to": {
+            "type": "string",
+            "description": "The new status."
+          },
+          "work_item_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The item id (the correlation root)."
+          }
+        }
+      },
+      "Proposal": {
+        "type": "object",
+        "description": "An agent proposal: the structured result of one analysis.",
+        "required": [
+          "id",
+          "work_item_id",
+          "effect_id",
+          "summary",
+          "body",
+          "created_at"
+        ],
+        "properties": {
+          "body": {
+            "type": "string",
+            "description": "The proposal body (the agent's analysis text)."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When it was recorded."
+          },
+          "effect_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The effect id (the step-execution id of the record-proposal action) —\nthe dedup key."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The proposal id."
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The launcher run that produced it, when known."
+          },
+          "summary": {
+            "type": "string",
+            "description": "A short summary."
+          },
+          "work_item_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The item it proposes for."
+          }
+        }
+      },
+      "ProposalRecorded": {
+        "type": "object",
+        "description": "`workitems.v0.proposal.recorded` — a proposal was recorded.",
+        "required": [
+          "work_item_id",
+          "proposal_id",
+          "effect_id"
+        ],
+        "properties": {
+          "effect_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The effect id (the dedup key)."
+          },
+          "proposal_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The proposal id."
+          },
+          "work_item_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The item id (the correlation root)."
+          }
+        }
+      },
+      "RecordProposalParams": {
+        "type": "object",
+        "description": "The payload of the terminal `record-proposal` action step — the params\nthe refinement workflow templates (`${input.work_item_id}`,\n`${steps.analyze.output.run_id}`, `${steps.analyze.output.text}`).",
+        "required": [
+          "work_item_id",
+          "body"
+        ],
+        "properties": {
+          "body": {
+            "type": "string",
+            "description": "The proposal body (the agent's analysis text)."
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The launcher run that produced the analysis, when known."
+          },
+          "summary": {
+            "type": "string",
+            "description": "A short summary."
+          },
+          "work_item_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The item the proposal is for."
+          }
+        }
+      },
+      "ReparentRequest": {
+        "type": "object",
+        "description": "`POST /v0/items/{id}/reparent` — re-parent an item.",
+        "properties": {
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The new parent (a story's epic); `None` detaches (epics only)."
+          }
+        }
+      },
+      "TransitionRequest": {
+        "type": "object",
+        "description": "`POST /v0/items/{id}/transition` — a manual status transition.",
+        "required": [
+          "to"
+        ],
+        "properties": {
+          "to": {
+            "type": "string",
+            "description": "The target status."
+          }
+        }
+      },
+      "WorkItem": {
+        "type": "object",
+        "description": "A work item.",
+        "required": [
+          "id",
+          "type_name",
+          "title",
+          "description",
+          "acceptance_criteria",
+          "status",
+          "reporter_id",
+          "assignment_seq",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "acceptance_criteria": {
+            "type": "string",
+            "description": "The acceptance criteria."
+          },
+          "analysis_execution_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The current analysis execution (a foreign UUID owned by workflows)."
+          },
+          "assignee_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The assigned agent principal, when assigned."
+          },
+          "assignment_seq": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The assignment counter; a new assignment increments it."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the item was created."
+          },
+          "current_job_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The current Job (a foreign UUID owned by workflows)."
+          },
+          "delegation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The delegation reference of the current assignment (never a bearer)."
+          },
+          "description": {
+            "type": "string",
+            "description": "The description."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The item id."
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The parent item, when any (a story's epic)."
+          },
+          "reporter_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The reporter — the item's owner for the guard."
+          },
+          "status": {
+            "type": "string",
+            "description": "The status (the machine of its type)."
+          },
+          "title": {
+            "type": "string",
+            "description": "The title."
+          },
+          "type_name": {
+            "type": "string",
+            "description": "The type name."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the item was last updated."
+          }
+        }
+      },
+      "WorkItemType": {
+        "type": "object",
+        "description": "A work-item type, from the catalog.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "allowed_parent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The type a parent of this type must have; `None` means root-only."
+          },
+          "name": {
+            "type": "string",
+            "description": "The type name, e.g. `epic` or `story`."
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "items",
+      "description": "Create, read, edit, assign, decide and transition work items"
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "name": "story-refinement",
+  "version": 1,
+  "deadline_secs": null,
+  "steps": [
+    {
+      "id": "analyze",
+      "timeout_secs": 300,
+      "attempts": 2,
+      "kind": "agent",
+      "agent": {
+        "harness": "ours",
+        "profile": "story-analyst",
+        "prompt": "Refine the work item \"${input.title}\".\n\nDescription:\n${input.description}\n\nAcceptance criteria:\n${input.acceptance_criteria}\n\nAnalyze the item and propose a structured refinement: a clear summary, the approach, and the acceptance criteria broken down. Answer with the proposal text."
+      }
+    },
+    {
+      "id": "record-proposal",
+      "timeout_secs": 90,
+      "attempts": 2,
+      "kind": "action",
+      "action": {
+        "connector": "workitems",
+        "operation": "record-proposal",
+        "params": {
+          "work_item_id": "${input.work_item_id}",
+          "run_id": "${steps.analyze.output.run_id}",
+          "summary": "Refinement of ${input.title}",
+          "body": "${steps.analyze.output.text}"
+        }
+      }
+    }
+  ]
+}

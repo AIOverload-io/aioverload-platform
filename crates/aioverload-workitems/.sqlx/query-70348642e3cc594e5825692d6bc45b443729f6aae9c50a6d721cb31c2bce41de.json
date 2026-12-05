@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT name, allowed_parent FROM work_item_types",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_item_types",
+            "name": "name"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "allowed_parent",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_item_types",
+            "name": "allowed_parent"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "70348642e3cc594e5825692d6bc45b443729f6aae9c50a6d721cb31c2bce41de"
+}

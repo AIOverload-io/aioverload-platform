@@ -1,0 +1,252 @@
+{
+  "service": "workitems-service",
+  "domain": "workitems",
+  "version": "v0",
+  "stream": {
+    "name": "WORKITEMS_CMD",
+    "retention": "workqueue",
+    "subjects": [
+      "workitems.v0.item.*.cmd.>"
+    ]
+  },
+  "reply_channel": {
+    "subject_pattern": "workitems.v0.item.<id>.evt.reply",
+    "description": "The correlated reply of every processed command, as an envelope whose correlation_id is the command id. Best-effort: the journal stays the authority."
+  },
+  "commands": [
+    {
+      "subject_filter": "workitems.v0.item.*.cmd.create",
+      "verb": "create",
+      "action": "workitems.items.create",
+      "resource_kind": "WorkItem",
+      "who": {
+        "roles": [],
+        "owner": false
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "CreateItemRequest",
+        "description": "`POST /v0/items` — create a work item.",
+        "type": "object",
+        "properties": {
+          "id": {
+            "description": "The item id, when the caller supplies one (the NATS face's subject\nid, for idempotence); generated when absent.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "default": null
+          },
+          "type_name": {
+            "description": "The type name (`epic` or `story`).",
+            "type": "string"
+          },
+          "parent_id": {
+            "description": "The parent item (required for a story, forbidden for an epic).",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "default": null
+          },
+          "title": {
+            "description": "The title.",
+            "type": "string"
+          },
+          "description": {
+            "description": "The description.",
+            "type": "string",
+            "default": ""
+          },
+          "acceptance_criteria": {
+            "description": "The acceptance criteria.",
+            "type": "string",
+            "default": ""
+          }
+        },
+        "required": [
+          "type_name",
+          "title"
+        ]
+      }
+    },
+    {
+      "subject_filter": "workitems.v0.item.*.cmd.get",
+      "verb": "get",
+      "action": "workitems.items.get",
+      "resource_kind": "WorkItem",
+      "who": {
+        "roles": [],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "EmptyCommand",
+        "description": "The empty payload of the `get` command.",
+        "type": "object",
+        "additionalProperties": false
+      }
+    },
+    {
+      "subject_filter": "workitems.v0.item.*.cmd.edit",
+      "verb": "edit",
+      "action": "workitems.items.edit",
+      "resource_kind": "WorkItem",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "EditItemRequest",
+        "description": "`POST /v0/items/{id}/edit` — edit an item's mutable fields.",
+        "type": "object",
+        "properties": {
+          "title": {
+            "description": "The title.",
+            "type": "string"
+          },
+          "description": {
+            "description": "The description.",
+            "type": "string",
+            "default": ""
+          },
+          "acceptance_criteria": {
+            "description": "The acceptance criteria.",
+            "type": "string",
+            "default": ""
+          }
+        },
+        "required": [
+          "title"
+        ]
+      }
+    },
+    {
+      "subject_filter": "workitems.v0.item.*.cmd.reparent",
+      "verb": "reparent",
+      "action": "workitems.items.edit",
+      "resource_kind": "WorkItem",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "ReparentRequest",
+        "description": "`POST /v0/items/{id}/reparent` — re-parent an item.",
+        "type": "object",
+        "properties": {
+          "parent_id": {
+            "description": "The new parent (a story's epic); `None` detaches (epics only).",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "default": null
+          }
+        }
+      }
+    },
+    {
+      "subject_filter": "workitems.v0.item.*.cmd.assign",
+      "verb": "assign",
+      "action": "workitems.items.assign",
+      "resource_kind": "WorkItem",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "AssignItemRequest",
+        "description": "`POST /v0/items/{id}/assign` — assign an item to an agent.",
+        "type": "object",
+        "properties": {
+          "assignee_id": {
+            "description": "The agent principal to assign.",
+            "type": "string",
+            "format": "uuid"
+          },
+          "delegation_id": {
+            "description": "The delegation reference — validated through iam introspection\n(active, `agent_id == assignee`, `delegator == reporter`), never a\nbearer.",
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "assignee_id",
+          "delegation_id"
+        ]
+      }
+    },
+    {
+      "subject_filter": "workitems.v0.item.*.cmd.decide",
+      "verb": "decide",
+      "action": "workitems.items.decide",
+      "resource_kind": "WorkItem",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "DecideRequest",
+        "description": "`POST /v0/items/{id}/decide` — the human decision on a proposal.",
+        "type": "object",
+        "properties": {
+          "approved": {
+            "description": "Approve (`done`) or reject (`ready`).",
+            "type": "boolean"
+          },
+          "comment": {
+            "description": "An optional comment.",
+            "type": "string",
+            "default": ""
+          }
+        },
+        "required": [
+          "approved"
+        ]
+      }
+    },
+    {
+      "subject_filter": "workitems.v0.item.*.cmd.transition",
+      "verb": "transition",
+      "action": "workitems.items.transition",
+      "resource_kind": "WorkItem",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "TransitionRequest",
+        "description": "`POST /v0/items/{id}/transition` — a manual status transition.",
+        "type": "object",
+        "properties": {
+          "to": {
+            "description": "The target status.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "to"
+        ]
+      }
+    }
+  ]
+}

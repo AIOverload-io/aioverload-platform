@@ -1,0 +1,62 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The reconciler sweep: every in_progress item with its analysis execution.\nSELECT id, assignment_seq, current_job_id, analysis_execution_id FROM work_items WHERE status = 'in_progress'\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "assignment_seq",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "assignment_seq"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "current_job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "current_job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "analysis_execution_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "analysis_execution_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "204c7b463604dfebe81b7ccbcbce651b531d52fdd757730efb68cb6cb7cc8900"
+}

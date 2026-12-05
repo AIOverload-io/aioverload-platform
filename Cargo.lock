@@ -353,6 +353,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "aioverload-workitems"
+version = "0.1.0"
+dependencies = [
+ "aioverload-events",
+ "aioverload-harness",
+ "aioverload-iam",
+ "aioverload-iam-server",
+ "aioverload-launcher",
+ "aioverload-sandbox",
+ "aioverload-shared",
+ "aioverload-workflows",
+ "async-nats",
+ "axum",
+ "bollard",
+ "bytes",
+ "chrono",
+ "clap",
+ "futures",
+ "object_store",
+ "reqwest 0.12.28",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "sqlx",
+ "tar",
+ "tokio",
+ "tower",
+ "tracing-subscriber",
+ "utoipa",
+ "uuid",
+]
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"

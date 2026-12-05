@@ -289,7 +289,7 @@
           "auth"
         ],
         "summary": "Reads one delegation: introspection for consumers — the delegator, the\nagent, the scopes, the expiry and the revoked state, so a guard can verify\na delegation chain (`act.delegation_id` → here) before trusting an agent\nacting on behalf of a principal.",
-        "description": "The who-contract is a two-party self-resource: the delegator, the\ndelegated agent, or org admins — the resource's owners, resolved from the\nstore, never from client input.",
+        "description": "The who-contract is a two-party self-resource plus two service roles: the\ndelegator, the delegated agent (the resource's owners, resolved from the\nstore, never from client input), an org admin, or a `delegation-reader`\nservice (ADR-0025 amendment — least-privilege read of delegation metadata\nfor assignment validation, never a write).",
         "operationId": "read_delegation",
         "parameters": [
           {
@@ -318,7 +318,7 @@
             "description": "No or invalid bearer token"
           },
           "403": {
-            "description": "Not the delegator, the delegated agent or an org admin"
+            "description": "Not the delegator, the delegated agent, an org admin or a delegation reader"
           },
           "404": {
             "description": "No such delegation"
@@ -336,7 +336,8 @@
           },
           "who": {
             "roles": [
-              "org-admin"
+              "org-admin",
+              "delegation-reader"
             ],
             "self_resource": false,
             "owner": true

@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Edit an item's mutable fields (title, description, acceptance criteria).\nUPDATE work_items SET title = $2, description = $3, acceptance_criteria = $4, updated_at = now()\nWHERE id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3cb59074181c3a49217e5322e6417e684fe0b6a7bf4df1c5db10e9002e5ca36f"
+}

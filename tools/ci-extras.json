@@ -76,6 +76,16 @@
     "sqlx": true,
     "note": "the acceptance composes the real workflows/launcher/sandbox/harness in process (A12) and boots real Postgres/NATS containers through bollard; --test-threads=2 like the workflows suite; own schema from crates/aioverload-connectors/migrations, cache at crates/aioverload-connectors/.sqlx"
   },
+  "aioverload-workitems": {
+    "feature_configs": [
+      ""
+    ],
+    "test_args": "-- --test-threads=2",
+    "doc_pre_clean": false,
+    "sqlx_offline": true,
+    "sqlx": true,
+    "note": "the acceptance composes the real workflows/launcher/sandbox/harness in process (the story-refinement vertical) and boots real Postgres/NATS containers through bollard; --test-threads=2 like the workflows suite; own schema from crates/aioverload-workitems/migrations, cache at crates/aioverload-workitems/.sqlx"
+  },
   "aioverload-harness": {
     "feature_configs": [
       ""

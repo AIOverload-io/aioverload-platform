@@ -1,0 +1,54 @@
+[package]
+name = "aioverload-workitems"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+description = "The agent-native work-item service (ADR-0025): the provider-neutral WorkItem domain — Epic→Story hierarchy, status machines, reporter/assignee/delegation, agent proposals and the activity history — with dual guarded HTTP/NATS faces over one ops layer. workflows owns Jobs and execution state; workitems stores only foreign UUIDs."
+
+[dependencies]
+aioverload-shared = { version = "0.1.0", path = "../aioverload-shared" }
+aioverload-events = { version = "0.1.0", path = "../aioverload-events" }
+aioverload-iam = { version = "0.1.0", path = "../aioverload-iam" }
+async-nats = "0.50"
+axum = { version = "0.8", features = ["json"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+schemars = { version = "1.2.3", features = ["uuid1", "chrono04"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "chrono",
+    "json",
+    "macros",
+    "migrate",
+    "postgres",
+    "runtime-tokio",
+    "tls-rustls",
+    "uuid",
+] }
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+utoipa = { version = "5", features = ["chrono", "uuid"] }
+uuid = { version = "1", features = ["v5", "v7", "serde"] }
+
+[dev-dependencies]
+aioverload-iam-server = { version = "0.1.0", path = "../aioverload-iam-server" }
+# The acceptance drives the REAL services composed in process (ADR-0025 §10):
+# the workflows engine (the story-refinement definition, the guarded start
+# face, the authoritative execution GET) and the launcher/sandbox/harness for
+# the real agent run.
+aioverload-workflows = { version = "0.1.0", path = "../aioverload-workflows" }
+aioverload-launcher = { version = "0.1.0", path = "../aioverload-launcher" }
+aioverload-sandbox = { version = "0.1.0", path = "../aioverload-sandbox" }
+aioverload-harness = { version = "0.1.0", path = "../aioverload-harness" }
+# The integration tests start real Postgres and NATS containers through
+# bollard itself — the org's precedent — on the one workspace bollard line.
+bollard = "0.20"
+bytes = "1"
+tar = "0.4"
+tower = { version = "0.5", default-features = false, features = ["util"] }
+object_store = { version = "0.14", features = ["fs"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

@@ -1412,6 +1412,72 @@ async fn delegation_introspection_serves_the_parties_and_admins() -> TestResult 
     Ok(())
 }
 
+#[tokio::test]
+async fn delegation_introspection_admits_the_delegation_reader_role() -> TestResult {
+    let (api, admin) = start_api().await?;
+    let ada = create_user(
+        &api,
+        &admin,
+        "ada-reader",
+        "pw-ada-reader",
+        &[],
+        &["events.sandbox", "events.agent"],
+    )
+    .await?;
+    let (_agent_token, delegation_id) =
+        mint_delegation(&api, &ada, "ada-reader-agent", &["events.sandbox"]).await?;
+    let path = format!("{}/v0/delegations/{delegation_id}", api.base);
+
+    // A service principal holding only the delegation-reader role — never an
+    // org-admin, never a party to the delegation — reads the metadata
+    // (ADR-0025 amendment: least-privilege assignment validation).
+    let reader = create_user(
+        &api,
+        &admin,
+        "reader-svc",
+        "pw-reader",
+        &["delegation-reader"],
+        &[],
+    )
+    .await?;
+    let response = api.client(&reader).get(&path).send().await?;
+    assert_eq!(
+        response.status(),
+        200,
+        "the delegation-reader role reads the metadata without admin"
+    );
+    let body: Value = response.json().await?;
+    assert_eq!(
+        body["delegation_id"].as_str().expect("the id"),
+        delegation_id.to_string()
+    );
+    assert_eq!(body["revoked"], json!(false));
+
+    // A foreign principal with no role and no party relation stays denied.
+    let foreign = create_user(&api, &admin, "foreign-svc", "pw-foreign", &[], &[]).await?;
+    let response = api.client(&foreign).get(&path).send().await?;
+    assert_eq!(
+        response.status(),
+        403,
+        "a foreign principal without the role is denied"
+    );
+
+    // The role is least-privilege: it grants no admin authority (principal
+    // creation stays org-admin only).
+    let response = api
+        .client(&reader)
+        .post(format!("{}/v0/principals", api.base))
+        .json(&json!({ "kind": "human", "name": "nope", "password": "pw-nope" }))
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        403,
+        "the delegation-reader role grants no admin authority"
+    );
+    Ok(())
+}
+
 /// A command subject in the ADR-0016 shape, for one fresh environment.
 fn env_command_subject(verb: &str) -> String {
     format!("sandbox.v0.env.{}.cmd.{verb}", Uuid::now_v7())
