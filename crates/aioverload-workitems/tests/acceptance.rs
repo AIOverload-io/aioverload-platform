@@ -1607,6 +1607,11 @@ async fn panic_after_run_env(
     let (_agent_token, agent_id, delegation_id) = stack
         .create_agent_with_delegation("analyst", &reporter_token, &["events.agent"])
         .await?;
+    // arm the model gate NOW: the agent step's model call is held, so the run
+    // (and its environment) stays open until the panic — deterministic, no
+    // sleeping. The Drop-guard cleanup never waits on the model, and the
+    // gated handler dies with this runtime, so release is never needed here.
+    model.arm();
     let (status, body) = reporter
         .post(
             &format!("/v0/items/{story_id}/assign"),
@@ -1629,17 +1634,26 @@ async fn panic_after_run_env(
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     };
-    // prove the environment really is up before the panic
+    // prove each environment is not just present but RUNNING — the run is
+    // still open (its model call is held), so the panic lands mid-run
     for env in &envs {
-        docker
+        let inspect = docker
             .inspect_container(&env.container, None)
             .await
             .map_err(|e| {
                 format!(
-                    "the run environment {} must be up before the panic: {e}",
+                    "the run environment {} must exist before the panic: {e}",
                     env.container
                 )
             })?;
+        let running = inspect.state.and_then(|state| state.running);
+        if running != Some(true) {
+            return Err(format!(
+                "the run environment {} must be running before the panic (the run is still open), got running={running:?}",
+                env.container
+            )
+            .into());
+        }
     }
     tx.send(envs).expect("the env names cross the panic");
     // the deliberate mid-scenario panic: no teardown, so the unwind through
