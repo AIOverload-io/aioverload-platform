@@ -820,6 +820,9 @@ pub struct FakeModelState {
     pub calls: std::sync::atomic::AtomicUsize,
     /// The recorded request bodies.
     pub requests: std::sync::Mutex<Vec<Value>>,
+    /// The opt-in response gate: `true` holds every response until release.
+    /// Ungated (`false`) by default, so the other tests are unaffected.
+    gate: tokio::sync::watch::Sender<bool>,
 }
 
 /// The local OpenAI-compatible endpoint: speaks the Responses API as
@@ -836,10 +839,12 @@ pub struct FakeModel {
 impl FakeModel {
     /// Boots the endpoint on an ephemeral port.
     pub async fn start(model: &str) -> TestResult<Self> {
+        let (gate, _rx) = tokio::sync::watch::channel(false);
         let state = Arc::new(FakeModelState {
             model: model.to_string(),
             calls: std::sync::atomic::AtomicUsize::new(0),
             requests: std::sync::Mutex::new(Vec::new()),
+            gate,
         });
         let route_state = state.clone();
         let app = axum::Router::new().route(
@@ -864,6 +869,21 @@ impl FakeModel {
     /// The bodies of every chat-completion request the harness made.
     pub fn requests(&self) -> Vec<Value> {
         self.state.requests.lock().expect("the requests").clone()
+    }
+
+    /// Arms the response gate: every subsequent model call is recorded (the
+    /// request and the counter are unchanged) but its response is HELD, so a
+    /// run that depends on it stays open. Deterministic — no sleeping.
+    pub fn arm(&self) {
+        self.state.gate.send_replace(true);
+    }
+
+    /// Releases the gate: held and subsequent responses flow again. A future
+    /// GRACEFUL teardown (one that stops runs and so waits for their turn to
+    /// complete) must release the gate first; the Drop-guard cleanup never
+    /// waits on the model, so the panic path does not.
+    pub fn release(&self) {
+        self.state.gate.send_replace(false);
     }
 }
 
@@ -901,6 +921,14 @@ async fn sse_response(state: &FakeModelState, body: &str) -> axum::response::Res
     state
         .calls
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // the opt-in gate: while armed, the response is held (the request and the
+    // counter above are recorded unchanged), keeping the caller's run open
+    let mut gate = state.gate.subscribe();
+    while *gate.borrow() {
+        if gate.changed().await.is_err() {
+            break;
+        }
+    }
     let message = json!({
         "type": "message",
         "id": "msg_itest_1",
