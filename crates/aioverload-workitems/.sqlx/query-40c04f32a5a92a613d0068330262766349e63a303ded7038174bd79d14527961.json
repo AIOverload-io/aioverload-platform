@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Re-parent an item (the hierarchy invariants are validated in the ops layer).\nUPDATE work_items SET parent_id = $2, updated_at = now() WHERE id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "40c04f32a5a92a613d0068330262766349e63a303ded7038174bd79d14527961"
+}

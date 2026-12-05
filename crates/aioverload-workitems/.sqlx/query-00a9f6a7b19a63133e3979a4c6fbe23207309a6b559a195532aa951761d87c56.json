@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The recorded outcome event subject of a command, when attached.\nSELECT outcome_subject FROM command_journal WHERE command_id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "outcome_subject",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "command_journal",
+            "name": "outcome_subject"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "00a9f6a7b19a63133e3979a4c6fbe23207309a6b559a195532aa951761d87c56"
+}

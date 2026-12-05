@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Attach the outcome event subject to a reserved command.\nUPDATE command_journal SET outcome_subject = $2 WHERE command_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b59041fe0a7a72e25148475e595ea5399b2738c7a912630be0473e944c2952dc"
+}

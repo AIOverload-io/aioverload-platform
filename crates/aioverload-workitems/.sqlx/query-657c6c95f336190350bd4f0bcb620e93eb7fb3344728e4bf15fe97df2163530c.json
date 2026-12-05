@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Assign an item to an agent: the new assignment's seq, ids, assignee and\n-- delegation reference, and the in_progress status — first-writer-wins on\n-- the expected status.\nUPDATE work_items\nSET status = 'in_progress', assignee_id = $2, delegation_id = $3, assignment_seq = $4,\n    current_job_id = $5, analysis_execution_id = $6, updated_at = now()\nWHERE id = $1 AND status = $7\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Int4",
+        "Uuid",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "657c6c95f336190350bd4f0bcb620e93eb7fb3344728e4bf15fe97df2163530c"
+}

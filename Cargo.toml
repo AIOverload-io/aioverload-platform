@@ -9,6 +9,7 @@ members = [
     "crates/aioverload-sandbox",
     "crates/aioverload-workflows",
     "crates/aioverload-connectors",
+    "crates/aioverload-workitems",
     "crates/aioverload-bridge",
     "crates/aioverload-harness",
     "crates/aioverload-launcher",
@@ -38,6 +39,7 @@ aioverload-iam-server = { version = "0.1.0", path = "crates/aioverload-iam-serve
 aioverload-sandbox = { version = "0.1.0", path = "crates/aioverload-sandbox" }
 aioverload-workflows = { version = "0.1.0", path = "crates/aioverload-workflows" }
 aioverload-connectors = { version = "0.1.0", path = "crates/aioverload-connectors" }
+aioverload-workitems = { version = "0.1.0", path = "crates/aioverload-workitems" }
 aioverload-bridge = { version = "0.1.0", path = "crates/aioverload-bridge" }
 aioverload-harness = { version = "0.1.0", path = "crates/aioverload-harness" }
 aioverload-launcher = { version = "0.1.0", path = "crates/aioverload-launcher" }

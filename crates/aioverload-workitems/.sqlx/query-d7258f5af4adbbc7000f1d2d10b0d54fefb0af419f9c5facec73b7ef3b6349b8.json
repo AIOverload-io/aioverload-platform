@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Atomic first-writer-wins status transition: only the expected current\n-- status transitions; the activity row is written in the same transaction.\nUPDATE work_items SET status = $2, updated_at = now() WHERE id = $1 AND status = $3\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d7258f5af4adbbc7000f1d2d10b0d54fefb0af419f9c5facec73b7ef3b6349b8"
+}

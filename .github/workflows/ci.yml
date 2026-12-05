@@ -158,6 +158,7 @@ jobs:
             aioverload-sandbox)    db=sandbox;   both=0 ;;
             aioverload-workflows)  db=workflows; both=0 ;;
             aioverload-connectors) db=connectors; both=0 ;;
+            aioverload-workitems)  db=workitems; both=0 ;;
             aioverload-harness)    db=harness;   both=1 ;;
             aioverload-launcher)   db=launcher;  both=2 ;;
             *) echo "no sqlx schema mapping for ${{ matrix.crate }}" >&2; exit 1 ;;

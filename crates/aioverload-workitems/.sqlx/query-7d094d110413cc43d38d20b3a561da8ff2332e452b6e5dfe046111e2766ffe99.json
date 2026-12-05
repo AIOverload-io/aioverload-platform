@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Reserve a command id; the first writer wins.\nINSERT INTO command_journal (command_id, status) VALUES ($1, 'pending')\nON CONFLICT (command_id) DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7d094d110413cc43d38d20b3a561da8ff2332e452b6e5dfe046111e2766ffe99"
+}

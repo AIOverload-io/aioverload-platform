@@ -31,7 +31,7 @@ when { resource.id == principal.id };
 permit(principal,
     action == AiOverload::Action::"iam.delegation.read",
     resource is AiOverload::Delegation)
-when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
+when { principal.roles.contains("org-admin") || principal.roles.contains("delegation-reader") || resource.owner.contains(principal.id) };
 
 // iam.delegation.revoke
 @id("iam.delegation.revoke")

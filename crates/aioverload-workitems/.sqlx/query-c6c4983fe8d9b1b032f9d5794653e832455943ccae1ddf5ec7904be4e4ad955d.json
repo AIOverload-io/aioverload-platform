@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Clear the assignment back to ready (the reconciler on a terminal\n-- Failed/TimedOut/Cancelled execution), keeping the assignment history.\nUPDATE work_items SET status = 'ready', updated_at = now() WHERE id = $1 AND status = 'in_progress'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c6c4983fe8d9b1b032f9d5794653e832455943ccae1ddf5ec7904be4e4ad955d"
+}

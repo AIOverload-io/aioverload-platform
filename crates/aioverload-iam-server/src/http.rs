@@ -682,9 +682,11 @@ pub async fn create_delegation(
 /// a delegation chain (`act.delegation_id` → here) before trusting an agent
 /// acting on behalf of a principal.
 ///
-/// The who-contract is a two-party self-resource: the delegator, the
-/// delegated agent, or org admins — the resource's owners, resolved from the
-/// store, never from client input.
+/// The who-contract is a two-party self-resource plus two service roles: the
+/// delegator, the delegated agent (the resource's owners, resolved from the
+/// store, never from client input), an org admin, or a `delegation-reader`
+/// service (ADR-0025 amendment — least-privilege read of delegation metadata
+/// for assignment validation, never a write).
 #[utoipa::path(
     get,
     path = "/v0/delegations/{id}",
@@ -694,7 +696,7 @@ pub async fn create_delegation(
     responses(
         (status = 200, description = "The delegation: delegator, agent, scopes, expiry and revoked state", body = DelegationIntrospection),
         (status = 401, description = "No or invalid bearer token"),
-        (status = 403, description = "Not the delegator, the delegated agent or an org admin"),
+        (status = 403, description = "Not the delegator, the delegated agent, an org admin or a delegation reader"),
         (status = 404, description = "No such delegation"),
     ),
     extensions(
@@ -702,7 +704,7 @@ pub async fn create_delegation(
             "action": "iam.delegation.read",
             "access": "signed_in",
             "resource": {"kind": "Delegation", "selector": {"from": "path_param", "name": "id"}},
-            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+            "who": {"roles": ["org-admin", "delegation-reader"], "self_resource": false, "owner": true}
         }))
     )
 )]

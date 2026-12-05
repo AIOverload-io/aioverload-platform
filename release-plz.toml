@@ -49,6 +49,11 @@ git_tag_name = "{{ package }}-v{{ version }}"
 changelog_path = "crates/aioverload-connectors/CHANGELOG.md"
 
 [[package]]
+name = "aioverload-workitems"
+git_tag_name = "{{ package }}-v{{ version }}"
+changelog_path = "crates/aioverload-workitems/CHANGELOG.md"
+
+[[package]]
 name = "aioverload-bridge"
 git_tag_name = "{{ package }}-v{{ version }}"
 changelog_path = "crates/aioverload-bridge/CHANGELOG.md"
