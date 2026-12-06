@@ -252,15 +252,62 @@ pub struct ArtifactRecord {
     pub id: Uuid,
     /// The run it belongs to.
     pub run_id: Uuid,
-    /// `output-log`, `event-log` or `workspace-export`.
+    /// `output-log`, `event-log` or `change-set`.
     pub kind: String,
     /// The object-store URI.
     pub uri: String,
     /// The size in bytes, when known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<i64>,
+    /// The SHA-256 of the stored bytes, 64 lowercase hex chars; absent on
+    /// legacy rows (NULL = unverified, ADR-0027 §2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    /// The content type the read route serves; absent on legacy rows
+    /// (served as `application/octet-stream`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// The artifact format's schema version; absent on legacy rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema_version: Option<i32>,
+    /// The retention class (`run-output`, `run-events`, `change-set`);
+    /// absent on legacy rows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention_class: Option<String>,
+    /// When the artifact expires, once its class carries a configured
+    /// duration; absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
     /// When it was recorded.
     pub created_at: DateTime<Utc>,
+}
+
+/// The lifecycle metadata one new upload records (ADR-0027 §2) — always
+/// complete for the kinds the launcher uploads; legacy rows predate it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArtifactMeta {
+    /// The SHA-256 of the stored bytes, 64 lowercase hex chars.
+    pub sha256: String,
+    /// The content type the read route serves.
+    pub content_type: String,
+    /// The artifact format's schema version (1 for every kind today).
+    pub schema_version: i32,
+    /// The retention class.
+    pub retention_class: String,
+    /// When the artifact expires — `None` while its class is kept forever
+    /// (retention disabled, or a class duration of 0).
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+/// One artifact row as the guarded read looks it up (ADR-0027 §3): the
+/// public record plus the tombstone marker the 410 decision needs — never
+/// serialized, tombstoned rows stay out of every DTO.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArtifactLookup {
+    /// The artifact record.
+    pub record: ArtifactRecord,
+    /// The tombstone instant; `Some` means the read answers 410 Gone.
+    pub deleted_at: Option<DateTime<Utc>>,
 }
 
 /// One recorded run event, with its per-run sequence.
@@ -270,6 +317,42 @@ pub struct SequencedEvent {
     pub seq: i64,
     /// The event.
     pub event: RunEvent,
+}
+
+/// The outcome of one quota-checked event append (ADR-0027 §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventAppend {
+    /// The event landed; the run's counters bumped atomically.
+    Appended,
+    /// The run is terminal: the late event lost quietly — a monitor's
+    /// trailing chunks after a stop are expected, never an error.
+    RefusedTerminal,
+    /// A quota refused the event: explicit, never a silent drop — the
+    /// caller fails the run naming the limit.
+    RefusedQuota(QuotaLimit),
+}
+
+/// The event quota an append hit (ADR-0027 §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaLimit {
+    /// `events_quota.max_event_payload_bytes`: one event's payload.
+    PayloadBytes,
+    /// `events_quota.max_events_per_stream`: the run's event count.
+    Events,
+    /// `events_quota.max_stream_bytes`: the run's total payload bytes.
+    Bytes,
+}
+
+impl QuotaLimit {
+    /// The config key naming the limit, for the explicit refusal.
+    #[must_use]
+    pub fn config_key(self) -> &'static str {
+        match self {
+            QuotaLimit::PayloadBytes => "max_event_payload_bytes",
+            QuotaLimit::Events => "max_events_per_stream",
+            QuotaLimit::Bytes => "max_stream_bytes",
+        }
+    }
 }
 
 /// One terminal run whose environment destroy never confirmed — the boot
@@ -397,6 +480,16 @@ pub enum EnvelopeBegin {
     },
     /// A live execution holds the envelope: redeliver later.
     InProgress,
+}
+
+/// One tombstoned artifact row — the retention sweep's working set
+/// (ADR-0027 §4): the id and the object key to delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TombstonedArtifact {
+    /// The artifact id.
+    pub id: Uuid,
+    /// The object-store key.
+    pub uri: String,
 }
 
 /// The launcher store: typed functions over the committed queries.
@@ -872,31 +965,71 @@ impl Store {
         Ok(())
     }
 
-    /// Appends one streamed event with its per-run sequence — refused
-    /// (`false`) once the run is terminal: a closed run records no more
-    /// content. The guard rides the insert, so the refusal is atomic
-    /// across replicas; `stopping` stays writable for the wind-down events.
+    /// Appends one streamed event with its per-run sequence under the run's
+    /// event quota (ADR-0027 §6): the parent row's counters bump in the same
+    /// statement as the insert, so the check is atomic across replicas —
+    /// two racing appends serialize on the run row and can never both pass
+    /// at the boundary. Refused once the run is terminal (`stopping` stays
+    /// writable for the wind-down events) and once a quota is exceeded; the
+    /// refusal is classified, never silent. The per-event payload cap is
+    /// checked in code before the statement — cheap, no DB round-trip.
     ///
     /// # Errors
     ///
-    /// Returns an error when the insert fails (including a sequence clash).
+    /// Returns an error when the insert fails (including a sequence clash)
+    /// or a refusal cannot be classified honestly.
     pub async fn append_event(
         &self,
         run_id: Uuid,
         seq: i64,
         event: &RunEvent,
-    ) -> SharedResult<bool> {
+        quota: &crate::config::EventsQuotaConfig,
+    ) -> SharedResult<EventAppend> {
+        let payload_len = serde_json::to_vec(&event.data)
+            .map_err(|e| format!("the event payload does not serialize: {e}"))?
+            .len() as i64;
+        if payload_len > quota.max_event_payload_bytes {
+            return Ok(EventAppend::RefusedQuota(QuotaLimit::PayloadBytes));
+        }
         let appended = sqlx::query_file!(
             "queries/run_event_append.sql",
             run_id as Uuid,
             seq as i64,
             &event.kind as &str,
-            event.data.clone() as serde_json::Value
+            event.data.clone() as serde_json::Value,
+            payload_len,
+            quota.max_events_per_stream,
+            quota.max_stream_bytes
         )
         .execute(&self.pool)
         .await
         .map_err(|e| format!("appending an event to run {run_id} failed: {e}"))?;
-        Ok(appended.rows_affected() > 0)
+        if appended.rows_affected() > 0 {
+            return Ok(EventAppend::Appended);
+        }
+        // zero rows is ambiguous — terminal or quota: one diagnostic read
+        // classifies, off the hot path (refusals only)
+        let row = sqlx::query_file!("queries/run_event_refusal.sql", run_id as Uuid)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("classifying the refused append of run {run_id} failed: {e}"))?;
+        let Some(row) = row else {
+            // the run is gone: a closed run records no more content
+            return Ok(EventAppend::RefusedTerminal);
+        };
+        if matches!(row.status.as_str(), "succeeded" | "failed" | "stopped") {
+            return Ok(EventAppend::RefusedTerminal);
+        }
+        if row.events_count >= quota.max_events_per_stream {
+            return Ok(EventAppend::RefusedQuota(QuotaLimit::Events));
+        }
+        if row.events_bytes + payload_len > quota.max_stream_bytes {
+            return Ok(EventAppend::RefusedQuota(QuotaLimit::Bytes));
+        }
+        Err(format!(
+            "the append of run {run_id} was refused but neither a terminal status nor a quota explains it"
+        )
+        .into())
     }
 
     /// Replays the events of one run after `after`, in order.
@@ -939,7 +1072,8 @@ impl Store {
         Ok(row.last_seq.unwrap_or(0))
     }
 
-    /// Records one uploaded artifact.
+    /// Records one uploaded artifact with its lifecycle metadata
+    /// (ADR-0027 §2).
     ///
     /// # Errors
     ///
@@ -951,6 +1085,7 @@ impl Store {
         kind: &str,
         uri: &str,
         size_bytes: Option<i64>,
+        meta: &ArtifactMeta,
     ) -> SharedResult<()> {
         sqlx::query_file!(
             "queries/artifact_add.sql",
@@ -958,7 +1093,12 @@ impl Store {
             run_id as Uuid,
             kind as &str,
             uri as &str,
-            size_bytes as Option<i64>
+            size_bytes as Option<i64>,
+            &meta.sha256 as &str,
+            &meta.content_type as &str,
+            meta.schema_version as i32,
+            &meta.retention_class as &str,
+            meta.expires_at as Option<DateTime<Utc>>
         )
         .execute(&self.pool)
         .await
@@ -966,7 +1106,8 @@ impl Store {
         Ok(())
     }
 
-    /// The artifacts of one run, newest first.
+    /// The live artifacts of one run, newest first — tombstoned rows never
+    /// list (ADR-0027 §2).
     ///
     /// # Errors
     ///
@@ -984,9 +1125,170 @@ impl Store {
                 kind: row.kind,
                 uri: row.uri,
                 size_bytes: row.size_bytes,
+                sha256: row.sha256,
+                content_type: row.content_type,
+                schema_version: row.schema_version,
+                retention_class: row.retention_class,
+                expires_at: row.expires_at,
                 created_at: row.created_at,
             })
             .collect())
+    }
+
+    /// One artifact of one run for the guarded read (ADR-0027 §3): the
+    /// `(artifact_id, run_id)` pair is the lookup, so an id belonging to
+    /// another run answers `None` exactly like an unknown id — no
+    /// cross-run existence oracle. The tombstone marker rides the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the read fails.
+    pub async fn artifact(
+        &self,
+        run_id: Uuid,
+        artifact_id: Uuid,
+    ) -> SharedResult<Option<ArtifactLookup>> {
+        let row = sqlx::query_file!(
+            "queries/artifact_get.sql",
+            artifact_id as Uuid,
+            run_id as Uuid
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("reading the artifact {artifact_id} of run {run_id} failed: {e}"))?;
+        Ok(row.map(|row| ArtifactLookup {
+            deleted_at: row.deleted_at,
+            record: ArtifactRecord {
+                id: row.id,
+                run_id: row.run_id,
+                kind: row.kind,
+                uri: row.uri,
+                size_bytes: row.size_bytes,
+                sha256: row.sha256,
+                content_type: row.content_type,
+                schema_version: row.schema_version,
+                retention_class: row.retention_class,
+                expires_at: row.expires_at,
+                created_at: row.created_at,
+            },
+        }))
+    }
+
+    /// Tombstones one bounded batch of expired, live artifacts of terminal
+    /// runs (ADR-0027 §4, step 1) — first-writer-wins across concurrent
+    /// sweepers: the returned rows are the ones THIS caller tombstoned.
+    /// Legacy rows (NULL `expires_at`) are never selected.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn retention_tombstone(
+        &self,
+        class: &str,
+        limit: i64,
+        now: DateTime<Utc>,
+    ) -> SharedResult<Vec<TombstonedArtifact>> {
+        let rows = sqlx::query_file!(
+            "queries/retention_tombstone.sql",
+            now as DateTime<Utc>,
+            class as &str,
+            limit as i64
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("tombstoning the expired `{class}` artifacts failed: {e}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| TombstonedArtifact {
+                id: row.id,
+                uri: row.uri,
+            })
+            .collect())
+    }
+
+    /// Every tombstoned artifact, oldest first, one bounded batch — the
+    /// object-delete step's working set (ADR-0027 §4, step 2): the delete
+    /// is idempotent, so a crashed pass's keys are simply re-deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the read fails.
+    pub async fn retention_tombstoned(&self, limit: i64) -> SharedResult<Vec<TombstonedArtifact>> {
+        let rows = sqlx::query_file!("queries/retention_tombstoned.sql", limit as i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("listing the tombstoned artifacts failed: {e}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| TombstonedArtifact {
+                id: row.id,
+                uri: row.uri,
+            })
+            .collect())
+    }
+
+    /// Hard-deletes the tombstone rows whose 410 grace has elapsed
+    /// (ADR-0027 §4, step 3); the count of removed rows comes back.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the delete fails.
+    pub async fn retention_hard_delete(
+        &self,
+        cutoff: DateTime<Utc>,
+        limit: i64,
+    ) -> SharedResult<u64> {
+        let deleted = sqlx::query_file!(
+            "queries/retention_hard_delete.sql",
+            cutoff as DateTime<Utc>,
+            limit as i64
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("hard-deleting the expired tombstones failed: {e}"))?;
+        Ok(deleted.rows_affected())
+    }
+
+    /// Which of the listed object keys still have a row — live or
+    /// tombstoned, a row is a reference either way (the orphan pass's
+    /// membership check, ADR-0027 §4).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the read fails.
+    pub async fn retention_uris_present(&self, uris: &[String]) -> SharedResult<Vec<String>> {
+        let rows = sqlx::query_file!(
+            "queries/retention_uris_present.sql",
+            uris.to_vec() as Vec<String>
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("checking the artifact references failed: {e}"))?;
+        Ok(rows.into_iter().map(|row| row.uri).collect())
+    }
+
+    /// One bounded batch of the run-event row purge (ADR-0027 §6): events
+    /// of runs terminal past the cutoff only — the runs rows, the
+    /// artifacts, the command journals and the per-run counters are never
+    /// touched. The deleted row count comes back.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the delete fails.
+    pub async fn retention_purge_run_events(
+        &self,
+        cutoff: DateTime<Utc>,
+        limit: i64,
+    ) -> SharedResult<u64> {
+        let deleted = sqlx::query_file!(
+            "queries/retention_purge_run_events.sql",
+            cutoff as DateTime<Utc>,
+            limit as i64
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("purging the run events failed: {e}"))?;
+        Ok(deleted.rows_affected())
     }
 
     /// Resolves the owners of one resource kind and id, for the guard's

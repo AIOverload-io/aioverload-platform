@@ -95,10 +95,94 @@ use crate::artifacts::Artifacts;
 use crate::config::LauncherConfig;
 use crate::harnesses::ours::{HarnessApiClient, SessionStop};
 use crate::harnesses::{self, HarnessKind, LaunchInputs};
-use crate::state::{BeginCommand, RunEvent, RunRecord, RunStatus, SequencedEvent, Store};
+use crate::state::{
+    BeginCommand, EventAppend, RunEvent, RunRecord, RunStatus, SequencedEvent, Store,
+};
 
 /// The service name lifecycle events are attributed to.
 pub const SERVICE: &str = "launcher-service";
+
+/// The workspace hand-off of a run (ADR-0026 §3): source in through a
+/// seeded snapshot archive, changes out through a collected change-set —
+/// both through the object store, so the environment never receives a
+/// credential. Serde-default additive on every face, and enumerated in
+/// [`create_request_hash`] like every launch field.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, utoipa::ToSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceSpec {
+    /// The object-store key of the seed snapshot archive — under the
+    /// connector's `connectors/github/snapshots/` prefix only. Declared
+    /// together with `seed_sha256`, or not at all.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_key: Option<String>,
+    /// The lowercase hex SHA-256 the downloaded seed must hash to; a
+    /// mismatch fails the run before the agent starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_sha256: Option<String>,
+    /// The workspace-relative path of the change-set manifest the agent
+    /// writes (`.aioverload/changes.json`); declared, the finalize collects
+    /// the change-set before the success commits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_set_path: Option<String>,
+}
+
+impl WorkspaceSpec {
+    /// The seed pair, when a seed is declared.
+    fn seed(&self) -> Option<(&str, &str)> {
+        self.seed_key.as_deref().zip(self.seed_sha256.as_deref())
+    }
+
+    /// Validates the spec: the seed key and hash come together, at least
+    /// one half of the hand-off is declared, and the change-set path stays
+    /// inside the workspace.
+    ///
+    /// # Errors
+    ///
+    /// Returns the rule the spec breaks.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.seed_key.is_some() != self.seed_sha256.is_some() {
+            return Err("the workspace seed_key and seed_sha256 are required together".to_string());
+        }
+        if self.seed_key.is_none() && self.change_set_path.is_none() {
+            return Err("the workspace declares neither a seed nor a change_set_path".to_string());
+        }
+        if let Some(path) = &self.change_set_path {
+            validate_workspace_relative(path, "change_set_path")?;
+        }
+        Ok(())
+    }
+}
+
+/// The seed archive's fixed workspace path (ADR-0026 §3): copied in,
+/// extracted twice (the workspace root and the pristine `.aioverload/base`
+/// reference), then removed — a hard-coded step of the seed phase, never a
+/// profile setup command and never templated data.
+const SEED_ARCHIVE_PATH: &str = ".aioverload/seed.tar.gz";
+/// The pristine reference copy the agent diffs against (ADR-0026 §3).
+const SEED_BASE_DIR: &str = ".aioverload/base";
+/// The only object-store prefix a seed is read from (ADR-0026 §3) — the
+/// launcher's defense-in-depth mirror of the connector's prefix rule,
+/// enforced before any object-store call.
+const SEED_KEY_PREFIX: &str = "connectors/github/snapshots/";
+
+/// A workspace-relative path rule for launcher-driven copies: relative, no
+/// `..` component (the sandbox confines too; failing here names the field).
+fn validate_workspace_relative(path: &str, field: &str) -> Result<(), String> {
+    if path.is_empty()
+        || std::path::Path::new(path).is_absolute()
+        || path.starts_with('/')
+        || std::path::Path::new(path)
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "the workspace {field} `{path}` must be a relative path without `..`"
+        ));
+    }
+    Ok(())
+}
 
 /// The launch request: which harness, with what task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -117,6 +201,10 @@ pub struct LaunchRequest {
     /// content is a conflict. Absent, the launch is a plain creation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<Uuid>,
+    /// The workspace hand-off of ADR-0026 §3: a seeded snapshot in, a
+    /// collected change-set out. Absent, an ordinary launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceSpec>,
     /// The AgentDeployment to compose (ADR-0017, ADR-0019): when present,
     /// the launch composes the deployment — the environment with its bridge
     /// sidecar, the per-deployment identity, and for D2 the harness session
@@ -252,9 +340,9 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// The canonical hash of a create: the same run id with a different owner,
-/// harness, profile, prompt, deployment spec or workflow coordinates is a
-/// conflict, and this is what proves it. Public for reconciliation tooling
-/// (and the tests that seed crashed creators).
+/// harness, profile, prompt, workspace, deployment spec or workflow
+/// coordinates is a conflict, and this is what proves it. Public for
+/// reconciliation tooling (and the tests that seed crashed creators).
 #[must_use]
 pub fn create_request_hash(run_id: Uuid, owner_id: Uuid, request: &LaunchRequest) -> String {
     let canonical = serde_json::json!({
@@ -264,6 +352,7 @@ pub fn create_request_hash(run_id: Uuid, owner_id: Uuid, request: &LaunchRequest
         "harness": request.harness,
         "profile": request.profile.clone().unwrap_or_else(|| request.harness.clone()),
         "prompt": request.prompt,
+        "workspace": request.workspace,
         "deployment": request.deployment,
         "job_id": request.job_id,
         "workflow_execution_id": request.workflow_execution_id,
@@ -845,6 +934,34 @@ impl SandboxLeg {
         }
     }
 
+    /// Reads files out of the environment workspace as `token`'s principal.
+    async fn copy_out(
+        &self,
+        token: &str,
+        env_id: Uuid,
+        paths: Vec<String>,
+    ) -> SharedResult<Vec<aioverload_sandbox::http::FilePayload>> {
+        match self {
+            SandboxLeg::Nats { bus, iam_base } => {
+                let files = Self::nats_client(bus, iam_base, token)?
+                    .copy_out(env_id, Uuid::now_v7(), paths)
+                    .await?;
+                Ok(files
+                    .into_iter()
+                    .map(|file| aioverload_sandbox::http::FilePayload {
+                        path: file.path,
+                        content_base64: file.content_base64,
+                    })
+                    .collect())
+            }
+            SandboxLeg::Http { url } => {
+                SandboxClient::with_bearer_token(url, token)?
+                    .copy_out(env_id, paths)
+                    .await
+            }
+        }
+    }
+
     /// Runs one setup command in the environment as `token`'s principal.
     async fn exec(
         &self,
@@ -1014,6 +1131,18 @@ impl Launcher {
         request
             .workflow_coordinates()
             .map_err(CommandError::Invalid)?;
+        // the workspace hand-off is validated before anything persists
+        // (ADR-0026 §3); a deployment composes its own environment, so the
+        // seed/collect does not apply to it
+        if let Some(workspace) = &request.workspace {
+            workspace.validate().map_err(CommandError::Invalid)?;
+            if request.deployment.is_some() {
+                return Err(CommandError::Invalid(
+                    "the workspace hand-off is not supported on AgentDeployment launches"
+                        .to_string(),
+                ));
+            }
+        }
         let Some(run_id) = request.run_id else {
             return self
                 .launch_pipeline(Uuid::now_v7(), caller_token, caller_id, request)
@@ -1291,8 +1420,8 @@ impl Launcher {
             }
         };
 
-        // 3. provisioning: the runner script, the payloads, the profile's
-        //    setup commands
+        // 3. provisioning: the workspace seed, the runner script, the
+        //    payloads, the profile's setup commands
         if let Err(error) = self
             .setup(
                 &sandbox_leg,
@@ -1301,6 +1430,7 @@ impl Launcher {
                 entry,
                 profile,
                 &request.prompt,
+                request.workspace.as_ref(),
             )
             .await
         {
@@ -1386,6 +1516,7 @@ impl Launcher {
                 self.events.launched(&run).await;
                 let prompt = request.prompt.clone();
                 let agent_token = delegation.token.clone();
+                let workspace = request.workspace.clone();
                 tokio::spawn(async move {
                     let result = match harness_leg {
                         HarnessLeg::Nats { .. } => {
@@ -1396,6 +1527,7 @@ impl Launcher {
                                     agent_token,
                                     session_id,
                                     &prompt,
+                                    workspace.as_ref(),
                                 )
                                 .await
                         }
@@ -1411,7 +1543,13 @@ impl Launcher {
                                 }
                             };
                             monitor
-                                .monitor_ours(run_id, client, session_id, &prompt)
+                                .monitor_ours(
+                                    run_id,
+                                    client,
+                                    session_id,
+                                    &prompt,
+                                    workspace.as_ref(),
+                                )
                                 .await
                         }
                     };
@@ -1524,9 +1662,17 @@ impl Launcher {
                     .ok_or("the run vanished at its spawn")?;
                 self.events.launched(&run).await;
                 let started = std::time::Instant::now();
+                let workspace = request.workspace.clone();
                 tokio::spawn(async move {
                     if let Err(error) = monitor
-                        .monitor_external(run_id, kind, adapter, events_rx, started)
+                        .monitor_external(
+                            run_id,
+                            kind,
+                            adapter,
+                            events_rx,
+                            started,
+                            workspace.as_ref(),
+                        )
                         .await
                     {
                         tracing::error!(error = %error, run = %run_id, "monitoring the run failed");
@@ -1538,10 +1684,13 @@ impl Launcher {
         Ok(run)
     }
 
-    /// Provisioning: the runner script and the payloads into the workspace,
-    /// then the profile's setup commands. No credential material ever rides
-    /// into the environment (ADR-0021 §2 — the classic `nats.creds` drop is
-    /// removed: nothing the agent can read may publish on the bus).
+    /// Provisioning: the workspace seed when the launch declares one
+    /// (ADR-0026 §3), the runner script and the payloads into the
+    /// workspace, then the profile's setup commands. No credential material
+    /// ever rides into the environment (ADR-0021 §2 — the classic
+    /// `nats.creds` drop is removed: nothing the agent can read may publish
+    /// on the bus).
+    #[allow(clippy::too_many_arguments)]
     async fn setup(
         &self,
         sandbox_leg: &SandboxLeg,
@@ -1550,9 +1699,16 @@ impl Launcher {
         entry: &crate::config::HarnessEntry,
         profile: &crate::config::HarnessProfile,
         prompt: &str,
+        workspace: Option<&WorkspaceSpec>,
     ) -> SharedResult<()> {
         use base64::Engine;
         let engine = base64::engine::general_purpose::STANDARD;
+        // the workspace seed comes first: the profile's setup commands may
+        // build the source it lays down
+        if let Some(workspace) = workspace {
+            self.seed_workspace(sandbox_leg, caller_token, env_id, workspace)
+                .await?;
+        }
         let mut files = Vec::new();
         // ours is driven through its session API — no runner script
         // rides into its environment; the external adapters compose
@@ -1609,6 +1765,84 @@ impl Launcher {
         Ok(())
     }
 
+    /// The workspace seed of ADR-0026 §3, after the environment exists and
+    /// before the harness spawns: download the snapshot from the object
+    /// store, verify its SHA-256 (a mismatch fails the run before the agent
+    /// starts), copy it to the fixed workspace path, extract it into the
+    /// workspace root and again into the pristine `.aioverload/base`
+    /// reference, then remove the archive. The extraction is a hard-coded
+    /// step of the seed phase — never a profile setup command, never
+    /// dynamically templated; the archive was sanitized and bounded by the
+    /// connector and is bound by the hash, so in-env extraction is safe.
+    async fn seed_workspace(
+        &self,
+        sandbox_leg: &SandboxLeg,
+        caller_token: &str,
+        env_id: Uuid,
+        workspace: &WorkspaceSpec,
+    ) -> SharedResult<()> {
+        let Some((seed_key, seed_sha256)) = workspace.seed() else {
+            // a change-set-only workspace seeds nothing
+            return Ok(());
+        };
+        // the launcher's defense-in-depth mirror of the connector's prefix
+        // rule: refused before any object-store call
+        if !seed_key.starts_with(SEED_KEY_PREFIX) || seed_key.contains("..") {
+            return Err(format!(
+                "the workspace seed key `{seed_key}` is outside the `{SEED_KEY_PREFIX}` prefix"
+            )
+            .into());
+        }
+        let artifacts = self.artifacts.as_ref().ok_or_else(|| {
+            "the launch declares a workspace seed but no artifacts object store is configured (artifacts.s3)"
+                .to_string()
+        })?;
+        let archive = artifacts.download(seed_key).await?;
+        let digest = sha256_hex(&archive);
+        if digest != seed_sha256 {
+            return Err(format!(
+                "the workspace seed `{seed_key}` hashes to {digest}, not the declared {seed_sha256}"
+            )
+            .into());
+        }
+        use base64::Engine;
+        let engine = base64::engine::general_purpose::STANDARD;
+        sandbox_leg
+            .copy_in(
+                caller_token,
+                env_id,
+                vec![aioverload_sandbox::http::FilePayload {
+                    path: SEED_ARCHIVE_PATH.to_string(),
+                    content_base64: engine.encode(&archive),
+                }],
+            )
+            .await?;
+        for command in [
+            vec!["mkdir", "-p", SEED_BASE_DIR],
+            vec!["tar", "-xzf", SEED_ARCHIVE_PATH],
+            vec!["tar", "-xzf", SEED_ARCHIVE_PATH, "-C", SEED_BASE_DIR],
+            vec!["rm", SEED_ARCHIVE_PATH],
+        ] {
+            let outcome = sandbox_leg
+                .exec(
+                    caller_token,
+                    env_id,
+                    command.iter().map(|word| word.to_string()).collect(),
+                )
+                .await?;
+            if outcome.exit_code != 0 {
+                return Err(format!(
+                    "the workspace seed extraction `{}` failed with exit code {}: {}",
+                    command.join(" "),
+                    outcome.exit_code,
+                    String::from_utf8_lossy(&outcome.stderr)
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
+
     /// The external monitoring half: the exec stream's chunks parse
     /// through the adapter into run events — recorded, broadcast, kept for
     /// the artifact — and the exit finalizes the run.
@@ -1619,6 +1853,7 @@ impl Launcher {
         adapter: &'static dyn harnesses::HarnessAdapter,
         mut events: tokio::sync::mpsc::Receiver<ExecEvent>,
         started: std::time::Instant,
+        workspace: Option<&WorkspaceSpec>,
     ) -> SharedResult<()> {
         let mut seq = self.store.last_seq(run_id).await?;
         let mut raw_lines = Vec::new();
@@ -1635,27 +1870,53 @@ impl Launcher {
                         adapter.parse_line(line, &mut parsed);
                         for run_event in parsed {
                             seq += 1;
-                            self.record(run_id, seq, run_event).await?;
+                            if self
+                                .record_or_finalize(
+                                    run_id,
+                                    seq,
+                                    run_event,
+                                    started,
+                                    &mut raw_lines,
+                                    workspace,
+                                )
+                                .await?
+                            {
+                                return Ok(());
+                            }
                         }
                     }
                 }
                 ExecEvent::Stderr { text } => {
                     seq += 1;
-                    self.record(
-                        run_id,
-                        seq,
-                        RunEvent::new(RunEvent::LOG, serde_json::json!({ "stderr": text })),
-                    )
-                    .await?;
+                    if self
+                        .record_or_finalize(
+                            run_id,
+                            seq,
+                            RunEvent::new(RunEvent::LOG, serde_json::json!({ "stderr": text })),
+                            started,
+                            &mut raw_lines,
+                            workspace,
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
                 }
                 ExecEvent::Exit { code } => {
                     seq += 1;
-                    self.record(
-                        run_id,
-                        seq,
-                        RunEvent::new(RunEvent::EXIT, serde_json::json!({ "code": code })),
-                    )
-                    .await?;
+                    if self
+                        .record_or_finalize(
+                            run_id,
+                            seq,
+                            RunEvent::new(RunEvent::EXIT, serde_json::json!({ "code": code })),
+                            started,
+                            &mut raw_lines,
+                            workspace,
+                        )
+                        .await?
+                    {
+                        return Ok(());
+                    }
                     exit = Some(code);
                     break;
                 }
@@ -1671,6 +1932,7 @@ impl Launcher {
                     None,
                     started,
                     raw_lines,
+                    workspace,
                 )
                 .await
                 .map(|_| ()),
@@ -1682,6 +1944,7 @@ impl Launcher {
                     Some(&format!("the harness exited with code {code}")),
                     started,
                     raw_lines,
+                    workspace,
                 )
                 .await
                 .map(|_| ()),
@@ -1693,6 +1956,7 @@ impl Launcher {
                     Some("the harness stream ended without an exit event"),
                     started,
                     raw_lines,
+                    workspace,
                 )
                 .await
                 .map(|_| ()),
@@ -1707,6 +1971,7 @@ impl Launcher {
         client: HarnessApiClient,
         session_id: Uuid,
         prompt: &str,
+        workspace: Option<&WorkspaceSpec>,
     ) -> SharedResult<()> {
         let started = std::time::Instant::now();
         let start_seq = self.store.last_seq(run_id).await?;
@@ -1714,15 +1979,36 @@ impl Launcher {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RunEvent>();
         let store = self.store.clone();
         let live = self.live.clone();
+        let quota = self.config.events_quota;
+        // a quota refusal aborts the stream (ADR-0027 §6): the recorder
+        // signals, the select below drops the stream, and the finalize
+        // fails the run explicitly — never a silent drop
+        let quota_refusal: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+        let quota_notify = Arc::new(tokio::sync::Notify::new());
+        let recorder_refusal = Arc::clone(&quota_refusal);
+        let recorder_notify = Arc::clone(&quota_notify);
         let mut seq = start_seq;
         // the recorder drains as events arrive: durable record plus live
         // broadcast, in order — refused once the run closes underneath
         let recorder = tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
                 seq += 1;
-                match store.append_event(run_id, seq, &event).await {
-                    Ok(true) => live.publish(run_id, &SequencedEvent { seq, event }),
-                    Ok(false) => {} // the run is terminal: no more content
+                match store.append_event(run_id, seq, &event, &quota).await {
+                    Ok(EventAppend::Appended) => {
+                        live.publish(run_id, &SequencedEvent { seq, event });
+                    }
+                    Ok(EventAppend::RefusedTerminal) => {} // the run is terminal: no more content
+                    Ok(EventAppend::RefusedQuota(limit)) => {
+                        if let Ok(mut slot) = recorder_refusal.lock() {
+                            *slot =
+                                Some(format!("run event quota exceeded ({})", limit.config_key()));
+                        }
+                        recorder_notify.notify_one();
+                        // the refusal is sticky: nothing past it can land,
+                        // so the recorder stops draining — the select drops
+                        // the stream and whatever it still buffered
+                        break;
+                    }
                     Err(e) => {
                         tracing::warn!(error = %e, run = %run_id, "an event could not be recorded");
                     }
@@ -1730,30 +2016,50 @@ impl Launcher {
             }
         });
         let raw = Arc::clone(&raw_lines);
-        let result = client
-            .send_message_stream(session_id, prompt, move |event| {
-                if let Ok(mut lines) = raw.lock() {
-                    lines.push(serde_json::to_string(&event).unwrap_or_default());
-                }
-                let _ = tx.send(event);
-            })
-            .await;
-        // the closure is gone with the stream: the sender dropped, the
-        // recorder drains and ends
+        let stream = client.send_message_stream(session_id, prompt, move |event| {
+            if let Ok(mut lines) = raw.lock() {
+                lines.push(serde_json::to_string(&event).unwrap_or_default());
+            }
+            let _ = tx.send(event);
+        });
+        // dropping the stream future drops the callback, whose sender ends
+        // the recorder — the quota arm aborts the turn's consumption
+        let result = tokio::select! {
+            result = stream => Some(result),
+            () = quota_notify.notified() => None,
+        };
         let _ = recorder.await;
         let raw_lines = raw_lines
             .lock()
             .map(|mut lines| std::mem::take(&mut *lines))
             .unwrap_or_default();
-        let status = if result.is_ok() {
-            RunStatus::Succeeded
+        // a quota refusal fails the run even when the stream ended cleanly:
+        // the events it dropped make a success dishonest
+        let quota_error = quota_refusal.lock().ok().and_then(|mut slot| slot.take());
+        let (status, error) = if let Some(quota) = quota_error {
+            (RunStatus::Failed, Some(quota))
         } else {
-            RunStatus::Failed
+            match result {
+                Some(Ok(())) => (RunStatus::Succeeded, None),
+                Some(Err(e)) => (RunStatus::Failed, Some(e.to_string())),
+                // the notify fired but the slot was poisoned: still explicit
+                None => (
+                    RunStatus::Failed,
+                    Some("run event quota exceeded".to_string()),
+                ),
+            }
         };
-        let error = result.err().map(|e| e.to_string());
-        self.finalize(run_id, status, None, error.as_deref(), started, raw_lines)
-            .await
-            .map(|_| ())
+        self.finalize(
+            run_id,
+            status,
+            None,
+            error.as_deref(),
+            started,
+            raw_lines,
+            workspace,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// The ours monitoring half over the NATS command face: one `message`
@@ -1770,6 +2076,7 @@ impl Launcher {
         agent_token: String,
         session_id: Uuid,
         prompt: &str,
+        workspace: Option<&WorkspaceSpec>,
     ) -> SharedResult<()> {
         let HarnessLeg::Nats {
             bus,
@@ -1796,7 +2103,12 @@ impl Launcher {
                 for event in reply.events {
                     seq += 1;
                     raw_lines.push(serde_json::to_string(&event).unwrap_or_default());
-                    self.record(run_id, seq, event).await?;
+                    if self
+                        .record_or_finalize(run_id, seq, event, started, &mut raw_lines, workspace)
+                        .await?
+                    {
+                        return Ok(());
+                    }
                 }
                 if reply.outcome == "answered" {
                     (RunStatus::Succeeded, None)
@@ -1809,23 +2121,92 @@ impl Launcher {
             }
             Err(error) => (RunStatus::Failed, Some(error.to_string())),
         };
-        self.finalize(run_id, status, None, error.as_deref(), started, raw_lines)
-            .await
-            .map(|_| ())
+        self.finalize(
+            run_id,
+            status,
+            None,
+            error.as_deref(),
+            started,
+            raw_lines,
+            workspace,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// Records one run event durably and on the live channel — unless the
     /// run already closed: a terminal run records no more content, and the
-    /// refusal is atomic across replicas.
-    pub(crate) async fn record(&self, run_id: Uuid, seq: i64, event: RunEvent) -> SharedResult<()> {
-        if self.store.append_event(run_id, seq, &event).await? {
+    /// refusal is atomic across replicas. A quota refusal is never silent
+    /// (ADR-0027 §6): it comes back as [`EventAppend::RefusedQuota`] and
+    /// the caller fails the run explicitly, naming the limit.
+    pub(crate) async fn record(
+        &self,
+        run_id: Uuid,
+        seq: i64,
+        event: RunEvent,
+    ) -> SharedResult<EventAppend> {
+        let appended = self
+            .store
+            .append_event(run_id, seq, &event, &self.config.events_quota)
+            .await?;
+        if appended == EventAppend::Appended {
             self.live.publish(run_id, &SequencedEvent { seq, event });
         }
-        Ok(())
+        Ok(appended)
     }
 
-    /// The terminal phase: upload the artifacts, finish the run, destroy
-    /// the environment, close the live channel, emit `run.v0.completed`.
+    /// One monitor record with the quota semantics of ADR-0027 §6: a quota
+    /// refusal fails the run explicitly — the terminal transition, the
+    /// artifact upload of what was collected, the destroy and the
+    /// completion event all ride the one finalize — and ends the monitor.
+    /// Never a silent drop, never a warning. Returns `true` when the run
+    /// was finalized and the monitor must stop.
+    pub(crate) async fn record_or_finalize(
+        &self,
+        run_id: Uuid,
+        seq: i64,
+        event: RunEvent,
+        started: std::time::Instant,
+        raw_lines: &mut Vec<String>,
+        workspace: Option<&WorkspaceSpec>,
+    ) -> SharedResult<bool> {
+        match self.record(run_id, seq, event).await? {
+            EventAppend::RefusedQuota(limit) => {
+                let error = format!("run event quota exceeded ({})", limit.config_key());
+                self.finalize(
+                    run_id,
+                    RunStatus::Failed,
+                    None,
+                    Some(&error),
+                    started,
+                    std::mem::take(raw_lines),
+                    workspace,
+                )
+                .await?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// The terminal phase: for a workspace run, collect the change-set
+    /// BEFORE any success commit (ADR-0026 §3), then upload the artifacts,
+    /// finish the run, destroy the environment, close the live channel,
+    /// emit `run.v0.completed`.
+    ///
+    /// The ordering is the invariant: today's `store.finish` commits the
+    /// terminal state before the log upload, which is fine for logs but
+    /// would let a `succeeded` be visible without its change-set. For a
+    /// workspace run the collect (copy out, validate, upload, record)
+    /// therefore runs first, so **`succeeded` visible ⇒ the change-set
+    /// artifact is recorded and readable**. A collect or upload failure
+    /// finishes the run `failed` with the diagnostic — never non-terminal,
+    /// never `succeeded` without the artifact. First-writer-wins is
+    /// preserved: a stop that claimed the run during the collect makes the
+    /// success finish lose, and the already-uploaded artifact is then an
+    /// orphan — cleanable by the bucket's lifecycle policy, and harmless
+    /// because a change-set key is only surfaced from a `succeeded` record.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn finalize(
         &self,
         run_id: Uuid,
@@ -1834,13 +2215,27 @@ impl Launcher {
         error: Option<&str>,
         started: std::time::Instant,
         raw_lines: Vec<String>,
+        workspace: Option<&WorkspaceSpec>,
     ) -> SharedResult<Option<RunRecord>> {
+        let mut status = status;
+        let mut error = error.map(str::to_string);
+        if status == RunStatus::Succeeded
+            && let Some(change_set_path) = workspace.and_then(|w| w.change_set_path.as_deref())
+            && let Err(collect_error) = self.collect_change_set(run_id, change_set_path).await
+        {
+            status = RunStatus::Failed;
+            error = Some(format!("the change-set collect failed: {collect_error}"));
+        }
         // the terminal transition is first-writer-wins: a stop that raced
         // the monitor claimed the run already — it drives the graceful
         // session stop, the destroy and the publish, so the losing
         // finalizer does none of it. It still closes its own live channel:
         // the stop's close cannot reach this replica's.
-        if !self.store.finish(run_id, status, exit_code, error).await? {
+        if !self
+            .store
+            .finish(run_id, status, exit_code, error.as_deref())
+            .await?
+        {
             self.live.close(run_id);
             return Ok(None);
         }
@@ -1864,6 +2259,57 @@ impl Launcher {
                 .await;
         }
         Ok(run)
+    }
+
+    /// The workspace change-set collect of ADR-0026 §3, run while the
+    /// environment is still alive and before the success commits: copy the
+    /// change-set manifest out, parse and validate it, copy every changed
+    /// file out, and upload the one change-set artifact. The teardown
+    /// credential drives the reads — the same leg choice as the destroy,
+    /// so no new credential exists. A missing or malformed manifest, a
+    /// dangerous path, an over-bound file and an upload failure are all
+    /// collect failures: the run finishes `failed` with the diagnostic.
+    async fn collect_change_set(&self, run_id: Uuid, change_set_path: &str) -> SharedResult<()> {
+        let run = self
+            .store
+            .run(run_id)
+            .await?
+            .ok_or_else(|| format!("no run {run_id} to collect the change-set of"))?;
+        let env_id = run.env_id.ok_or_else(|| {
+            format!("the succeeded run {run_id} has no environment to collect from")
+        })?;
+        let artifacts = self.artifacts.as_ref().ok_or_else(|| {
+            "the run declares a change-set but no artifacts object store is configured (artifacts.s3)"
+                .to_string()
+        })?;
+        let service_owned = self.store.env_service_owned(run_id).await.unwrap_or(false);
+        let leg = self.sandbox_leg(service_owned);
+        let token = self.teardown_token();
+        let engine = base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+        // the manifest first: its paths decide what else is read
+        let manifest_files = leg
+            .copy_out(&token, env_id, vec![change_set_path.to_string()])
+            .await
+            .map_err(|e| format!("copying `{change_set_path}` out failed: {e}"))?;
+        let manifest = manifest_files
+            .iter()
+            .find(|file| file.path == change_set_path)
+            .ok_or_else(|| format!("the sandbox returned no `{change_set_path}`"))?;
+        let manifest_bytes = engine
+            .decode(&manifest.content_base64)
+            .map_err(|e| format!("the change-set manifest is not base64: {e}"))?;
+        let manifest = ChangeSetManifest::parse(&manifest_bytes)?;
+        // the changed files, all in one copy-out
+        let changed = leg
+            .copy_out(&token, env_id, manifest.changed.clone())
+            .await
+            .map_err(|e| format!("copying the changed files out failed: {e}"))?;
+        let change_set = manifest.into_change_set(&changed)?;
+        artifacts
+            .upload_change_set(&self.store, run_id, &change_set)
+            .await?;
+        Ok(())
     }
 
     /// Stops a run, idempotently when the caller supplies a `command_id`
@@ -2377,6 +2823,96 @@ async fn pump_exec_stream(
     Ok(())
 }
 
+/// The change-set manifest the agent writes (`.aioverload/changes.json`,
+/// ADR-0026 §3): the paths it changed or added, and the paths it deleted.
+/// Strict — an unknown field is a malformed manifest, and a missing or
+/// malformed manifest is a collect failure: a successful implementation
+/// run without its change-set is a failure, not a silent no-op.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangeSetManifest {
+    /// The changed and added workspace-relative paths.
+    #[serde(default)]
+    changed: Vec<String>,
+    /// The deleted workspace-relative paths.
+    #[serde(default)]
+    deleted: Vec<String>,
+}
+
+impl ChangeSetManifest {
+    /// Parses and pre-validates the manifest: the path rules and the path
+    /// count bound bite before any file is copied out.
+    ///
+    /// # Errors
+    ///
+    /// Returns the parse or validation failure.
+    fn parse(bytes: &[u8]) -> SharedResult<Self> {
+        let manifest: ChangeSetManifest = serde_json::from_slice(bytes)
+            .map_err(|e| format!("the change-set manifest does not parse: {e}"))?;
+        if manifest.changed.len() + manifest.deleted.len()
+            > aioverload_events::action::CHANGE_SET_MAX_PATHS
+        {
+            return Err(format!(
+                "the change-set manifest carries {} paths, over the {} bound",
+                manifest.changed.len() + manifest.deleted.len(),
+                aioverload_events::action::CHANGE_SET_MAX_PATHS
+            )
+            .into());
+        }
+        for path in manifest.changed.iter().chain(&manifest.deleted) {
+            aioverload_events::action::validate_change_set_path(path)
+                .map_err(|e| format!("the change-set manifest is invalid: {e}"))?;
+        }
+        Ok(manifest)
+    }
+
+    /// Builds the artifact payload from the manifest and the copied-out
+    /// files, enforcing the size bounds; the whole set is re-validated
+    /// before upload (defense in depth — the bounds live beside the wire
+    /// type so the consumer re-validates with the same constants).
+    ///
+    /// # Errors
+    ///
+    /// Returns the first bound the collected files break.
+    fn into_change_set(
+        self,
+        changed_files: &[aioverload_sandbox::http::FilePayload],
+    ) -> SharedResult<aioverload_events::action::ChangeSet> {
+        use base64::Engine;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let mut files = Vec::with_capacity(self.changed.len());
+        for path in &self.changed {
+            let file = changed_files
+                .iter()
+                .find(|file| &file.path == path)
+                .ok_or_else(|| format!("the sandbox returned no changed file `{path}`"))?;
+            let decoded = engine
+                .decode(&file.content_base64)
+                .map_err(|e| format!("the changed file `{path}` is not base64: {e}"))?;
+            if decoded.len() > aioverload_events::action::CHANGE_SET_MAX_FILE_BYTES {
+                return Err(format!(
+                    "the changed file `{path}` is {} bytes, over the {} bound",
+                    decoded.len(),
+                    aioverload_events::action::CHANGE_SET_MAX_FILE_BYTES
+                )
+                .into());
+            }
+            files.push(aioverload_events::action::ChangeSetFile {
+                path: path.clone(),
+                content_base64: engine.encode(&decoded),
+            });
+        }
+        let change_set = aioverload_events::action::ChangeSet {
+            files,
+            deletions: self.deleted,
+        };
+        change_set
+            .validate()
+            .map_err(|e| format!("the collected change-set is invalid: {e}"))?;
+        Ok(change_set)
+    }
+}
+
 /// A minimal word splitter for the profile's setup commands: the rule is
 /// `sh`'s word splitting for the simple case (whitespace, no quoting
 /// tricks) — a profile needing shell features wants a script in the image,
@@ -2417,10 +2953,174 @@ mod tests {
             profile: None,
             run_id: None,
             deployment: None,
+            workspace: None,
             job_id,
             workflow_execution_id: job_id,
             step_execution_id: job_id,
         }
+    }
+
+    #[test]
+    fn the_create_hash_covers_the_workspace() {
+        let run_id = Uuid::now_v7();
+        let owner = Uuid::now_v7();
+        let plain = launch_request(None);
+        let mut seeded = launch_request(None);
+        seeded.workspace = Some(WorkspaceSpec {
+            seed_key: Some("connectors/github/snapshots/abc.tar.gz".to_string()),
+            seed_sha256: Some("abc".to_string()),
+            change_set_path: Some(".aioverload/changes.json".to_string()),
+        });
+        assert_ne!(
+            create_request_hash(run_id, owner, &plain),
+            create_request_hash(run_id, owner, &seeded),
+            "the workspace changes the canonical hash"
+        );
+        assert_eq!(
+            create_request_hash(run_id, owner, &seeded),
+            create_request_hash(run_id, owner, &seeded.clone()),
+            "the same workspace hashes identically (replay)"
+        );
+        let mut other_seed = seeded.clone();
+        other_seed.workspace = Some(WorkspaceSpec {
+            seed_key: Some("connectors/github/snapshots/def.tar.gz".to_string()),
+            seed_sha256: Some("def".to_string()),
+            change_set_path: Some(".aioverload/changes.json".to_string()),
+        });
+        assert_ne!(
+            create_request_hash(run_id, owner, &seeded),
+            create_request_hash(run_id, owner, &other_seed),
+            "two launches differing only in their seed conflict"
+        );
+    }
+
+    #[test]
+    fn the_workspace_spec_validates() {
+        let valid = WorkspaceSpec {
+            seed_key: Some("connectors/github/snapshots/abc.tar.gz".to_string()),
+            seed_sha256: Some("abc".to_string()),
+            change_set_path: Some(".aioverload/changes.json".to_string()),
+        };
+        assert!(valid.validate().is_ok());
+        // the seed pair comes together
+        let half_seed = WorkspaceSpec {
+            seed_key: Some("connectors/github/snapshots/abc.tar.gz".to_string()),
+            seed_sha256: None,
+            change_set_path: None,
+        };
+        assert!(half_seed.validate().is_err());
+        // an empty workspace declares nothing
+        let empty = WorkspaceSpec {
+            seed_key: None,
+            seed_sha256: None,
+            change_set_path: None,
+        };
+        assert!(empty.validate().is_err());
+        // a collect-only workspace is honest
+        let collect_only = WorkspaceSpec {
+            seed_key: None,
+            seed_sha256: None,
+            change_set_path: Some(".aioverload/changes.json".to_string()),
+        };
+        assert!(collect_only.validate().is_ok());
+        // the change-set path stays inside the workspace
+        for bad in ["../escape", "/absolute", ""] {
+            let spec = WorkspaceSpec {
+                seed_key: None,
+                seed_sha256: None,
+                change_set_path: Some(bad.to_string()),
+            };
+            assert!(spec.validate().is_err(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn the_change_set_manifest_parses_strictly() {
+        let manifest = ChangeSetManifest::parse(
+            br#"{"changed": ["src/foo.rs", "src/new.rs"], "deleted": ["src/old.rs"]}"#,
+        )
+        .expect("a valid manifest");
+        assert_eq!(manifest.changed, vec!["src/foo.rs", "src/new.rs"]);
+        assert_eq!(manifest.deleted, vec!["src/old.rs"]);
+        // empty halves default
+        let empty = ChangeSetManifest::parse(br#"{}"#).expect("an empty manifest");
+        assert!(empty.changed.is_empty() && empty.deleted.is_empty());
+        // malformed JSON, unknown fields and dangerous paths are collect
+        // failures, never silent no-ops
+        assert!(ChangeSetManifest::parse(b"not json").is_err());
+        assert!(ChangeSetManifest::parse(br#"{"changed": [], "extra": 1}"#).is_err());
+        for bad in ["../escape", "/etc/passwd", ".aioverload/base/x"] {
+            let manifest = format!(r#"{{"changed": ["{bad}"], "deleted": []}}"#).into_bytes();
+            assert!(
+                ChangeSetManifest::parse(&manifest).is_err(),
+                "{bad} must be refused"
+            );
+        }
+        // the path count bound bites before any file is copied
+        let over = format!(
+            r#"{{"changed": [{}], "deleted": []}}"#,
+            (0..101)
+                .map(|i| format!("\"f{i}\""))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        assert!(ChangeSetManifest::parse(over.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn the_collected_change_set_enforces_the_bounds() -> SharedResult<()> {
+        use base64::Engine;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let payload = |path: &str, bytes: &[u8]| aioverload_sandbox::http::FilePayload {
+            path: path.to_string(),
+            content_base64: engine.encode(bytes),
+        };
+        // add + modify + delete compose the artifact payload
+        let manifest = ChangeSetManifest::parse(
+            br#"{"changed": ["src/foo.rs", "src/new.rs"], "deleted": ["src/old.rs"]}"#,
+        )?;
+        let change_set = manifest.into_change_set(&[
+            payload("src/foo.rs", b"modified\n"),
+            payload("src/new.rs", b"added\n"),
+        ])?;
+        assert_eq!(change_set.files.len(), 2);
+        assert_eq!(change_set.deletions, vec!["src/old.rs"]);
+        assert_eq!(
+            engine.decode(&change_set.files[0].content_base64)?,
+            b"modified\n"
+        );
+        // an empty manifest collects an empty, valid change-set
+        let empty = ChangeSetManifest::parse(br#"{}"#)?.into_change_set(&[])?;
+        assert!(empty.files.is_empty() && empty.deletions.is_empty());
+        // a changed file the sandbox did not return is a collect failure
+        let manifest = ChangeSetManifest::parse(br#"{"changed": ["src/gone.rs"]}"#)?;
+        assert!(manifest.into_change_set(&[]).is_err());
+        // an oversize file is a collect failure
+        let manifest = ChangeSetManifest::parse(br#"{"changed": ["big.rs"]}"#)?;
+        let big = vec![b'x'; aioverload_events::action::CHANGE_SET_MAX_FILE_BYTES + 1];
+        assert!(
+            manifest
+                .into_change_set(&[payload("big.rs", &big)])
+                .is_err()
+        );
+        // the shared validation bites at the collect too: a path listed
+        // twice — changed twice, or changed and deleted — fails the run
+        let manifest = ChangeSetManifest::parse(br#"{"changed": ["src/a.rs", "src/a.rs"]}"#)?;
+        assert!(
+            manifest
+                .into_change_set(&[payload("src/a.rs", b"x")])
+                .is_err(),
+            "a duplicate changed path fails the collect"
+        );
+        let manifest =
+            ChangeSetManifest::parse(br#"{"changed": ["src/a.rs"], "deleted": ["src/a.rs"]}"#)?;
+        assert!(
+            manifest
+                .into_change_set(&[payload("src/a.rs", b"x")])
+                .is_err(),
+            "a path changed and deleted fails the collect"
+        );
+        Ok(())
     }
 
     #[test]

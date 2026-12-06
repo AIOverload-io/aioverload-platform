@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The artifact sweep's last step (ADR-0027 §4): hard-delete the tombstone\n-- rows whose 410 grace has elapsed — the id becomes a 404. A row whose\n-- object delete kept failing for the whole grace leaves its object behind;\n-- the orphan pass reaps it once the row is gone.\nDELETE FROM run_artifacts a\nUSING (\n    SELECT id\n    FROM run_artifacts\n    WHERE deleted_at IS NOT NULL\n      AND deleted_at < $1\n    ORDER BY deleted_at, id\n    LIMIT $2\n) picked\nWHERE a.id = picked.id\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e226b0cc34568ea34c92dbff64667eb809c713af8e76f77bc85f1201b07b8107"
+}

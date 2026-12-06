@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The artifact sweep's second step (ADR-0027 §4): every tombstoned row,\n-- inside or past the grace, oldest first, one bounded batch — a row past\n-- the grace gets its object deleted here, before the hard delete removes\n-- the row. The object delete is idempotent — a row whose object is\n-- already gone re-deletes as a success, and a crash between the tombstone\n-- and the object delete is healed by the next pass re-deleting the same\n-- keys.\nSELECT id, uri\nFROM run_artifacts\nWHERE deleted_at IS NOT NULL\nORDER BY deleted_at, id\nLIMIT $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run_artifacts",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "uri",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "run_artifacts",
+            "name": "uri"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "a5abc32787e610b5eebfb0e46959c9f2aa15bf633039c00890b8fbfd1658ac4b"
+}

@@ -65,24 +65,25 @@ impl WorkflowsService {
             &stack.iam_base,
             service_token,
         )?);
+        let deps = Arc::new(EffectDeps {
+            bus: stack.bus.clone(),
+            minter,
+            launcher: aioverload_workflows::effects::LauncherReader::new(
+                &stack.launcher_base,
+                service_token,
+            ),
+        });
         let engine = Engine::boot(
             &EngineConfig {
                 app_name: "aioverload-workflows".to_string(),
                 app_version: "0.1.0".to_string(),
                 database_url: db_url.to_string(),
             },
-            Arc::new(EffectDeps {
-                bus: stack.bus.clone(),
-                minter,
-                launcher: aioverload_workflows::effects::LauncherReader::new(
-                    &stack.launcher_base,
-                    service_token,
-                ),
-            }),
+            deps.clone(),
         )
         .await?;
         let events = Events::connected(stack.bus.clone());
-        Ok(Ops::new(store, engine, events))
+        Ok(Ops::new(store, engine, events, deps))
     }
 
     /// Simulates a workflows restart: the engine shuts down (the in-flight

@@ -35,7 +35,8 @@ use common::*;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use aioverload_launcher::state::{RunEvent, RunStatus};
+use aioverload_launcher::config::EventsQuotaConfig;
+use aioverload_launcher::state::{EventAppend, RunEvent, RunStatus};
 
 /// One request through the guarded launcher API.
 async fn request(
@@ -459,19 +460,31 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         "a second spawn is refused"
     );
     // events record while running
-    assert!(
+    assert_eq!(
         stack
             .store
-            .append_event(run_id, 1, &RunEvent::new(RunEvent::LOG, json!({ "n": 1 })))
-            .await?
+            .append_event(
+                run_id,
+                1,
+                &RunEvent::new(RunEvent::LOG, json!({ "n": 1 })),
+                &EventsQuotaConfig::default(),
+            )
+            .await?,
+        EventAppend::Appended
     );
     // the stop claims the run; stopping stays writable
     assert!(stack.store.begin_stop(run_id).await?);
-    assert!(
+    assert_eq!(
         stack
             .store
-            .append_event(run_id, 2, &RunEvent::new(RunEvent::LOG, json!({ "n": 2 })))
+            .append_event(
+                run_id,
+                2,
+                &RunEvent::new(RunEvent::LOG, json!({ "n": 2 })),
+                &EventsQuotaConfig::default(),
+            )
             .await?,
+        EventAppend::Appended,
         "the wind-down events still record while stopping"
     );
     // from stopping only the stop's `stopped` may land
@@ -489,11 +502,17 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             .await?
     );
     // post-terminal: everything refuses
-    assert!(
-        !stack
+    assert_eq!(
+        stack
             .store
-            .append_event(run_id, 3, &RunEvent::new(RunEvent::LOG, json!({ "n": 3 })))
+            .append_event(
+                run_id,
+                3,
+                &RunEvent::new(RunEvent::LOG, json!({ "n": 3 })),
+                &EventsQuotaConfig::default(),
+            )
             .await?,
+        EventAppend::RefusedTerminal,
         "no content after the terminal transition"
     );
     assert!(!stack.store.begin_stop(run_id).await?);

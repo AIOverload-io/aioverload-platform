@@ -89,6 +89,22 @@ setup_commands = []
 # model = "mistral-small-latest"
 # tools = ["exec", "read_file", "write_file"]
 
+# The story-implementation profile (ADR-0026 §2): the ours harness drives
+# the implementation run of the story-implementation workflow. The agent
+# edits the seeded workspace with its normal tools and writes
+# .aioverload/changes.json; the `shell` toolset provides tar for the
+# launcher's hard-coded seed extraction. No credential ever rides into the
+# environment — the snapshot in and the change-set out travel through the
+# object store.
+[profiles.story-implementer]
+extra_args = []
+setup_commands = []
+# provider_profile = "mistral"      # the harness model catalog id
+# model = "mistral-small-latest"
+tools = ["exec", "read_file", "write_file"]
+[profiles.story-implementer.manifest]
+toolsets = ["shell"]
+
 # Run artifacts (S3-compatible object storage); artifacts are skipped when
 # the section is unset.
 [artifacts]
@@ -99,6 +115,49 @@ region = "us-east-1"
 # endpoint = "http://seaweedfs:8333"   # the platform default (SeaweedFS)
 # access_key_id and secret_access_key arrive from the environment or the
 # secret layer — never this file.
+
+# The per-run event quotas (ADR-0027 §6): the append rides the run row's
+# counters, so a runaway harness can never grow run_events without bound.
+# A refusal is explicit and terminal — the run fails naming the limit —
+# never a silent drop. The defaults below are the shipped values.
+[events_quota]
+# max_events_per_stream = 50000      # events one run may record
+# max_event_payload_bytes = 262144   # one event's payload (256 KiB)
+# max_stream_bytes = 268435456       # total payload per run (256 MiB)
+
+# Artifact retention (ADR-0027 §4): DESTRUCTIVE and disabled by default —
+# with this default config no row and no object is ever deleted, and the
+# first sweep runs only after one full interval (a boot never destroys
+# data). New uploads compute their expires_at from the class durations
+# below; a class duration of 0 keeps that class forever. The sweep
+# tombstones expired artifacts of TERMINAL runs only (the 410 window),
+# deletes their objects idempotently, hard-deletes the rows past the
+# tombstone grace, and reaps row-less objects older than the orphan
+# grace. INVARIANT: a class duration must exceed the longest consumer
+# workflow's deadline (the longest committed definition,
+# story-implementation, runs 5400 s — the shipped durations exceed it by
+# two orders of magnitude).
+[retention]
+# enabled = false                # master switch — default keep-forever
+# interval_secs = 3600           # 0 disables the loop entirely
+# batch_size = 500               # rows/objects per pass, per class (orphans: deletes per pass)
+# tombstone_grace_days = 7       # the 410 window before the hard delete
+# orphan_grace_hours = 24        # never touch objects younger than this
+# run_output_days = 90
+# run_events_days = 90
+# change_set_days = 365          # the PR provenance record keeps longer
+
+# Run-event row retention (ADR-0027 §6): opt-in, after terminal + delay,
+# in bounded batches. The runs rows, the artifacts and the command
+# journals are never selected, and the per-run counters stay historical.
+# Honesty caveat (the ADR's own): the event-log artifact is a BEST-EFFORT
+# archive, so enabling this purge accepts that the run_events rows may be
+# the only complete copy of a run's history.
+[events_retention]
+# enabled = false                # master switch — default keep-forever
+# terminal_after_days = 90       # delete only past this terminal delay
+# batch_size = 1000              # rows per pass
+# interval_secs = 3600           # 0 disables the loop entirely
 
 # Agent deployments (ADR-0019): the bridge sidecar every deployment runs.
 # The bridge holds the deployment credential, so the image is platform

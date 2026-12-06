@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The orphan pass's membership check (ADR-0027 §4): which of these listed\n-- keys still have a row. A row is a reference whether it is live or\n-- tombstoned — a tombstoned row's object belongs to the tombstone path,\n-- never to the orphan pass.\nSELECT uri\nFROM run_artifacts\nWHERE uri = ANY($1)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "uri",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "run_artifacts",
+            "name": "uri"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8bc8482f50e80f54b227293be178c0189e02b1490c092d4b11ab78871597b5a5"
+}
