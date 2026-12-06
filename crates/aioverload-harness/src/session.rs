@@ -344,6 +344,41 @@ impl SessionEvent {
     }
 }
 
+/// The outcome of one quota-checked event append (ADR-0027 §6).
+#[derive(Debug, Clone, PartialEq)]
+pub enum EventAppend {
+    /// The event landed; the session's counters bumped atomically.
+    Appended(SessionEvent),
+    /// A quota refused the event: explicit, never a silent drop — the
+    /// turn aborts naming the limit. The terminal kinds `error`/`exit`
+    /// are exempt from the count/byte limits (the session must always
+    /// record its own ending) but stay payload-capped.
+    RefusedQuota(QuotaLimit),
+}
+
+/// The event quota an append hit (ADR-0027 §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaLimit {
+    /// `events_quota.max_event_payload_bytes`: one event's payload.
+    PayloadBytes,
+    /// `events_quota.max_events_per_stream`: the session's event count.
+    Events,
+    /// `events_quota.max_stream_bytes`: the session's total payload bytes.
+    Bytes,
+}
+
+impl QuotaLimit {
+    /// The config key naming the limit, for the explicit refusal.
+    #[must_use]
+    pub fn config_key(self) -> &'static str {
+        match self {
+            QuotaLimit::PayloadBytes => "max_event_payload_bytes",
+            QuotaLimit::Events => "max_events_per_stream",
+            QuotaLimit::Bytes => "max_stream_bytes",
+        }
+    }
+}
+
 /// Runs the embedded migrations against the session store.
 ///
 /// # Errors
@@ -366,6 +401,10 @@ pub const CRASHED_COMMAND: &str = "the executor crashed or lost the command befo
 /// How many times a begin re-reads after losing a takeover race before
 /// giving up honestly.
 const BEGIN_ATTEMPTS: usize = 4;
+
+/// How many times an append retries after losing the sequence race to a
+/// concurrent commit before giving up honestly.
+const APPEND_ATTEMPTS: usize = 4;
 
 /// How a crashed executor's in-flight command is recovered — per kind,
 /// because the kinds differ in whether re-running is safe.
@@ -841,28 +880,96 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Appends one event, assigning its sequence number atomically
-    /// inside the insert; the stored `at` and `seq` are authoritative.
+    /// Appends one event under the session's event quota (ADR-0027 §6),
+    /// assigning its sequence number atomically inside the insert; the
+    /// stored `at` and `seq` are authoritative. The parent row's counters
+    /// bump in the same statement, so the quota check is atomic across
+    /// replicas. The terminal kinds `error`/`exit` are exempt from the
+    /// count/byte refusal — the session must always record its own ending —
+    /// but still bump the counters; every kind stays payload-capped, the
+    /// cap checked in code before the statement (cheap, no DB round-trip).
     ///
     /// # Errors
     ///
-    /// Returns an error when the append fails (including a duplicate
-    /// sequence race, which the unique constraint refuses).
-    pub async fn append_event(&self, event: &SessionEvent) -> SharedResult<SessionEvent> {
+    /// Returns an error when the append fails (a duplicate sequence race
+    /// is retried on a fresh snapshot first — the unique constraint stays
+    /// the backstop), when the session does not exist, or when a refusal
+    /// cannot be classified honestly.
+    pub async fn append_event(
+        &self,
+        event: &SessionEvent,
+        quota: &crate::EventsQuotaConfig,
+    ) -> SharedResult<EventAppend> {
         let kind = event.data.kind_segment();
         let payload = event.data.payload_json();
-        let stored: EventRow = sqlx::query_file_as!(
-            EventRow,
-            "queries/event_append.sql",
-            event.id,
-            event.data.session_id(),
-            kind,
-            payload,
-        )
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| format!("failed to append the session event: {e}"))?;
-        stored.into_event()
+        let payload_len = serde_json::to_vec(&payload)
+            .map_err(|e| format!("the session event payload does not serialize: {e}"))?
+            .len() as i64;
+        if payload_len > quota.max_event_payload_bytes {
+            return Ok(EventAppend::RefusedQuota(QuotaLimit::PayloadBytes));
+        }
+        let exempt = matches!(kind, "error" | "exit");
+        // a concurrent append that committed between this statement's
+        // snapshot and its insert leaves the MAX(seq)+1 read stale: the
+        // UNIQUE (session_id, seq) constraint refuses the duplicate number,
+        // and the retry re-reads a fresh snapshot — the constraint stays
+        // the backstop, never a double-numbering
+        let mut attempt = 0;
+        let stored: Option<EventRow> = loop {
+            attempt += 1;
+            let result = sqlx::query_file_as!(
+                EventRow,
+                "queries/event_append.sql",
+                event.id,
+                event.data.session_id(),
+                kind,
+                payload.clone(),
+                payload_len,
+                quota.max_events_per_stream,
+                quota.max_stream_bytes,
+                exempt
+            )
+            .fetch_optional(&self.pool)
+            .await;
+            match result {
+                Ok(stored) => break stored,
+                Err(e) => {
+                    let seq_race = matches!(
+                        &e,
+                        sqlx::Error::Database(db)
+                            if db.constraint() == Some("session_events_session_id_seq_key")
+                    );
+                    if seq_race && attempt < APPEND_ATTEMPTS {
+                        continue;
+                    }
+                    return Err(format!("failed to append the session event: {e}").into());
+                }
+            }
+        };
+        match stored {
+            Some(row) => Ok(EventAppend::Appended(row.into_event()?)),
+            None => {
+                // zero rows is ambiguous — quota or a missing session: one
+                // diagnostic read classifies, off the hot path
+                let row = sqlx::query_file!(
+                    "queries/session_event_refusal.sql",
+                    event.data.session_id() as Uuid
+                )
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| format!("classifying the refused session event failed: {e}"))?;
+                let Some(row) = row else {
+                    return Err(format!("no such session: {}", event.data.session_id()).into());
+                };
+                if row.events_count >= quota.max_events_per_stream {
+                    return Ok(EventAppend::RefusedQuota(QuotaLimit::Events));
+                }
+                if row.events_bytes + payload_len > quota.max_stream_bytes {
+                    return Ok(EventAppend::RefusedQuota(QuotaLimit::Bytes));
+                }
+                Err("the session event was refused but no quota explains it".into())
+            }
+        }
     }
 
     /// Replays every event of one session, in sequence order.
@@ -1126,17 +1233,25 @@ pub struct SessionEvents {
     bus: EventBus,
     rollout: Option<RolloutLog>,
     source: String,
+    quota: crate::EventsQuotaConfig,
 }
 
 impl SessionEvents {
-    /// A publisher writing through the store, the bus and the rollout log.
+    /// A publisher writing through the store, the bus and the rollout log,
+    /// enforcing the session event quotas of ADR-0027 §6.
     #[must_use]
-    pub fn connected(store: SessionStore, bus: EventBus, rollout: Option<RolloutLog>) -> Self {
+    pub fn connected(
+        store: SessionStore,
+        bus: EventBus,
+        rollout: Option<RolloutLog>,
+        quota: crate::EventsQuotaConfig,
+    ) -> Self {
         SessionEvents {
             store,
             bus,
             rollout,
             source: SOURCE.to_string(),
+            quota,
         }
     }
 
@@ -1157,17 +1272,20 @@ impl SessionEvents {
     /// Records one event durably, then publishes it on the bus and appends
     /// it to the rollout log — the one door every session event goes
     /// through, so the store, the subjects and the artifact can never
-    /// disagree about sequence.
+    /// disagree about sequence. A quota refusal (ADR-0027 §6) comes back
+    /// as [`EventAppend::RefusedQuota`] and is never published.
     ///
     /// # Errors
     ///
     /// Returns an error when the durable append fails. Bus and rollout
     /// failures are logged, not propagated: the store is the source of
     /// truth, the rest are broadcasts and artifacts of it.
-    pub async fn record(&self, event: SessionEvent) -> SharedResult<SessionEvent> {
-        let stored = self.store.append_event(&event).await?;
-        self.publish(&stored).await;
-        Ok(stored)
+    pub async fn record(&self, event: SessionEvent) -> SharedResult<EventAppend> {
+        let appended = self.store.append_event(&event, &self.quota).await?;
+        if let EventAppend::Appended(stored) = &appended {
+            self.publish(stored).await;
+        }
+        Ok(appended)
     }
 
     /// Publishes one stored event on its subject, in the shared envelope,

@@ -410,7 +410,7 @@ async fn finish_create(
         .insert(stored.id, provider);
 
     // The taxonomy anchor and the canonical platform lifecycle event.
-    state
+    let recorded = state
         .events
         .record(SessionEvent::new(
             crate::session::SessionEventData::Started(crate::session::SessionStarted {
@@ -425,6 +425,14 @@ async fn finish_create(
         ))
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
+    if let crate::session::EventAppend::RefusedQuota(limit) = recorded {
+        // a fresh session's counters are zero: only a misconfigured quota
+        // refuses the anchor — explicit, never silent (ADR-0027 §6)
+        return Err(ApiError::Internal(format!(
+            "the session's started event was refused: session event quota exceeded ({})",
+            limit.config_key()
+        )));
+    }
     publish_lifecycle(&state.events, &stored).await;
 
     Ok((StatusCode::CREATED, Json(stored)))

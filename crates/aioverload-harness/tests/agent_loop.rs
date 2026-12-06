@@ -69,7 +69,12 @@ async fn assemble(
     std::fs::create_dir_all(&rollout_dir)?;
     let local = object_store::local::LocalFileSystem::new_with_prefix(&rollout_dir)?;
     let rollout = RolloutLog::new(local);
-    let events = Arc::new(SessionEvents::connected(store.clone(), bus, Some(rollout)));
+    let events = Arc::new(SessionEvents::connected(
+        store.clone(),
+        bus,
+        Some(rollout),
+        aioverload_harness::EventsQuotaConfig::default(),
+    ));
 
     // the committed tool catalog and the committed Cedar baseline; no
     // sandbox daemon is configured here — the loop tests exercise the

@@ -241,22 +241,28 @@ async fn a_message_replays_verbatim_after_a_restart() -> TestResult<()> {
         other => panic!("the first message is fresh: {other:?}"),
     }
     first
-        .append_event(&SessionEvent::new(SessionEventData::Message(UserMessage {
-            session_id,
-            seq: 0,
-            at: chrono::Utc::now(),
-            message_id: turn_id,
-            content: "hello".to_string(),
-        })))
+        .append_event(
+            &SessionEvent::new(SessionEventData::Message(UserMessage {
+                session_id,
+                seq: 0,
+                at: chrono::Utc::now(),
+                message_id: turn_id,
+                content: "hello".to_string(),
+            })),
+            &aioverload_harness::EventsQuotaConfig::default(),
+        )
         .await?;
     first
-        .append_event(&SessionEvent::new(SessionEventData::Exit(TurnExit {
-            session_id,
-            seq: 0,
-            at: chrono::Utc::now(),
-            turn_id,
-            reason: "answered".to_string(),
-        })))
+        .append_event(
+            &SessionEvent::new(SessionEventData::Exit(TurnExit {
+                session_id,
+                seq: 0,
+                at: chrono::Utc::now(),
+                turn_id,
+                reason: "answered".to_string(),
+            })),
+            &aioverload_harness::EventsQuotaConfig::default(),
+        )
         .await?;
     ops::complete_message(&first, command_id, session_id, turn_id, "answered").await?;
 

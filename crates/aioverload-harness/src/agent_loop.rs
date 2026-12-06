@@ -40,8 +40,8 @@ use aioverload_shared::SharedResult;
 use crate::permissions::ToolGate;
 use crate::providers::{CompletionProvider, ModelRequest};
 use crate::session::{
-    AgentMessage, SessionError, SessionEvent, SessionEventData, SessionEvents, SessionRecord,
-    SessionStore, ToolCall, ToolResult, TurnExit, UserMessage,
+    AgentMessage, EventAppend, QuotaLimit, SessionError, SessionEvent, SessionEventData,
+    SessionEvents, SessionRecord, SessionStore, ToolCall, ToolResult, TurnExit, UserMessage,
 };
 use crate::tools::ToolRegistry;
 use crate::{context, session::SOURCE};
@@ -88,8 +88,9 @@ pub enum TurnOutcome {
     Answered,
     /// A stop request cancelled the turn at a safe point.
     Stopped,
-    /// The turn failed: the provider stream errored, or the step budget
-    /// ran out. The error event was recorded before the exit.
+    /// The turn failed: the provider stream errored, the step budget
+    /// ran out, or the session's event quota refused an event. The error
+    /// event was recorded before the exit.
     Errored,
 }
 
@@ -120,7 +121,10 @@ pub struct TurnMessage {
 ///
 /// Returns an error only for store failures (the durable event append);
 /// provider and tool failures become recorded `error` results and events,
-/// so the turn ends honestly rather than aborting half-recorded.
+/// so the turn ends honestly rather than aborting half-recorded. A quota
+/// refusal (ADR-0027 §6) is neither: the turn aborts through the recorded
+/// `error`/`exit` pair — both exempt from the count/byte quota — and ends
+/// `Errored`, the explicit error the caller surfaces.
 pub async fn run_turn(
     context: TurnContext,
     message: TurnMessage,
@@ -129,8 +133,9 @@ pub async fn run_turn(
     let session_id = context.session.id;
     let store = context.events.store().clone();
 
-    // The user message opens the turn.
-    let user_event = context
+    // The user message opens the turn — unless the session's event quota
+    // is already spent: the turn aborts before the first model round-trip.
+    let outcome = match context
         .events
         .record(SessionEvent::new(SessionEventData::Message(UserMessage {
             session_id,
@@ -139,13 +144,18 @@ pub async fn run_turn(
             message_id: message.message_id,
             content: message.content,
         })))
-        .await?;
-    broadcast(&context, &user_event).await;
+        .await?
+    {
+        EventAppend::Appended(user_event) => {
+            broadcast(&context, &user_event).await;
+            turn_cycle(&context, &store, &cancel).await
+        }
+        EventAppend::RefusedQuota(limit) => record_error(&context, &quota_message(limit)).await,
+    };
 
-    let outcome = turn_cycle(&context, &store, &cancel).await;
-
-    // The exit event closes the turn, whatever happened.
-    let exit = context
+    // The exit event closes the turn, whatever happened — its kind is
+    // exempt from the count/byte quota, so the ending always records.
+    match context
         .events
         .record(SessionEvent::new(SessionEventData::Exit(TurnExit {
             session_id,
@@ -154,9 +164,26 @@ pub async fn run_turn(
             turn_id: message.message_id,
             reason: outcome.reason().to_string(),
         })))
-        .await?;
-    broadcast(&context, &exit).await;
+        .await?
+    {
+        EventAppend::Appended(exit) => broadcast(&context, &exit).await,
+        // only the payload cap can refuse an exempt kind — and an exit
+        // payload is a reason string, so this is a store-level honesty
+        // failure, surfaced rather than guessed at
+        EventAppend::RefusedQuota(limit) => {
+            return Err(format!(
+                "the turn's exit event was refused: {}",
+                quota_message(limit)
+            )
+            .into());
+        }
+    }
     Ok(outcome)
+}
+
+/// The explicit error a quota refusal aborts the turn with (ADR-0027 §6).
+fn quota_message(limit: QuotaLimit) -> String {
+    format!("session event quota exceeded ({})", limit.config_key())
 }
 
 /// The cycle itself: model rounds until the model answers, the budget
@@ -232,7 +259,7 @@ async fn turn_cycle(
         if calls.is_empty() {
             // The model answered: one agent message ends the turn.
             if !text.is_empty() {
-                let agent = context
+                match context
                     .events
                     .record(SessionEvent::new(SessionEventData::AgentMessage(
                         AgentMessage {
@@ -243,9 +270,13 @@ async fn turn_cycle(
                             content: text,
                         },
                     )))
-                    .await;
-                if let Ok(agent) = agent {
-                    broadcast(context, &agent).await;
+                    .await
+                {
+                    Ok(EventAppend::Appended(agent)) => broadcast(context, &agent).await,
+                    Ok(EventAppend::RefusedQuota(limit)) => {
+                        return record_error(context, &quota_message(limit)).await;
+                    }
+                    Err(_) => {}
                 }
             }
             return TurnOutcome::Answered;
@@ -268,8 +299,12 @@ async fn turn_cycle(
                     arguments: call.arguments.clone(),
                 })))
                 .await;
-            if let Ok(call_event) = call_event {
-                broadcast(context, &call_event).await;
+            match call_event {
+                Ok(EventAppend::Appended(call_event)) => broadcast(context, &call_event).await,
+                Ok(EventAppend::RefusedQuota(limit)) => {
+                    return record_error(context, &quota_message(limit)).await;
+                }
+                Err(_) => {}
             }
 
             // Every tool call is a Cedar decision.
@@ -320,8 +355,12 @@ async fn turn_cycle(
                     },
                 )))
                 .await;
-            if let Ok(result) = result {
-                broadcast(context, &result).await;
+            match result {
+                Ok(EventAppend::Appended(result)) => broadcast(context, &result).await,
+                Ok(EventAppend::RefusedQuota(limit)) => {
+                    return record_error(context, &quota_message(limit)).await;
+                }
+                Err(_) => {}
             }
         }
     }
@@ -372,7 +411,7 @@ async fn consume(
 
 /// Records one error event and returns the errored outcome.
 async fn record_error(context: &TurnContext, message: &str) -> TurnOutcome {
-    let error = context
+    match context
         .events
         .record(SessionEvent::new(SessionEventData::Error(SessionError {
             session_id: context.session.id,
@@ -380,9 +419,13 @@ async fn record_error(context: &TurnContext, message: &str) -> TurnOutcome {
             at: chrono::Utc::now(),
             message: message.to_string(),
         })))
-        .await;
-    if let Ok(error) = error {
-        broadcast(context, &error).await;
+        .await
+    {
+        Ok(EventAppend::Appended(error)) => broadcast(context, &error).await,
+        // the error kind is exempt from the count/byte quota, so only a
+        // payload-cap refusal or a store failure leaves the turn's ending
+        // to the exit event alone
+        Ok(EventAppend::RefusedQuota(_)) | Err(_) => {}
     }
     TurnOutcome::Errored
 }
