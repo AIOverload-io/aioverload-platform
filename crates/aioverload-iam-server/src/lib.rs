@@ -11,6 +11,7 @@
 //! same router over real HTTP against real Postgres.
 
 pub mod admin;
+pub mod audit_retention;
 pub mod db;
 pub mod deployment_credentials;
 pub mod http;

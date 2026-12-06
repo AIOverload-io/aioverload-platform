@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The audit retention purge of ADR-0027 §7: one bounded batch of rows\n-- older than the configured floor, backed by the existing\n-- audit_events_time_idx. The trail is a sink, never an input — no guard\n-- decision, ownership resolution or delegation check reads audit_events,\n-- so purging old rows never changes a decision (the A12 proof).\nDELETE FROM audit_events\nWHERE id IN (\n    SELECT id\n    FROM audit_events\n    WHERE occurred_at < $1\n    ORDER BY occurred_at\n    LIMIT $2\n)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a0d806da038a349167241a5d08f3ca22c2242f6da800b818d3aed7f241146bf7"
+}
