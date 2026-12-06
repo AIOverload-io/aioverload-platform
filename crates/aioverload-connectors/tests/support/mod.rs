@@ -135,6 +135,79 @@ pub async fn start_container(
     })
 }
 
+/// The object store of the snapshot/publish hand-off tests (ADR-0026 §3):
+/// a real SeaweedFS container — the platform's default backend — with the
+/// test bucket created, plus a client for the assertions.
+pub struct TestObjects {
+    /// The container, for the teardown.
+    pub container: Container,
+    /// The S3 endpoint (`http://127.0.0.1:<port>`).
+    pub endpoint: String,
+    /// The bucket.
+    pub bucket: String,
+    /// The client the assertions read through.
+    pub client: Arc<dyn aioverload_shared::object_store::ObjectStore>,
+}
+
+/// Boots the SeaweedFS container and creates the test bucket (SeaweedFS
+/// does not auto-create buckets on object puts).
+pub async fn boot_test_objects(docker: &bollard::Docker, suffix: &str) -> TestResult<TestObjects> {
+    let container = start_container(
+        docker,
+        &format!("connectors-test-s3-{suffix}"),
+        "chrislusf/seaweedfs:4.54",
+        "8333/tcp",
+        vec![],
+        vec![
+            "server".to_string(),
+            "-dir=/data".to_string(),
+            "-s3".to_string(),
+            "-s3.port=8333".to_string(),
+        ],
+    )
+    .await?;
+    let endpoint = format!("http://127.0.0.1:{}", container.port);
+    let bucket = "artifacts".to_string();
+    // the container answers before it serves: poll the bucket creation
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let created = reqwest::Client::new()
+            .put(format!("{endpoint}/{bucket}"))
+            .send()
+            .await;
+        if let Ok(response) = &created
+            && response.status().is_success()
+        {
+            break;
+        }
+        if attempt > 60 {
+            return Err(format!(
+                "the SeaweedFS bucket was never created: {:?}",
+                created.map(|r| r.status())
+            )
+            .into());
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    let config = aioverload_shared::objects::ObjectStorageConfig {
+        endpoint: Some(endpoint.clone()),
+        bucket: bucket.clone(),
+        region: None,
+        access_key_id: "test-key-id".to_string(),
+        secret_access_key: "test-s3-secret".to_string(),
+        allow_http: true,
+        sse_kms_key_id: None,
+    };
+    let client: Arc<dyn aioverload_shared::object_store::ObjectStore> = Arc::new(config.client()?);
+    Ok(TestObjects {
+        container,
+        endpoint,
+        bucket,
+        client,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // The shared stack: containers, iam in process, the workflows service.
 // ---------------------------------------------------------------------------
@@ -599,7 +672,7 @@ impl WorkflowsService {
                 app_version: config.engine.app_version.clone(),
                 database_url: config.db.url.clone(),
             },
-            deps,
+            deps.clone(),
         )
         .await?;
 
@@ -615,7 +688,7 @@ impl WorkflowsService {
             )
             .await?;
 
-        let ops = Ops::new(store.clone(), engine, events.clone());
+        let ops = Ops::new(store.clone(), engine, events.clone(), deps);
         let command_guard = Arc::new(commands::assemble_guard(
             guard::TokenVerifier::from_public_key(&config.guard.token_public_key)?,
             command_delegations,
@@ -1073,12 +1146,15 @@ impl ConnectorProc {
             webhook_secret,
             installations,
             journal_lease_ms,
+            None,
         )
         .await
     }
 
     /// Spawns the connector against explicit coordinates (the A12 integrated
-    /// stack has its own datastores).
+    /// stack has its own datastores). `objects` wires the snapshot/publish
+    /// hand-off: the S3 endpoint and bucket of the test's object store, plus
+    /// the allowlisted repository catalog entry `platform → octo/platform`.
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_with(
         db_url: &str,
@@ -1090,12 +1166,14 @@ impl ConnectorProc {
         webhook_secret: &str,
         installations: &str,
         journal_lease_ms: u64,
+        objects: Option<(&str, &str)>,
     ) -> TestResult<Self> {
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = probe.local_addr()?.port();
         drop(probe);
         let bind = format!("127.0.0.1:{port}");
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_github-connector"))
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_github-connector"));
+        command
             .arg("--log-level")
             .arg("debug")
             .env("GITHUB_CONNECTOR_DB__URL", db_url)
@@ -1113,6 +1191,18 @@ impl ConnectorProc {
             )
             .env("GITHUB_CONNECTOR_GITHUB__WEBHOOK_SECRET", webhook_secret)
             .env(
+                "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__OWNER_REPO",
+                "octo/platform",
+            )
+            .env(
+                "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__INSTALLATION",
+                installations,
+            )
+            .env(
+                "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__BASE_BRANCH",
+                "main",
+            )
+            .env(
                 "GITHUB_CONNECTOR_JOURNAL__LEASE_MS",
                 journal_lease_ms.to_string(),
             )
@@ -1120,8 +1210,19 @@ impl ConnectorProc {
             .env("RUST_LOG", "info")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
+            .stderr(std::process::Stdio::piped());
+        if let Some((endpoint, bucket)) = objects {
+            command
+                .env("GITHUB_CONNECTOR_OBJECTS__S3__ENDPOINT", endpoint)
+                .env("GITHUB_CONNECTOR_OBJECTS__S3__BUCKET", bucket)
+                .env("GITHUB_CONNECTOR_OBJECTS__S3__ACCESS_KEY_ID", "test-key-id")
+                .env(
+                    "GITHUB_CONNECTOR_OBJECTS__S3__SECRET_ACCESS_KEY",
+                    "test-s3-secret",
+                )
+                .env("GITHUB_CONNECTOR_OBJECTS__S3__ALLOW_HTTP", "true");
+        }
+        let mut child = command.spawn()?;
         let stderr_pipe = child.stderr.take().expect("stderr is piped");
         let stdout_pipe = child.stdout.take().expect("stdout is piped");
         let stderr = Arc::new(Mutex::new(String::new()));

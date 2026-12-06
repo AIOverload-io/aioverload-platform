@@ -6,7 +6,7 @@
 
 use aioverload_shared::SharedResult;
 
-use crate::github::comment;
+use crate::github::actions;
 
 /// Where the committed Cedar schema lives, relative to the workspace root.
 pub const CEDAR_SCHEMA_PATH: &str = "contracts/github/cedar/schema.json";
@@ -20,7 +20,7 @@ pub const OPENAPI_PATH: &str = "contracts/github/openapi.json";
 /// The action command contract in iam's route-contract shape — the data
 /// iam's policy generator turns into the Cedar schema and baseline.
 fn route_contracts() -> Vec<aioverload_iam::guard::RouteContract> {
-    comment::action_contracts()
+    actions::action_contracts()
         .iter()
         .map(|contract| aioverload_iam::guard::RouteContract {
             method: "NATS".to_string(),
@@ -70,7 +70,7 @@ pub fn committed_cedar()
 /// durable, the timing budget and the one command with its contract.
 #[must_use]
 pub fn command_document() -> serde_json::Value {
-    let commands: Vec<serde_json::Value> = comment::action_contracts()
+    let commands: Vec<serde_json::Value> = actions::action_contracts()
         .iter()
         .map(|contract| {
             serde_json::json!({
@@ -90,10 +90,10 @@ pub fn command_document() -> serde_json::Value {
         "domain": "workflows",
         "version": "v0",
         "stream": {
-            "name": comment::ACTION_STREAM,
+            "name": actions::ACTION_STREAM,
             "retention": "workqueue",
-            "subjects": [comment::ACTION_STREAM_SUBJECT],
-            "durable": comment::ACTION_DURABLE,
+            "subjects": [actions::ACTION_STREAM_SUBJECT],
+            "durable": actions::ACTION_DURABLE,
             "ack_wait_ms": crate::consumer::Timing::default().ack_wait.as_millis(),
         },
         "journal": {
@@ -103,9 +103,31 @@ pub fn command_document() -> serde_json::Value {
         "handler": {
             "hold_secs": crate::consumer::Timing::default().hold.as_secs(),
             "max_short_retry_after_secs": crate::consumer::Timing::default().max_retry_after.as_secs(),
-            "body_bound_chars": 65_536,
-            "marker": "<!-- aioverload:effect:<step_execution_id> -->",
-            "marker_search": "newest-first, per_page=100, at most 3 pages",
+            "operations": [
+                {
+                    "operation": crate::github::ACTION_ISSUE_COMMENT,
+                    "body_bound_chars": 65_536,
+                    "marker": "<!-- aioverload:effect:<step_execution_id> -->",
+                    "marker_search": "newest-first, per_page=100, at most 3 pages",
+                },
+                {
+                    "operation": crate::github::ACTION_REPO_SNAPSHOT,
+                    "output": "{base_sha, snapshot_key, snapshot_sha256, size_bytes}",
+                    "snapshot_prefix": crate::github::snapshot::SNAPSHOT_PREFIX,
+                    "max_compressed_bytes": crate::github::snapshot::SNAPSHOT_MAX_COMPRESSED,
+                    "max_decompressed_bytes": crate::github::snapshot::SNAPSHOT_MAX_DECOMPRESSED,
+                    "max_entries": crate::github::snapshot::SNAPSHOT_MAX_ENTRIES,
+                    "archive_rules": "the GitHub top-level prefix is stripped (one root); regular files and directories only; absolute paths, `..`, symlinks/hardlinks/devices and a root `.aioverload` are deterministic errors; the repackaged tar.gz is canonicalized and stored content-addressed",
+                },
+                {
+                    "operation": crate::github::ACTION_PULL_REQUEST_PUBLISH,
+                    "output": "{provider, url, number, branch, base_sha, adopted}",
+                    "branch": "aioverload/change-<step_execution_id>",
+                    "change_set_prefix": "<objects.change_set_prefix>/runs/",
+                    "change_set_bounds": "100 paths, 512 KiB per file, 2 MiB decoded total; a `.git` component at any depth (ASCII case-insensitive) and root `.github/workflows/**` refused; text content only",
+                    "api_calls": "get commit, create tree, create commit, create ref, pull-request head search, pull-request create — never an update-ref, never a force; a 422 ref create adopts the existing ref only when it points at the same commit; a found head pull request is adopted",
+                },
+            ],
         },
         "outcome": {
             "subject_pattern": "workflows.v0.action.github.<step_execution_id>.evt.completed",

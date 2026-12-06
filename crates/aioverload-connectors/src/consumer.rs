@@ -189,6 +189,60 @@ pub async fn publish_outcome(
     Ok(())
 }
 
+/// The shared shell of every action handler of a connector: attach the
+/// outcome subject to the reserved command (a guard-level replay republishes
+/// there), run the effect inside the hold — an overrun is a deterministic
+/// error, never a hang — and publish the correlated outcome. Every return
+/// is Final for the journal; only a crash is re-executed, after the lease.
+///
+/// # Errors
+///
+/// Returns an error only when the outcome itself cannot be produced
+/// (subject, journal attachment or publish); effect failures are
+/// `EffectStatus::Error` values.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_effect<F, Fut>(
+    store: &ConnectorStore,
+    bus: &EventBus,
+    service: &str,
+    connector: &str,
+    hold: Duration,
+    command_id: Uuid,
+    step_execution_id: Uuid,
+    execute: F,
+) -> SharedResult<aioverload_events::action::EffectOutcome>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = aioverload_events::action::EffectOutcome>,
+{
+    let subject =
+        aioverload_events::action::action_completed_subject(connector, step_execution_id)?;
+    store
+        .attach_outcome_subject(command_id, &subject.to_string())
+        .await?;
+    let outcome = match tokio::time::timeout(hold, execute()).await {
+        Ok(outcome) => outcome,
+        Err(_elapsed) => aioverload_events::action::EffectOutcome {
+            status: aioverload_events::action::EffectStatus::Error,
+            result: serde_json::Value::Null,
+            error: Some(format!(
+                "the {connector} action exceeded its {}s hold",
+                hold.as_secs()
+            )),
+        },
+    };
+    publish_outcome(
+        bus,
+        &subject,
+        service,
+        command_id,
+        step_execution_id,
+        &outcome,
+    )
+    .await?;
+    Ok(outcome)
+}
+
 /// Assembles the connector's production guard over the real iam ports and
 /// the connector journal.
 #[must_use]

@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The snapshot sweep's first step (ADR-0027 §5, the §4 shape): tombstone\n-- one bounded batch of expired, live snapshots — first-writer-wins (the\n-- outer `deleted_at IS NULL` guard re-evaluates on the locked row), so\n-- concurrent sweepers or a crash mid-pass never double-process a row. A\n-- NULL expires_at (retention disabled at upsert, or a legacy row) is\n-- never selected: a row is never deleted for lacking metadata.\nWITH picked AS (\n    SELECT s.sha256\n    FROM github_snapshots s\n    WHERE s.deleted_at IS NULL\n      AND s.expires_at IS NOT NULL\n      AND s.expires_at < $1\n    ORDER BY s.expires_at\n    LIMIT $2\n)\nUPDATE github_snapshots s\nSET deleted_at = $1\nFROM picked\nWHERE s.sha256 = picked.sha256\n  AND s.deleted_at IS NULL\nRETURNING s.sha256, s.key\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_snapshots",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_snapshots",
+            "name": "key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "a295294351e8280c924d779b6d65200413c1bb12e2e6c8eafccc74ab1880b0cb"
+}

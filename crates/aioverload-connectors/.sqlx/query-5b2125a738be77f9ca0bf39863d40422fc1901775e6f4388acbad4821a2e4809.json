@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The snapshot sweep's second step (ADR-0027 §5): every tombstoned row,\n-- inside or past the grace, oldest first, one bounded batch — a row past\n-- the grace gets its object deleted here, before the hard delete removes\n-- the row. The object delete is idempotent — a row whose object is\n-- already gone re-deletes as a success, and a crash between the tombstone\n-- and the object delete is healed by the next pass re-deleting the same\n-- keys. Each key is re-verified still-tombstoned immediately before its\n-- delete (the snapshot-specific resurrection guard), so a re-put object\n-- is never re-deleted.\nSELECT sha256, key\nFROM github_snapshots\nWHERE deleted_at IS NOT NULL\nORDER BY deleted_at, sha256\nLIMIT $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "sha256",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_snapshots",
+            "name": "sha256"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_snapshots",
+            "name": "key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "5b2125a738be77f9ca0bf39863d40422fc1901775e6f4388acbad4821a2e4809"
+}

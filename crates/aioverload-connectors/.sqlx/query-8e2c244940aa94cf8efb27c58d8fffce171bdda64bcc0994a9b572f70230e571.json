@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The snapshot sweep's last step (ADR-0027 §5, the §4 shape): hard-delete\n-- the tombstone rows whose grace has elapsed. A row whose object delete\n-- kept failing for the whole grace leaves its object behind; the orphan\n-- pass reaps it once the row is gone.\nDELETE FROM github_snapshots s\nUSING (\n    SELECT sha256\n    FROM github_snapshots\n    WHERE deleted_at IS NOT NULL\n      AND deleted_at < $1\n    ORDER BY deleted_at, sha256\n    LIMIT $2\n) picked\nWHERE s.sha256 = picked.sha256\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8e2c244940aa94cf8efb27c58d8fffce171bdda64bcc0994a9b572f70230e571"
+}
