@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ChangeSet",
+  "description": "The change-set artifact payload (kind `change-set`, ADR-0026 §3): the\nfiles an implementation run changed or added, plus the paths it deleted —\nthe provider-neutral hand-off the launcher uploads to the object store\nand a connector publishes from. It never rides a subject; the object\nstore carries it between the two boundaries, and both validate it.",
+  "type": "object",
+  "properties": {
+    "files": {
+      "description": "The changed and added files, full content.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/ChangeSetFile"
+      },
+      "default": []
+    },
+    "deletions": {
+      "description": "The deleted paths.",
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    }
+  },
+  "$defs": {
+    "ChangeSetFile": {
+      "description": "One changed file of a change-set: its workspace-relative path and its\nfull new content, base64-encoded (ADR-0026 §3 — full files, never diffs;\ntext only, binaries are the consumer's deterministic error).",
+      "type": "object",
+      "properties": {
+        "path": {
+          "description": "The workspace-relative path (validated by\n[`validate_change_set_path`]).",
+          "type": "string"
+        },
+        "content_base64": {
+          "description": "The full file content, base64-encoded.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path",
+        "content_base64"
+      ]
+    }
+  }
+}
