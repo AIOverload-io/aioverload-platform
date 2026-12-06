@@ -2947,3 +2947,169 @@ async fn the_command_owner_gate_accepts_the_chain_and_refuses_its_absence() -> T
     serve_task.abort();
     Ok(())
 }
+
+/// A12 (ADR-0027 §7): the audit retention is off by default, purges only
+/// rows past the one-year floor in bounded batches when enabled, and
+/// never changes a decision — a delegation introspection and a guarded
+/// owner call behave identically before and after the purge, and the
+/// audit read keeps serving the remaining trail.
+#[tokio::test]
+async fn the_audit_retention_never_changes_a_decision() -> TestResult {
+    let (api, admin) = start_api().await?;
+    let ada = create_user(
+        &api,
+        &admin,
+        "ada-retention",
+        "pw-ada-retention",
+        &[],
+        &["events.sandbox", "events.agent"],
+    )
+    .await?;
+    let (_agent_token, delegation_id) =
+        mint_delegation(&api, &ada, "ada-retention-agent", &["events.sandbox"]).await?;
+    let mallory = create_user(&api, &admin, "mallory-retention", "pw-mallory", &[], &[]).await?;
+    let path = format!("{}/v0/delegations/{delegation_id}", api.base);
+
+    // the guarded owner call and the third-principal denial, before the
+    // purge
+    let response = api.client(&ada).get(&path).send().await?;
+    assert_eq!(response.status(), 200, "the delegator reads the delegation");
+    let before: Value = response.json().await?;
+    let response = api.client(&mallory).get(&path).send().await?;
+    assert_eq!(response.status(), 403, "a third principal is denied");
+
+    // the trail so far, then every row backdated past the floor — plus
+    // one fresh audited call, so exactly one recent row exists
+    let pool = sqlx::postgres::PgPool::connect(&api.db_url).await?;
+    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events")
+        .fetch_one(&pool)
+        .await?;
+    assert!(total >= 5, "the scenario audited itself: {total}");
+    sqlx::query("UPDATE audit_events SET occurred_at = occurred_at - interval '400 days'")
+        .execute(&pool)
+        .await?;
+    let response = api
+        .client(&admin)
+        .get(format!("{}/v0/audit?limit=1", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200, "the fresh audited call");
+
+    let store = aioverload_iam_server::db::Store::new(
+        aioverload_iam_server::db::connect(&api.db_url).await?,
+    );
+
+    // the default config: nothing deletes, even 400 days out
+    let deleted = aioverload_iam_server::audit_retention::purge_batch(
+        &store,
+        &aioverload_iam_server::state::AuditRetentionConfig::default(),
+        chrono::Utc::now(),
+    )
+    .await?;
+    assert_eq!(deleted, 0, "the disabled default purges nothing");
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(remaining, total + 1, "every row survives the default");
+
+    // enabled: bounded batches, only the rows past the floor
+    let config = aioverload_iam_server::state::AuditRetentionConfig {
+        enabled: true,
+        max_age_days: 365,
+        batch_size: 2,
+        interval_secs: 3_600,
+    };
+    let first =
+        aioverload_iam_server::audit_retention::purge_batch(&store, &config, chrono::Utc::now())
+            .await?;
+    assert_eq!(first, 2, "the batch is bounded");
+    let second =
+        aioverload_iam_server::audit_retention::purge_batch(&store, &config, chrono::Utc::now())
+            .await?;
+    assert_eq!(second, 2, "the next batch is bounded too");
+    let mut purged = first + second;
+    loop {
+        let batch = aioverload_iam_server::audit_retention::purge_batch(
+            &store,
+            &config,
+            chrono::Utc::now(),
+        )
+        .await?;
+        purged += batch;
+        if batch == 0 {
+            break;
+        }
+    }
+    assert_eq!(purged, total as u64, "only the 400-day-old rows purged");
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(remaining, 1, "the fresh row stays");
+
+    // the decisions are unchanged: the owner call and the denial behave
+    // identically after the purge
+    let response = api.client(&ada).get(&path).send().await?;
+    assert_eq!(response.status(), 200, "the owner call still succeeds");
+    let after: Value = response.json().await?;
+    assert_eq!(
+        before, after,
+        "the introspection is byte-identical across the purge"
+    );
+    let response = api.client(&mallory).get(&path).send().await?;
+    assert_eq!(response.status(), 403, "the denial is unchanged");
+
+    // the audit read still serves the remaining trail — every entry is
+    // recent, and the post-purge denial is on it
+    let response = api
+        .client(&admin)
+        .get(format!("{}/v0/audit?limit=100", api.base))
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        200,
+        "the audit read works after the purge"
+    );
+    let page: Value = response.json().await?;
+    let entries = page["entries"].as_array().expect("entries");
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(1);
+    for entry in entries {
+        let occurred_at: chrono::DateTime<chrono::Utc> = entry["occurred_at"]
+            .as_str()
+            .expect("the timestamp")
+            .parse()?;
+        assert!(
+            occurred_at > cutoff,
+            "only the fresh rows remain: {occurred_at}"
+        );
+    }
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["kind"] == "deny" && entry["action"] == "iam.delegation.read"),
+        "the post-purge denial is on the trail: {entries:?}"
+    );
+    Ok(())
+}
+
+/// The retention floor of ADR-0027 §7 holds even when the purge is
+/// enabled: `max_age_days` below 365 fails the boot validation, and a
+/// non-positive batch fails too.
+#[test]
+fn the_audit_retention_floor_is_one_year() {
+    let mut config = Config::default();
+    config
+        .validate()
+        .expect("the default config validates (the purge is off)");
+    config.audit_retention.max_age_days = 364;
+    let error = config.validate().unwrap_err().to_string();
+    assert!(
+        error.contains("audit_retention.max_age_days"),
+        "the floor names itself: {error}"
+    );
+    config.audit_retention.max_age_days = 365;
+    config.validate().expect("the floor validates");
+    config.audit_retention.batch_size = 0;
+    let error = config.validate().unwrap_err().to_string();
+    assert!(error.contains("batch_size"), "{error}");
+}

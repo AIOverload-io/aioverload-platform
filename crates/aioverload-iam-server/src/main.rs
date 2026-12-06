@@ -179,6 +179,16 @@ async fn run(args: Args) -> SharedResult<()> {
     bootstrap_admin(&state).await?;
     spawn_reload_loop(state.clone());
     aioverload_iam_server::spawn_audit_subscriber(state.clone());
+    // the audit retention loop (ADR-0027 §7): optional, disabled by
+    // default — with the default config nothing spawns and no row is ever
+    // deleted; the first pass runs only after one full interval
+    aioverload_iam_server::audit_retention::spawn_loop(
+        state.store.clone(),
+        state.config.audit_retention,
+    );
+    if state.config.audit_retention.enabled && state.config.audit_retention.interval_secs > 0 {
+        tracing::info!("the audit retention loop is armed (opt-in, ADR-0027)");
+    }
 
     let app = aioverload_iam_server::router(state.clone())?;
     let bind: std::net::SocketAddr = config_bind(&state.config)?
