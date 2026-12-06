@@ -50,6 +50,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct AppConfig {
+    #[serde(default)]
     s3: ObjectStorageConfig,
 }
 
@@ -75,8 +76,9 @@ The `s3` config section (normal layering: `MYAPP_S3__…` env vars nest under `s
 | `access_key_id` | `S3__ACCESS_KEY_ID` | — | static credentials, required as a pair |
 | `secret_access_key` | `S3__SECRET_ACCESS_KEY` | — | static credentials, required as a pair |
 | `allow_http` | `S3__ALLOW_HTTP` | `false` | permit plain `http://` endpoints (local SeaweedFS) |
+| `sse_kms_key_id` | `S3__SSE_KMS_KEY_ID` | unset | KMS key id for server-side encryption (SSE-KMS), where the backend supports it |
 
-`client()` fails fast at boot on incomplete or inconsistent config (empty bucket or credentials, endpoint without a scheme or host, `http://` without `allow_http`) — a typo dies at startup, not at the first request. The secret never renders in `Debug`. The client maps onto `AmazonS3Builder` per ADR-0008: the bucket rides on `with_url("s3://<bucket>")` (object_store 0.14 rejects plain `http://` URLs there), the endpoint override on `with_endpoint`, plus region, credentials and `with_allow_http` as configured. The crate re-exports `object_store`.
+`client()` fails fast at boot on incomplete or inconsistent config (empty bucket or credentials, endpoint without a scheme or host, `http://` without `allow_http`) — a typo dies at startup, not at the first request. The secret never renders in `Debug` (the KMS key id — an identifier, not a secret — is redacted there too). Building a client for an `http://` endpoint with `allow_http = true` emits one explicit boot warning: plaintext transport is a trusted-local-network posture, never a default. The client maps onto `AmazonS3Builder` per ADR-0008: the bucket rides on `with_url("s3://<bucket>")` (object_store 0.14 rejects plain `http://` URLs there), the endpoint override on `with_endpoint`, plus region, credentials, `with_allow_http` and `with_sse_kms_encryption` as configured — whether the backend actually encrypts is an infrastructure validation, never claimed by a local test (see `docs/storage-security.md`). The crate re-exports `object_store`.
 
 ## MSRV
 
@@ -90,6 +92,7 @@ use clap::Parser;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct AppConfig { db_url: String, port: u16 }
 
 #[derive(Parser)]
@@ -117,7 +120,10 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 ```
 
-App config structs need `Serialize + Default + Deserialize`: the defaults layer serializes `T::default()`.
+App config structs need `Deserialize` with serde defaults: a field that may be omitted carries
+`#[serde(default)]` (or `#[serde(default = "...")]`), and a nested section's `Default` impl must
+match its serde field defaults — an absent section deserializes through `Default`, a partial one
+through the field attributes. The loader adds no defaults layer of its own.
 Consumer apps need their own direct dependencies on clap (derive) and serde (derive): the derive macros
 expand to `::clap`/`::serde` paths; this crate's re-exports share the API types only.
 
@@ -126,7 +132,7 @@ expand to `::clap`/`::serde` paths; this crate's re-exports share the API types 
 - Log directives: `--log-level` > `$RUST_LOG` > `"info"` (RUST_LOG syntax, e.g. `hyper=warn,info`).
 - OTLP endpoint: `--otlp-endpoint` > `$OTEL_EXPORTER_OTLP_ENDPOINT` > telemetry disabled. Pass a base
   URL like `http://localhost:4318`; `/v1/traces` and `/v1/metrics` are appended.
-- Config values: struct defaults < `--config` file (`.toml`/`.json` by extension) < `${PREFIX}__` env
+- Config values: serde defaults < `--config` file (`.toml`/`.json` by extension) < `${PREFIX}__` env
   vars (`__` nests: `MYAPP_DB__URL` -> `db.url`) < `--set key=value` (dots nest: `--set db.url=...`).
 
 ## Releases
