@@ -710,6 +710,9 @@ async fn run_agent_step(
     let timeout = Duration::from_secs(step.timeout_secs.unwrap_or(300));
     let max_attempts = step.attempts.unwrap_or(1);
     let deps = deps.clone();
+    // the terminal-failure stop needs the deps after the step closure
+    // consumed its own clone
+    let stop_deps = deps.clone();
     let step_id = step.id.clone();
     let agent = agent.clone();
     let execution_id = input.execution_id.clone();
@@ -745,6 +748,29 @@ async fn run_agent_step(
                         return Ok(template_failure(&step_id, step_execution_id, error));
                     }
                 };
+                // the workspace's templates resolve with the prompt's rules
+                // (ADR-0026 §3): a missing path fails the step
+                // deterministically before any effect
+                if let Some(workspace) = &mut agent.workspace {
+                    for field in [
+                        &mut workspace.seed_key,
+                        &mut workspace.seed_sha256,
+                        &mut workspace.change_set_path,
+                    ] {
+                        let Some(template) = field else { continue };
+                        match resolve_template(template, &prompt_view) {
+                            Ok(Value::String(resolved)) => *template = resolved,
+                            Ok(other) => {
+                                *template = serde_json::to_string(&other).map_err(|e| {
+                                    StepFailure(format!("the resolved workspace field: {e}"))
+                                })?;
+                            }
+                            Err(error) => {
+                                return Ok(template_failure(&step_id, step_execution_id, error));
+                            }
+                        }
+                    }
+                }
                 let outcome = agent::run_agent(
                     &deps,
                     &agent,
@@ -767,6 +793,14 @@ async fn run_agent_step(
                         if let Some(text) = &outcome.text {
                             output["text"] = json!(text);
                         }
+                        // the change-set key rides the step output, never
+                        // the bytes (ADR-0026 §3); a succeeded run without
+                        // one omits it, and a `${…change_set_key}` template
+                        // downstream fails deterministically — the defense
+                        // in depth against a contract-violating record
+                        if let Some(change_set_key) = &outcome.change_set_key {
+                            output["change_set_key"] = json!(change_set_key);
+                        }
                         (StepStatus::Success, output)
                     }
                     _ => (
@@ -785,7 +819,49 @@ async fn run_agent_step(
         },
     )
     .await;
+    // ADR-0026 §7: an agent step whose attempts are exhausted leaves its
+    // run burning — stop it before the failure is recorded. The stop never
+    // fires on a retryable attempt (a retried step re-attaches to the same
+    // run) nor on a recorded business failure (the run is terminal then).
+    if let Err(Error::Application(_)) = &record {
+        stop_run_on_terminal_failure(&stop_deps, &step.id, step_execution_id).await?;
+    }
     finish_effect_step(step, step_execution_id, max_attempts, record, ctx)
+}
+
+/// The interpreter's run-stop leg of ADR-0026 §7: when an agent step
+/// reaches its terminal failure with the run still non-terminal, publish
+/// the derived run stop before the failure is recorded — a timed-out
+/// implementation run no longer burns until the agent finishes on its own.
+/// Journaled as its own engine step, so a recovery replay never
+/// republishes; best-effort, so the stop's failure never changes the
+/// execution's outcome.
+async fn stop_run_on_terminal_failure(
+    deps: &Arc<InterpreterDeps>,
+    step_id: &str,
+    run_id: Uuid,
+) -> Result<(), Error<StepFailure>> {
+    let deps = deps.clone();
+    dbos::step(&format!("stop:{step_id}"), move || {
+        let deps = deps.clone();
+        async move {
+            // the run record decides: a terminal run needs no stop; an
+            // unknown or unreadable one gets the benefit of the stop (a
+            // stop for a run that never existed is a harmless refusal)
+            let terminal = deps
+                .launcher
+                .run(run_id)
+                .await
+                .map(|view| view.is_terminal())
+                .unwrap_or(false);
+            if !terminal {
+                effects::stop_run(&deps, run_id).await;
+            }
+            Ok::<(), Error<StepFailure>>(())
+        }
+    })
+    .await?;
+    Ok(())
 }
 
 /// The shared tail of an effect step: a deterministic application failure

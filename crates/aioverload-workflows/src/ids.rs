@@ -15,6 +15,8 @@ const NS_STEP_EXECUTION: Uuid = Uuid::from_u128(0x1a2b3c4d_5e6f_5a6b_8c9d_aabbcc
 const NS_ENVELOPE: Uuid = Uuid::from_u128(0x2b3c4d5e_6f70_6b7c_9dae_bbccddeeff00);
 /// Namespace for outcome event ids: v5 over the step-execution id.
 const NS_OUTCOME: Uuid = Uuid::from_u128(0x3c4d5e6f_7081_7c8d_aebf_ccddeeff0011);
+/// Namespace for launcher run-stop command ids: v5 over the run id.
+const NS_RUN_STOP: Uuid = Uuid::from_u128(0x4d5e6f70_8192_4d9e_8fa0_b0c1d2e3f405);
 
 /// The step-execution id of `step_id` inside `execution_id` — stable across
 /// engine retries and recovery replays of the same step.
@@ -47,6 +49,18 @@ pub fn completion_event_id(execution_id: &str) -> Uuid {
     Uuid::new_v5(&NS_OUTCOME, format!("{execution_id}/completed").as_bytes())
 }
 
+/// The launcher run-stop command id of one run (ADR-0026 §7) — the
+/// envelope id the workflows service publishes
+/// `launcher.v0.run.<run_id>.cmd.stop` with. Deterministic, so a re-driven
+/// cancel (the sweep's fresh envelopes) or a replayed interpreter step
+/// re-publishes a stop the launcher's journal recognizes instead of
+/// stacking duplicate command rows; the stop itself stays idempotent by
+/// run id regardless.
+#[must_use]
+pub fn run_stop_command_id(run_id: Uuid) -> Uuid {
+    Uuid::new_v5(&NS_RUN_STOP, run_id.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -62,5 +76,9 @@ mod tests {
             envelope_id(a),
             envelope_id(step_execution_id("exec-1", "triage"))
         );
+        // the run-stop command id is its own derivation, stable per run
+        assert_eq!(run_stop_command_id(a), run_stop_command_id(a));
+        assert_ne!(run_stop_command_id(a), envelope_id(a));
+        assert_ne!(run_stop_command_id(a), a);
     }
 }

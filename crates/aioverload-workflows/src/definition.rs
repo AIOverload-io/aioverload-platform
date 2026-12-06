@@ -110,6 +110,29 @@ pub struct AgentSpec {
     /// The launch profile to use; defaults to the harness id.
     #[serde(default)]
     pub profile: Option<String>,
+    /// The workspace hand-off of ADR-0026 §3: a seeded snapshot in, a
+    /// collected change-set out. Every field may carry `${dotted.path}`
+    /// templates, resolved with the prompt's rules — a missing path fails
+    /// the step deterministically before any run is created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<WorkspaceSpec>,
+}
+
+/// The workspace hand-off an agent step asks the launcher for (ADR-0026
+/// §3), mirrored field for field on the launcher run-face create contract.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceSpec {
+    /// The object-store key of the seed snapshot archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_key: Option<String>,
+    /// The SHA-256 the downloaded seed must hash to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed_sha256: Option<String>,
+    /// The workspace-relative path of the change-set manifest the run
+    /// collects at finalize.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_set_path: Option<String>,
 }
 
 /// A deterministic connector call — the definition vocabulary. The wire
@@ -432,6 +455,58 @@ pub fn eval_condition(condition: &Condition, view: &Value) -> bool {
     *current == condition.equals
 }
 
+/// Every launcher run id the agent steps of a definition tree derive
+/// (ADR-0026 §7): `step_execution_id(execution_id, step_id)` — deterministic,
+/// known even for a step whose journal row has no output yet. The walk
+/// tracks the child-execution ids parallel branches and subworkflows run
+/// under (`<id>.par.<step>.<index>`, `<id>.sub.<step>`), so the derived ids
+/// are the ones the runs were actually created with. Subworkflow references
+/// resolve against `resolved` (`name@version` → definition, the pinning the
+/// start face froze); an unresolvable reference is skipped — the cancel's
+/// run stops stay best-effort.
+#[must_use]
+pub fn agent_run_ids(
+    definition: &WorkflowDefinition,
+    execution_id: &str,
+    resolved: &BTreeMap<String, WorkflowDefinition>,
+) -> Vec<Uuid> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(Vec<StepDefinition>, String)> =
+        vec![(definition.steps.clone(), execution_id.to_string())];
+    while let Some((steps, execution_id)) = stack.pop() {
+        for step in &steps {
+            match &step.kind {
+                StepKind::Agent { .. } => {
+                    out.push(crate::ids::step_execution_id(&execution_id, &step.id));
+                }
+                StepKind::Condition { condition } => {
+                    stack.push((condition.then.clone(), execution_id.clone()));
+                    stack.push((condition.otherwise.clone(), execution_id.clone()));
+                }
+                StepKind::Parallel { parallel } => {
+                    for (index, branch) in parallel.branches.iter().enumerate() {
+                        stack.push((
+                            branch.clone(),
+                            format!("{execution_id}.par.{}.{index}", step.id),
+                        ));
+                    }
+                }
+                StepKind::Subworkflow { subworkflow } => {
+                    let key = format!("{}@{}", subworkflow.name, subworkflow.version);
+                    if let Some(child) = resolved.get(&key) {
+                        stack.push((
+                            child.steps.clone(),
+                            format!("{execution_id}.sub.{}", step.id),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,6 +535,7 @@ mod tests {
                             harness: "ours".to_string(),
                             prompt: "investigate".to_string(),
                             profile: None,
+                            workspace: None,
                         },
                     },
                 ),
@@ -590,6 +666,135 @@ mod tests {
             )],
         };
         assert!(null_condition.validate(None).is_err());
+    }
+
+    #[test]
+    fn an_unknown_workspace_key_is_refused() {
+        // the workspace mirrors the launcher's contract, strict like it:
+        // an unknown key never deserializes, so it can never reach a
+        // published definition
+        let step = json!({
+            "id": "implement",
+            "kind": "agent",
+            "agent": {
+                "harness": "ours",
+                "prompt": "implement",
+                "workspace": {
+                    "seed_key": "connectors/github/snapshots/abc.tar.gz",
+                    "seed_sha256": "abc",
+                    "change_set_path": ".aioverload/changes.json",
+                    "surprise": true
+                }
+            }
+        });
+        assert!(
+            serde_json::from_value::<StepDefinition>(step).is_err(),
+            "an unknown workspace key is refused at deserialization"
+        );
+        let valid = json!({
+            "id": "implement",
+            "kind": "agent",
+            "agent": {
+                "harness": "ours",
+                "prompt": "implement",
+                "workspace": {
+                    "seed_key": "connectors/github/snapshots/abc.tar.gz",
+                    "seed_sha256": "abc",
+                    "change_set_path": ".aioverload/changes.json"
+                }
+            }
+        });
+        assert!(serde_json::from_value::<StepDefinition>(valid).is_ok());
+    }
+
+    #[test]
+    fn agent_run_ids_track_the_child_executions() {
+        let agent = |id: &str| {
+            step(
+                id,
+                StepKind::Agent {
+                    agent: AgentSpec {
+                        harness: "ours".to_string(),
+                        prompt: "work".to_string(),
+                        profile: None,
+                        workspace: None,
+                    },
+                },
+            )
+        };
+        let child = WorkflowDefinition {
+            name: "child".to_string(),
+            version: 1,
+            deadline_secs: None,
+            steps: vec![agent("sub-agent")],
+        };
+        let definition = WorkflowDefinition {
+            name: "tree".to_string(),
+            version: 1,
+            deadline_secs: None,
+            steps: vec![
+                agent("top"),
+                step(
+                    "branch",
+                    StepKind::Condition {
+                        condition: ConditionSpec {
+                            condition: Condition {
+                                path: "input.x".to_string(),
+                                equals: json!(1),
+                            },
+                            then: vec![agent("then-agent")],
+                            otherwise: vec![agent("else-agent")],
+                        },
+                    },
+                ),
+                step(
+                    "fan",
+                    StepKind::Parallel {
+                        parallel: ParallelSpec {
+                            branches: vec![vec![agent("par-agent")]],
+                        },
+                    },
+                ),
+                step(
+                    "sub",
+                    StepKind::Subworkflow {
+                        subworkflow: SubworkflowSpec {
+                            name: "child".to_string(),
+                            version: 1,
+                            input: json!({}),
+                        },
+                    },
+                ),
+                step(
+                    "wait",
+                    StepKind::Wait {
+                        wait: WaitSpec::Timer { duration_secs: 1 },
+                    },
+                ),
+            ],
+        };
+        let resolved = BTreeMap::from([("child@1".to_string(), child)]);
+        let run_ids = agent_run_ids(&definition, "exec-1", &resolved);
+        let expected: std::collections::HashSet<Uuid> = [
+            crate::ids::step_execution_id("exec-1", "top"),
+            crate::ids::step_execution_id("exec-1", "then-agent"),
+            crate::ids::step_execution_id("exec-1", "else-agent"),
+            crate::ids::step_execution_id("exec-1.par.fan.0", "par-agent"),
+            crate::ids::step_execution_id("exec-1.sub.sub", "sub-agent"),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            run_ids
+                .iter()
+                .copied()
+                .collect::<std::collections::HashSet<_>>(),
+            expected,
+            "every agent step derives its run id under the execution it really runs in"
+        );
+        // an unresolvable subworkflow is skipped, never a panic
+        let run_ids = agent_run_ids(&definition, "exec-1", &BTreeMap::new());
+        assert_eq!(run_ids.len(), 4);
     }
 
     #[test]

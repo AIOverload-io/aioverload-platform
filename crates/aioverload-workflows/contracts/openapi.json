@@ -788,6 +788,17 @@
             "type": "string",
             "format": "uuid",
             "description": "The workflow execution the run belongs to."
+          },
+          "workspace": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WorkspaceSpec",
+                "description": "The workspace hand-off of ADR-0026 §3, resolved from the agent\nstep's templates before the command is published."
+              }
+            ]
           }
         }
       },
@@ -813,6 +824,17 @@
           "prompt": {
             "type": "string",
             "description": "The task the harness runs; may carry `${dotted.path}` templates\nresolved against the execution view before the run is created\n(ADR-0022 §8)."
+          },
+          "workspace": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WorkspaceSpec",
+                "description": "The workspace hand-off of ADR-0026 §3: a seeded snapshot in, a\ncollected change-set out. Every field may carry `${dotted.path}`\ntemplates, resolved with the prompt's rules — a missing path fails\nthe step deterministically before any run is created."
+              }
+            ]
           }
         }
       },
@@ -1820,6 +1842,34 @@
             "minimum": 0
           }
         }
+      },
+      "WorkspaceSpec": {
+        "type": "object",
+        "description": "The workspace hand-off an agent step asks the launcher for (ADR-0026\n§3), mirrored field for field on the launcher run-face create contract.",
+        "properties": {
+          "change_set_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The workspace-relative path of the change-set manifest the run\ncollects at finalize."
+          },
+          "seed_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The object-store key of the seed snapshot archive."
+          },
+          "seed_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The SHA-256 the downloaded seed must hash to."
+          }
+        },
+        "additionalProperties": false
       }
     }
   },
