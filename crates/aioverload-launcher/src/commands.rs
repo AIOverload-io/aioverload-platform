@@ -140,6 +140,10 @@ pub struct CreateRunCommand {
     /// The launch profile to use; defaults to the harness id.
     #[serde(default)]
     pub profile: Option<String>,
+    /// The workspace hand-off of ADR-0026 §3: a seeded snapshot in, a
+    /// collected change-set out. Absent, an ordinary launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<crate::launch::WorkspaceSpec>,
     /// The Job the run belongs to (ADR-0017): the workflow references of an
     /// agent step. All three are required together; absent, an ordinary
     /// launch. Coordinates only — the launcher holds no orchestration logic.
@@ -716,6 +720,7 @@ impl CommandHandler {
                     profile: command.profile,
                     run_id: Some(run_id),
                     deployment: None,
+                    workspace: command.workspace,
                     job_id: command.job_id,
                     workflow_execution_id: command.workflow_execution_id,
                     step_execution_id: command.step_execution_id,

@@ -47,6 +47,17 @@
             ],
             "default": null
           },
+          "workspace": {
+            "description": "The workspace hand-off of ADR-0026 §3: a seeded snapshot in, a\ncollected change-set out. Absent, an ordinary launch.",
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkspaceSpec"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "job_id": {
             "description": "The Job the run belongs to (ADR-0017): the workflow references of an\nagent step. All three are required together; absent, an ordinary\nlaunch. Coordinates only — the launcher holds no orchestration logic.",
             "type": [
@@ -76,7 +87,37 @@
         "required": [
           "harness",
           "prompt"
-        ]
+        ],
+        "$defs": {
+          "WorkspaceSpec": {
+            "description": "The workspace hand-off of a run (ADR-0026 §3): source in through a\nseeded snapshot archive, changes out through a collected change-set —\nboth through the object store, so the environment never receives a\ncredential. Serde-default additive on every face, and enumerated in\n[`create_request_hash`] like every launch field.",
+            "type": "object",
+            "properties": {
+              "seed_key": {
+                "description": "The object-store key of the seed snapshot archive — under the\nconnector's `connectors/github/snapshots/` prefix only. Declared\ntogether with `seed_sha256`, or not at all.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "seed_sha256": {
+                "description": "The lowercase hex SHA-256 the downloaded seed must hash to; a\nmismatch fails the run before the agent starts.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "change_set_path": {
+                "description": "The workspace-relative path of the change-set manifest the agent\nwrites (`.aioverload/changes.json`); declared, the finalize collects\nthe change-set before the success commits.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
+          }
+        }
       }
     },
     {

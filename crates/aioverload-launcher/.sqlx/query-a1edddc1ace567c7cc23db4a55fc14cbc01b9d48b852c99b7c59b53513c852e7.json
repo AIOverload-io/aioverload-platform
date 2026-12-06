@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The artifact sweep's first step (ADR-0027 §4): tombstone one bounded\n-- batch of expired, live artifacts whose run is terminal — first-writer-wins\n-- (the outer `deleted_at IS NULL` guard re-evaluates on the locked row), so\n-- concurrent sweepers or a crash mid-pass never double-process a row. From\n-- this instant reads answer 410. The terminal join rides the launcher's own\n-- runs table — no cross-service read — and a NULL expires_at (a legacy row,\n-- or a class kept forever) is never selected: a row is never deleted for\n-- lacking metadata.\nWITH picked AS (\n    SELECT a.id\n    FROM run_artifacts a\n    JOIN runs r ON r.id = a.run_id\n    WHERE a.deleted_at IS NULL\n      AND a.expires_at IS NOT NULL\n      AND a.expires_at < $1\n      AND a.retention_class = $2\n      AND r.status IN ('succeeded', 'failed', 'stopped')\n    ORDER BY a.expires_at\n    LIMIT $3\n)\nUPDATE run_artifacts a\nSET deleted_at = $1\nFROM picked\nWHERE a.id = picked.id\n  AND a.deleted_at IS NULL\nRETURNING a.id, a.uri\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "run_artifacts",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "uri",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "run_artifacts",
+            "name": "uri"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "a1edddc1ace567c7cc23db4a55fc14cbc01b9d48b852c99b7c59b53513c852e7"
+}

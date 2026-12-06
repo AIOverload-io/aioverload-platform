@@ -347,6 +347,7 @@ async fn face_scenario(stack: &Stack) -> TestResult<()> {
         profile: None,
         run_id: Some(crashed_run),
         deployment: None,
+        workspace: None,
         job_id: None,
         workflow_execution_id: None,
         step_execution_id: None,

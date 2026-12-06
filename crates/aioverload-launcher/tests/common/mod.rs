@@ -1036,7 +1036,7 @@ async fn boot_iam(datastores: &Datastores) -> TestResult<IamParts> {
 /// committed Cedar baseline from this service's contracts, fresh
 /// principal and delegation reads, the run-ownership resolver over the
 /// launcher's own store, every decision published on the bus.
-fn launcher_guard(
+pub fn launcher_guard(
     iam_base: &str,
     signing_public: &str,
     launcher_store: &aioverload_launcher::state::Store,
@@ -1887,6 +1887,16 @@ pub fn build_launcher(
     stack: &Stack,
     service_token: Option<String>,
 ) -> TestResult<aioverload_launcher::launch::Launcher> {
+    build_launcher_with_artifacts(stack, service_token, None)
+}
+
+/// [`build_launcher`] with an explicit artifact sink — the artifact read
+/// suite injects its hooked object store this way.
+pub fn build_launcher_with_artifacts(
+    stack: &Stack,
+    service_token: Option<String>,
+    artifacts: Option<aioverload_launcher::artifacts::Artifacts>,
+) -> TestResult<aioverload_launcher::launch::Launcher> {
     let mut config = test_config(
         &stack.iam_base,
         &stack.nats_url,
@@ -1911,21 +1921,21 @@ pub fn build_launcher(
         registry,
         std::sync::Arc::new(config),
         aioverload_launcher::launch::LauncherEvents::disabled(),
-        None,
+        artifacts,
     ))
 }
 
 /// One assembled router served on an ephemeral localhost port, the way
 /// the daemons serve theirs.
-struct ServedRouter {
+pub struct ServedRouter {
     /// The base URL.
-    base: String,
+    pub base: String,
     /// The server task.
-    task: tokio::task::JoinHandle<TestResult<()>>,
+    pub task: tokio::task::JoinHandle<TestResult<()>>,
 }
 
 /// Serves one assembled router with `ConnectInfo`, like the daemons.
-async fn serve_router(router: axum::Router) -> TestResult<ServedRouter> {
+pub async fn serve_router(router: axum::Router) -> TestResult<ServedRouter> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let task = tokio::spawn(async move {
@@ -2083,6 +2093,7 @@ async fn boot_real_harness(
         store.clone(),
         bus.clone(),
         Some(aioverload_harness::session::RolloutLog::new(local)),
+        aioverload_harness::EventsQuotaConfig::default(),
     ));
 
     let catalog = aioverload_harness::tools::ToolCatalog::load_committed()?;

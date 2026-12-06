@@ -1,0 +1,52 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The diagnostic read behind a refused event append (ADR-0027 §6): the\n-- run's status and exact counters, so the caller tells a terminal refusal\n-- (silent) from a quota refusal (explicit) and names the limit that bit.\n-- Off the hot path: it runs only when the append inserted zero rows.\nSELECT status, events_count, events_bytes\nFROM runs\nWHERE id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "events_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "events_count"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "events_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "events_bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "17de849a8967a8692a78c1893b92981fb976d380b17cdfbbd41c06ae58fbd7ed"
+}

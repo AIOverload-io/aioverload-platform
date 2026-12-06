@@ -183,6 +183,109 @@
         }
       }
     },
+    "/v0/agents/{id}/artifacts/{artifact_id}": {
+      "get": {
+        "tags": [
+          "agents"
+        ],
+        "summary": "Reads one artifact's bytes: the guarded download of ADR-0027 §3. The\nsame Cedar decision as the run record (`launcher.agents.read`, owner or\norg-admin) covers the bytes, audited per read at the service — the\nplatform holds the only S3 credentials and hands out no presigned URLs.\nThe body streams (`into_stream`), so memory stays constant whatever the\nartifact's size; a single byte range rides `get_opts` + `into_stream`\ntoo, never the materializing `get_range`/`bytes()`.",
+        "operationId": "read_artifact",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The run id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "artifact_id",
+            "in": "path",
+            "description": "The artifact id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The full artifact bytes, streamed",
+            "content": {
+              "application/octet-stream": {}
+            }
+          },
+          "206": {
+            "description": "The requested byte range, streamed (a range end past EOF is clamped per RFC 7233)",
+            "content": {
+              "application/octet-stream": {}
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such run or artifact — uniform, no cross-run existence oracle",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "The artifact was purged by retention (tombstoned, inside the grace window)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "416": {
+            "description": "The requested range is unsatisfiable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "launcher.agents.read",
+          "access": "signed_in",
+          "resource": {
+            "kind": "LauncherRun",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
     "/v0/agents/{id}/output": {
       "get": {
         "tags": [
@@ -404,10 +507,25 @@
           "created_at"
         ],
         "properties": {
+          "content_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The content type the read route serves; absent on legacy rows\n(served as `application/octet-stream`)."
+          },
           "created_at": {
             "type": "string",
             "format": "date-time",
             "description": "When it was recorded."
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the artifact expires, once its class carries a configured\nduration; absent otherwise."
           },
           "id": {
             "type": "string",
@@ -416,12 +534,34 @@
           },
           "kind": {
             "type": "string",
-            "description": "`output-log`, `event-log` or `workspace-export`."
+            "description": "`output-log`, `event-log` or `change-set`."
+          },
+          "retention_class": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The retention class (`run-output`, `run-events`, `change-set`);\nabsent on legacy rows."
           },
           "run_id": {
             "type": "string",
             "format": "uuid",
             "description": "The run it belongs to."
+          },
+          "schema_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The artifact format's schema version; absent on legacy rows."
+          },
+          "sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The SHA-256 of the stored bytes, 64 lowercase hex chars; absent on\nlegacy rows (NULL = unverified, ADR-0027 §2)."
           },
           "size_bytes": {
             "type": [
@@ -593,6 +733,17 @@
             ],
             "format": "uuid",
             "description": "The workflow execution the run belongs to (ADR-0017); required\ntogether with `job_id` and `step_execution_id`."
+          },
+          "workspace": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/WorkspaceSpec",
+                "description": "The workspace hand-off of ADR-0026 §3: a seeded snapshot in, a\ncollected change-set out. Absent, an ordinary launch."
+              }
+            ]
           }
         },
         "additionalProperties": false
@@ -805,6 +956,34 @@
           "failed",
           "stopped"
         ]
+      },
+      "WorkspaceSpec": {
+        "type": "object",
+        "description": "The workspace hand-off of a run (ADR-0026 §3): source in through a\nseeded snapshot archive, changes out through a collected change-set —\nboth through the object store, so the environment never receives a\ncredential. Serde-default additive on every face, and enumerated in\n[`create_request_hash`] like every launch field.",
+        "properties": {
+          "change_set_path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The workspace-relative path of the change-set manifest the agent\nwrites (`.aioverload/changes.json`); declared, the finalize collects\nthe change-set before the success commits."
+          },
+          "seed_key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The object-store key of the seed snapshot archive — under the\nconnector's `connectors/github/snapshots/` prefix only. Declared\ntogether with `seed_sha256`, or not at all."
+          },
+          "seed_sha256": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The lowercase hex SHA-256 the downloaded seed must hash to; a\nmismatch fails the run before the agent starts."
+          }
+        },
+        "additionalProperties": false
       }
     }
   },
