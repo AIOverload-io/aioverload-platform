@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- Append one session event, assigning the next sequence number atomically\n-- inside the insert: a concurrent append of the same next slot loses to\n-- the UNIQUE (session_id, seq) constraint instead of double-numbering.\nINSERT INTO session_events (id, session_id, seq, kind, payload, at)\nVALUES ($1, $2, (SELECT COALESCE(MAX(seq), 0) + 1 FROM session_events WHERE session_id = $2), $3, $4, now())\nRETURNING id, session_id, seq, kind, payload, at\n",
+  "query": "-- Append one session event under the session's event quota (ADR-0027 §6):\n-- the parent row's counters bump in the same statement as the insert, and\n-- the next sequence number is assigned inside it — a concurrent append of\n-- the same next slot loses to the UNIQUE (session_id, seq) constraint\n-- instead of double-numbering, and the row lock on the parent serializes\n-- concurrent appends so two racing appends can never both pass the quota\n-- at the boundary. The terminal kinds error/exit are exempt from the\n-- count/byte refusal ($8): the session must always be able to record its\n-- own ending — they still bump the counters, and the exemption is writable\n-- only from the turn's terminal path, so the overshoot is bounded by the\n-- command journal. Zero rows returned means a quota refusal (or a missing\n-- session); the caller classifies with one diagnostic read.\nWITH quota AS (\n    UPDATE sessions\n    SET events_count = events_count + 1,\n        events_bytes = events_bytes + $5\n    WHERE id = $2\n      AND ($8 OR (events_count < $6 AND events_bytes + $5 <= $7))\n    RETURNING id\n)\nINSERT INTO session_events (id, session_id, seq, kind, payload, at)\nSELECT $1, $2, (SELECT COALESCE(MAX(seq), 0) + 1 FROM session_events WHERE session_id = $2), $3, $4, now()\nWHERE EXISTS (SELECT 1 FROM quota)\nRETURNING id, session_id, seq, kind, payload, at\n",
   "describe": {
     "columns": [
       {
@@ -75,7 +75,11 @@
         "Uuid",
         "Uuid",
         "Text",
-        "Jsonb"
+        "Jsonb",
+        "Int8",
+        "Int8",
+        "Int8",
+        "Bool"
       ]
     },
     "nullable": [
@@ -87,5 +91,5 @@
       false
     ]
   },
-  "hash": "1c53a5c0814fd407303592bfd3dea40253117beca6626ae8e30bcb8b2a096b62"
+  "hash": "10f14b4bb5160152896620f0816c4665fbfe32b3aa1faa8899a3c8664b4fffd6"
 }

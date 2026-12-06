@@ -84,6 +84,12 @@ pub const DEFAULT_MCP_TIMEOUT_SECS: u64 = 60;
 /// Default bounded wait for one sandbox command's reply over the NATS
 /// face, in seconds — generous, because a real command may run long.
 pub const DEFAULT_SANDBOX_TIMEOUT_SECS: u64 = 120;
+/// Default per-session event count quota (ADR-0027 §6).
+pub const DEFAULT_MAX_EVENTS_PER_STREAM: i64 = 50_000;
+/// Default per-event payload quota, in bytes (256 KiB, ADR-0027 §6).
+pub const DEFAULT_MAX_EVENT_PAYLOAD_BYTES: i64 = 262_144;
+/// Default per-session total payload quota, in bytes (256 MiB, ADR-0027 §6).
+pub const DEFAULT_MAX_STREAM_BYTES: i64 = 268_435_456;
 
 /// The daemon's full configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -107,6 +113,9 @@ pub struct HarnessConfig {
     /// The sessions' runtime knobs.
     #[serde(default)]
     pub sessions: SessionsConfig,
+    /// The per-session event quotas (ADR-0027 §6).
+    #[serde(default)]
+    pub events_quota: EventsQuotaConfig,
     /// Tool catalog entries layered on top of the committed built-ins
     /// (merged by name).
     #[serde(default)]
@@ -189,9 +198,10 @@ fn default_iam_timeout_ms() -> u64 {
 }
 
 /// The struct default matches the serde field defaults: the timeouts are
-/// the documented two and five seconds, not the derive's zero. (A plain
-/// `#[derive(Default)]` would seed the config loader's defaults profile
-/// with zeros, silently disarming the fail-fast iam reads.)
+/// the documented two and five seconds, not the derive's zero. An entirely
+/// absent `[guard]` section deserializes through this `Default` (a partial
+/// one through the field attributes above), so a plain `#[derive(Default)]`
+/// would silently disarm the fail-fast iam reads.
 impl Default for GuardConfig {
     fn default() -> Self {
         GuardConfig {
@@ -239,6 +249,55 @@ impl Default for SessionsConfig {
             max_turn_steps: DEFAULT_MAX_TURN_STEPS,
             max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
             ephemeral: false,
+        }
+    }
+}
+
+/// The per-session event quotas of ADR-0027 §6: the append rides the
+/// session row's counters, so a runaway loop can never grow
+/// `session_events` without bound — the refusal aborts the turn with an
+/// explicit error, never a silent drop. The terminal kinds `error` and
+/// `exit` are exempt from the count/byte limits (the session must always
+/// be able to record its own ending) but stay payload-capped, and the
+/// exemption is writable only from the turn's terminal path, so the
+/// overshoot is bounded by the command journal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventsQuotaConfig {
+    /// The maximum number of events one session may record.
+    #[serde(default = "default_max_events_per_stream")]
+    pub max_events_per_stream: i64,
+    /// The maximum payload of one event, in bytes.
+    #[serde(default = "default_max_event_payload_bytes")]
+    pub max_event_payload_bytes: i64,
+    /// The maximum total payload bytes one session may record.
+    #[serde(default = "default_max_stream_bytes")]
+    pub max_stream_bytes: i64,
+}
+
+/// Field default: [`DEFAULT_MAX_EVENTS_PER_STREAM`].
+fn default_max_events_per_stream() -> i64 {
+    DEFAULT_MAX_EVENTS_PER_STREAM
+}
+
+/// Field default: [`DEFAULT_MAX_EVENT_PAYLOAD_BYTES`].
+fn default_max_event_payload_bytes() -> i64 {
+    DEFAULT_MAX_EVENT_PAYLOAD_BYTES
+}
+
+/// Field default: [`DEFAULT_MAX_STREAM_BYTES`].
+fn default_max_stream_bytes() -> i64 {
+    DEFAULT_MAX_STREAM_BYTES
+}
+
+/// The struct default matches the serde field defaults — see
+/// [`GuardConfig`]'s note on why the derive would lie.
+impl Default for EventsQuotaConfig {
+    fn default() -> Self {
+        EventsQuotaConfig {
+            max_events_per_stream: DEFAULT_MAX_EVENTS_PER_STREAM,
+            max_event_payload_bytes: DEFAULT_MAX_EVENT_PAYLOAD_BYTES,
+            max_stream_bytes: DEFAULT_MAX_STREAM_BYTES,
         }
     }
 }
@@ -398,6 +457,18 @@ impl HarnessConfig {
                 "tools.sandbox_url is required when tools.sandbox_transport = \"http\"".into(),
             );
         }
+        // the event quotas bound the append-only stream (ADR-0027 §6): a
+        // non-positive limit records nothing, ever — a misconfiguration,
+        // refused here rather than discovered at the first turn
+        if self.events_quota.max_events_per_stream <= 0 {
+            return Err("events_quota.max_events_per_stream must be positive".into());
+        }
+        if self.events_quota.max_event_payload_bytes <= 0 {
+            return Err("events_quota.max_event_payload_bytes must be positive".into());
+        }
+        if self.events_quota.max_stream_bytes <= 0 {
+            return Err("events_quota.max_stream_bytes must be positive".into());
+        }
         Ok(())
     }
 }
@@ -415,6 +486,10 @@ mod tests {
         assert_eq!(config.http.bind, DEFAULT_BIND);
         assert_eq!(config.sessions.max_turn_steps, 32);
         assert_eq!(config.sessions.max_context_tokens, 32_000);
+        // the ADR-0027 §6 quota defaults
+        assert_eq!(config.events_quota.max_events_per_stream, 50_000);
+        assert_eq!(config.events_quota.max_event_payload_bytes, 262_144);
+        assert_eq!(config.events_quota.max_stream_bytes, 268_435_456);
         assert_eq!(config.tools.mcp_timeout_secs, DEFAULT_MCP_TIMEOUT_SECS);
         assert!(
             config.tools.sandbox_url.is_none(),
@@ -513,6 +588,15 @@ mod tests {
         assert_eq!(loaded.db.url, "postgres://override/h");
         assert_eq!(loaded.events.nats_url.as_deref(), Some("nats://file:4222"));
         assert_eq!(loaded.guard.iam_url, "http://env:8080");
+        // the rest of the partial [guard] keeps the serde field defaults
+        assert_eq!(
+            loaded.guard.iam_connect_timeout_ms,
+            DEFAULT_IAM_CONNECT_TIMEOUT_MS
+        );
+        assert_eq!(loaded.guard.iam_timeout_ms, DEFAULT_IAM_TIMEOUT_MS);
+        // entirely absent sections deserialize through the matching Defaults
+        assert_eq!(loaded.sessions.max_turn_steps, DEFAULT_MAX_TURN_STEPS);
+        assert_eq!(loaded.tools.mcp_timeout_secs, DEFAULT_MCP_TIMEOUT_SECS);
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }

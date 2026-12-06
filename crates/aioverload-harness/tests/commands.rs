@@ -294,7 +294,12 @@ impl Stack {
             aioverload_events::BusOptions::new(nats_url.as_str()).with_name("harness-cmd-test"),
         )
         .await?;
-        let events = Arc::new(SessionEvents::connected(store.clone(), bus.clone(), None));
+        let events = Arc::new(SessionEvents::connected(
+            store.clone(),
+            bus.clone(),
+            None,
+            aioverload_harness::EventsQuotaConfig::default(),
+        ));
 
         // the tools: the committed catalog plus the mute MCP server (the
         // bounded-tool probes), no sandbox backend

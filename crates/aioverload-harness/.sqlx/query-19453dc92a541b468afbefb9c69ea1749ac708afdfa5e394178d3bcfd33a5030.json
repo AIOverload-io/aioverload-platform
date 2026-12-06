@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The diagnostic read behind a refused session event append (ADR-0027 §6):\n-- the session's exact counters, so the caller names the limit that bit. Off\n-- the hot path: it runs only when the append returned zero rows.\nSELECT events_count, events_bytes\nFROM sessions\nWHERE id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "events_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "events_count"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "events_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "sessions",
+            "name": "events_bytes"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "19453dc92a541b468afbefb9c69ea1749ac708afdfa5e394178d3bcfd33a5030"
+}

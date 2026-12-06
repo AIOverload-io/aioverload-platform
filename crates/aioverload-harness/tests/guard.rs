@@ -220,6 +220,7 @@ async fn stack() -> TestResult<Stack> {
         store.clone(),
         bus.clone(),
         Some(rollout),
+        aioverload_harness::EventsQuotaConfig::default(),
     ));
 
     // the tools and the runtime Cedar policies over them; no sandbox

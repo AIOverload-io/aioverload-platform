@@ -741,7 +741,8 @@ impl CommandHandler {
                         .lock()
                         .expect("the provider registry lock")
                         .insert(record.id, provider);
-                    self.state
+                    let recorded = self
+                        .state
                         .events
                         .record(SessionEvent::new(SessionEventData::Started(
                             crate::session::SessionStarted {
@@ -756,6 +757,15 @@ impl CommandHandler {
                         )))
                         .await
                         .map_err(|e| e.to_string())?;
+                    if let crate::session::EventAppend::RefusedQuota(limit) = recorded {
+                        // a fresh session's counters are zero: only a
+                        // misconfigured quota refuses the anchor — explicit,
+                        // never silent (ADR-0027 §6)
+                        return Err(format!(
+                            "the session's started event was refused: session event quota exceeded ({})",
+                            limit.config_key()
+                        ));
+                    }
                     publish_lifecycle(&self.state, &record).await;
                 }
                 serde_json::to_value(record)
