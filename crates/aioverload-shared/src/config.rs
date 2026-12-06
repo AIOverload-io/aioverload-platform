@@ -1,4 +1,11 @@
-//! Layered configuration: struct defaults <- config file <- env vars <- `--set` overrides.
+//! Layered configuration: serde defaults <- config file <- env vars <- `--set` overrides.
+//!
+//! The loader adds no defaults layer of its own: a value absent from every
+//! layer deserializes through the struct's serde defaults. A field that may
+//! be omitted therefore needs `#[serde(default)]` (or
+//! `#[serde(default = "...")]`), and a nested section's `Default` impl must
+//! match its serde field defaults — an entirely absent section deserializes
+//! through `Default`, a partially present one through the field attributes.
 
 use figment::Figment;
 use figment::providers::{Format, Json, Serialized, Toml};
@@ -22,7 +29,7 @@ pub struct ConfigRequest<'a> {
 /// Load with the env layer taken from the process environment.
 pub fn load<T>(req: ConfigRequest<'_>) -> SharedResult<T>
 where
-    T: serde::Serialize + DeserializeOwned + Default,
+    T: DeserializeOwned,
 {
     // std::env::vars() panics on non-UTF-8 vars, so read vars_os + lossy like figment's Env does
     load_with_env(
@@ -40,13 +47,15 @@ where
 /// environment, so tests need not mutate process env.
 pub fn load_with_env<T, I, K, V>(req: ConfigRequest<'_>, env: I) -> SharedResult<T>
 where
-    T: serde::Serialize + DeserializeOwned + Default,
+    T: DeserializeOwned,
     I: IntoIterator<Item = (K, V)>,
     K: AsRef<str>,
     V: AsRef<str>,
 {
-    // every layer targets the default profile, so merge order alone decides precedence
-    let mut figment = Figment::from(Serialized::defaults(T::default()));
+    // no serialized-defaults layer: serializing `T::default()` would pin every
+    // field to the `Default` value and the serde field defaults would never
+    // apply; absent values deserialize through serde at extract instead
+    let mut figment = Figment::new();
 
     if let Some(file) = req.file {
         match file.extension().and_then(|e| e.to_str()) {
@@ -126,12 +135,14 @@ mod tests {
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
     struct Db {
         url: String,
         pool_size: u32,
     }
 
     #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
     struct Config {
         host: String,
         port: u16,
@@ -170,7 +181,7 @@ mod tests {
     }
 
     #[test]
-    fn struct_defaults_when_no_layers() {
+    fn serde_defaults_when_no_layers() {
         assert_eq!(load(None, &[], &[]).unwrap(), Config::default());
     }
 
@@ -319,6 +330,7 @@ mod tests {
     }
 
     #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
     struct Pinning {
         name: String,
         on: bool,
@@ -372,6 +384,146 @@ mod tests {
         assert!(
             msg.contains("applied from"),
             "error should carry the applied-sources list: {msg}"
+        );
+    }
+
+    /// The workspace guard-config pattern: non-zero serde field defaults a
+    /// derived `Default` would zero out. The manual `Default` matches them,
+    /// because an entirely absent section deserializes through it.
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    struct Guard {
+        #[serde(default)]
+        url: String,
+        #[serde(default = "default_connect_ms")]
+        connect_ms: u64,
+        #[serde(default = "default_timeout_ms")]
+        timeout_ms: u64,
+    }
+
+    fn default_connect_ms() -> u64 {
+        2_000
+    }
+
+    fn default_timeout_ms() -> u64 {
+        5_000
+    }
+
+    impl Default for Guard {
+        fn default() -> Self {
+            Guard {
+                url: String::new(),
+                connect_ms: default_connect_ms(),
+                timeout_ms: default_timeout_ms(),
+            }
+        }
+    }
+
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default)]
+    struct GuardedConfig {
+        name: String,
+        guard: Guard,
+    }
+
+    fn load_guarded(
+        file: Option<&Path>,
+        env: &[(&str, &str)],
+        overrides: &[(String, String)],
+    ) -> SharedResult<GuardedConfig> {
+        load_with_env(
+            ConfigRequest {
+                file,
+                env_prefix: "TESTAPP_",
+                overrides,
+            },
+            env.iter().copied(),
+        )
+    }
+
+    #[test]
+    fn an_absent_nested_section_keeps_its_serde_defaults() {
+        let cfg = load_guarded(None, &[], &[]).unwrap();
+        assert_eq!(cfg.guard, Guard::default());
+        assert_eq!(cfg.guard.connect_ms, 2_000);
+        assert_eq!(cfg.guard.timeout_ms, 5_000);
+    }
+
+    #[test]
+    fn a_partial_file_keeps_the_nested_serde_defaults() {
+        let file = fixture("partial_guard.toml", "[guard]\nurl = \"http://iam:8080\"\n");
+        let cfg = load_guarded(Some(&file), &[], &[]).unwrap();
+        assert_eq!(
+            cfg.guard,
+            Guard {
+                url: "http://iam:8080".into(),
+                connect_ms: 2_000,
+                timeout_ms: 5_000,
+            }
+        );
+    }
+
+    #[test]
+    fn partial_env_and_overrides_keep_the_nested_serde_defaults() {
+        let cfg = load_guarded(None, &[("TESTAPP_GUARD__URL", "http://iam:8080")], &[]).unwrap();
+        assert_eq!(cfg.guard.url, "http://iam:8080");
+        assert_eq!(cfg.guard.connect_ms, 2_000);
+        assert_eq!(cfg.guard.timeout_ms, 5_000);
+
+        let cfg = load_guarded(None, &[], &set(&[("guard.url", "http://iam:8080")])).unwrap();
+        assert_eq!(cfg.guard.url, "http://iam:8080");
+        assert_eq!(cfg.guard.connect_ms, 2_000);
+        assert_eq!(cfg.guard.timeout_ms, 5_000);
+    }
+
+    #[test]
+    fn every_layer_still_wins_over_the_nested_defaults_in_order() {
+        let file = fixture("layered_guard.toml", "[guard]\nconnect_ms = 100\n");
+        let cfg = load_guarded(Some(&file), &[], &[]).unwrap();
+        assert_eq!(
+            cfg.guard.connect_ms, 100,
+            "the file beats the serde default"
+        );
+
+        let cfg = load_guarded(Some(&file), &[("TESTAPP_GUARD__CONNECT_MS", "200")], &[]).unwrap();
+        assert_eq!(cfg.guard.connect_ms, 200, "env beats the file");
+
+        let cfg = load_guarded(
+            Some(&file),
+            &[("TESTAPP_GUARD__CONNECT_MS", "200")],
+            &set(&[("guard.connect_ms", "300")]),
+        )
+        .unwrap();
+        assert_eq!(cfg.guard.connect_ms, 300, "--set beats env");
+
+        // an explicit zero is a value, not a missing field: no default resurrects
+        let file = fixture("explicit_zero_guard.toml", "[guard]\ntimeout_ms = 0\n");
+        let cfg = load_guarded(Some(&file), &[], &[]).unwrap();
+        assert_eq!(cfg.guard.timeout_ms, 0, "an explicit value always wins");
+    }
+
+    /// A field with no serde default is a named extraction error when every
+    /// layer omits it — the loader never falls back to `T::default()`.
+    #[test]
+    fn a_field_without_a_serde_default_is_a_named_error() {
+        #[derive(Debug, Serialize, Deserialize)]
+        struct Strict {
+            #[allow(dead_code)]
+            name: String,
+        }
+
+        let err = load_with_env::<Strict, _, _, _>(
+            ConfigRequest {
+                file: None,
+                env_prefix: "TESTAPP_",
+                overrides: &[],
+            },
+            std::iter::empty::<(&str, &str)>(),
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("name"),
+            "the error should name the missing field: {msg}"
         );
     }
 }

@@ -30,19 +30,37 @@ pub struct ObjectStorageConfig {
     /// uppercase); AWS's stricter edges (leading or trailing dots or hyphens,
     /// adjacent dots, reserved prefixes) are left to the backend to reject,
     /// because backends differ and the platform default (SeaweedFS) is laxer.
+    /// Empty until configured — [`ObjectStorageConfig::client`] rejects it.
+    #[serde(default)]
     pub bucket: String,
     /// The region used for signing; `object_store` defaults to `us-east-1`
     /// when unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
     /// The static access key id; required, paired with `secret_access_key`.
+    /// Empty until configured — [`ObjectStorageConfig::client`] rejects it.
+    #[serde(default)]
     pub access_key_id: String,
     /// The static secret access key; required, paired with `access_key_id`.
+    /// Empty until configured — [`ObjectStorageConfig::client`] rejects it.
+    #[serde(default)]
     pub secret_access_key: String,
     /// Allow plain `http://` endpoints — the local SeaweedFS case; keep it
-    /// false anywhere untrusted networks are involved.
+    /// false anywhere untrusted networks are involved. Building a client
+    /// for an `http://` endpoint with this set emits one explicit boot
+    /// warning: plaintext transport is a trusted-local-network posture,
+    /// never a default.
     #[serde(default)]
     pub allow_http: bool,
+    /// The KMS key id for server-side encryption (SSE-KMS), mapped onto
+    /// `AmazonS3Builder::with_sse_kms_encryption` — where the backend
+    /// supports it (SeaweedFS KMS, AWS), encryption at rest becomes a
+    /// config line. A key id is an identifier, not a secret, but it is
+    /// redacted in `Debug` like every credential-shaped value; empty means
+    /// unset. Whether the backend actually encrypts is an infrastructure
+    /// validation — no local test claims it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sse_kms_key_id: Option<String>,
 }
 
 // configs get debug-printed; the secret never renders
@@ -62,6 +80,14 @@ impl fmt::Debug for ObjectStorageConfig {
                 },
             )
             .field("allow_http", &self.allow_http)
+            .field(
+                "sse_kms_key_id",
+                &if trimmed(&self.sse_kms_key_id).is_none() {
+                    "(unset)"
+                } else {
+                    "(set)"
+                },
+            )
             .finish()
     }
 }
@@ -100,6 +126,7 @@ impl ObjectStorageConfig {
             access_key_id: self.access_key_id.clone(),
             secret_access_key: self.secret_access_key.clone(),
             allow_http: self.allow_http,
+            sse_kms_key_id: trimmed(&self.sse_kms_key_id),
         })
     }
 }
@@ -175,6 +202,7 @@ struct S3Target {
     access_key_id: String,
     secret_access_key: String,
     allow_http: bool,
+    sse_kms_key_id: Option<String>,
 }
 
 impl S3Target {
@@ -188,12 +216,25 @@ impl S3Target {
     /// Build the client; offline — `object_store` builds without contacting
     /// the backend, the first request does.
     fn build(&self) -> SharedResult<object_store::aws::AmazonS3> {
+        if self.allow_http
+            && self
+                .endpoint
+                .as_deref()
+                .is_some_and(|endpoint| endpoint.starts_with("http://"))
+        {
+            crate::tracing::warn!(
+                "plaintext S3 transport is enabled (s3.allow_http = true with an http:// endpoint); use only on a trusted local network"
+            );
+        }
         let mut builder = object_store::aws::AmazonS3Builder::new().with_url(self.url());
         if let Some(endpoint) = &self.endpoint {
             builder = builder.with_endpoint(endpoint);
         }
         if let Some(region) = &self.region {
             builder = builder.with_region(region);
+        }
+        if let Some(kms_key_id) = &self.sse_kms_key_id {
+            builder = builder.with_sse_kms_encryption(kms_key_id);
         }
         builder
             .with_access_key_id(&self.access_key_id)
@@ -224,6 +265,7 @@ mod tests {
             access_key_id: "key-id".to_string(),
             secret_access_key: "hunter2".to_string(),
             allow_http: true,
+            sse_kms_key_id: None,
         }
     }
 
@@ -236,6 +278,44 @@ mod tests {
         assert_eq!(target.access_key_id, "key-id");
         assert_eq!(target.secret_access_key, "hunter2");
         assert!(target.allow_http);
+        assert_eq!(target.sse_kms_key_id, None);
+    }
+
+    #[test]
+    fn sse_kms_key_id_maps_and_empty_means_unset() {
+        let mut config = config();
+        config.sse_kms_key_id = Some("arn:aws:kms:us-east-1:123456789012:key/platform".to_string());
+        let target = config.resolve().unwrap();
+        assert_eq!(
+            target.sse_kms_key_id.as_deref(),
+            Some("arn:aws:kms:us-east-1:123456789012:key/platform"),
+            "the key id reaches the builder inputs"
+        );
+        // the client builds offline with the SSE-KMS option set
+        config.client().unwrap();
+        // empty and whitespace-only mean unset — no SSE option is mapped
+        for empty in ["", "   "] {
+            let mut config = config.clone();
+            config.sse_kms_key_id = Some(empty.to_string());
+            let target = config.resolve().unwrap();
+            assert_eq!(target.sse_kms_key_id, None, "{empty:?} means unset");
+        }
+        // the env layering reaches the field like every other s3 key
+        #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+        struct AppConfig {
+            #[serde(default)]
+            s3: ObjectStorageConfig,
+        }
+        let loaded: AppConfig = config::load_with_env(
+            ConfigRequest {
+                file: None,
+                env_prefix: "MYAPP_",
+                overrides: &[],
+            },
+            [("MYAPP_S3__SSE_KMS_KEY_ID", "key-id-123")],
+        )
+        .unwrap();
+        assert_eq!(loaded.s3.sse_kms_key_id.as_deref(), Some("key-id-123"));
     }
 
     #[test]
@@ -371,6 +451,93 @@ mod tests {
         assert!(rendered.contains("(set)"));
         let unset = format!("{:?}", ObjectStorageConfig::default());
         assert!(unset.contains("(unset)"));
+        // the KMS key id is an identifier, not a secret — but it never
+        // renders either, like every credential-shaped value
+        let mut config = config();
+        config.sse_kms_key_id = Some("key-id-123".to_string());
+        let rendered = format!("{config:?}");
+        assert!(
+            !rendered.contains("key-id-123"),
+            "the KMS key id must never render: {rendered}"
+        );
+    }
+
+    /// The log capture of the warning test: a `MakeWriter` over a shared
+    /// buffer, scoped with `tracing::subscriber::with_default` so the
+    /// capture is deterministic and the global subscriber untouched.
+    #[derive(Clone, Default)]
+    struct LogCapture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl LogCapture {
+        /// The captured bytes as a string.
+        fn contents(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).to_string()
+        }
+    }
+
+    impl std::io::Write for LogCapture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+        type Writer = LogCapture;
+
+        fn make_writer(&self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Runs `f` with a capturing subscriber and returns what it logged.
+    fn captured(f: impl FnOnce()) -> String {
+        let capture = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(capture.clone())
+            .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+            .finish();
+        tracing::subscriber::with_default(subscriber, f);
+        capture.contents()
+    }
+
+    #[test]
+    fn the_allow_http_warning_fires_only_for_plaintext() {
+        // plaintext endpoint + allow_http: the explicit boot warning fires
+        let logs = captured(|| {
+            config().client().expect("the local config builds");
+        });
+        assert!(
+            logs.contains("plaintext S3 transport is enabled"),
+            "the warning names the posture: {logs}"
+        );
+        // an https endpoint never warns, allow_http or not
+        for allow_http in [false, true] {
+            let logs = captured(|| {
+                let mut config = config();
+                config.endpoint = Some("https://s3.example.internal".to_string());
+                config.allow_http = allow_http;
+                config.client().expect("the https config builds");
+            });
+            assert!(
+                !logs.contains("plaintext S3 transport"),
+                "https never warns (allow_http = {allow_http}): {logs}"
+            );
+        }
+        // no endpoint override (real AWS by region) never warns
+        let logs = captured(|| {
+            let mut config = config();
+            config.endpoint = None;
+            config.client().expect("the AWS config builds");
+        });
+        assert!(
+            !logs.contains("plaintext S3 transport"),
+            "no http endpoint, no warning: {logs}"
+        );
     }
 
     /// The env override names the README documents, end to end through the
@@ -379,12 +546,11 @@ mod tests {
     fn env_overrides_reach_the_s3_section() {
         #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
         struct AppConfig {
+            #[serde(default)]
             s3: ObjectStorageConfig,
         }
 
-        fn load<T: Serialize + DeserializeOwned + Default>(
-            env: &[(&str, &str)],
-        ) -> SharedResult<T> {
+        fn load<T: DeserializeOwned>(env: &[(&str, &str)]) -> SharedResult<T> {
             config::load_with_env(
                 ConfigRequest {
                     file: None,
