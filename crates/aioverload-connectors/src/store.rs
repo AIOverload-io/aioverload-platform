@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use aioverload_events::command::{BoxFuture, CommandBegin, IdempotencyStore};
 use aioverload_shared::SharedResult;
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
@@ -200,6 +201,151 @@ impl ConnectorStore {
             .map_err(|e| format!("failed to read the outcome subject of {command_id}: {e}"))?;
         Ok(row.and_then(|row| row.outcome_subject))
     }
+
+    // ------------------------------------------------------------------
+    // The content-addressed snapshot tracking (ADR-0027 §5).
+    // ------------------------------------------------------------------
+
+    /// Upserts the snapshot row — always after the object put, so the row
+    /// never points at missing bytes (ADR-0027 §5). A re-execution of the
+    /// identical bytes is the re-adoption path (one row, refreshed
+    /// `last_used_at`); clearing `deleted_at` and recomputing `expires_at`
+    /// is the resurrection half — a tombstoned snapshot comes back to life,
+    /// a hard-deleted one is recreated by the insert arm. `expires_at` is
+    /// the caller's computation from the active retention policy (`None`
+    /// while the class is kept forever); `now` is the pass's timestamp.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn upsert_snapshot(
+        &self,
+        sha256: &str,
+        key: &str,
+        size_bytes: i64,
+        expires_at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> SharedResult<()> {
+        sqlx::query_file!(
+            "queries/snapshot_upsert.sql",
+            sha256,
+            key,
+            size_bytes,
+            expires_at,
+            now
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("failed to upsert the snapshot `{sha256}`: {e}"))?;
+        Ok(())
+    }
+
+    /// The sweep's first step (ADR-0027 §5): tombstone one bounded batch of
+    /// expired, live snapshots — first-writer-wins, so concurrent sweepers
+    /// or a crash mid-pass never double-process a row.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn retention_tombstone_snapshots(
+        &self,
+        now: DateTime<Utc>,
+        batch_size: i64,
+    ) -> SharedResult<Vec<SnapshotTombstone>> {
+        let rows = sqlx::query_file!("queries/snapshot_tombstone.sql", now, batch_size)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to tombstone the expired snapshots: {e}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| SnapshotTombstone {
+                sha256: row.sha256,
+                key: row.key,
+            })
+            .collect())
+    }
+
+    /// The sweep's second step's batch (ADR-0027 §5): every tombstoned row,
+    /// oldest first — the object delete is idempotent, so a crashed pass's
+    /// keys are re-deleted here.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn retention_tombstoned_snapshots(
+        &self,
+        batch_size: i64,
+    ) -> SharedResult<Vec<SnapshotTombstone>> {
+        let rows = sqlx::query_file!("queries/snapshot_tombstoned.sql", batch_size)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to read the tombstoned snapshots: {e}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| SnapshotTombstone {
+                sha256: row.sha256,
+                key: row.key,
+            })
+            .collect())
+    }
+
+    /// The snapshot-specific guard of ADR-0027 §5: whether the row is still
+    /// tombstoned — re-verified immediately before each object delete, so a
+    /// resurrection that landed since the batch selection skips the delete.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn snapshot_still_tombstoned(&self, sha256: &str) -> SharedResult<bool> {
+        let row = sqlx::query_file!("queries/snapshot_still_tombstoned.sql", sha256)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| format!("failed to re-check the snapshot `{sha256}`: {e}"))?;
+        Ok(row.still_tombstoned)
+    }
+
+    /// The sweep's last step (ADR-0027 §5): hard-delete the tombstone rows
+    /// whose grace has elapsed.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn retention_hard_delete_snapshots(
+        &self,
+        cutoff: DateTime<Utc>,
+        batch_size: i64,
+    ) -> SharedResult<u64> {
+        let deleted = sqlx::query_file!("queries/snapshot_hard_delete.sql", cutoff, batch_size)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("failed to hard-delete the tombstoned snapshots: {e}"))?;
+        Ok(deleted.rows_affected())
+    }
+
+    /// The orphan pass's membership check (ADR-0027 §5): which of these
+    /// listed keys still have a row — live or tombstoned, a row is a
+    /// reference either way.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn snapshot_keys_present(&self, keys: &[String]) -> SharedResult<Vec<String>> {
+        let rows = sqlx::query_file!("queries/snapshot_keys_present.sql", keys)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to check the snapshot keys: {e}"))?;
+        Ok(rows.into_iter().map(|row| row.key).collect())
+    }
+}
+
+/// One tombstoned snapshot row, as the retention sweep reads it
+/// (ADR-0027 §5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotTombstone {
+    /// The content address.
+    pub sha256: String,
+    /// The object key.
+    pub key: String,
 }
 
 impl IdempotencyStore for ConnectorStore {

@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The snapshot orphan pass's membership check (ADR-0027 §5, the §4\n-- shape): which of these listed keys still have a row. A row is a\n-- reference whether it is live or tombstoned — a tombstoned row's object\n-- belongs to the tombstone path, never to the orphan pass.\nSELECT key\nFROM github_snapshots\nWHERE key = ANY($1)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "github_snapshots",
+            "name": "key"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "47113a988e5d84b61279f28bb63c9ec5feddad2b6d133b8db54d09235ceae139"
+}

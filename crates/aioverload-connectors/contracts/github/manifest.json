@@ -10,6 +10,9 @@
     "github.installations",
     "github.triage_label",
     "github.api_base",
+    "github.repositories",
+    "objects.s3",
+    "objects.change_set_prefix",
     "workflow.name",
     "workflow.version"
   ],
@@ -25,6 +28,14 @@
     {
       "name": "iam-service-token",
       "env": "GITHUB_CONNECTOR_IAM__SERVICE_TOKEN"
+    },
+    {
+      "name": "object-store-access-key",
+      "env": "GITHUB_CONNECTOR_OBJECTS__S3__ACCESS_KEY_ID"
+    },
+    {
+      "name": "object-store-secret-key",
+      "env": "GITHUB_CONNECTOR_OBJECTS__S3__SECRET_ACCESS_KEY"
     }
   ],
   "trigger": {
@@ -32,8 +43,18 @@
     "action": "labeled",
     "label_config": "github.triage_label"
   },
-  "action": {
-    "operation": "issue.comment",
-    "description": "Create one comment on the issue, deduplicated by the effect marker."
-  }
+  "actions": [
+    {
+      "operation": "issue.comment",
+      "description": "Create one comment on the issue, deduplicated by the effect marker."
+    },
+    {
+      "operation": "github.repo.snapshot",
+      "description": "Download the catalog repository at its base branch's exact SHA, validate and repackage the archive, and store it content-addressed for the launcher seed (ADR-0026 §3)."
+    },
+    {
+      "operation": "github.pull_request.publish",
+      "description": "Publish a validated change-set as one deterministic branch, commit and pull request over the Git Data API — adoption on re-execution, never a force-push (ADR-0026 §3, §5)."
+    }
+  ]
 }

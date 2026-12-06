@@ -1087,6 +1087,7 @@ async fn label_to_comment_one_run_one_comment() -> TestResult {
         WEBHOOK_SECRET,
         &INSTALLATION.to_string(),
         45_000,
+        None,
     )
     .await?;
 

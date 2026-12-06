@@ -45,6 +45,13 @@ pub struct GithubConnectorConfig {
     /// The connector command journal.
     #[serde(default)]
     pub journal: JournalConfig,
+    /// The object store of the snapshot/publish hand-off (ADR-0026 §3).
+    #[serde(default)]
+    pub objects: ObjectsConfig,
+    /// The snapshot retention (ADR-0027 §5): destructive, disabled by
+    /// default.
+    #[serde(default)]
+    pub retention: RetentionConfig,
 }
 
 /// The HTTP face: the public webhook ingress.
@@ -87,7 +94,7 @@ pub struct DbConfig {
 }
 
 /// The guard settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GuardConfig {
     /// The iam API base URL.
@@ -102,6 +109,20 @@ pub struct GuardConfig {
     /// The iam read timeout, in milliseconds.
     #[serde(default = "default_iam_timeout")]
     pub iam_timeout_ms: u64,
+}
+
+// A manual Default, not derived: an entirely absent `[guard]` section
+// deserializes through `Default`, so it must match the serde field defaults
+// above — a derived Default would zero the timeouts.
+impl Default for GuardConfig {
+    fn default() -> Self {
+        GuardConfig {
+            iam_url: String::new(),
+            token_public_key: String::new(),
+            iam_connect_timeout_ms: default_iam_connect_timeout(),
+            iam_timeout_ms: default_iam_timeout(),
+        }
+    }
 }
 
 fn default_iam_connect_timeout() -> u64 {
@@ -149,6 +170,73 @@ pub struct GithubConfig {
     /// The webhook secret the ingress verifies HMAC against. A secret.
     #[serde(default)]
     pub webhook_secret: Option<Secret>,
+    /// The allowlisted repository catalog of ADR-0026 §4: opaque keys
+    /// (`platform`, `docs`, …) resolved to the repository coordinates the
+    /// snapshot/publish actions use. A caller supplies the key, never a
+    /// URL, an owner/repo string or credentials.
+    #[serde(default)]
+    pub repositories: std::collections::BTreeMap<String, RepositoryEntry>,
+}
+
+/// One allowlisted repository of the catalog (ADR-0026 §4): the opaque key
+/// resolves to these coordinates — nothing about the target is
+/// caller-supplied beyond the key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepositoryEntry {
+    /// The `owner/repo` slug, e.g. `AIOverload-io/aioverload-platform`.
+    #[serde(default)]
+    pub owner_repo: String,
+    /// The App installation covering the repository.
+    #[serde(default)]
+    pub installation: u64,
+    /// The branch the snapshot pins and the pull request targets.
+    #[serde(default)]
+    pub base_branch: String,
+}
+
+impl RepositoryEntry {
+    /// Validates one catalog entry: the `owner/repo` shape, a positive
+    /// installation and a non-empty base branch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the rule the entry breaks.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut parts = self.owner_repo.split('/');
+        let owner = parts.next().unwrap_or_default();
+        let repo = parts.next().unwrap_or_default();
+        if owner.is_empty()
+            || repo.is_empty()
+            || parts.next().is_some()
+            || self.owner_repo.chars().any(char::is_whitespace)
+        {
+            return Err(format!(
+                "the repository entry `{}` is not an `owner/repo` slug",
+                self.owner_repo
+            ));
+        }
+        if self.installation == 0 {
+            return Err(format!(
+                "the repository `{}` carries no installation id",
+                self.owner_repo
+            ));
+        }
+        if self.base_branch.trim().is_empty() {
+            return Err(format!(
+                "the repository `{}` carries no base branch",
+                self.owner_repo
+            ));
+        }
+        Ok(())
+    }
+
+    /// The owner half of the `owner/repo` slug (the pull-request `head`
+    /// qualifier).
+    #[must_use]
+    pub fn owner(&self) -> &str {
+        self.owner_repo.split('/').next().unwrap_or_default()
+    }
 }
 
 fn default_api_base() -> String {
@@ -164,6 +252,7 @@ impl Default for GithubConfig {
             api_base: default_api_base(),
             private_key: None,
             webhook_secret: None,
+            repositories: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -179,6 +268,7 @@ impl std::fmt::Debug for GithubConfig {
             .field("api_base", &self.api_base)
             .field("private_key", &self.private_key)
             .field("webhook_secret", &self.webhook_secret)
+            .field("repositories", &self.repositories)
             .finish()
     }
 }
@@ -272,6 +362,188 @@ impl Default for JournalConfig {
     }
 }
 
+/// The object store of the snapshot/publish hand-off (ADR-0026 §3): the
+/// same bucket the launcher writes artifacts to — a deployment concern. The
+/// connector writes snapshots only under its own
+/// `connectors/github/snapshots/` prefix and reads change-set keys only
+/// under the launcher's configured artifacts prefix. Platform
+/// configuration, redacted like every secret; absent, the snapshot/publish
+/// actions fail deterministically (a boot warning says so).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectsConfig {
+    /// The S3-compatible storage; unset means no snapshot/publish hand-off.
+    #[serde(default)]
+    pub s3: Option<aioverload_shared::objects::ObjectStorageConfig>,
+    /// The launcher's artifacts key prefix: change-set keys are read only
+    /// under `<prefix>/runs/` — the connector's defense-in-depth mirror of
+    /// the launcher's seed-prefix rule, enforced before any object-store
+    /// call.
+    #[serde(default = "default_change_set_prefix")]
+    pub change_set_prefix: String,
+}
+
+/// Default snapshot retention sweep interval, in seconds (one hour,
+/// ADR-0027 §4).
+pub const DEFAULT_RETENTION_INTERVAL_SECS: u64 = 3_600;
+/// Default retention batch size: rows/objects per pass (ADR-0027 §4).
+pub const DEFAULT_RETENTION_BATCH_SIZE: i64 = 500;
+/// Default tombstone grace, in days: the window before a tombstone row is
+/// hard-deleted (ADR-0027 §4).
+pub const DEFAULT_TOMBSTONE_GRACE_DAYS: u32 = 7;
+/// Default orphan grace, in hours: never touch objects younger than this
+/// (ADR-0027 §4).
+pub const DEFAULT_ORPHAN_GRACE_HOURS: u64 = 24;
+/// Default snapshot class duration, in days (ADR-0027 §5): far over the
+/// consuming workflow's deadline (the longest committed definition,
+/// `story-implementation`, has `deadline_secs = 5400`) — the documented
+/// margin is what makes age-based expiry safe without a cross-service
+/// `last_used` read.
+pub const DEFAULT_SNAPSHOT_DAYS: u32 = 30;
+
+/// The snapshot retention of ADR-0027 §5 (the §4 shape): destructive,
+/// disabled by default. With the default config no row and no object is
+/// ever deleted — the master switch defaults to off, and the sweep's first
+/// pass runs only after one full interval, so a boot never destroys data.
+///
+/// The active-work protection is the ADR's deadline-margin invariant: a
+/// snapshot is consumed by the launcher's seed within one execution of its
+/// creation, so a class duration exceeding the longest consumer workflow's
+/// deadline by the documented margin never reaps a snapshot an active
+/// execution still needs. **The invariant an operator must keep: the
+/// snapshot duration must exceed the longest consumer workflow's
+/// deadline.** A duration of `0` keeps snapshots forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionConfig {
+    /// The master switch — default keep-forever. Only consulted for new
+    /// snapshots' `expires_at` and for the sweep loop; nothing destructive
+    /// runs while it is off.
+    #[serde(default)]
+    pub enabled: bool,
+    /// How often the sweep runs, in seconds; `0` disables the loop
+    /// entirely (the first pass included).
+    #[serde(default = "default_retention_interval_secs")]
+    pub interval_secs: u64,
+    /// Rows/objects per pass.
+    #[serde(default = "default_retention_batch_size")]
+    pub batch_size: i64,
+    /// The window before a tombstone row is hard-deleted, in days.
+    #[serde(default = "default_tombstone_grace_days")]
+    pub tombstone_grace_days: u32,
+    /// Never touch objects younger than this, in hours — an in-flight
+    /// upload (object put, row pending) is always younger than the grace.
+    /// Must be positive: a zero grace could delete an upload in flight,
+    /// so the boot validation refuses it.
+    #[serde(default = "default_orphan_grace_hours")]
+    pub orphan_grace_hours: u64,
+    /// The snapshot class duration, in days; `0` keeps snapshots forever.
+    /// Must exceed the longest consumer workflow's deadline.
+    #[serde(default = "default_snapshot_days")]
+    pub snapshot_days: u32,
+}
+
+/// Field default: [`DEFAULT_RETENTION_INTERVAL_SECS`].
+fn default_retention_interval_secs() -> u64 {
+    DEFAULT_RETENTION_INTERVAL_SECS
+}
+
+/// Field default: [`DEFAULT_RETENTION_BATCH_SIZE`].
+fn default_retention_batch_size() -> i64 {
+    DEFAULT_RETENTION_BATCH_SIZE
+}
+
+/// Field default: [`DEFAULT_TOMBSTONE_GRACE_DAYS`].
+fn default_tombstone_grace_days() -> u32 {
+    DEFAULT_TOMBSTONE_GRACE_DAYS
+}
+
+/// Field default: [`DEFAULT_ORPHAN_GRACE_HOURS`].
+fn default_orphan_grace_hours() -> u64 {
+    DEFAULT_ORPHAN_GRACE_HOURS
+}
+
+/// Field default: [`DEFAULT_SNAPSHOT_DAYS`].
+fn default_snapshot_days() -> u32 {
+    DEFAULT_SNAPSHOT_DAYS
+}
+
+// A manual Default, not derived: an entirely absent `[retention]` section
+// deserializes through `Default`, so it must match the serde field defaults
+// above — a derived Default would zero every duration and grace.
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        RetentionConfig {
+            enabled: false,
+            interval_secs: DEFAULT_RETENTION_INTERVAL_SECS,
+            batch_size: DEFAULT_RETENTION_BATCH_SIZE,
+            tombstone_grace_days: DEFAULT_TOMBSTONE_GRACE_DAYS,
+            orphan_grace_hours: DEFAULT_ORPHAN_GRACE_HOURS,
+            snapshot_days: DEFAULT_SNAPSHOT_DAYS,
+        }
+    }
+}
+
+impl RetentionConfig {
+    /// The configured snapshot duration, consulted only when the master
+    /// switch is on. `None` keeps snapshots forever — retention disabled or
+    /// a duration of `0`.
+    #[must_use]
+    pub fn snapshot_duration(&self) -> Option<chrono::Duration> {
+        if !self.enabled || self.snapshot_days == 0 {
+            return None;
+        }
+        Some(chrono::Duration::days(i64::from(self.snapshot_days)))
+    }
+}
+
+/// The launcher's default artifacts prefix (`artifacts.prefix`).
+fn default_change_set_prefix() -> String {
+    "launcher".to_string()
+}
+
+// A manual Default, not derived: an entirely absent `[objects]` section
+// deserializes through `Default`, so it must match the serde field defaults
+// above — a derived Default would blank the change-set prefix.
+impl Default for ObjectsConfig {
+    fn default() -> Self {
+        ObjectsConfig {
+            s3: None,
+            change_set_prefix: default_change_set_prefix(),
+        }
+    }
+}
+
+impl ObjectsConfig {
+    /// Validates the section: the prefix is a clean relative key prefix,
+    /// and a configured store builds its client (fail at boot, not at the
+    /// first call).
+    ///
+    /// # Errors
+    ///
+    /// Returns the rule the section breaks.
+    pub fn validate(&self) -> SharedResult<()> {
+        let prefix = self.change_set_prefix.trim();
+        if prefix.is_empty()
+            || prefix.starts_with('/')
+            || prefix.ends_with('/')
+            || prefix
+                .split('/')
+                .any(|segment| segment.is_empty() || segment == "..")
+        {
+            return Err(format!(
+                "objects.change_set_prefix `{prefix}` must be a relative key prefix without empty or `..` segments"
+            )
+            .into());
+        }
+        if let Some(s3) = &self.s3 {
+            s3.client()
+                .map_err(|e| format!("objects.s3 does not build a client: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
 impl GithubConnectorConfig {
     /// Loads the layered configuration.
     ///
@@ -336,6 +608,27 @@ impl GithubConnectorConfig {
                 "github.webhook_secret is required: the ingress verifies HMAC against it".into(),
             );
         }
+        for (key, entry) in &self.github.repositories {
+            if key.trim().is_empty() || key.contains('/') || key.contains(char::is_whitespace) {
+                return Err(format!(
+                    "the repository catalog key `{key}` must be a non-empty slug without `/` or whitespace"
+                )
+                .into());
+            }
+            entry
+                .validate()
+                .map_err(|e| format!("github.repositories.{key}: {e}"))?;
+        }
+        self.objects.validate()?;
+        if self.retention.batch_size <= 0 {
+            return Err("retention.batch_size must be positive".into());
+        }
+        if self.retention.orphan_grace_hours == 0 {
+            return Err(
+                "retention.orphan_grace_hours must be positive: a zero grace could delete an object whose upload is still in flight"
+                    .into(),
+            );
+        }
         Ok(())
     }
 }
@@ -384,5 +677,263 @@ mod tests {
         let config = GithubConnectorConfig::default();
         let error = config.validate().unwrap_err().to_string();
         assert!(error.contains("events.nats_url"), "{error}");
+    }
+
+    /// A `[guard]` section the layers leave out — entirely or partially —
+    /// keeps the documented iam timeouts: an absent section deserializes
+    /// through the matching `Default`, a partial one through the serde field
+    /// defaults.
+    #[test]
+    fn missing_sections_keep_their_documented_defaults() -> SharedResult<()> {
+        let load = |file: Option<&std::path::Path>| {
+            aioverload_shared::config::load_with_env::<GithubConnectorConfig, _, _, _>(
+                aioverload_shared::config::ConfigRequest {
+                    file,
+                    env_prefix: "GITHUB_CONNECTOR_",
+                    overrides: &[],
+                },
+                std::iter::empty::<(&str, &str)>(),
+            )
+        };
+
+        let config = load(None)?;
+        assert_eq!(config.guard.iam_connect_timeout_ms, 2_000);
+        assert_eq!(config.guard.iam_timeout_ms, 5_000);
+        assert_eq!(config.http.bind, DEFAULT_BIND);
+        assert_eq!(config.github.api_base, DEFAULT_API_BASE);
+        assert_eq!(config.journal.lease_ms, 45_000);
+        assert_eq!(config.workflow.name, "github-issue-triage");
+        assert!(config.github.repositories.is_empty());
+        assert!(config.objects.s3.is_none());
+        assert_eq!(config.objects.change_set_prefix, "launcher");
+        // the retention section: disabled by default, the documented
+        // durations and graces intact
+        assert!(!config.retention.enabled);
+        assert_eq!(config.retention.interval_secs, 3_600);
+        assert_eq!(config.retention.batch_size, 500);
+        assert_eq!(config.retention.tombstone_grace_days, 7);
+        assert_eq!(config.retention.orphan_grace_hours, 24);
+        assert_eq!(config.retention.snapshot_days, 30);
+        assert_eq!(config.retention.snapshot_duration(), None);
+
+        let file = std::env::temp_dir().join(format!(
+            "github-connector-config-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&file, "[guard]\niam_url = \"http://127.0.0.1:8080\"\n")?;
+        let config = load(Some(&file))?;
+        assert_eq!(config.guard.iam_url, "http://127.0.0.1:8080");
+        assert_eq!(config.guard.iam_connect_timeout_ms, 2_000);
+        assert_eq!(config.guard.iam_timeout_ms, 5_000);
+        std::fs::remove_file(&file).ok();
+        Ok(())
+    }
+
+    /// The repository catalog and the object store load through the env
+    /// layer exactly as the acceptance spawns them: the nested catalog keys
+    /// lowercase into the map, the S3 section nests under `objects.s3`.
+    #[test]
+    fn the_catalog_and_objects_load_from_env() -> SharedResult<()> {
+        let config = aioverload_shared::config::load_with_env::<GithubConnectorConfig, _, _, _>(
+            aioverload_shared::config::ConfigRequest {
+                file: None,
+                env_prefix: "GITHUB_CONNECTOR_",
+                overrides: &[],
+            },
+            [
+                (
+                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__OWNER_REPO",
+                    "octo/platform",
+                ),
+                (
+                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__INSTALLATION",
+                    "42",
+                ),
+                (
+                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__BASE_BRANCH",
+                    "main",
+                ),
+                (
+                    "GITHUB_CONNECTOR_OBJECTS__S3__ENDPOINT",
+                    "http://127.0.0.1:8333",
+                ),
+                ("GITHUB_CONNECTOR_OBJECTS__S3__BUCKET", "artifacts"),
+                ("GITHUB_CONNECTOR_OBJECTS__S3__ACCESS_KEY_ID", "key-id"),
+                (
+                    "GITHUB_CONNECTOR_OBJECTS__S3__SECRET_ACCESS_KEY",
+                    "s3-secret-value",
+                ),
+                ("GITHUB_CONNECTOR_OBJECTS__S3__ALLOW_HTTP", "true"),
+            ],
+        )?;
+        let entry = config
+            .github
+            .repositories
+            .get("platform")
+            .expect("the catalog entry");
+        assert_eq!(entry.owner_repo, "octo/platform");
+        assert_eq!(entry.installation, 42);
+        assert_eq!(entry.base_branch, "main");
+        assert_eq!(entry.owner(), "octo");
+        entry.validate().expect("a valid entry");
+        let s3 = config.objects.s3.as_ref().expect("the s3 section");
+        assert_eq!(s3.bucket, "artifacts");
+        assert_eq!(config.objects.change_set_prefix, "launcher");
+        // the S3 secret never renders
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("s3-secret-value"), "{debug}");
+        // a configured store builds its client at boot
+        config.objects.validate()?;
+        Ok(())
+    }
+
+    /// The snapshot duration is consulted only when the master switch is
+    /// on: disabled or a zeroed duration keeps every snapshot forever.
+    #[test]
+    fn the_snapshot_duration_follows_the_master_switch() {
+        let disabled = RetentionConfig::default();
+        assert_eq!(disabled.snapshot_duration(), None);
+        let enabled = RetentionConfig {
+            enabled: true,
+            ..RetentionConfig::default()
+        };
+        assert_eq!(
+            enabled.snapshot_duration(),
+            Some(chrono::Duration::days(30)),
+            "the enabled policy expires snapshots at now + 30 days"
+        );
+        let zeroed = RetentionConfig {
+            snapshot_days: 0,
+            ..enabled
+        };
+        assert_eq!(
+            zeroed.snapshot_duration(),
+            None,
+            "a duration of 0 keeps snapshots forever"
+        );
+    }
+
+    /// The retention validation bites: a non-positive batch or a zero
+    /// orphan grace fails the boot.
+    #[test]
+    fn retention_validation_bites() {
+        let valid = || {
+            let mut config = GithubConnectorConfig::default();
+            config.events.nats_url = Some("nats://127.0.0.1:4222".to_string());
+            config.db.url = "postgres://127.0.0.1/connectors".to_string();
+            config.guard.iam_url = "http://127.0.0.1:8080".to_string();
+            config.guard.token_public_key = "key".to_string();
+            config.iam.service_token = Some(Secret::new("token"));
+            config.github.app_id = "app".to_string();
+            config.github.installations = "42".to_string();
+            config.github.triage_label = "triage".to_string();
+            config.github.private_key = Some(Secret::new("pem"));
+            config.github.webhook_secret = Some(Secret::new("secret"));
+            config
+        };
+        let mut config = valid();
+        config.retention.batch_size = 0;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("batch_size"), "{error}");
+        let mut config = valid();
+        config.retention.orphan_grace_hours = 0;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("orphan_grace_hours"), "{error}");
+        valid().validate().expect("the defaults validate");
+    }
+
+    /// Catalog validation names the broken entry; the objects section names
+    /// its own rule.
+    #[test]
+    fn catalog_and_objects_validation_bite() {
+        // a minimally valid config, so the catalog rule is the one that bites
+        let valid = || {
+            let mut config = GithubConnectorConfig::default();
+            config.events.nats_url = Some("nats://127.0.0.1:4222".to_string());
+            config.db.url = "postgres://127.0.0.1/connectors".to_string();
+            config.guard.iam_url = "http://127.0.0.1:8080".to_string();
+            config.guard.token_public_key = "key".to_string();
+            config.iam.service_token = Some(Secret::new("token"));
+            config.github.app_id = "app".to_string();
+            config.github.installations = "42".to_string();
+            config.github.triage_label = "triage".to_string();
+            config.github.private_key = Some(Secret::new("pem"));
+            config.github.webhook_secret = Some(Secret::new("secret"));
+            config
+        };
+        let mut config = valid();
+        config.github.repositories.insert(
+            "bad key".to_string(),
+            RepositoryEntry {
+                owner_repo: "octo/platform".to_string(),
+                installation: 42,
+                base_branch: "main".to_string(),
+            },
+        );
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("bad key"), "{error}");
+
+        let mut config = valid();
+        config.github.repositories.insert(
+            "platform".to_string(),
+            RepositoryEntry {
+                owner_repo: "not-a-slug".to_string(),
+                installation: 42,
+                base_branch: "main".to_string(),
+            },
+        );
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("platform"), "{error}");
+        assert!(error.contains("owner/repo"), "{error}");
+
+        // a valid catalog passes
+        let mut config = valid();
+        config.github.repositories.insert(
+            "platform".to_string(),
+            RepositoryEntry {
+                owner_repo: "octo/platform".to_string(),
+                installation: 42,
+                base_branch: "main".to_string(),
+            },
+        );
+        config.validate().expect("a valid catalog");
+
+        for bad in ["owner/", "/repo", "a/b/c", ""] {
+            let entry = RepositoryEntry {
+                owner_repo: bad.to_string(),
+                installation: 42,
+                base_branch: "main".to_string(),
+            };
+            assert!(entry.validate().is_err(), "{bad} is not an owner/repo slug");
+        }
+        let no_installation = RepositoryEntry {
+            owner_repo: "octo/platform".to_string(),
+            installation: 0,
+            base_branch: "main".to_string(),
+        };
+        assert!(no_installation.validate().is_err());
+        let no_branch = RepositoryEntry {
+            owner_repo: "octo/platform".to_string(),
+            installation: 42,
+            base_branch: " ".to_string(),
+        };
+        assert!(no_branch.validate().is_err());
+
+        for bad_prefix in ["", "/abs", "trail/", "a//b", "a/../b"] {
+            let objects = ObjectsConfig {
+                s3: None,
+                change_set_prefix: bad_prefix.to_string(),
+            };
+            assert!(
+                objects.validate().is_err(),
+                "the prefix `{bad_prefix}` is refused"
+            );
+        }
+        // an incomplete S3 section fails at boot, not at the first call
+        let objects = ObjectsConfig {
+            s3: Some(aioverload_shared::objects::ObjectStorageConfig::default()),
+            change_set_prefix: "launcher".to_string(),
+        };
+        assert!(objects.validate().is_err());
     }
 }

@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The snapshot write path of ADR-0027 §5: the handler has always re-put\n-- the object first (the put is idempotent — identical bytes, same key), so\n-- the row never points at missing bytes. A re-execution that recomputes\n-- the identical bytes is the re-adoption path: one row, one object,\n-- refreshed last_used_at. Clearing deleted_at and recomputing expires_at\n-- is the resurrection half: a snapshot tombstoned by a previous retention\n-- pass comes back to life, and a hard-deleted row is recreated by the\n-- insert arm — either way the next sweep sees a live, unexpired row and\n-- never re-deletes the fresh object.\nINSERT INTO github_snapshots (sha256, key, size_bytes, expires_at, created_at, last_used_at)\nVALUES ($1, $2, $3, $4, $5, $5)\nON CONFLICT (sha256) DO UPDATE\nSET last_used_at = $5,\n    deleted_at = NULL,\n    expires_at = $4\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Int8",
+        "Timestamptz",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f184bf5e6878af93f2566e2a57554dd9705bf25d34081c742deecb25fbc1def4"
+}
