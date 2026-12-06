@@ -45,7 +45,7 @@ pub struct EnvNames {
 
 impl EnvNames {
     /// Computes the names for one run/environment pair.
-    fn of(run_id: Uuid, env_id: Uuid) -> Self {
+    pub fn of(run_id: Uuid, env_id: Uuid) -> Self {
         let hex = env_id.simple();
         EnvNames {
             container: format!("aioverload-run-{run_id}-{hex}-toolset-shell"),
@@ -533,6 +533,7 @@ pub async fn boot_real_harness(
         store.clone(),
         bus.clone(),
         Some(aioverload_harness::session::RolloutLog::new(local)),
+        aioverload_harness::EventsQuotaConfig::default(),
     ));
 
     let catalog = aioverload_harness::tools::ToolCatalog::load_committed()?;
@@ -673,14 +674,17 @@ fn launcher_guard(
 }
 
 /// Builds the launcher daemon over its configuration and serves the guarded
-/// router plus the NATS command face.
+/// router plus the NATS command face. `artifacts_prefix` is the object-store
+/// key prefix of the artifact sink — the factory vertical passes `launcher`
+/// so the connector's change-set prefix rule (`<prefix>/runs/`) matches.
 pub async fn boot_launcher(
     launcher_config: aioverload_launcher::config::LauncherConfig,
     launcher_store: aioverload_launcher::state::Store,
     iam_base: &str,
     signing_public: &str,
     datastores: &Datastores,
-    object_store: Arc<aioverload_shared::object_store::memory::InMemory>,
+    object_store: Arc<dyn aioverload_shared::object_store::ObjectStore>,
+    artifacts_prefix: &str,
 ) -> TestResult<(
     String,
     tokio::task::JoinHandle<TestResult<()>>,
@@ -705,7 +709,7 @@ pub async fn boot_launcher(
         aioverload_launcher::launch::LauncherEvents::connected(bus.clone()),
         Some(aioverload_launcher::artifacts::Artifacts::new(
             object_store,
-            "test",
+            artifacts_prefix,
         )),
     );
     let (schema, policies) = aioverload_launcher::guard::committed_cedar()?;
@@ -1281,6 +1285,7 @@ pub async fn boot_integrated_stack(
         &iam.signing_public,
         &datastores,
         object_store.clone(),
+        "test",
     )
     .await?;
 
@@ -1317,5 +1322,823 @@ pub async fn boot_integrated_stack(
             command_task,
             unit_task(iam.iam_server),
         ],
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The factory vertical (ADR-0026 §9): the whole Story → PR loop on the real
+// stack — the REAL github-connector binary and the simulated GitHub join the
+// integrated stack, the object store is a real SeaweedFS container shared by
+// the launcher and the connector (the hand-off buffer of ADR-0026 §3), and
+// the fake model scripts the implementer's tool calls. Only the model
+// endpoint and the vendor API are doubled.
+// ---------------------------------------------------------------------------
+
+use super::github_sim;
+
+/// The webhook secret of the factory stack (the sim's deliveries).
+pub const FACTORY_WEBHOOK_SECRET: &str = "It's a Secret to Everybody";
+/// The configured GitHub App installation id of the factory stack.
+pub const FACTORY_INSTALLATION: u64 = 42;
+/// The catalog key of the test repository (the Story's `target_repo`).
+pub const FACTORY_CATALOG_KEY: &str = "platform";
+/// The repository the catalog entry resolves to on the sim.
+pub const FACTORY_REPOSITORY: &str = "octo/platform";
+/// The S3 secret of the factory stack (hunted by the hygiene proof).
+pub const FACTORY_S3_SECRET: &str = "test-s3-secret";
+/// The analysis proposal the fake model answers to every refinement call.
+pub const FACTORY_PROPOSAL: &str =
+    "add the retry loop around the flaky call and cover it with a timing test";
+
+/// One scripted tool call of the implement turn.
+#[derive(Debug, Clone)]
+pub struct ImplementCall {
+    /// The tool name (`exec`, `read_file`, `write_file`).
+    pub name: String,
+    /// The tool arguments.
+    pub arguments: Value,
+}
+
+/// One scripted implement turn: the tool calls in order, then the final
+/// assistant text. The fake model answers the turn's first call with
+/// `calls[0]`, the call after k tool results with `calls[k]`, and the call
+/// after the last result with `text` — deterministic, one script per
+/// implementation run, consumed in order.
+#[derive(Debug, Clone)]
+pub struct ImplementScript {
+    /// The tool calls, in order.
+    pub calls: Vec<ImplementCall>,
+    /// The final assistant text.
+    pub text: String,
+}
+
+impl ImplementScript {
+    /// One exec call running `script` under `sh -c`, then `text`.
+    pub fn exec(script: &str, text: &str) -> Self {
+        ImplementScript {
+            calls: vec![ImplementCall {
+                name: "exec".to_string(),
+                arguments: json!({ "cmd": ["sh", "-c", script] }),
+            }],
+            text: text.to_string(),
+        }
+    }
+
+    /// The implement turn of a change-set: one exec that first reports the
+    /// seeded workspace root and the pristine `.aioverload/base` copy (the
+    /// seed proof — the tool result rides into the recorded requests), then
+    /// writes the files and the change-set manifest.
+    pub fn change_set(files: &[(&str, &str)], deletions: &[&str]) -> Self {
+        let mut script = String::from(
+            "set -e\necho '=== seeded workspace ==='\ncat src/main.rs\necho '=== pristine base ==='\ncat .aioverload/base/src/main.rs\nmkdir -p .aioverload\n",
+        );
+        for (path, content) in files {
+            if let Some((parent, _)) = path.rsplit_once('/') {
+                script.push_str(&format!("mkdir -p '{parent}'\n"));
+            }
+            script.push_str(&format!(
+                "cat > '{path}' <<'AIO_FACTORY_EOF'\n{content}AIO_FACTORY_EOF\n"
+            ));
+        }
+        let manifest = json!({
+            "changed": files.iter().map(|(path, _)| path).collect::<Vec<_>>(),
+            "deleted": deletions,
+        });
+        script.push_str(&format!(
+            "cat > .aioverload/changes.json <<'AIO_FACTORY_EOF'\n{}\nAIO_FACTORY_EOF\n",
+            serde_json::to_string(&manifest).expect("the manifest serializes")
+        ));
+        ImplementScript::exec(&script, "the implementation is complete")
+    }
+}
+
+/// The fake model's shared state for the factory vertical.
+pub struct FactoryModelState {
+    /// The model name.
+    pub model: String,
+    /// The call counter.
+    pub calls: std::sync::atomic::AtomicUsize,
+    /// The recorded request bodies.
+    pub requests: std::sync::Mutex<Vec<Value>>,
+    /// The opt-in response gate (the panic/cancel proofs hold a run open).
+    gate: tokio::sync::watch::Sender<bool>,
+    /// The analysis answer (every tool-less call).
+    proposal: String,
+    /// The queued implement turns, consumed in order.
+    scripts: std::sync::Mutex<std::collections::VecDeque<ImplementScript>>,
+    /// The active implement turn.
+    current: std::sync::Mutex<Option<ImplementScript>>,
+}
+
+/// The fake model of the factory vertical: the analysis calls (no tools)
+/// get the proposal text; the implement calls (the story-implementer
+/// profile's tools ride the request) drive the queued [`ImplementScript`]s.
+pub struct FactoryModel {
+    /// The base URL.
+    pub base: String,
+    /// The serve task.
+    pub task: tokio::task::JoinHandle<()>,
+    /// The shared state.
+    pub state: Arc<FactoryModelState>,
+}
+
+impl FactoryModel {
+    /// Boots the endpoint on an ephemeral port.
+    pub async fn start(model: &str, proposal: &str) -> TestResult<Self> {
+        let (gate, _rx) = tokio::sync::watch::channel(false);
+        let state = Arc::new(FactoryModelState {
+            model: model.to_string(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            requests: std::sync::Mutex::new(Vec::new()),
+            gate,
+            proposal: proposal.to_string(),
+            scripts: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            current: std::sync::Mutex::new(None),
+        });
+        let route_state = state.clone();
+        let app = axum::Router::new().route(
+            "/responses",
+            axum::routing::post(move |body: String| {
+                let state = route_state.clone();
+                async move { factory_sse_response(&state, &body).await }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok(FactoryModel {
+            base: format!("http://{addr}"),
+            task,
+            state,
+        })
+    }
+
+    /// The bodies of every model request, in order.
+    pub fn requests(&self) -> Vec<Value> {
+        self.state.requests.lock().expect("the requests").clone()
+    }
+
+    /// Arms the response gate: every subsequent model call is recorded but
+    /// its response is HELD — the run depending on it stays open.
+    pub fn arm(&self) {
+        self.state.gate.send_replace(true);
+    }
+
+    /// Releases the gate.
+    pub fn release(&self) {
+        self.state.gate.send_replace(false);
+    }
+
+    /// Queues one implement turn.
+    pub fn push_script(&self, script: ImplementScript) {
+        self.state
+            .scripts
+            .lock()
+            .expect("the scripts")
+            .push_back(script);
+    }
+}
+
+/// The assistant message item of the Responses API.
+fn factory_message(text: &str) -> Value {
+    json!({
+        "type": "message",
+        "id": "msg_factory_1",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{ "type": "output_text", "text": text, "annotations": [] }],
+    })
+}
+
+/// The Responses-API SSE answer of the factory model.
+async fn factory_sse_response(state: &FactoryModelState, body: &str) -> axum::response::Response {
+    let request: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+    state
+        .requests
+        .lock()
+        .expect("the requests")
+        .push(request.clone());
+    state
+        .calls
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    // the opt-in gate: while armed, the response is held (the request and
+    // the counter above are recorded unchanged)
+    let mut gate = state.gate.subscribe();
+    while *gate.borrow() {
+        if gate.changed().await.is_err() {
+            break;
+        }
+    }
+    let has_tools = request["tools"]
+        .as_array()
+        .is_some_and(|tools| !tools.is_empty());
+    let item = if !has_tools {
+        factory_message(&state.proposal)
+    } else {
+        let rounds = request["input"]
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|item| item["type"] == "function_call_output")
+                    .count()
+            })
+            .unwrap_or(0);
+        if rounds == 0 {
+            let script = state
+                .scripts
+                .lock()
+                .expect("the scripts")
+                .pop_front()
+                .expect("an implement script is queued for every implement run");
+            let first = script.calls.first().cloned();
+            *state.current.lock().expect("the current script") = Some(script);
+            match first {
+                Some(call) => json!({
+                    "type": "function_call",
+                    "id": "fc_factory_0",
+                    "call_id": "call-factory-0",
+                    "name": call.name,
+                    "arguments": call.arguments.to_string(),
+                }),
+                None => {
+                    let text = state
+                        .current
+                        .lock()
+                        .expect("the current script")
+                        .as_ref()
+                        .expect("the script was just stored")
+                        .text
+                        .clone();
+                    factory_message(&text)
+                }
+            }
+        } else {
+            let current = state.current.lock().expect("the current script");
+            let script = current.as_ref().expect("an implement turn is active");
+            if rounds < script.calls.len() {
+                json!({
+                    "type": "function_call",
+                    "id": format!("fc_factory_{rounds}"),
+                    "call_id": format!("call-factory-{rounds}"),
+                    "name": script.calls[rounds].name,
+                    "arguments": script.calls[rounds].arguments.to_string(),
+                })
+            } else {
+                factory_message(&script.text)
+            }
+        }
+    };
+    let item_done = json!({
+        "type": "response.output_item.done",
+        "output_index": 0,
+        "item": item,
+    })
+    .to_string();
+    let terminal = json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_factory",
+            "object": "response",
+            "created_at": 1_700_000_000,
+            "status": "completed",
+            "model": state.model,
+            "output": [item],
+            "usage": { "input_tokens": 1, "output_tokens": 1, "total_tokens": 2 },
+        },
+    })
+    .to_string();
+    sse_frames(vec![item_done, terminal])
+}
+
+/// The shared object store of the factory stack: a real SeaweedFS container
+/// (the platform's default backend) with the test bucket created, plus the
+/// client the launcher and the assertions use.
+pub struct FactoryObjects {
+    /// The S3 endpoint (`http://127.0.0.1:<port>`).
+    pub endpoint: String,
+    /// The bucket.
+    pub bucket: String,
+    /// The client.
+    pub client: Arc<dyn aioverload_shared::object_store::ObjectStore>,
+}
+
+/// Boots the SeaweedFS container (tracked in `started` for the Drop guard)
+/// and creates the test bucket.
+async fn boot_factory_objects(
+    docker: &bollard::Docker,
+    started: &mut Vec<Container>,
+) -> TestResult<FactoryObjects> {
+    let suffix = Uuid::now_v7().simple().to_string();
+    let container = start_container(
+        docker,
+        &format!("workitems-factory-s3-{}", &suffix[suffix.len() - 12..]),
+        "chrislusf/seaweedfs:4.54",
+        "8333/tcp",
+        vec![],
+        vec![
+            "server".to_string(),
+            "-dir=/data".to_string(),
+            "-s3".to_string(),
+            "-s3.port=8333".to_string(),
+        ],
+    )
+    .await?;
+    let endpoint = format!("http://127.0.0.1:{}", container.port);
+    let bucket = "artifacts".to_string();
+    // the container answers before it serves: poll the bucket creation
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let created = reqwest::Client::new()
+            .put(format!("{endpoint}/{bucket}"))
+            .send()
+            .await;
+        if let Ok(response) = &created
+            && response.status().is_success()
+        {
+            break;
+        }
+        if attempt > 60 {
+            return Err(format!(
+                "the SeaweedFS bucket was never created: {:?}",
+                created.map(|r| r.status())
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let config = aioverload_shared::objects::ObjectStorageConfig {
+        endpoint: Some(endpoint.clone()),
+        bucket: bucket.clone(),
+        region: None,
+        access_key_id: "test-key-id".to_string(),
+        secret_access_key: FACTORY_S3_SECRET.to_string(),
+        allow_http: true,
+        sse_kms_key_id: None,
+    };
+    let client: Arc<dyn aioverload_shared::object_store::ObjectStore> = Arc::new(config.client()?);
+    started.push(container);
+    Ok(FactoryObjects {
+        endpoint,
+        bucket,
+        client,
+    })
+}
+
+/// Locates the github-connector binary, building it once when missing (the
+/// workitems test build does not produce it; the committed sqlx cache makes
+/// the build offline-capable).
+fn connector_binary() -> TestResult<std::path::PathBuf> {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let name = if cfg!(windows) {
+        "github-connector.exe"
+    } else {
+        "github-connector"
+    };
+    let target = std::env::var("CARGO_TARGET_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| root.join("target"));
+    let path = target.join("debug").join(name);
+    if path.exists() {
+        return Ok(path);
+    }
+    let status = std::process::Command::new(env!("CARGO"))
+        .args([
+            "build",
+            "-p",
+            "aioverload-connectors",
+            "--bin",
+            "github-connector",
+        ])
+        .env("SQLX_OFFLINE", "true")
+        .current_dir(&root)
+        .status()?;
+    if !status.success() {
+        return Err(format!("building the github-connector binary failed: {status}").into());
+    }
+    if !path.exists() {
+        return Err(format!(
+            "the github-connector binary is missing at {}",
+            path.display()
+        )
+        .into());
+    }
+    Ok(path)
+}
+
+/// The github-connector process of the factory stack (kill -9 semantics,
+/// mirroring the connectors suite's ConnectorProc).
+pub struct FactoryConnector {
+    /// The child.
+    child: tokio::process::Child,
+    /// The base URL of its HTTP ingress.
+    pub base: String,
+    /// The stderr buffer, for diagnostics and the secret scan.
+    stderr: Arc<std::sync::Mutex<String>>,
+}
+
+impl FactoryConnector {
+    /// Spawns the connector against the factory stack and waits for its
+    /// health probe: the sim as the vendor API, the catalog entry
+    /// `platform → octo/platform`, the shared SeaweedFS as the object store.
+    async fn spawn(
+        datastores: &Datastores,
+        iam_base: &str,
+        signing_public: &str,
+        sim_base: &str,
+        service_token: &str,
+        objects: &FactoryObjects,
+    ) -> TestResult<Self> {
+        let binary = connector_binary()?;
+        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = probe.local_addr()?.port();
+        drop(probe);
+        let bind = format!("127.0.0.1:{port}");
+        let mut child = tokio::process::Command::new(binary)
+            .arg("--log-level")
+            .arg("debug")
+            .env("GITHUB_CONNECTOR_DB__URL", &datastores.connectors_db_url)
+            .env("GITHUB_CONNECTOR_EVENTS__NATS_URL", &datastores.nats_url)
+            .env("GITHUB_CONNECTOR_GUARD__IAM_URL", iam_base)
+            .env("GITHUB_CONNECTOR_GUARD__TOKEN_PUBLIC_KEY", signing_public)
+            .env("GITHUB_CONNECTOR_IAM__SERVICE_TOKEN", service_token)
+            .env("GITHUB_CONNECTOR_GITHUB__APP_ID", github_sim::SIM_APP_ID)
+            .env(
+                "GITHUB_CONNECTOR_GITHUB__INSTALLATIONS",
+                FACTORY_INSTALLATION.to_string(),
+            )
+            .env("GITHUB_CONNECTOR_GITHUB__TRIAGE_LABEL", "triage")
+            .env("GITHUB_CONNECTOR_GITHUB__API_BASE", sim_base)
+            .env(
+                "GITHUB_CONNECTOR_GITHUB__PRIVATE_KEY",
+                github_sim::SIM_APP_KEY_PEM,
+            )
+            .env(
+                "GITHUB_CONNECTOR_GITHUB__WEBHOOK_SECRET",
+                FACTORY_WEBHOOK_SECRET,
+            )
+            .env(
+                "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__OWNER_REPO",
+                FACTORY_REPOSITORY,
+            )
+            .env(
+                "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__INSTALLATION",
+                FACTORY_INSTALLATION.to_string(),
+            )
+            .env(
+                "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__BASE_BRANCH",
+                "main",
+            )
+            .env("GITHUB_CONNECTOR_JOURNAL__LEASE_MS", "45000")
+            .env("GITHUB_CONNECTOR_OBJECTS__S3__ENDPOINT", &objects.endpoint)
+            .env("GITHUB_CONNECTOR_OBJECTS__S3__BUCKET", &objects.bucket)
+            .env("GITHUB_CONNECTOR_OBJECTS__S3__ACCESS_KEY_ID", "test-key-id")
+            .env(
+                "GITHUB_CONNECTOR_OBJECTS__S3__SECRET_ACCESS_KEY",
+                FACTORY_S3_SECRET,
+            )
+            .env("GITHUB_CONNECTOR_OBJECTS__S3__ALLOW_HTTP", "true")
+            .env("GITHUB_CONNECTOR_HTTP__BIND", &bind)
+            .env("RUST_LOG", "info")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        let stderr_pipe = child.stderr.take().expect("stderr is piped");
+        let stdout_pipe = child.stdout.take().expect("stdout is piped");
+        let stderr = Arc::new(std::sync::Mutex::new(String::new()));
+        for pipe in [
+            Box::new(stderr_pipe) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
+            Box::new(stdout_pipe),
+        ] {
+            let stderr_buf = stderr.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncBufReadExt;
+                let mut lines = tokio::io::BufReader::new(pipe).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let mut buf = stderr_buf.lock().unwrap_or_else(|p| p.into_inner());
+                    buf.push_str(&line);
+                    buf.push('\n');
+                }
+            });
+        }
+        let connector = FactoryConnector {
+            child,
+            base: format!("http://{bind}"),
+            stderr,
+        };
+        connector.wait_healthy().await.map_err(|e| {
+            let logs = connector
+                .stderr
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            format!("{e}; the connector logs:\n{logs}")
+        })?;
+        Ok(connector)
+    }
+
+    /// Polls the health probe until the connector answers.
+    async fn wait_healthy(&self) -> TestResult<()> {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            if let Ok(response) = reqwest::Client::new()
+                .get(format!("{}/healthz", self.base))
+                .send()
+                .await
+                && response.status().is_success()
+            {
+                return Ok(());
+            }
+            if attempt > 100 {
+                return Err("the connector never became healthy".into());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    /// The captured stderr, for diagnostics and the secret scan.
+    pub fn logs(&self) -> String {
+        self.stderr
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+}
+
+impl Drop for FactoryConnector {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
+    }
+}
+
+/// Rebuilds the launcher's NATS command face over the same store and
+/// configuration (the F10 barrier: the face is aborted before the
+/// implementation starts, so the agent step's run create pends in the
+/// stream until the respawn consumes it — never a race against the seed).
+pub async fn respawn_launcher_command_face(
+    launcher_config: &aioverload_launcher::config::LauncherConfig,
+    launcher_store: &aioverload_launcher::state::Store,
+    iam_base: &str,
+    signing_public: &str,
+    datastores: &Datastores,
+    object_store: Arc<dyn aioverload_shared::object_store::ObjectStore>,
+    artifacts_prefix: &str,
+) -> TestResult<tokio::task::JoinHandle<()>> {
+    let registry =
+        aioverload_launcher::config::HarnessRegistry::assemble(&launcher_config.catalog)?;
+    let bus = EventBus::connect(datastores.service_bus_options()?).await?;
+    let read_timeouts = (Duration::from_secs(2), Duration::from_secs(5));
+    let iam_client =
+        aioverload_launcher::IamClient::new(iam_base, read_timeouts.0, read_timeouts.1)?;
+    let launcher = aioverload_launcher::launch::Launcher::new(
+        launcher_store.clone(),
+        iam_client,
+        registry,
+        Arc::new(launcher_config.clone()),
+        aioverload_launcher::launch::LauncherEvents::connected(bus.clone()),
+        Some(aioverload_launcher::artifacts::Artifacts::new(
+            object_store,
+            artifacts_prefix,
+        )),
+    );
+    let (schema, policies) = aioverload_launcher::guard::committed_cedar()?;
+    let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
+    policy_store.reload(&schema, &policies)?;
+    let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
+    let command_guard = Arc::new(aioverload_launcher::commands::assemble_guard(
+        aioverload_launcher::guard::TokenVerifier::from_public_key(signing_public)?,
+        aioverload_launcher::guard::IamDelegationSource::new(
+            iam_base,
+            read_timeouts.0,
+            read_timeouts.1,
+        )?,
+        authorizer,
+        aioverload_iam::audit::AuditPublisher::new(
+            bus.clone(),
+            aioverload_launcher::guard::SERVICE,
+        ),
+        launcher_store.clone(),
+        aioverload_launcher::commands::ReplyPublisher::new(
+            bus.clone(),
+            aioverload_launcher::guard::SERVICE,
+        ),
+        aioverload_launcher::guard::SERVICE,
+    ));
+    let handler = Arc::new(aioverload_launcher::commands::CommandHandler::new(
+        launcher,
+        launcher_config.sandbox.service_token.clone(),
+        aioverload_launcher::commands::ReplyPublisher::new(
+            bus.clone(),
+            aioverload_launcher::guard::SERVICE,
+        ),
+    ));
+    let command_task = aioverload_launcher::commands::serve_durable(
+        command_guard,
+        handler,
+        bus,
+        &launcher_config.commands.stream,
+        &launcher_config.commands.durable,
+    )
+    .await?;
+    Ok(command_task)
+}
+
+/// The whole REAL factory stack: the integrated stack (Postgres, NATS, iam,
+/// sandbox, harness, launcher), the real github-connector binary, the
+/// simulated GitHub and the shared SeaweedFS object store.
+pub struct FactoryStack {
+    /// The integrated stack (its Drop guard cleans the environments and the
+    /// infrastructure containers, SeaweedFS included).
+    pub stack: IntegratedStack,
+    /// The github-connector process.
+    pub connector: FactoryConnector,
+    /// The simulated GitHub.
+    pub sim: github_sim::GithubSim,
+    /// The shared object store.
+    pub objects: FactoryObjects,
+    /// The launcher's NATS command face (abortable — the F10 barrier).
+    pub launcher_command: tokio::task::JoinHandle<()>,
+    /// The launcher configuration (the command-face respawn).
+    pub launcher_config: aioverload_launcher::config::LauncherConfig,
+    /// The datastore coordinates (the command-face respawn).
+    pub datastores: Datastores,
+}
+
+impl FactoryStack {
+    /// The launcher's artifacts prefix — the connector's change-set prefix
+    /// rule reads `<prefix>/runs/`.
+    pub const ARTIFACTS_PREFIX: &'static str = "launcher";
+
+    /// Aborts the launcher's NATS command face: a run create published
+    /// afterwards pends in the stream until [`Self::resume_launcher_commands`].
+    pub fn pause_launcher_commands(&self) {
+        self.launcher_command.abort();
+    }
+
+    /// Respawns the launcher's NATS command face: the pended creates are
+    /// consumed from the durable.
+    pub async fn resume_launcher_commands(&mut self) -> TestResult<()> {
+        self.launcher_command = respawn_launcher_command_face(
+            &self.launcher_config,
+            &self.stack.launcher_store,
+            &self.stack.iam_base,
+            &self.stack.signing_public,
+            &self.datastores,
+            self.objects.client.clone(),
+            Self::ARTIFACTS_PREFIX,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Tears the stack down (the Drop guards do the work), then asserts
+    /// every run environment it created is gone from the engine.
+    pub async fn teardown_asserting_no_envs(self) -> TestResult<()> {
+        let envs = self.stack.run_env_names().await?;
+        let docker = self.stack.docker.clone();
+        drop(self);
+        assert_envs_gone(&docker, &envs).await;
+        Ok(())
+    }
+}
+
+impl Drop for FactoryStack {
+    fn drop(&mut self) {
+        // the command face stops first; the connector process and the sim
+        // drop with the struct (the connector's Drop kills the child); the
+        // integrated stack's Drop guard cleans the environments and every
+        // infrastructure container, SeaweedFS included
+        self.launcher_command.abort();
+    }
+}
+
+/// Boots the whole REAL factory stack.
+pub async fn boot_factory_stack(
+    docker: &bollard::Docker,
+    model: &FactoryModel,
+) -> TestResult<FactoryStack> {
+    let mut started = Vec::new();
+    let datastores = boot_datastores(docker, &mut started).await?;
+    let iam = boot_iam(&datastores).await?;
+    let (sandbox, sandbox_command_task) = boot_real_sandbox(&iam, &datastores).await?;
+    let integrated_model = IntegratedModel {
+        base_url: model.base.clone(),
+        profile_id: "factory".to_string(),
+        model: model.state.model.clone(),
+    };
+    let (harness, _harness_store, harness_command_task) =
+        boot_real_harness(&iam, &datastores, &sandbox.base, &integrated_model).await?;
+
+    let launcher_pool = aioverload_launcher::state::connect(&datastores.launcher_db_url).await?;
+    aioverload_launcher::state::migrate(&launcher_pool).await?;
+    let launcher_store = aioverload_launcher::state::Store::new(launcher_pool.clone());
+    let objects = boot_factory_objects(docker, &mut started).await?;
+
+    let mut launcher_config = test_config(
+        &iam.iam_base,
+        &datastores.nats_url,
+        &sandbox.base,
+        &harness.base,
+        &iam.signing_public,
+        &datastores.launcher_db_url,
+    );
+    launcher_config.sandbox.service_token = Some(iam.admin.token.clone());
+    for name in ["ours", "github-triage", "story-analyst"] {
+        let profile = launcher_config.profiles.get_mut(name).expect("the profile");
+        profile.provider_profile = Some(integrated_model.profile_id.clone());
+        profile.model = Some(integrated_model.model.clone());
+    }
+    // the story-implementation definition's agent step names the
+    // `story-implementer` profile — the implementer's tools (ADR-0026 §2)
+    let mut implementer = aioverload_launcher::config::HarnessProfile {
+        provider_profile: Some(integrated_model.profile_id.clone()),
+        model: Some(integrated_model.model.clone()),
+        tools: vec![
+            "exec".to_string(),
+            "read_file".to_string(),
+            "write_file".to_string(),
+        ],
+        ..aioverload_launcher::config::HarnessProfile::default()
+    };
+    implementer.manifest.toolsets = vec!["shell".to_string()];
+    launcher_config
+        .profiles
+        .insert("story-implementer".to_string(), implementer);
+    let (launcher_base, daemon, launcher_command) = boot_launcher(
+        launcher_config.clone(),
+        launcher_store.clone(),
+        &iam.iam_base,
+        &iam.signing_public,
+        &datastores,
+        objects.client.clone(),
+        FactoryStack::ARTIFACTS_PREFIX,
+    )
+    .await?;
+
+    // the simulated GitHub and the REAL connector binary
+    let sim = github_sim::GithubSim::spawn().await?;
+    sim.state
+        .installations
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(FACTORY_INSTALLATION);
+    let bus = EventBus::connect(datastores.service_bus_options()?).await?;
+    let workflows_pool = sqlx::PgPool::connect(&datastores.workflows_db_url).await?;
+    let workitems_pool = sqlx::PgPool::connect(&datastores.workitems_db_url).await?;
+    let stack = IntegratedStack {
+        iam_base: iam.iam_base.clone(),
+        admin: iam.admin,
+        launcher_base,
+        sandbox_base: sandbox.base,
+        harness_base: harness.base,
+        docker: docker.clone(),
+        containers: started,
+        launcher_store,
+        launcher_pool,
+        workflows_pool,
+        workitems_pool,
+        nats_url: datastores.nats_url.clone(),
+        bus,
+        signing_public: iam.signing_public.clone(),
+        launcher_db_url: datastores.launcher_db_url.clone(),
+        workflows_db_url: datastores.workflows_db_url.clone(),
+        workitems_db_url: datastores.workitems_db_url.clone(),
+        connectors_db_url: datastores.connectors_db_url.clone(),
+        iam_pool: iam.iam_pool,
+        authority: iam.authority,
+        tasks: vec![
+            unit_task(sandbox.task),
+            sandbox_command_task,
+            unit_task(harness.task),
+            harness_command_task,
+            unit_task(daemon),
+            unit_task(iam.iam_server),
+        ],
+    };
+    let connector_token = stack
+        .create_machine("github-connector", &["events.sandbox"])
+        .await?;
+    let connector = FactoryConnector::spawn(
+        &datastores,
+        &stack.iam_base,
+        &stack.signing_public,
+        &sim.base,
+        &connector_token,
+        &objects,
+    )
+    .await?;
+    Ok(FactoryStack {
+        stack,
+        connector,
+        sim,
+        objects,
+        launcher_command,
+        launcher_config,
+        datastores,
     })
 }

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Whether the Story's cancel chain already produced an executed-but-Err'd\n-- cancel (journaled Final — ADR-0026 §7): the drive re-publishes with a\n-- FRESH envelope then; the deterministic envelope covers first attempts,\n-- transport retries and recorded-Ok replays only.\nSELECT cancel_failed_at IS NOT NULL AS answered_err FROM work_items WHERE id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "answered_err",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9712e71b4dc5911e1a916ead270e66a70a7552cbe76b0140e8493b53ad551d37"
+}

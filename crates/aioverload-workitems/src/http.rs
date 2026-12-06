@@ -24,13 +24,12 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::contracts::{
-    Activity, AssignItemRequest, CreateItemRequest, DecideRequest, EditItemRequest, Proposal,
-    ReparentRequest, TransitionRequest, WorkItem,
+    Activity, AssignItemRequest, CreateItemRequest, DecideRequest, EditItemRequest,
+    ImplementationAttempt, Proposal, ReparentRequest, TransitionRequest, WorkItem,
 };
 use crate::guard::{GuardState, guard_middleware};
 use crate::ops::{OpError, Ops};
@@ -88,7 +87,8 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// The item detail: the item, its proposals and its activity.
+/// The item detail: the item, its proposals, its activity and its
+/// implementation attempts.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, ToSchema)]
 pub struct ItemDetail {
     /// The item.
@@ -97,6 +97,9 @@ pub struct ItemDetail {
     pub proposals: Vec<Proposal>,
     /// Its activity history.
     pub activity: Vec<Activity>,
+    /// Its implementation attempts — visible from decide time, the PR
+    /// fields null while in flight.
+    pub attempts: Vec<ImplementationAttempt>,
 }
 
 /// Creates a work item.
@@ -158,11 +161,13 @@ async fn read_item(
     State(state): State<Arc<AppState>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<ItemDetail>, ApiError> {
-    let (item, proposals, activity) = state.ops.item_detail(id).await.map_err(ApiError::from)?;
+    let (item, proposals, activity, attempts) =
+        state.ops.item_detail(id).await.map_err(ApiError::from)?;
     Ok(Json(ItemDetail {
         item,
         proposals,
         activity,
+        attempts,
     }))
 }
 
@@ -286,9 +291,12 @@ async fn assign_item(
     Ok(Json(item))
 }
 
-/// Decides a proposal: approve → `done`, reject → `ready`. The caller must
-/// be a **human** AND the reporter owner or org-admin (ADR-0025 §7) — a
-/// machine reporter, a machine admin and the assigned agent are all refused.
+/// Decides a proposal (ADR-0026 §1): at `in_review`, approve starts the
+/// implementation and reject returns to `ready`; at `pr_review`, approve
+/// marks the Story `done` and reject — with the required review comment —
+/// starts a new implementation attempt. The caller must be a **human** AND
+/// the reporter owner or org-admin (ADR-0025 §7) — a machine reporter, a
+/// machine admin and the assigned agent are all refused.
 #[utoipa::path(
     post,
     path = "/v0/items/{id}/decide",
@@ -298,9 +306,10 @@ async fn assign_item(
     request_body = DecideRequest,
     responses(
         (status = 200, description = "The decision was recorded", body = WorkItem),
+        (status = 400, description = "A missing target_repo, or a missing review comment on a pr_review rejection", body = ErrorDto),
         (status = 403, description = "Denied by the guard, or the caller is not a human", body = ErrorDto),
         (status = 404, description = "No such item", body = ErrorDto),
-        (status = 409, description = "The item is not in review, or a conflicting decision stands", body = ErrorDto),
+        (status = 409, description = "The item is not decidable in its current status, or a conflicting decision stands", body = ErrorDto),
     ),
     extensions(
         ("x-aioverload-contract" = json!({
@@ -389,10 +398,4 @@ pub fn router(state: Arc<AppState>, guard: Arc<GuardState>) -> Router {
             guard_middleware,
         ))
         .with_state(state)
-}
-
-/// The value of an item detail, for the NATS face's parity.
-#[must_use]
-pub fn item_detail_value(item: &WorkItem, proposals: &[Proposal], activity: &[Activity]) -> Value {
-    serde_json::json!({ "item": item, "proposals": proposals, "activity": activity })
 }

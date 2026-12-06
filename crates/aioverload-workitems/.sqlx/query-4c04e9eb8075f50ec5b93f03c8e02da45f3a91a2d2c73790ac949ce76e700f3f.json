@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Settle a cancelled Story's cancel chain (ADR-0026 §7 review follow-up):\n-- every recorded execution is authoritatively terminal (or its cancel\n-- answered Ok — terminal per the contract). Atomic first-writer-wins: only\n-- the winner writes the one `cancel_settled` activity, in the same\n-- transaction; concurrent reconciliations never duplicate it.\nUPDATE work_items SET cancel_settled_at = now()\nWHERE id = $1 AND status = 'cancelled' AND cancel_settled_at IS NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4c04e9eb8075f50ec5b93f03c8e02da45f3a91a2d2c73790ac949ce76e700f3f"
+}

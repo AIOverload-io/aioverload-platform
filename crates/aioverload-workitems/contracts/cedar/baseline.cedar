@@ -2,7 +2,7 @@
 @id("workflows.action.invoke")
 permit(principal,
     action == AiOverload::Action::"workflows.action.invoke",
-    resource is AiOverload::StoryProposal);
+    resource is AiOverload::WorkItemEffect);
 
 // workitems.items.assign
 @id("workitems.items.assign")

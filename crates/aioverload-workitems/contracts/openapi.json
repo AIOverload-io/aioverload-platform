@@ -247,7 +247,7 @@
         "tags": [
           "items"
         ],
-        "summary": "Decides a proposal: approve → `done`, reject → `ready`. The caller must\nbe a **human** AND the reporter owner or org-admin (ADR-0025 §7) — a\nmachine reporter, a machine admin and the assigned agent are all refused.",
+        "summary": "Decides a proposal (ADR-0026 §1): at `in_review`, approve starts the\nimplementation and reject returns to `ready`; at `pr_review`, approve\nmarks the Story `done` and reject — with the required review comment —\nstarts a new implementation attempt. The caller must be a **human** AND\nthe reporter owner or org-admin (ADR-0025 §7) — a machine reporter, a\nmachine admin and the assigned agent are all refused.",
         "operationId": "decide_item",
         "parameters": [
           {
@@ -282,6 +282,16 @@
               }
             }
           },
+          "400": {
+            "description": "A missing target_repo, or a missing review comment on a pr_review rejection",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
           "403": {
             "description": "Denied by the guard, or the caller is not a human",
             "content": {
@@ -303,7 +313,7 @@
             }
           },
           "409": {
-            "description": "The item is not in review, or a conflicting decision stands",
+            "description": "The item is not decidable in its current status, or a conflicting decision stands",
             "content": {
               "application/json": {
                 "schema": {
@@ -694,6 +704,13 @@
             "format": "uuid",
             "description": "The parent item (required for a story, forbidden for an epic)."
           },
+          "target_repo": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider-neutral repository catalog key the implementation\ntargets (ADR-0026 §4) — an opaque key, never a URL."
+          },
           "title": {
             "type": "string",
             "description": "The title."
@@ -704,20 +721,43 @@
           }
         }
       },
+      "CurrentPr": {
+        "type": "object",
+        "description": "The provider-neutral pull-request reference of a completed\nimplementation attempt (ADR-0026 §6): an opaque provider tag, the URL\nand the provider's own reference — workitems never interprets them.",
+        "required": [
+          "provider",
+          "url",
+          "ref"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string",
+            "description": "The opaque provider tag — the publishing connector's id."
+          },
+          "ref": {
+            "type": "string",
+            "description": "The opaque provider reference (e.g. the PR number as text)."
+          },
+          "url": {
+            "type": "string",
+            "description": "The pull request URL."
+          }
+        }
+      },
       "DecideRequest": {
         "type": "object",
-        "description": "`POST /v0/items/{id}/decide` — the human decision on a proposal.",
+        "description": "`POST /v0/items/{id}/decide` — the human decision (ADR-0026 §1): at\n`in_review`, approve starts the implementation and reject returns to\n`ready`; at `pr_review`, approve marks the Story `done` (the human's\nattestation the PR was merged or accepted) and reject — with the\nrequired review comment — starts a new implementation attempt.",
         "required": [
           "approved"
         ],
         "properties": {
           "approved": {
             "type": "boolean",
-            "description": "Approve (`done`) or reject (`ready`)."
+            "description": "Approve or reject — the meaning of the verdict depends on the\nstatus decided at."
           },
           "comment": {
             "type": "string",
-            "description": "An optional comment."
+            "description": "The decision comment. Required non-empty (trimmed) on a rejection\nat `pr_review`: it is the review feedback handed to the new\nimplementation attempt's prompt."
           }
         }
       },
@@ -736,6 +776,13 @@
             "type": "string",
             "description": "The description."
           },
+          "target_repo": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider-neutral repository catalog key the implementation\ntargets (ADR-0026 §4) — an opaque key, never a URL."
+          },
           "title": {
             "type": "string",
             "description": "The title."
@@ -752,6 +799,138 @@
           "error": {
             "type": "string",
             "description": "The human-readable error."
+          }
+        }
+      },
+      "ImplementationAttempt": {
+        "type": "object",
+        "description": "One implementation attempt (ADR-0026 §1): inserted at decide time with\nthe canonical start input, completed first-writer-wins by the\nrecord-implementation effect. Visible from decide time, the PR fields\nnull while in flight.",
+        "required": [
+          "id",
+          "work_item_id",
+          "effect_id",
+          "execution_id",
+          "input",
+          "created_at"
+        ],
+        "properties": {
+          "base_sha": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The base commit the attempt started from, when completed."
+          },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The branch the attempt published, when completed."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the attempt was decided."
+          },
+          "effect_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The effect id (the record-implementation step-execution id) — the\ndedup key."
+          },
+          "execution_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The implementation execution (a foreign UUID owned by workflows)."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The attempt id."
+          },
+          "input": {
+            "description": "The canonical serialized start input, persisted at decide time —\nthe exact value the start command carried."
+          },
+          "pr_provider": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The opaque provider tag, when the attempt completed."
+          },
+          "pr_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The opaque provider reference, when the attempt completed."
+          },
+          "pr_url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The pull request URL, when the attempt completed."
+          },
+          "run_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The launcher run that implemented, when the attempt completed."
+          },
+          "work_item_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The item the attempt implements."
+          }
+        }
+      },
+      "ImplementationRecorded": {
+        "type": "object",
+        "description": "`workitems.v0.implementation.recorded` — an implementation attempt\ncompleted with its provider-neutral PR reference (ADR-0026 §6).\nBest-effort like every lifecycle event; the DB stays the truth.",
+        "required": [
+          "work_item_id",
+          "attempt_id",
+          "effect_id",
+          "run_id",
+          "pr_provider",
+          "pr_url",
+          "pr_ref"
+        ],
+        "properties": {
+          "attempt_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The attempt id."
+          },
+          "effect_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The effect id (the dedup key)."
+          },
+          "pr_provider": {
+            "type": "string",
+            "description": "The opaque provider tag."
+          },
+          "pr_ref": {
+            "type": "string",
+            "description": "The opaque provider reference."
+          },
+          "pr_url": {
+            "type": "string",
+            "description": "The pull request URL."
+          },
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The launcher run that implemented the change."
+          },
+          "work_item_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The item id (the correlation root)."
           }
         }
       },
@@ -814,11 +993,12 @@
       },
       "ItemDetail": {
         "type": "object",
-        "description": "The item detail: the item, its proposals and its activity.",
+        "description": "The item detail: the item, its proposals, its activity and its\nimplementation attempts.",
         "required": [
           "item",
           "proposals",
-          "activity"
+          "activity",
+          "attempts"
         ],
         "properties": {
           "activity": {
@@ -827,6 +1007,13 @@
               "$ref": "#/components/schemas/Activity"
             },
             "description": "Its activity history."
+          },
+          "attempts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImplementationAttempt"
+            },
+            "description": "Its implementation attempts — visible from decide time, the PR\nfields null while in flight."
           },
           "item": {
             "$ref": "#/components/schemas/WorkItem",
@@ -941,6 +1128,49 @@
           }
         }
       },
+      "RecordImplementationParams": {
+        "type": "object",
+        "description": "The payload of the terminal `record-implementation` action step\n(ADR-0026 §6) — the params the implementation workflow templates from\nthe publish step's output. The reference is provider-neutral; the\nnumeric provider ids stay in the connector's journal.",
+        "required": [
+          "work_item_id",
+          "run_id",
+          "provider",
+          "url",
+          "ref"
+        ],
+        "properties": {
+          "base_sha": {
+            "type": "string",
+            "description": "The base commit the attempt started from."
+          },
+          "branch": {
+            "type": "string",
+            "description": "The branch the attempt published."
+          },
+          "provider": {
+            "type": "string",
+            "description": "The opaque provider tag — the publishing connector's id."
+          },
+          "ref": {
+            "type": "string",
+            "description": "The opaque provider reference (e.g. the PR number as text). The\npublish step outputs the number as a JSON number; the wire accepts\nboth and stores text."
+          },
+          "run_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The launcher run that implemented the change."
+          },
+          "url": {
+            "type": "string",
+            "description": "The pull request URL."
+          },
+          "work_item_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The item the implementation is for."
+          }
+        }
+      },
       "RecordProposalParams": {
         "type": "object",
         "description": "The payload of the terminal `record-proposal` action step — the params\nthe refinement workflow templates (`${input.work_item_id}`,\n`${steps.analyze.output.run_id}`, `${steps.analyze.output.text}`).",
@@ -1011,6 +1241,7 @@
           "status",
           "reporter_id",
           "assignment_seq",
+          "implementation_seq",
           "created_at",
           "updated_at"
         ],
@@ -1053,6 +1284,17 @@
             "format": "uuid",
             "description": "The current Job (a foreign UUID owned by workflows)."
           },
+          "current_pr": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/CurrentPr",
+                "description": "The provider-neutral reference of the latest completed\nimplementation attempt, filled at read time — `None` while no\nattempt completed."
+              }
+            ]
+          },
           "delegation_id": {
             "type": [
               "string",
@@ -1070,6 +1312,27 @@
             "format": "uuid",
             "description": "The item id."
           },
+          "implementation_execution_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The current implementation execution (a foreign UUID owned by\nworkflows)."
+          },
+          "implementation_job_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The current implementation Job (a foreign UUID owned by workflows)."
+          },
+          "implementation_seq": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The implementation attempt counter; a new implementation intention\nincrements it."
+          },
           "parent_id": {
             "type": [
               "string",
@@ -1086,6 +1349,13 @@
           "status": {
             "type": "string",
             "description": "The status (the machine of its type)."
+          },
+          "target_repo": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The provider-neutral repository catalog key the implementation\ntargets (ADR-0026 §4) — never a URL, never credentials."
           },
           "title": {
             "type": "string",
