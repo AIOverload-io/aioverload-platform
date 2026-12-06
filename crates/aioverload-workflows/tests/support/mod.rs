@@ -775,6 +775,8 @@ pub struct LauncherDouble {
     pool: PgPool,
     /// The bus.
     bus: EventBus,
+    /// The test control hooks (held completions).
+    pub control: Arc<Control>,
     /// The serve tasks.
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
@@ -785,6 +787,7 @@ impl LauncherDouble {
         LauncherDouble {
             pool,
             bus,
+            control: Arc::new(Control::default()),
             tasks: Mutex::new(Vec::new()),
         }
     }
@@ -836,13 +839,15 @@ impl LauncherDouble {
             .await?;
         let pool = self.pool.clone();
         let bus = bus.clone();
+        let control = self.control.clone();
         let task = tokio::spawn(async move {
             let handler = move |request: aioverload_events::command_guard::CommandRequest<
                 AgentRunCommand,
             >| {
                 let pool = pool.clone();
                 let bus = bus.clone();
-                async move { handle_run(&pool, &bus, request).await }
+                let control = control.clone();
+                async move { handle_run(&pool, &bus, &control, request).await }
             };
             if let Err(error) = guard.serve_stream(&consumer, handler).await {
                 tracing::error!(error = %error, "the launcher double stopped");
@@ -857,10 +862,13 @@ impl LauncherDouble {
 }
 
 /// The launcher double's create handler: records the run, replies, and
-/// publishes the completion.
+/// publishes the completion — unless the control parks it (the
+/// terminal-failure proofs hold the completion so the agent step times
+/// out).
 async fn handle_run(
     pool: &PgPool,
     bus: &EventBus,
+    control: &Control,
     request: aioverload_events::command_guard::CommandRequest<AgentRunCommand>,
 ) -> TestResult<serde_json::Value> {
     let command = &request.envelope.payload;
@@ -887,6 +895,7 @@ async fn handle_run(
     let mut envelope = EventEnvelope::new("launcher-double", reply);
     envelope.correlation_id = Some(request.command_id);
     bus.publish(&reply_subject, &envelope).await?;
+    control.maybe_park().await;
     // the canonical completion event
     let completed = aioverload_events::lifecycle::RunCompleted {
         run_id,
@@ -1258,16 +1267,24 @@ impl LauncherReadStub {
     /// Spawns the stub: every run reads `succeeded` with `text` as the last
     /// assistant message.
     pub async fn spawn(text: Option<String>) -> TestResult<Self> {
+        Self::spawn_with_run(
+            text,
+            serde_json::json!({ "status": "succeeded", "exit_code": 0 }),
+        )
+        .await
+    }
+
+    /// Spawns the stub serving a custom run record at `GET /v0/agents/{id}`
+    /// — the change-set artifact proofs shape the record's `artifacts`.
+    pub async fn spawn_with_run(text: Option<String>, run: Value) -> TestResult<Self> {
         use axum::extract::Path;
         use axum::response::IntoResponse;
         let router = axum::Router::new()
             .route(
                 "/v0/agents/{id}",
-                axum::routing::get(|Path(_id): Path<String>| async {
-                    axum::Json(serde_json::json!({
-                        "status": "succeeded",
-                        "exit_code": 0,
-                    }))
+                axum::routing::get(move |Path(_id): Path<String>| {
+                    let run = run.clone();
+                    async move { axum::Json(run) }
                 }),
             )
             .route(

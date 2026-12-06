@@ -102,7 +102,7 @@ pub struct DbConfig {
 }
 
 /// The guard settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GuardConfig {
     /// The iam API base URL.
@@ -118,6 +118,20 @@ pub struct GuardConfig {
     /// The iam read timeout, in milliseconds.
     #[serde(default = "default_iam_timeout")]
     pub iam_timeout_ms: u64,
+}
+
+// A manual Default, not derived: an entirely absent `[guard]` section
+// deserializes through `Default`, so it must match the serde field defaults
+// above — a derived Default would zero the timeouts.
+impl Default for GuardConfig {
+    fn default() -> Self {
+        GuardConfig {
+            iam_url: String::new(),
+            token_public_key: String::new(),
+            iam_connect_timeout_ms: DEFAULT_IAM_CONNECT_TIMEOUT_MS,
+            iam_timeout_ms: DEFAULT_IAM_TIMEOUT_MS,
+        }
+    }
 }
 
 fn default_iam_connect_timeout() -> u64 {
@@ -267,6 +281,53 @@ impl WorkflowsConfig {
                     .into(),
             );
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(file: Option<&std::path::Path>) -> SharedResult<WorkflowsConfig> {
+        aioverload_shared::config::load_with_env(
+            aioverload_shared::config::ConfigRequest {
+                file,
+                env_prefix: "WORKFLOWS_",
+                overrides: &[],
+            },
+            std::iter::empty::<(&str, &str)>(),
+        )
+    }
+
+    /// A `[guard]` section the layers leave out — entirely or partially —
+    /// keeps the documented iam timeouts: an absent section deserializes
+    /// through the matching `Default`, a partial one through the serde field
+    /// defaults.
+    #[test]
+    fn missing_sections_keep_their_documented_defaults() -> SharedResult<()> {
+        let config = load(None)?;
+        assert_eq!(
+            config.guard.iam_connect_timeout_ms,
+            DEFAULT_IAM_CONNECT_TIMEOUT_MS
+        );
+        assert_eq!(config.guard.iam_timeout_ms, DEFAULT_IAM_TIMEOUT_MS);
+        assert_eq!(config.http.bind, DEFAULT_BIND);
+        assert_eq!(config.engine.app_name, DEFAULT_APP_NAME);
+        assert_eq!(config.engine.app_version, DEFAULT_APP_VERSION);
+        assert_eq!(config.commands.stream, crate::commands::DEFAULT_STREAM);
+
+        let file =
+            std::env::temp_dir().join(format!("workflows-config-{}.toml", std::process::id()));
+        std::fs::write(&file, "[guard]\niam_url = \"http://127.0.0.1:8080\"\n")?;
+        let config = load(Some(&file))?;
+        assert_eq!(config.guard.iam_url, "http://127.0.0.1:8080");
+        assert_eq!(
+            config.guard.iam_connect_timeout_ms,
+            DEFAULT_IAM_CONNECT_TIMEOUT_MS
+        );
+        assert_eq!(config.guard.iam_timeout_ms, DEFAULT_IAM_TIMEOUT_MS);
+        std::fs::remove_file(&file).ok();
         Ok(())
     }
 }

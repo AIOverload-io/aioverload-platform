@@ -150,7 +150,7 @@ async fn run(args: Args) -> SharedResult<()> {
             app_version: config.engine.app_version.clone(),
             database_url: config.db.url.clone(),
         },
-        deps,
+        deps.clone(),
     )
     .await?;
     tracing::info!(
@@ -174,7 +174,7 @@ async fn run(args: Args) -> SharedResult<()> {
 
     // The NATS command face (ADR-0013): the same guard discipline on the
     // bus, the command journal arbitrating idempotence.
-    let ops = Ops::new(store.clone(), engine, events.clone());
+    let ops = Ops::new(store.clone(), engine, events.clone(), deps);
     let command_task = if config.commands.enabled {
         let command_guard = Arc::new(commands::assemble_guard(
             guard::TokenVerifier::from_public_key(&config.guard.token_public_key)?,

@@ -332,6 +332,10 @@ pub struct AgentRunCommand {
     /// The launch profile to use; defaults to the harness id.
     #[serde(default)]
     pub profile: Option<String>,
+    /// The workspace hand-off of ADR-0026 §3, resolved from the agent
+    /// step's templates before the command is published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<crate::definition::WorkspaceSpec>,
     /// The Job the run belongs to (ADR-0017).
     pub job_id: Option<Uuid>,
     /// The workflow execution the run belongs to.
