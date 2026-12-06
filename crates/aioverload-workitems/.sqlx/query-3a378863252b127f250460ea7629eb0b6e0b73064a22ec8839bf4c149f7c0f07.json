@@ -1,0 +1,62 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The reconciler sweep: every implementing item with its implementation\n-- execution.\nSELECT id, implementation_seq, implementation_job_id, implementation_execution_id FROM work_items WHERE status = 'implementing'\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "implementation_seq",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "implementation_seq"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "implementation_job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "implementation_job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "implementation_execution_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "implementation_execution_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "3a378863252b127f250460ea7629eb0b6e0b73064a22ec8839bf4c149f7c0f07"
+}

@@ -367,14 +367,36 @@ pub struct WorkspaceFile {
 }
 
 /// Builds the connection-info archive the orchestrator injects into the
-/// workspace: `.aioverload/services.json` and `.aioverload/services.env`.
+/// workspace: the `.aioverload` directory itself, then
+/// `.aioverload/services.json` and `.aioverload/services.env`. The
+/// directory entry carries the toolset user's ownership: the engine
+/// extracts the upload as root, so a directory it created implicitly would
+/// be root-owned — locking the toolset user out of its own workspace
+/// metadata (the workspace seed's base directory, the agent's change-set
+/// manifest).
 ///
 /// # Errors
 ///
 /// Returns an error when the archive cannot be written (I/O or invalid
 /// entry names — never for the well-known names here).
-pub fn info_tar(services_json: &[u8], services_env: &[u8]) -> SharedResult<Vec<u8>> {
-    tar_of(&[
+pub fn info_tar(services_json: &[u8], services_env: &[u8], user: &str) -> SharedResult<Vec<u8>> {
+    let mut builder = tar::Builder::new(Vec::new());
+    let mut dir = tar::Header::new_gnu();
+    dir.set_entry_type(tar::EntryType::Directory);
+    dir.set_mode(0o755);
+    dir.set_size(0);
+    // shortcut: the info-directory ownership assumes one toolset with a
+    // numeric uid/gid on the shared workspace; revisit for multi-toolset
+    // workspaces or named catalog users
+    if let Ok(uid) = user.parse::<u64>() {
+        dir.set_uid(uid);
+        dir.set_gid(uid);
+    }
+    dir.set_cksum();
+    builder
+        .append_data(&mut dir, crate::orchestrator::INFO_DIR, &[][..])
+        .map_err(|e| format!("failed to archive the info directory: {e}"))?;
+    for file in [
         WorkspaceFile {
             path: format!(
                 "{}/{}",
@@ -391,7 +413,25 @@ pub fn info_tar(services_json: &[u8], services_env: &[u8]) -> SharedResult<Vec<u
             ),
             contents: services_env.to_vec(),
         },
-    ])
+    ] {
+        append_tar_file(&mut builder, &file)?;
+    }
+    builder
+        .into_inner()
+        .map_err(|e| format!("failed to finish the archive: {e}").into())
+}
+
+/// Appends one workspace file to a tar builder.
+fn append_tar_file(builder: &mut tar::Builder<Vec<u8>>, file: &WorkspaceFile) -> SharedResult<()> {
+    let relative = safe_relative(&file.path)?;
+    let mut header = tar::Header::new_gnu();
+    header.set_size(file.contents.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, &relative, std::io::Cursor::new(&file.contents))
+        .map_err(|e| format!("failed to archive `{}`: {e}", file.path))?;
+    Ok(())
 }
 
 /// Builds one in-memory tar archive from workspace files.
@@ -403,14 +443,7 @@ pub fn info_tar(services_json: &[u8], services_env: &[u8]) -> SharedResult<Vec<u
 pub fn tar_of(files: &[WorkspaceFile]) -> SharedResult<Vec<u8>> {
     let mut builder = tar::Builder::new(Vec::new());
     for file in files {
-        let relative = safe_relative(&file.path)?;
-        let mut header = tar::Header::new_gnu();
-        header.set_size(file.contents.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, &relative, std::io::Cursor::new(&file.contents))
-            .map_err(|e| format!("failed to archive `{}`: {e}", file.path))?;
+        append_tar_file(&mut builder, file)?;
     }
     builder
         .into_inner()
@@ -540,7 +573,7 @@ mod tests {
 
     #[test]
     fn info_tar_carries_the_two_well_known_files() {
-        let archive = info_tar(b"[]", b"KEY=value\n").unwrap();
+        let archive = info_tar(b"[]", b"KEY=value\n", "65534").unwrap();
         let files = read_tar(&archive, "").unwrap();
         let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(
@@ -549,5 +582,17 @@ mod tests {
         );
         assert_eq!(files[0].contents, b"[]");
         assert_eq!(files[1].contents, b"KEY=value\n");
+        // the info directory entry carries the toolset user's ownership, so
+        // the daemon's root extraction leaves it writable by that user
+        let mut reader = tar::Archive::new(&archive[..]);
+        let dir = reader
+            .entries()
+            .unwrap()
+            .next()
+            .expect("the directory entry")
+            .unwrap();
+        assert_eq!(dir.header().entry_type(), tar::EntryType::Directory);
+        assert_eq!(dir.header().uid().unwrap(), 65534);
+        assert_eq!(dir.header().gid().unwrap(), 65534);
     }
 }

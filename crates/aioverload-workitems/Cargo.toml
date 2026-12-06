@@ -44,11 +44,30 @@ aioverload-workflows = { version = "0.1.0", path = "../aioverload-workflows" }
 aioverload-launcher = { version = "0.1.0", path = "../aioverload-launcher" }
 aioverload-sandbox = { version = "0.1.0", path = "../aioverload-sandbox" }
 aioverload-harness = { version = "0.1.0", path = "../aioverload-harness" }
+# The factory vertical (ADR-0026 §9) drives the REAL github-connector binary
+# against the simulated GitHub — the sim is shared from the connectors'
+# test support (one source of truth, no parallel framework), and its webhook
+# delivery signer comes from the connectors library.
+aioverload-connectors = { version = "0.1.0", path = "../aioverload-connectors" }
+# The factory hand-off rides a real SeaweedFS container (the platform's
+# default backend) shared by the launcher and the connector.
+aioverload-shared = { version = "0.1.0", path = "../aioverload-shared", features = [
+    "objects",
+] }
 # The integration tests start real Postgres and NATS containers through
 # bollard itself — the org's precedent — on the one workspace bollard line.
 bollard = "0.20"
 bytes = "1"
 tar = "0.4"
+# The shared GitHub simulator's deps (tests/support/github_sim.rs of the
+# connectors crate, included by path): JWT verification, tarball building,
+# change-set decoding.
+jsonwebtoken = { version = "12", default-features = false, features = [
+    "rust_crypto",
+    "use_pem",
+] }
+flate2 = "1"
+base64 = "0.22"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 object_store = { version = "0.14", features = ["fs"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

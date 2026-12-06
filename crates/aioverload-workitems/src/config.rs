@@ -12,6 +12,10 @@ pub const DEFAULT_BIND: &str = "127.0.0.1:8905";
 pub const DEFAULT_STORY_WORKFLOW: &str = "story-refinement";
 /// The default story-refinement workflow version.
 pub const DEFAULT_STORY_WORKFLOW_VERSION: u32 = 1;
+/// The default story-implementation workflow name.
+pub const DEFAULT_IMPLEMENTATION_WORKFLOW: &str = "story-implementation";
+/// The default story-implementation workflow version.
+pub const DEFAULT_IMPLEMENTATION_WORKFLOW_VERSION: u32 = 1;
 /// The default reconciler sweep interval, in seconds.
 pub const DEFAULT_RECONCILE_INTERVAL_SECS: u64 = 15;
 
@@ -40,6 +44,9 @@ pub struct WorkitemsConfig {
     /// The story-refinement workflow binding.
     #[serde(default)]
     pub story_workflow: StoryWorkflowConfig,
+    /// The story-implementation workflow binding.
+    #[serde(default)]
+    pub implementation_workflow: ImplementationWorkflowConfig,
     /// The reconciler.
     #[serde(default)]
     pub reconcile: ReconcileConfig,
@@ -102,9 +109,9 @@ pub struct GuardConfig {
     pub iam_timeout_ms: u64,
 }
 
-// A manual Default, not derived: the shared config loader serializes
-// `T::default()` as its base layer, so a derived Default would pin the
-// timeouts at 0 and the serde field defaults above would never apply.
+// A manual Default, not derived: an entirely absent `[guard]` section
+// deserializes through `Default`, so it must match the serde field defaults
+// above — a derived Default would zero the timeouts.
 impl Default for GuardConfig {
     fn default() -> Self {
         GuardConfig {
@@ -184,6 +191,35 @@ impl Default for StoryWorkflowConfig {
     }
 }
 
+/// The story-implementation workflow binding (ADR-0026 §2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImplementationWorkflowConfig {
+    /// The definition name.
+    #[serde(default = "default_implementation_workflow")]
+    pub name: String,
+    /// The definition version.
+    #[serde(default = "default_implementation_workflow_version")]
+    pub version: u32,
+}
+
+fn default_implementation_workflow() -> String {
+    DEFAULT_IMPLEMENTATION_WORKFLOW.to_string()
+}
+
+fn default_implementation_workflow_version() -> u32 {
+    DEFAULT_IMPLEMENTATION_WORKFLOW_VERSION
+}
+
+impl Default for ImplementationWorkflowConfig {
+    fn default() -> Self {
+        ImplementationWorkflowConfig {
+            name: default_implementation_workflow(),
+            version: default_implementation_workflow_version(),
+        }
+    }
+}
+
 /// The reconciler.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -258,6 +294,61 @@ impl WorkitemsConfig {
                     .into(),
             );
         }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(file: Option<&std::path::Path>) -> SharedResult<WorkitemsConfig> {
+        aioverload_shared::config::load_with_env(
+            aioverload_shared::config::ConfigRequest {
+                file,
+                env_prefix: "WORKITEMS_",
+                overrides: &[],
+            },
+            std::iter::empty::<(&str, &str)>(),
+        )
+    }
+
+    /// A `[guard]` section the layers leave out — entirely or partially —
+    /// keeps the documented iam timeouts: an absent section deserializes
+    /// through the matching `Default`, a partial one through the serde field
+    /// defaults.
+    #[test]
+    fn missing_sections_keep_their_documented_defaults() -> SharedResult<()> {
+        let config = load(None)?;
+        assert_eq!(config.guard.iam_connect_timeout_ms, 2_000);
+        assert_eq!(config.guard.iam_timeout_ms, 5_000);
+        assert_eq!(config.http.bind, DEFAULT_BIND);
+        assert_eq!(config.story_workflow.name, DEFAULT_STORY_WORKFLOW);
+        assert_eq!(
+            config.story_workflow.version,
+            DEFAULT_STORY_WORKFLOW_VERSION
+        );
+        assert_eq!(
+            config.implementation_workflow.name,
+            DEFAULT_IMPLEMENTATION_WORKFLOW
+        );
+        assert_eq!(
+            config.implementation_workflow.version,
+            DEFAULT_IMPLEMENTATION_WORKFLOW_VERSION
+        );
+        assert_eq!(
+            config.reconcile.interval_secs,
+            DEFAULT_RECONCILE_INTERVAL_SECS
+        );
+
+        let file =
+            std::env::temp_dir().join(format!("workitems-config-{}.toml", std::process::id()));
+        std::fs::write(&file, "[guard]\niam_url = \"http://127.0.0.1:8080\"\n")?;
+        let config = load(Some(&file))?;
+        assert_eq!(config.guard.iam_url, "http://127.0.0.1:8080");
+        assert_eq!(config.guard.iam_connect_timeout_ms, 2_000);
+        assert_eq!(config.guard.iam_timeout_ms, 5_000);
+        std::fs::remove_file(&file).ok();
         Ok(())
     }
 }

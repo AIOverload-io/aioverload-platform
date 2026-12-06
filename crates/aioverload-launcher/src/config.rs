@@ -39,6 +39,45 @@ pub const DEFAULT_IAM_TIMEOUT_MS: u64 = 5_000;
 /// harness run, short enough to bound a leaked credential.
 pub const DEFAULT_DELEGATION_TTL_SECS: u64 = 3_600;
 
+/// Default per-run event count quota (ADR-0027 §6).
+pub const DEFAULT_MAX_EVENTS_PER_STREAM: i64 = 50_000;
+
+/// Default per-event payload quota, in bytes (256 KiB, ADR-0027 §6).
+pub const DEFAULT_MAX_EVENT_PAYLOAD_BYTES: i64 = 262_144;
+
+/// Default per-run total payload quota, in bytes (256 MiB, ADR-0027 §6).
+pub const DEFAULT_MAX_STREAM_BYTES: i64 = 268_435_456;
+
+/// Default retention sweep interval, in seconds (one hour, ADR-0027 §4).
+pub const DEFAULT_RETENTION_INTERVAL_SECS: u64 = 3_600;
+
+/// Default retention batch size: rows/objects per pass, per class.
+pub const DEFAULT_RETENTION_BATCH_SIZE: i64 = 500;
+
+/// Default tombstone grace, in days: the 410 window before a tombstone row
+/// is hard-deleted (ADR-0027 §4).
+pub const DEFAULT_TOMBSTONE_GRACE_DAYS: u32 = 7;
+
+/// Default orphan grace, in hours: an object younger than this is never
+/// touched (ADR-0027 §4).
+pub const DEFAULT_ORPHAN_GRACE_HOURS: u64 = 24;
+
+/// Default `run-output` class duration, in days (ADR-0027 §4).
+pub const DEFAULT_RUN_OUTPUT_DAYS: u32 = 90;
+
+/// Default `run-events` class duration, in days (ADR-0027 §4).
+pub const DEFAULT_RUN_EVENTS_DAYS: u32 = 90;
+
+/// Default `change-set` class duration, in days — the PR provenance record
+/// keeps longer (ADR-0027 §4).
+pub const DEFAULT_CHANGE_SET_DAYS: u32 = 365;
+
+/// Default run-event row retention delay, in days (ADR-0027 §6).
+pub const DEFAULT_EVENTS_RETENTION_TERMINAL_AFTER_DAYS: u32 = 90;
+
+/// Default run-event purge batch size (ADR-0027 §6).
+pub const DEFAULT_EVENTS_RETENTION_BATCH_SIZE: i64 = 1_000;
+
 /// The daemon's full configuration.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -74,6 +113,18 @@ pub struct LauncherConfig {
     /// Run artifacts (object storage), off when unset.
     #[serde(default)]
     pub artifacts: ArtifactsConfig,
+    /// The per-run event quotas (ADR-0027 §6).
+    #[serde(default)]
+    pub events_quota: EventsQuotaConfig,
+    /// The artifact retention (ADR-0027 §4): destructive, disabled by
+    /// default — with the default config no row and no object is ever
+    /// deleted.
+    #[serde(default)]
+    pub retention: RetentionConfig,
+    /// The run-event row retention (ADR-0027 §6): opt-in, after terminal +
+    /// delay, disabled by default.
+    #[serde(default)]
+    pub events_retention: EventsRetentionConfig,
     /// The guard settings: the platform token public key.
     #[serde(default)]
     pub guard: GuardConfig,
@@ -121,7 +172,7 @@ impl std::fmt::Debug for DeploymentConfig {
 }
 
 /// Where the launcher serves.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpConfig {
     /// Bind address, `IP:PORT`.
@@ -132,6 +183,17 @@ pub struct HttpConfig {
 /// Field default: [`DEFAULT_BIND`].
 fn default_bind() -> String {
     DEFAULT_BIND.to_string()
+}
+
+// A manual Default, not derived: an entirely absent `[http]` section
+// deserializes through `Default`, so it must match the serde field default
+// above — a derived Default would blank the bind address.
+impl Default for HttpConfig {
+    fn default() -> Self {
+        HttpConfig {
+            bind: DEFAULT_BIND.to_string(),
+        }
+    }
 }
 
 /// The Postgres connection.
@@ -612,7 +674,7 @@ pub struct ProfileManifest {
 }
 
 /// Run artifacts: the S3-compatible object store section.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ArtifactsConfig {
     /// The S3-compatible storage; artifacts are skipped when unset.
@@ -626,6 +688,241 @@ pub struct ArtifactsConfig {
 /// Field default: `launcher`.
 fn default_artifacts_prefix() -> String {
     "launcher".to_string()
+}
+
+// A manual Default, not derived: an entirely absent `[artifacts]` section
+// deserializes through `Default`, so it must match the serde field default
+// above — a derived Default would blank the key prefix.
+impl Default for ArtifactsConfig {
+    fn default() -> Self {
+        ArtifactsConfig {
+            s3: None,
+            prefix: default_artifacts_prefix(),
+        }
+    }
+}
+
+/// The per-run event quotas of ADR-0027 §6: the append rides the run row's
+/// counters, so a runaway harness can never grow `run_events` without
+/// bound — the refusal is explicit and terminal (the run fails naming the
+/// limit), never a silent drop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventsQuotaConfig {
+    /// The maximum number of events one run may record.
+    #[serde(default = "default_max_events_per_stream")]
+    pub max_events_per_stream: i64,
+    /// The maximum payload of one event, in bytes.
+    #[serde(default = "default_max_event_payload_bytes")]
+    pub max_event_payload_bytes: i64,
+    /// The maximum total payload bytes one run may record.
+    #[serde(default = "default_max_stream_bytes")]
+    pub max_stream_bytes: i64,
+}
+
+/// Field default: [`DEFAULT_MAX_EVENTS_PER_STREAM`].
+fn default_max_events_per_stream() -> i64 {
+    DEFAULT_MAX_EVENTS_PER_STREAM
+}
+
+/// Field default: [`DEFAULT_MAX_EVENT_PAYLOAD_BYTES`].
+fn default_max_event_payload_bytes() -> i64 {
+    DEFAULT_MAX_EVENT_PAYLOAD_BYTES
+}
+
+/// Field default: [`DEFAULT_MAX_STREAM_BYTES`].
+fn default_max_stream_bytes() -> i64 {
+    DEFAULT_MAX_STREAM_BYTES
+}
+
+// A manual Default, not derived: an entirely absent `[events_quota]`
+// section deserializes through `Default`, so it must match the serde field
+// defaults above — a derived Default would zero every limit.
+impl Default for EventsQuotaConfig {
+    fn default() -> Self {
+        EventsQuotaConfig {
+            max_events_per_stream: DEFAULT_MAX_EVENTS_PER_STREAM,
+            max_event_payload_bytes: DEFAULT_MAX_EVENT_PAYLOAD_BYTES,
+            max_stream_bytes: DEFAULT_MAX_STREAM_BYTES,
+        }
+    }
+}
+
+/// The artifact retention of ADR-0027 §4: destructive, disabled by default.
+/// With the default config no row and no object is ever deleted — the
+/// master switch defaults to off, and the sweep's first pass runs only
+/// after one full interval, so a boot never destroys data.
+///
+/// The active-work protection is realizable without any cross-service
+/// read: the sweep only ever selects artifacts of terminal runs (its own
+/// `runs` table), and the class durations exceed every consumer workflow's
+/// deadline by two orders of magnitude — the longest committed definition,
+/// `story-implementation`, has `deadline_secs = 5400` while the shipped
+/// durations start at 90 days. **The invariant an operator must keep: a
+/// class duration must exceed the longest consumer workflow's deadline.**
+/// A class duration of `0` keeps that class forever.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RetentionConfig {
+    /// The master switch — default keep-forever. Only consulted for new
+    /// uploads' `expires_at` and for the sweep loops; nothing destructive
+    /// runs while it is off.
+    #[serde(default)]
+    pub enabled: bool,
+    /// How often the sweep runs, in seconds; `0` disables the loop
+    /// entirely (the first pass included).
+    #[serde(default = "default_retention_interval_secs")]
+    pub interval_secs: u64,
+    /// Rows/objects per pass, per class.
+    #[serde(default = "default_retention_batch_size")]
+    pub batch_size: i64,
+    /// The 410 window before a tombstone row is hard-deleted, in days.
+    #[serde(default = "default_tombstone_grace_days")]
+    pub tombstone_grace_days: u32,
+    /// Never touch objects younger than this, in hours — an in-flight
+    /// upload (object put, row pending) is always younger than the grace.
+    /// Must be positive: a zero grace could delete an upload in flight,
+    /// so the boot validation refuses it.
+    #[serde(default = "default_orphan_grace_hours")]
+    pub orphan_grace_hours: u64,
+    /// The `run-output` class duration, in days; `0` keeps the class
+    /// forever. Must exceed the longest consumer workflow's deadline.
+    #[serde(default = "default_run_output_days")]
+    pub run_output_days: u32,
+    /// The `run-events` class duration, in days; `0` keeps the class
+    /// forever. Must exceed the longest consumer workflow's deadline.
+    #[serde(default = "default_run_events_days")]
+    pub run_events_days: u32,
+    /// The `change-set` class duration, in days; `0` keeps the class
+    /// forever. The PR provenance record keeps longer by default.
+    #[serde(default = "default_change_set_days")]
+    pub change_set_days: u32,
+}
+
+/// Field default: [`DEFAULT_RETENTION_INTERVAL_SECS`].
+fn default_retention_interval_secs() -> u64 {
+    DEFAULT_RETENTION_INTERVAL_SECS
+}
+
+/// Field default: [`DEFAULT_RETENTION_BATCH_SIZE`].
+fn default_retention_batch_size() -> i64 {
+    DEFAULT_RETENTION_BATCH_SIZE
+}
+
+/// Field default: [`DEFAULT_TOMBSTONE_GRACE_DAYS`].
+fn default_tombstone_grace_days() -> u32 {
+    DEFAULT_TOMBSTONE_GRACE_DAYS
+}
+
+/// Field default: [`DEFAULT_ORPHAN_GRACE_HOURS`].
+fn default_orphan_grace_hours() -> u64 {
+    DEFAULT_ORPHAN_GRACE_HOURS
+}
+
+/// Field default: [`DEFAULT_RUN_OUTPUT_DAYS`].
+fn default_run_output_days() -> u32 {
+    DEFAULT_RUN_OUTPUT_DAYS
+}
+
+/// Field default: [`DEFAULT_RUN_EVENTS_DAYS`].
+fn default_run_events_days() -> u32 {
+    DEFAULT_RUN_EVENTS_DAYS
+}
+
+/// Field default: [`DEFAULT_CHANGE_SET_DAYS`].
+fn default_change_set_days() -> u32 {
+    DEFAULT_CHANGE_SET_DAYS
+}
+
+// A manual Default, not derived: an entirely absent `[retention]` section
+// deserializes through `Default`, so it must match the serde field defaults
+// above — a derived Default would zero every duration and grace.
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        RetentionConfig {
+            enabled: false,
+            interval_secs: DEFAULT_RETENTION_INTERVAL_SECS,
+            batch_size: DEFAULT_RETENTION_BATCH_SIZE,
+            tombstone_grace_days: DEFAULT_TOMBSTONE_GRACE_DAYS,
+            orphan_grace_hours: DEFAULT_ORPHAN_GRACE_HOURS,
+            run_output_days: DEFAULT_RUN_OUTPUT_DAYS,
+            run_events_days: DEFAULT_RUN_EVENTS_DAYS,
+            change_set_days: DEFAULT_CHANGE_SET_DAYS,
+        }
+    }
+}
+
+impl RetentionConfig {
+    /// The configured duration of one retention class, consulted only when
+    /// the master switch is on. `None` keeps the class forever — retention
+    /// disabled, an unknown class, or a class duration of `0`.
+    #[must_use]
+    pub fn class_duration(&self, retention_class: &str) -> Option<chrono::Duration> {
+        if !self.enabled {
+            return None;
+        }
+        let days = match retention_class {
+            crate::artifacts::CLASS_RUN_OUTPUT => self.run_output_days,
+            crate::artifacts::CLASS_RUN_EVENTS => self.run_events_days,
+            crate::artifacts::CLASS_CHANGE_SET => self.change_set_days,
+            _ => 0,
+        };
+        (days > 0).then(|| chrono::Duration::days(i64::from(days)))
+    }
+}
+
+/// The run-event row retention of ADR-0027 §6: opt-in, after terminal +
+/// delay, in bounded batches. The `runs` rows, the artifacts and the
+/// command journals (the idempotence authority, not history) are never
+/// selected, and the per-run event counters stay historical.
+///
+/// The honesty caveat is the ADR's own, verbatim: the event-log artifact
+/// is a **best-effort** archive (the upload warns and finalizes on
+/// failure), so an operator enabling this purge accepts that the
+/// `run_events` rows may be the only complete copy of a run's history.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventsRetentionConfig {
+    /// The master switch — default keep-forever. Enabling accepts that the
+    /// purged rows may be the only complete copy: the event-log artifact
+    /// is a best-effort archive (ADR-0027 §6).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Delete only events of runs terminal for at least this long, in
+    /// days — comfortably past every consumer workflow's deadline.
+    #[serde(default = "default_events_retention_terminal_after_days")]
+    pub terminal_after_days: u32,
+    /// Rows per pass.
+    #[serde(default = "default_events_retention_batch_size")]
+    pub batch_size: i64,
+    /// How often the sweep runs, in seconds; `0` disables the loop
+    /// entirely (the first pass included).
+    #[serde(default = "default_retention_interval_secs")]
+    pub interval_secs: u64,
+}
+
+/// Field default: [`DEFAULT_EVENTS_RETENTION_TERMINAL_AFTER_DAYS`].
+fn default_events_retention_terminal_after_days() -> u32 {
+    DEFAULT_EVENTS_RETENTION_TERMINAL_AFTER_DAYS
+}
+
+/// Field default: [`DEFAULT_EVENTS_RETENTION_BATCH_SIZE`].
+fn default_events_retention_batch_size() -> i64 {
+    DEFAULT_EVENTS_RETENTION_BATCH_SIZE
+}
+
+// A manual Default, not derived: an entirely absent `[events_retention]`
+// section deserializes through `Default`, so it must match the serde field
+// defaults above — a derived Default would zero the delay and the batch.
+impl Default for EventsRetentionConfig {
+    fn default() -> Self {
+        EventsRetentionConfig {
+            enabled: false,
+            terminal_after_days: DEFAULT_EVENTS_RETENTION_TERMINAL_AFTER_DAYS,
+            batch_size: DEFAULT_EVENTS_RETENTION_BATCH_SIZE,
+            interval_secs: DEFAULT_RETENTION_INTERVAL_SECS,
+        }
+    }
 }
 
 /// The assembled harness registry: the committed catalog plus configured
@@ -771,6 +1068,37 @@ impl LauncherConfig {
             return Err(
                 "profiles is required: every launch needs at least one harness profile".into(),
             );
+        }
+        // the event quotas bound the append-only stream (ADR-0027 §6): a
+        // non-positive limit records nothing, ever — a misconfiguration,
+        // refused here rather than discovered at the first launch
+        if self.events_quota.max_events_per_stream <= 0 {
+            return Err("events_quota.max_events_per_stream must be positive".into());
+        }
+        if self.events_quota.max_event_payload_bytes <= 0 {
+            return Err("events_quota.max_event_payload_bytes must be positive".into());
+        }
+        if self.events_quota.max_stream_bytes <= 0 {
+            return Err("events_quota.max_stream_bytes must be positive".into());
+        }
+        // the retention batches bound every destructive pass (ADR-0027
+        // §4/§6): a non-positive batch selects nothing, ever — a
+        // misconfiguration, refused here rather than discovered at the
+        // first sweep
+        if self.retention.batch_size <= 0 {
+            return Err("retention.batch_size must be positive".into());
+        }
+        // a zero orphan grace could delete an object whose upload is
+        // still in flight (the put landed, the row is pending): the grace
+        // must be positive — how positive stays the operator's config
+        if self.retention.orphan_grace_hours == 0 {
+            return Err(
+                "retention.orphan_grace_hours must be positive: a zero grace could delete an object whose upload is still in flight"
+                    .into(),
+            );
+        }
+        if self.events_retention.batch_size <= 0 {
+            return Err("events_retention.batch_size must be positive".into());
         }
         // the ours harness requires a model at session creation (its
         // session API names `model` a required field) — refuse the profile
@@ -1031,6 +1359,71 @@ toolsets = ["shell"]
         Ok(())
     }
 
+    /// Config sections the layers leave out — entirely or partially — keep
+    /// their documented defaults: an absent section deserializes through the
+    /// matching `Default`, a partial one through the serde field defaults.
+    #[test]
+    fn missing_sections_keep_their_documented_defaults() -> SharedResult<()> {
+        let config = aioverload_shared::config::load_with_env::<LauncherConfig, _, _, _>(
+            aioverload_shared::config::ConfigRequest {
+                file: None,
+                env_prefix: "LAUNCHER_",
+                overrides: &[],
+            },
+            std::iter::empty::<(&str, &str)>(),
+        )?;
+        assert_eq!(config.http.bind, DEFAULT_BIND);
+        assert_eq!(
+            config.iam.connect_timeout_ms,
+            DEFAULT_IAM_CONNECT_TIMEOUT_MS
+        );
+        assert_eq!(config.iam.timeout_ms, DEFAULT_IAM_TIMEOUT_MS);
+        assert_eq!(config.iam.delegation_ttl_secs, DEFAULT_DELEGATION_TTL_SECS);
+        assert_eq!(config.artifacts.prefix, "launcher");
+        assert_eq!(config.commands.stream, crate::commands::DEFAULT_STREAM);
+        assert_eq!(config.harness_api.stop_timeout_ms, 5_000);
+        // the ADR-0027 §6 quota defaults, through the layered loader
+        assert_eq!(config.events_quota.max_events_per_stream, 50_000);
+        assert_eq!(config.events_quota.max_event_payload_bytes, 262_144);
+        assert_eq!(config.events_quota.max_stream_bytes, 268_435_456);
+        // the ADR-0027 §4/§6 retention defaults: destructive retention is
+        // off, the durations and graces are the documented conservative ones
+        assert!(!config.retention.enabled);
+        assert_eq!(config.retention.interval_secs, 3_600);
+        assert_eq!(config.retention.batch_size, 500);
+        assert_eq!(config.retention.tombstone_grace_days, 7);
+        assert_eq!(config.retention.orphan_grace_hours, 24);
+        assert_eq!(config.retention.run_output_days, 90);
+        assert_eq!(config.retention.run_events_days, 90);
+        assert_eq!(config.retention.change_set_days, 365);
+        assert!(!config.events_retention.enabled);
+        assert_eq!(config.events_retention.terminal_after_days, 90);
+        assert_eq!(config.events_retention.batch_size, 1_000);
+        assert_eq!(config.events_retention.interval_secs, 3_600);
+
+        let file =
+            std::env::temp_dir().join(format!("launcher-partial-{}.toml", uuid::Uuid::now_v7()));
+        std::fs::write(
+            &file,
+            "[iam]\nurl = \"http://127.0.0.1:8080\"\n\n[artifacts.s3]\nbucket = \"runs\"\n",
+        )?;
+        let config = LauncherConfig::load(Some(&file), &[])?;
+        assert_eq!(config.iam.url, "http://127.0.0.1:8080");
+        assert_eq!(
+            config.iam.connect_timeout_ms,
+            DEFAULT_IAM_CONNECT_TIMEOUT_MS
+        );
+        assert_eq!(config.iam.timeout_ms, DEFAULT_IAM_TIMEOUT_MS);
+        // a partially present `[artifacts]` keeps the documented key prefix
+        assert_eq!(config.artifacts.prefix, "launcher");
+        assert_eq!(
+            config.artifacts.s3.as_ref().map(|s3| s3.bucket.as_str()),
+            Some("runs")
+        );
+        std::fs::remove_file(&file).ok();
+        Ok(())
+    }
+
     /// Validation names the first missing piece.
     #[test]
     fn validation_names_missing_pieces() {
@@ -1062,6 +1455,84 @@ toolsets = ["shell"]
             .profiles
             .insert("default".to_string(), HarnessProfile::default());
         config.validate().expect("complete now");
+        // a non-positive quota records nothing, ever: refused at config time
+        config.events_quota.max_events_per_stream = 0;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("events_quota.max_events_per_stream"),
+            "{error}"
+        );
+        config.events_quota.max_events_per_stream = 50_000;
+        config.events_quota.max_event_payload_bytes = 0;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(
+            error.contains("events_quota.max_event_payload_bytes"),
+            "{error}"
+        );
+        config.events_quota.max_event_payload_bytes = 262_144;
+        config.events_quota.max_stream_bytes = 0;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("events_quota.max_stream_bytes"), "{error}");
+        config.events_quota.max_stream_bytes = 268_435_456;
+        // a non-positive retention batch selects nothing, ever: refused at
+        // config time, exactly like the quotas
+        config.retention.batch_size = 0;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("retention.batch_size"), "{error}");
+        config.retention.batch_size = 500;
+        // a zero orphan grace could delete an upload in flight: refused
+        // at boot with a named error — the minimal positive grace stays
+        // the operator's config
+        config.retention.orphan_grace_hours = 0;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("retention.orphan_grace_hours"), "{error}");
+        config.retention.orphan_grace_hours = 1;
+        config.validate().expect("a positive grace is accepted");
+        config.events_retention.batch_size = 0;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("events_retention.batch_size"), "{error}");
+    }
+
+    /// The retention classes resolve their durations only when the master
+    /// switch is on, and a class duration of 0 keeps the class forever —
+    /// the conservative reading of ADR-0027 §4.
+    #[test]
+    fn the_retention_classes_resolve_their_durations() {
+        let disabled = RetentionConfig::default();
+        assert_eq!(
+            disabled.class_duration(crate::artifacts::CLASS_RUN_OUTPUT),
+            None
+        );
+        let enabled = RetentionConfig {
+            enabled: true,
+            ..RetentionConfig::default()
+        };
+        assert_eq!(
+            enabled.class_duration(crate::artifacts::CLASS_RUN_OUTPUT),
+            Some(chrono::Duration::days(90))
+        );
+        assert_eq!(
+            enabled.class_duration(crate::artifacts::CLASS_RUN_EVENTS),
+            Some(chrono::Duration::days(90))
+        );
+        assert_eq!(
+            enabled.class_duration(crate::artifacts::CLASS_CHANGE_SET),
+            Some(chrono::Duration::days(365))
+        );
+        assert_eq!(enabled.class_duration("no-such-class"), None);
+        let zeroed = RetentionConfig {
+            enabled: true,
+            run_output_days: 0,
+            ..RetentionConfig::default()
+        };
+        assert_eq!(
+            zeroed.class_duration(crate::artifacts::CLASS_RUN_OUTPUT),
+            None
+        );
+        assert_eq!(
+            zeroed.class_duration(crate::artifacts::CLASS_CHANGE_SET),
+            Some(chrono::Duration::days(365))
+        );
     }
 
     /// The service tokens never show in a Debug dump — a formatted config

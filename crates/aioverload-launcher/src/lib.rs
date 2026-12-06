@@ -65,6 +65,7 @@ pub mod harnesses;
 pub mod http;
 pub mod launch;
 pub mod openapi;
+pub mod retention;
 pub mod state;
 
 pub use aioverload_shared::SharedResult;

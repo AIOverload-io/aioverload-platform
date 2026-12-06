@@ -9,6 +9,7 @@ description = "Event-driven library for AiOverload, NATS first: typed versioned 
 [dependencies]
 aioverload-shared = { version = "0.1.0", path = "../aioverload-shared" }
 async-nats = "0.50.0"
+base64 = "0.22"
 chrono = { version = "0.4.45", features = ["serde"] }
 futures = "0.3.34"
 futures-timer = "3.0.4"
@@ -23,7 +24,6 @@ uuid = { version = "1.26.1", features = ["v7", "serde"] }
 aioverload-iam = { path = "../aioverload-iam" }
 aioverload-iam-server = { path = "../aioverload-iam-server" }
 axum = { version = "0.8", features = ["json"] }
-base64 = "0.22"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 testcontainers = "0.27.3"
 testcontainers-modules = { version = "0.15.0", features = ["nats"] }

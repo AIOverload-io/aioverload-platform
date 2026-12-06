@@ -71,3 +71,9 @@ nkeys = "0.4"
 # instead of S3 — the same pattern the harness repo's tests use.
 object_store = { version = "0.14", features = ["fs"] }
 tower = { version = "0.5", features = ["util"] }
+# Implements the object_store trait for the artifact suite's hooked test
+# store — already in the tree as object_store's own dependency.
+async-trait = "0.1"
+# The retention suite's log capture (A13) — already in the tree through
+# aioverload-shared.
+tracing-subscriber = { version = "0.3", features = ["fmt"] }

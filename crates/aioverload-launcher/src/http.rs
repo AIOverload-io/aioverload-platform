@@ -1,4 +1,4 @@
-//! The launcher API: five routes, every one declaring its action/resource
+//! The launcher API: six routes, every one declaring its action/resource
 //! contract, all behind the guard — `/v0` declared in-router and served with
 //! `axum::serve` directly, mirroring the iam and sandbox daemons (the shared
 //! bootstrap's `nest()` strips the version prefix from the middleware-visible
@@ -11,6 +11,7 @@
 //! | `POST` | `/v0/agents`             | `launch_agent`  | `launcher.agents.create`   |
 //! | `GET`  | `/v0/agents/{id}`        | `read_run`     | `launcher.agents.read`     |
 //! | `GET`  | `/v0/agents/{id}/output` | `stream_output` | `launcher.agents.output`  |
+//! | `GET`  | `/v0/agents/{id}/artifacts/{artifact_id}` | `read_artifact` | `launcher.agents.read` |
 //! | `POST` | `/v0/agents/{id}/stop`   | `stop_run`      | `launcher.agents.stop`     |
 //! | `GET`  | `/v0/harnesses`          | `list_harnesses`| `launcher.harnesses.list` |
 //!
@@ -23,10 +24,15 @@
 //! one is a build-time mistake: [`crate::openapi::contracts`] fails, the
 //! daemon refuses to start, and the runtime guard denies the request.
 //!
-//! The `who.owner` contracts (read, output, stop) are owner-gated: the run's
-//! owner or an org-admin, resolved by the launcher's own attribute resolver
-//! over its store (ADR-0012) — the first consumer-side adoption of the
-//! ownership resolver alongside the delegated-chain verification.
+//! The `who.owner` contracts (read, output, stop, the artifact read) are
+//! owner-gated: the run's owner or an org-admin, resolved by the launcher's
+//! own attribute resolver over its store (ADR-0012) — the first
+//! consumer-side adoption of the ownership resolver alongside the
+//! delegated-chain verification. The artifact read shares `read_run`'s
+//! action and resource byte for byte (ADR-0027 §3): one Cedar decision
+//! covers the run record and its artifact bytes, and the bytes travel over
+//! HTTP — never presigned credentials — per ADR-0013's interactive
+//! download exception.
 
 use std::sync::Arc;
 
@@ -68,6 +74,9 @@ pub enum ApiError {
     /// The id exists with different content, or the command is in flight
     /// on another instance.
     Conflict(String),
+    /// The artifact is tombstoned: purged by retention, inside the grace
+    /// window (ADR-0027 §3).
+    Gone(String),
     /// Any other failure, with its message.
     Internal(String),
 }
@@ -83,6 +92,9 @@ impl IntoResponse for ApiError {
             }
             ApiError::Conflict(message) => {
                 (StatusCode::CONFLICT, Json(ErrorDto { error: message })).into_response()
+            }
+            ApiError::Gone(message) => {
+                (StatusCode::GONE, Json(ErrorDto { error: message })).into_response()
             }
             ApiError::Internal(message) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -111,13 +123,17 @@ pub struct AppState {
     pub launcher: Launcher,
 }
 
-/// The full API router: the five guarded routes plus the public health
+/// The full API router: the six guarded routes plus the public health
 /// probe, behind the real guard.
 pub fn router(state: Arc<AppState>, guard: Arc<crate::guard::GuardState>) -> axum::Router {
     Router::new()
         .route("/v0/agents", post(launch_agent))
         .route("/v0/agents/{id}", get(read_run))
         .route("/v0/agents/{id}/output", get(stream_output))
+        .route(
+            "/v0/agents/{id}/artifacts/{artifact_id}",
+            get(read_artifact),
+        )
         .route("/v0/agents/{id}/stop", post(stop_run))
         .route("/v0/harnesses", get(list_harnesses))
         .route("/openapi.json", get(crate::openapi::serve))
@@ -297,6 +313,305 @@ async fn read_run(
         .map_err(|e| ApiError::Internal(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound(format!("no such run: {id}")))?;
     Ok(Json(run_dto(&state, run).await?))
+}
+
+/// Reads one artifact's bytes: the guarded download of ADR-0027 §3. The
+/// same Cedar decision as the run record (`launcher.agents.read`, owner or
+/// org-admin) covers the bytes, audited per read at the service — the
+/// platform holds the only S3 credentials and hands out no presigned URLs.
+/// The body streams (`into_stream`), so memory stays constant whatever the
+/// artifact's size; a single byte range rides `get_opts` + `into_stream`
+/// too, never the materializing `get_range`/`bytes()`.
+#[utoipa::path(
+    get,
+    path = "/v0/agents/{id}/artifacts/{artifact_id}",
+    operation_id = "read_artifact",
+    tag = "agents",
+    params(
+        ("id" = Uuid, Path, description = "The run id"),
+        ("artifact_id" = Uuid, Path, description = "The artifact id"),
+    ),
+    responses(
+        (status = 200, description = "The full artifact bytes, streamed", content_type = "application/octet-stream"),
+        (status = 206, description = "The requested byte range, streamed (a range end past EOF is clamped per RFC 7233)", content_type = "application/octet-stream"),
+        (status = 404, description = "No such run or artifact — uniform, no cross-run existence oracle", body = ErrorDto),
+        (status = 410, description = "The artifact was purged by retention (tombstoned, inside the grace window)", body = ErrorDto),
+        (status = 416, description = "The requested range is unsatisfiable", body = ErrorDto),
+        (status = 403, description = "Denied by the guard", body = ErrorDto),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "launcher.agents.read",
+            "access": "signed_in",
+            "resource": {"kind": "LauncherRun", "selector": {"from": "path_param", "name": "id"}},
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+        }))
+    )
+)]
+async fn read_artifact(
+    State(state): State<Arc<AppState>>,
+    Path((id, artifact_id)): Path<(String, String)>,
+    headers: axum::http::HeaderMap,
+) -> Result<Response, ApiError> {
+    let run_id = run_id(id)?;
+    let artifact_id = Uuid::parse_str(&artifact_id)
+        .map_err(|e| ApiError::NotFound(format!("no such artifact ({e})")))?;
+    let lookup = state
+        .launcher
+        .store
+        .artifact(run_id, artifact_id)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?
+        .ok_or_else(|| ApiError::NotFound(format!("no such artifact on run {run_id}")))?;
+    // a tombstoned artifact answers 410 without touching the object store
+    if lookup.deleted_at.is_some() {
+        return Err(ApiError::Gone(format!(
+            "the artifact {artifact_id} was purged by retention"
+        )));
+    }
+    let artifacts = state.launcher.artifacts.as_ref().ok_or_else(|| {
+        ApiError::Internal(
+            "the artifact is recorded but no artifacts object store is configured (artifacts.s3)"
+                .to_string(),
+        )
+    })?;
+    let record = &lookup.record;
+
+    // the single-range contract of RFC 7233: a malformed or multi-range
+    // header is ignored and the full object serves
+    let requested = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(parse_range_header);
+    let resolved = match requested {
+        None => None,
+        Some(requested) => {
+            // the range resolves against the recorded size; a legacy row
+            // (NULL size_bytes) costs one head()
+            let size = match record.size_bytes {
+                Some(size) => size.max(0) as u64,
+                None => match artifacts
+                    .size(&record.uri)
+                    .await
+                    .map_err(|e| ApiError::Internal(e.to_string()))?
+                {
+                    Some(size) => size,
+                    None => return Err(object_missing(&state, run_id, artifact_id).await),
+                },
+            };
+            match resolve_range(requested, size) {
+                Ok(resolved) => Some(resolved),
+                Err(()) => {
+                    let mut response = (
+                        StatusCode::RANGE_NOT_SATISFIABLE,
+                        [(header::CONTENT_RANGE, format!("bytes */{size}"))],
+                        Json(ErrorDto {
+                            error: format!(
+                                "the requested range is unsatisfiable for a {size}-byte artifact"
+                            ),
+                        }),
+                    )
+                        .into_response();
+                    // the 416 carries the same protective headers as the
+                    // 200/206 paths: the artifact's sensitivity does not
+                    // depend on the range being satisfiable
+                    let headers = response.headers_mut();
+                    headers.insert(
+                        "x-content-type-options",
+                        axum::http::HeaderValue::from_static("nosniff"),
+                    );
+                    headers.insert(
+                        header::CACHE_CONTROL,
+                        axum::http::HeaderValue::from_static("private, no-store"),
+                    );
+                    return Ok(response);
+                }
+            }
+        }
+    };
+
+    let result = artifacts
+        .stream(&record.uri, resolved.as_ref().map(|r| r.range.clone()))
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let Some(result) = result else {
+        return Err(object_missing(&state, run_id, artifact_id).await);
+    };
+
+    let (status, length) = match &resolved {
+        Some(resolved) => (StatusCode::PARTIAL_CONTENT, resolved.length),
+        None => (StatusCode::OK, result.meta.size),
+    };
+    // every served header value is either a static string or validated
+    // here: a poisoned row degrades to the safe fallback, never to an
+    // injected header
+    let content_type = record
+        .content_type
+        .as_deref()
+        .and_then(|value| axum::http::HeaderValue::from_str(value).ok())
+        .unwrap_or_else(|| axum::http::HeaderValue::from_static("application/octet-stream"));
+    let filename = download_filename(&record.uri);
+    let mut response =
+        (status, axum::body::Body::from_stream(result.into_stream())).into_response();
+    let response_headers = response.headers_mut();
+    response_headers.insert(header::CONTENT_TYPE, content_type);
+    response_headers.insert(
+        header::CONTENT_LENGTH,
+        axum::http::HeaderValue::from(length),
+    );
+    response_headers.insert(
+        header::CONTENT_DISPOSITION,
+        axum::http::HeaderValue::from_str(&format!("attachment; filename=\"{filename}\""))
+            .unwrap_or_else(|_| axum::http::HeaderValue::from_static("attachment")),
+    );
+    response_headers.insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("private, no-store"),
+    );
+    response_headers.insert(
+        header::ACCEPT_RANGES,
+        axum::http::HeaderValue::from_static("bytes"),
+    );
+    response_headers.insert(
+        "x-content-type-options",
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    if let Some(resolved) = &resolved {
+        response_headers.insert(
+            header::CONTENT_RANGE,
+            axum::http::HeaderValue::from_str(&resolved.content_range)
+                .unwrap_or_else(|_| axum::http::HeaderValue::from_static("bytes */*")),
+        );
+    }
+    Ok(response)
+}
+
+/// The object-miss re-read of ADR-0027 §3: the retention race (tombstone,
+/// object delete and hard delete landing between the row read and the
+/// object get) is expected, so a missing object is not immediately
+/// corruption — the row is re-read once: tombstoned meanwhile → 410,
+/// hard-deleted meanwhile → 404, still live → a 500 naming the true
+/// corruption, never guessed at.
+async fn object_missing(state: &AppState, run_id: Uuid, artifact_id: Uuid) -> ApiError {
+    match state.launcher.store.artifact(run_id, artifact_id).await {
+        Ok(Some(lookup)) if lookup.deleted_at.is_some() => ApiError::Gone(format!(
+            "the artifact {artifact_id} was purged by retention"
+        )),
+        Ok(Some(_)) => ApiError::Internal(format!(
+            "the artifact {artifact_id} is recorded but its bytes are missing from the object store"
+        )),
+        Ok(None) => ApiError::NotFound(format!("no such artifact on run {run_id}")),
+        Err(e) => ApiError::Internal(e.to_string()),
+    }
+}
+
+/// One parsed single-range request (RFC 7233): `bytes=start-end`,
+/// `bytes=start-` or `bytes=-suffix`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestedRange {
+    /// `bytes=start-end` — both bounds, the end inclusive.
+    Bounded(u64, u64),
+    /// `bytes=start-` — from the start to the object's end.
+    From(u64),
+    /// `bytes=-suffix` — the last `suffix` bytes.
+    Suffix(u64),
+}
+
+/// Parses a single-range `Range` header. `None` — the header is ignored
+/// and the full object serves, per RFC 7233 — when the unit is not
+/// `bytes`, the syntax is malformed, or the header carries a multi-range
+/// (no multipart/byteranges in v0, ADR-0027 §3).
+fn parse_range_header(raw: &str) -> Option<RequestedRange> {
+    let trimmed = raw.trim();
+    let spec = trimmed
+        .get(..6)
+        .filter(|unit| unit.eq_ignore_ascii_case("bytes="))
+        .map(|_| &trimmed[6..])?;
+    if spec.contains(',') {
+        return None;
+    }
+    let (start, end) = spec.split_once('-')?;
+    let (start, end) = (start.trim(), end.trim());
+    if start.is_empty() {
+        return end.parse().ok().map(RequestedRange::Suffix);
+    }
+    let start: u64 = start.parse().ok()?;
+    if end.is_empty() {
+        return Some(RequestedRange::From(start));
+    }
+    let end: u64 = end.parse().ok()?;
+    if end < start {
+        return None;
+    }
+    Some(RequestedRange::Bounded(start, end))
+}
+
+/// One resolved range: the object-store range (end exclusive), the
+/// Content-Range header value and the exact length.
+#[derive(Debug)]
+struct ResolvedRange {
+    /// The range handed to `get_opts`.
+    range: aioverload_shared::object_store::GetRange,
+    /// The `Content-Range` header value.
+    content_range: String,
+    /// The range length, for `Content-Length`.
+    length: u64,
+}
+
+/// Resolves one parsed range against the object size (RFC 7233): a range
+/// end past EOF clamps to the size (206 with the clamped Content-Range);
+/// a start at or past the size — and any range on an empty object — is
+/// unsatisfiable (416).
+fn resolve_range(requested: RequestedRange, size: u64) -> Result<ResolvedRange, ()> {
+    let (start, end) = match requested {
+        RequestedRange::Bounded(start, end) => {
+            if start >= size {
+                return Err(());
+            }
+            (start, end.min(size - 1))
+        }
+        RequestedRange::From(start) => {
+            if start >= size {
+                return Err(());
+            }
+            (start, size - 1)
+        }
+        RequestedRange::Suffix(suffix) => {
+            if suffix == 0 || size == 0 {
+                return Err(());
+            }
+            (size.saturating_sub(suffix), size - 1)
+        }
+    };
+    Ok(ResolvedRange {
+        range: aioverload_shared::object_store::GetRange::Bounded(start..end + 1),
+        content_range: format!("bytes {start}-{end}/{size}"),
+        length: end + 1 - start,
+    })
+}
+
+/// The download filename: the object key's basename — server-built at
+/// upload as `<kind>-<artifact_id>.<ext>` — sanitized to a strict filename
+/// alphabet, so a poisoned row can never inject into the
+/// Content-Disposition header (ADR-0027 §3: a server-built name, never
+/// client input).
+fn download_filename(uri: &str) -> String {
+    let basename = uri.rsplit('/').next().unwrap_or("artifact");
+    let sanitized: String = basename
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "artifact".to_string()
+    } else {
+        sanitized
+    }
 }
 
 /// Streams a run's output as server-sent events: the durable replay from
@@ -602,5 +917,92 @@ mod tests {
             axum::http::HeaderValue::from_static("Basic zzz"),
         );
         assert!(matches!(bearer_of(&headers), Err(ApiError::BadRequest(_))));
+    }
+
+    #[test]
+    fn range_headers_parse_the_single_range_shapes() {
+        assert_eq!(
+            parse_range_header("bytes=0-99"),
+            Some(RequestedRange::Bounded(0, 99))
+        );
+        assert_eq!(
+            parse_range_header("bytes=42-"),
+            Some(RequestedRange::From(42))
+        );
+        assert_eq!(
+            parse_range_header("bytes=-512"),
+            Some(RequestedRange::Suffix(512))
+        );
+        assert_eq!(
+            parse_range_header("BYTES=1-2"),
+            Some(RequestedRange::Bounded(1, 2)),
+            "the unit is case-insensitive"
+        );
+        // everything else is ignored: the full 200 serves (RFC 7233)
+        for ignored in [
+            "bytes=0-1,3-4",                     // multi-range: no multipart/byteranges in v0
+            "bytes=abc",                         // no dash at all
+            "bytes=5-2",                         // inverted
+            "bytes=-",                           // empty both sides
+            "bytes=-0x10",                       // not a number
+            "items=0-5",                         // an unknown unit
+            "bytes=1.5-2",                       // not integers
+            "bytes=99999999999999999999999999-", // overflows u64
+        ] {
+            assert_eq!(parse_range_header(ignored), None, "`{ignored}` is ignored");
+        }
+    }
+
+    #[test]
+    fn ranges_resolve_with_clamping_and_refusals() {
+        // a bounded range inside the object
+        let resolved = resolve_range(RequestedRange::Bounded(2, 5), 10).unwrap();
+        assert_eq!(resolved.content_range, "bytes 2-5/10");
+        assert_eq!(resolved.length, 4);
+        assert_eq!(
+            resolved.range,
+            aioverload_shared::object_store::GetRange::Bounded(2..6)
+        );
+        // an end past EOF clamps to the size (RFC 7233)
+        let resolved = resolve_range(RequestedRange::Bounded(2, 99), 10).unwrap();
+        assert_eq!(resolved.content_range, "bytes 2-9/10");
+        assert_eq!(resolved.length, 8);
+        // an open range runs to the end
+        let resolved = resolve_range(RequestedRange::From(7), 10).unwrap();
+        assert_eq!(resolved.content_range, "bytes 7-9/10");
+        assert_eq!(resolved.length, 3);
+        // a suffix takes the last n bytes, clamped to the whole object
+        let resolved = resolve_range(RequestedRange::Suffix(4), 10).unwrap();
+        assert_eq!(resolved.content_range, "bytes 6-9/10");
+        let resolved = resolve_range(RequestedRange::Suffix(99), 10).unwrap();
+        assert_eq!(resolved.content_range, "bytes 0-9/10");
+        // unsatisfiable: a start at or past the size, a zero suffix, and
+        // any range on an empty object
+        assert!(resolve_range(RequestedRange::Bounded(10, 11), 10).is_err());
+        assert!(resolve_range(RequestedRange::From(10), 10).is_err());
+        assert!(resolve_range(RequestedRange::Suffix(0), 10).is_err());
+        assert!(resolve_range(RequestedRange::Bounded(0, 0), 0).is_err());
+        assert!(resolve_range(RequestedRange::From(0), 0).is_err());
+        assert!(resolve_range(RequestedRange::Suffix(1), 0).is_err());
+    }
+
+    #[test]
+    fn the_download_filename_never_carries_injection() {
+        assert_eq!(
+            download_filename("launcher/runs/x/output-log-018f.jsonl"),
+            "output-log-018f.jsonl"
+        );
+        assert_eq!(
+            download_filename("a/b/change-set-1.json"),
+            "change-set-1.json"
+        );
+        // a poisoned row degrades to a sanitized name — no quotes, no
+        // CRLF, no path segments
+        assert_eq!(
+            download_filename("p/runs/x/ev\"il\r\nX-Evil: 1\r\n\r\n.json"),
+            "ev_il__X-Evil__1____.json"
+        );
+        assert_eq!(download_filename(""), "artifact");
+        assert_eq!(download_filename("trailing/"), "artifact");
     }
 }

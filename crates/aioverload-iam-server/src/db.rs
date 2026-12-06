@@ -776,6 +776,22 @@ impl Store {
         .map_err(|e| format!("failed to query the audit trail: {e}").into())
     }
 
+    /// The audit retention purge of ADR-0027 §7: one bounded batch of rows
+    /// older than the cutoff, oldest first. The trail is a sink, never an
+    /// input — no decision path reads it, so the purge never changes a
+    /// decision.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the delete fails.
+    pub async fn purge_audit(&self, cutoff: DateTime<Utc>, batch_size: i64) -> SharedResult<u64> {
+        let deleted = sqlx::query_file!("queries/audit_retention_purge.sql", cutoff, batch_size)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("failed to purge the audit trail: {e}"))?;
+        Ok(deleted.rows_affected())
+    }
+
     /// Stores the generated Cedar schema.
     ///
     /// # Errors

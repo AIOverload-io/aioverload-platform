@@ -726,8 +726,14 @@ impl Orchestrator {
             .iter()
             .map(|service| service.connection.env_file())
             .collect();
-        let info_tar = crate::exec::info_tar(&services_json, services_env.as_bytes())?;
         for toolset in &plan.toolsets {
+            // the info directory rides each toolset's own user, so the
+            // toolset user can write its workspace metadata into it
+            let info_tar = crate::exec::info_tar(
+                &services_json,
+                services_env.as_bytes(),
+                &toolset.container.user,
+            )?;
             self.exec
                 .upload_workspace(&toolset.container.name, &info_tar, WORKSPACE_PATH)
                 .await?;

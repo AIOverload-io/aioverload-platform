@@ -1,7 +1,10 @@
 //! Deterministic id derivation (UUIDv5) — the assignment idempotence
-//! backbone (ADR-0025 §5). A redelivery or a reconciler re-drive re-derives
-//! the *same* ids, so the workflows journal/projection replay instead of
-//! duplicating. Nothing here reads a clock or a RNG.
+//! backbone (ADR-0025 §5) and the implementation track's (ADR-0026 §5). A
+//! redelivery or a reconciler re-drive re-derives the *same* ids, so the
+//! workflows journal/projection replay instead of duplicating. A new human
+//! intention (a new assignment, a new implementation attempt) increments
+//! its sequence and derives new ids under its own namespace; a technical
+//! retry re-derives the same ones. Nothing here reads a clock or a RNG.
 
 use uuid::Uuid;
 
@@ -15,6 +18,25 @@ const NS_ENVELOPE: Uuid = Uuid::from_u128(0x3c4d5e6f_7081_7c8d_aebf_ccddeeff0011
 /// Namespace for the record-proposal effect outcome id: v5 over the
 /// step-execution id (the same derivation the orchestrator uses).
 const NS_OUTCOME: Uuid = Uuid::from_u128(0x4d5e6f70_8192_7d9e_bfca_ddeeff001122);
+/// Namespace for the implementation Job/execution id: v5 over
+/// `<work_item_id>/<implementation_seq>` — its own namespace (ADR-0026 §5),
+/// so analysis and implementation ids can never collide.
+const NS_IMPLEMENTATION_JOB: Uuid = Uuid::from_u128(0x5e6f7081_92a3_4e0f_b0cb_e0f1a2b3c433);
+/// Namespace for the cancel-envelope id (ADR-0026 §7): v5 over the
+/// execution id — the deterministic envelope of the first cancel and every
+/// transport-level retry; an executed-but-Err'd cancel is re-driven with a
+/// fresh v7 envelope instead.
+const NS_CANCEL_ENVELOPE: Uuid = Uuid::from_u128(0x6f708192_a3b4_4f1a_b1dc_f1a2b3c4d544);
+/// Namespace for step-execution ids — the SAME derivation the workflows
+/// interpreter uses (`aioverload-workflows/src/ids.rs`), mirrored so the
+/// record-implementation effect id is derivable at decide time (ADR-0026
+/// §1). The acceptance suite proves the pair agrees.
+const NS_STEP_EXECUTION: Uuid = Uuid::from_u128(0x1a2b3c4d_5e6f_5a6b_8c9d_aabbccddeeff);
+
+/// The step id of the implementation workflow's terminal record step — the
+/// committed definition's data (`contracts/workflows/story-implementation.json`),
+/// named here so the attempt's `effect_id` derives at decide time.
+pub const RECORD_IMPLEMENTATION_STEP: &str = "record-implementation";
 
 /// The correlation id of a work item (the causal root of every execution it
 /// starts).
@@ -34,11 +56,45 @@ pub fn job_id(work_item_id: Uuid, assignment_seq: i32) -> Uuid {
     )
 }
 
+/// The Job id (and execution id) of one implementation attempt: v5 over
+/// `<work_item_id>/<implementation_seq>` under the implementation namespace
+/// (ADR-0026 §5) — a new human intention derives a new Job; a technical
+/// retry re-derives the same one.
+#[must_use]
+pub fn implementation_job_id(work_item_id: Uuid, implementation_seq: i32) -> Uuid {
+    Uuid::new_v5(
+        &NS_IMPLEMENTATION_JOB,
+        format!("{work_item_id}/{implementation_seq}").as_bytes(),
+    )
+}
+
 /// The start-envelope id of an execution: v5 over the execution id — the
 /// `Nats-Msg-Id` and the workflows command guard's idempotence key.
 #[must_use]
 pub fn start_envelope_id(execution_id: Uuid) -> Uuid {
     Uuid::new_v5(&NS_ENVELOPE, execution_id.as_bytes())
+}
+
+/// The cancel-envelope id of an execution (ADR-0026 §7): v5 over the
+/// execution id in its own namespace — the deterministic envelope of the
+/// first cancel and of every transport-level retry, so those dedup at the
+/// workflows journal. A cancel that was executed but answered Err is Final
+/// there; the sweep re-drives it with a fresh v7 envelope.
+#[must_use]
+pub fn cancel_envelope_id(execution_id: Uuid) -> Uuid {
+    Uuid::new_v5(&NS_CANCEL_ENVELOPE, execution_id.as_bytes())
+}
+
+/// The step-execution id of `step_id` inside `execution_id` — the workflows
+/// interpreter's derivation, mirrored. The record-implementation effect id
+/// is `step_execution_id(implementation_execution_id,
+/// RECORD_IMPLEMENTATION_STEP)`, derivable at decide time (ADR-0026 §1).
+#[must_use]
+pub fn step_execution_id(execution_id: Uuid, step_id: &str) -> Uuid {
+    Uuid::new_v5(
+        &NS_STEP_EXECUTION,
+        format!("{execution_id}/{step_id}").as_bytes(),
+    )
 }
 
 /// The record-proposal effect outcome id of a step execution — deterministic,
@@ -63,5 +119,49 @@ mod tests {
         assert_eq!(start_envelope_id(item), start_envelope_id(item));
         assert_ne!(start_envelope_id(item), job_id(item, 1));
         assert_ne!(outcome_event_id(item), start_envelope_id(item));
+    }
+
+    #[test]
+    fn the_implementation_ids_never_collide_with_the_analysis_ones() {
+        let item = Uuid::now_v7();
+        // the same sequence number under the two namespaces derives
+        // different Jobs — analysis and implementation can never collide
+        assert_ne!(implementation_job_id(item, 1), job_id(item, 1));
+        assert_eq!(
+            implementation_job_id(item, 1),
+            implementation_job_id(item, 1)
+        );
+        assert_ne!(
+            implementation_job_id(item, 1),
+            implementation_job_id(item, 2)
+        );
+        assert_ne!(implementation_job_id(item, 1), correlation_id(item));
+    }
+
+    #[test]
+    fn the_cancel_envelope_is_its_own_derivation() {
+        let execution = Uuid::now_v7();
+        assert_eq!(cancel_envelope_id(execution), cancel_envelope_id(execution));
+        assert_ne!(cancel_envelope_id(execution), start_envelope_id(execution));
+        assert_ne!(cancel_envelope_id(execution), execution);
+        assert_ne!(
+            cancel_envelope_id(execution),
+            cancel_envelope_id(Uuid::now_v7())
+        );
+    }
+
+    #[test]
+    fn the_effect_id_matches_the_workflows_step_derivation() {
+        // the exact derivation `aioverload-workflows/src/ids.rs` performs —
+        // pinned here so a drift on either side fails this test's vector
+        let execution = Uuid::parse_str("3f6b8f2a-7c1d-4e5b-9a0c-2d4e6f8a0b1c").expect("a uuid");
+        let expected = Uuid::new_v5(
+            &Uuid::from_u128(0x1a2b3c4d_5e6f_5a6b_8c9d_aabbccddeeff),
+            format!("{execution}/record-implementation").as_bytes(),
+        );
+        assert_eq!(
+            step_execution_id(execution, RECORD_IMPLEMENTATION_STEP),
+            expected
+        );
     }
 }

@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
+use aioverload_shared::tracing;
+
 use crate::contracts::{
     ApprovalDecision, DecideApprovalRequest, ExecutionDetail, ExecutionStarted, ExecutionView,
     PublishedDefinition, SignalRequest, StartExecutionRequest, StartedExecution,
@@ -24,6 +26,9 @@ pub struct Ops {
     pub engine: Engine,
     /// The lifecycle events publisher.
     pub events: Events,
+    /// The effect deps the cancel's run stops publish with (ADR-0026 §7) —
+    /// the same bus and service proof the interpreter's effects use.
+    deps: Arc<crate::effects::EffectDeps>,
 }
 
 /// Why an operation refused.
@@ -59,11 +64,17 @@ fn internal(error: impl std::fmt::Display) -> OpError {
 impl Ops {
     /// Assembles the operations over shared state.
     #[must_use]
-    pub fn new(store: Store, engine: Engine, events: Events) -> Arc<Self> {
+    pub fn new(
+        store: Store,
+        engine: Engine,
+        events: Events,
+        deps: Arc<crate::effects::EffectDeps>,
+    ) -> Arc<Self> {
         Arc::new(Ops {
             store,
             engine,
             events,
+            deps,
         })
     }
 
@@ -283,14 +294,101 @@ impl Ops {
             .map_err(internal)
     }
 
-    /// Cancels an execution and its children.
+    /// Cancels an execution and its children — and, because cancelling the
+    /// engine never reaches the launcher, stops every run the execution's
+    /// agent steps derived (ADR-0026 §7).
     ///
     /// # Errors
     ///
     /// Unknown execution or engine failures.
     pub async fn cancel_execution(&self, execution_id: &str) -> Result<(), OpError> {
         self.require_execution(execution_id).await?;
-        self.engine.cancel(execution_id).await.map_err(internal)
+        self.engine.cancel(execution_id).await.map_err(internal)?;
+        // the engine's cancel is committed; the run stops are best-effort —
+        // a stop for a run that never existed is a logged, harmless refusal
+        // at the launcher, and a lost one leaves the run to its natural
+        // finish or to the launcher's next boot reconciler
+        self.stop_agent_runs(execution_id).await;
+        Ok(())
+    }
+
+    /// Publishes `launcher.v0.run.<run_id>.cmd.stop` for every agent step
+    /// of the execution's pinned definition (ADR-0026 §7), recursively —
+    /// condition branches share the execution id; parallel branches and
+    /// subworkflows derive their child execution ids. The workflows
+    /// service owns the runs it created, so the owner arm of
+    /// `launcher.agents.stop` passes. A re-driven cancel republishes the
+    /// same deterministic envelopes, which the launcher's journal
+    /// deduplicates.
+    async fn stop_agent_runs(&self, execution_id: &str) {
+        let run_ids = match self.pinned_agent_run_ids(execution_id).await {
+            Ok(run_ids) => run_ids,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    %execution_id,
+                    "the agent runs of the cancelled execution could not be derived; their stops are skipped"
+                );
+                return;
+            }
+        };
+        for run_id in run_ids {
+            crate::effects::stop_run(&self.deps, run_id).await;
+        }
+    }
+
+    /// The run ids of every agent step of the execution's pinned
+    /// definition, subworkflow references resolved against the store —
+    /// definitions are immutable, so the resolved set is the one the start
+    /// face pinned.
+    async fn pinned_agent_run_ids(&self, execution_id: &str) -> Result<Vec<Uuid>, OpError> {
+        let row = self
+            .store
+            .get_execution(execution_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| OpError::NotFound(format!("no execution `{execution_id}`")))?;
+        let definition = self
+            .store
+            .get_definition(
+                &row.definition_name,
+                u32::try_from(row.definition_version).map_err(internal)?,
+            )
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| {
+                internal(format!(
+                    "the pinned definition `{}` version {} of `{execution_id}` is gone",
+                    row.definition_name, row.definition_version
+                ))
+            })?;
+        let mut resolved = std::collections::BTreeMap::new();
+        let mut queue = definition.subworkflow_refs();
+        while let Some(key) = queue.pop() {
+            if resolved.contains_key(&key) {
+                continue;
+            }
+            let Some((name, version)) = key.split_once('@') else {
+                continue;
+            };
+            let Ok(version) = version.parse() else {
+                continue;
+            };
+            if let Some(sub) = self
+                .store
+                .get_definition(name, version)
+                .await
+                .map_err(internal)?
+            {
+                queue.extend(sub.subworkflow_refs());
+                resolved.insert(key, sub);
+            }
+        }
+        Ok(crate::definition::agent_run_ids(
+            &definition,
+            execution_id,
+            &resolved,
+        ))
     }
 
     /// The execution view: the projection plus the engine's authoritative

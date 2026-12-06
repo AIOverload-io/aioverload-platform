@@ -113,6 +113,7 @@ async fn run(args: Args) -> SharedResult<()> {
         store.clone(),
         bus.clone(),
         rollout,
+        config.events_quota,
     ));
 
     // the tool catalog: committed built-ins plus configured extras, then

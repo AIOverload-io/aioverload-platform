@@ -104,6 +104,137 @@ pub struct ActionCommand {
     pub context: Value,
 }
 
+/// The change-set bounds (ADR-0026 §3): at most 100 paths (changed plus
+/// deleted), 512 KiB decoded per file, 2 MiB decoded in total. The producer
+/// (the launcher's collect) enforces them; the consumer (a connector's
+/// publish) re-validates with the same constants.
+pub const CHANGE_SET_MAX_PATHS: usize = 100;
+/// The per-file decoded bound of a change-set (ADR-0026 §3): 512 KiB.
+pub const CHANGE_SET_MAX_FILE_BYTES: usize = 512 * 1024;
+/// The total decoded bound of a change-set (ADR-0026 §3): 2 MiB.
+pub const CHANGE_SET_MAX_TOTAL_BYTES: usize = 2 * 1024 * 1024;
+
+/// Validates one change-set path (ADR-0026 §3): relative, no `..`
+/// component, never under the `.aioverload/` workspace-metadata prefix.
+///
+/// # Errors
+///
+/// Returns the rule the path breaks.
+pub fn validate_change_set_path(path: &str) -> Result<(), String> {
+    if path.is_empty() {
+        return Err("a change-set path must not be empty".to_string());
+    }
+    if std::path::Path::new(path).is_absolute() || path.starts_with('/') {
+        return Err(format!("the change-set path `{path}` must be relative"));
+    }
+    for component in std::path::Path::new(path).components() {
+        match component {
+            std::path::Component::ParentDir => {
+                return Err(format!(
+                    "the change-set path `{path}` escapes the workspace"
+                ));
+            }
+            std::path::Component::Normal(part) if part == ".aioverload" => {
+                return Err(format!(
+                    "the change-set path `{path}` rides the `.aioverload/` workspace metadata"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// One changed file of a change-set: its workspace-relative path and its
+/// full new content, base64-encoded (ADR-0026 §3 — full files, never diffs;
+/// text only, binaries are the consumer's deterministic error).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ChangeSetFile {
+    /// The workspace-relative path (validated by
+    /// [`validate_change_set_path`]).
+    pub path: String,
+    /// The full file content, base64-encoded.
+    pub content_base64: String,
+}
+
+/// The change-set artifact payload (kind `change-set`, ADR-0026 §3): the
+/// files an implementation run changed or added, plus the paths it deleted —
+/// the provider-neutral hand-off the launcher uploads to the object store
+/// and a connector publishes from. It never rides a subject; the object
+/// store carries it between the two boundaries, and both validate it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ChangeSet {
+    /// The changed and added files, full content.
+    #[serde(default)]
+    pub files: Vec<ChangeSetFile>,
+    /// The deleted paths.
+    #[serde(default)]
+    pub deletions: Vec<String>,
+}
+
+impl ChangeSet {
+    /// Re-validates the whole change-set against the ADR-0026 §3 rules:
+    /// path rules on every entry, no path listed twice (within `files`,
+    /// within `deletions`, or in both), at most [`CHANGE_SET_MAX_PATHS`]
+    /// paths, at most [`CHANGE_SET_MAX_FILE_BYTES`] decoded per file and
+    /// [`CHANGE_SET_MAX_TOTAL_BYTES`] decoded in total. An empty change-set
+    /// is valid (a run that changed nothing is honest).
+    ///
+    /// # Errors
+    ///
+    /// Returns the first rule the change-set breaks.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.files.len() + self.deletions.len() > CHANGE_SET_MAX_PATHS {
+            return Err(format!(
+                "the change-set carries {} paths, over the {CHANGE_SET_MAX_PATHS} bound",
+                self.files.len() + self.deletions.len()
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut total = 0usize;
+        for file in &self.files {
+            validate_change_set_path(&file.path)?;
+            if !seen.insert(file.path.as_str()) {
+                return Err(format!("the change-set changes `{}` twice", file.path));
+            }
+            let decoded = base64_len(&file.content_base64)
+                .ok_or_else(|| format!("the change-set file `{}` is not base64", file.path))?;
+            if decoded > CHANGE_SET_MAX_FILE_BYTES {
+                return Err(format!(
+                    "the change-set file `{}` decodes to {decoded} bytes, over the {CHANGE_SET_MAX_FILE_BYTES} bound",
+                    file.path
+                ));
+            }
+            total += decoded;
+        }
+        for path in &self.deletions {
+            validate_change_set_path(path)?;
+            if !seen.insert(path.as_str()) {
+                return Err(format!(
+                    "the change-set lists `{path}` as both changed and deleted, or deletes it twice"
+                ));
+            }
+        }
+        if total > CHANGE_SET_MAX_TOTAL_BYTES {
+            return Err(format!(
+                "the change-set decodes to {total} bytes, over the {CHANGE_SET_MAX_TOTAL_BYTES} bound"
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The decoded length of a base64 string (the decode allocates — the
+/// bound checks want the real length, not an estimate), `None` when the
+/// input is not valid standard base64.
+fn base64_len(encoded: &str) -> Option<usize> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()
+        .map(|bytes| bytes.len())
+}
+
 /// Whether the effect ran.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -130,6 +261,161 @@ pub struct EffectOutcome {
 mod tests {
     use super::*;
     use crate::subject::SubjectFilter;
+
+    #[test]
+    fn the_change_set_round_trips_and_an_empty_one_is_valid() -> crate::SharedResult<()> {
+        use base64::Engine;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let change_set = ChangeSet {
+            files: vec![
+                ChangeSetFile {
+                    path: "src/foo.rs".to_string(),
+                    content_base64: engine.encode(b"fn foo() {}\n"),
+                },
+                ChangeSetFile {
+                    path: "src/new.rs".to_string(),
+                    content_base64: engine.encode(b"fn new() {}\n"),
+                },
+            ],
+            deletions: vec!["src/old.rs".to_string()],
+        };
+        let text = serde_json::to_string(&change_set)?;
+        let back: ChangeSet = serde_json::from_str(&text)?;
+        assert_eq!(change_set, back);
+        change_set.validate().map_err(|e| format!("valid: {e}"))?;
+        // an empty change-set is honest: a run that changed nothing
+        ChangeSet {
+            files: vec![],
+            deletions: vec![],
+        }
+        .validate()
+        .map_err(|e| format!("empty is valid: {e}"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn the_change_set_path_rules_bite() {
+        for good in ["src/foo.rs", "a", "deep/nested/path.txt", "with space.md"] {
+            assert!(validate_change_set_path(good).is_ok(), "{good} is valid");
+        }
+        for bad in [
+            "",
+            "/etc/passwd",
+            "../escape",
+            "src/../../escape",
+            ".aioverload/changes.json",
+            ".aioverload",
+            "src/.aioverload/x",
+        ] {
+            assert!(
+                validate_change_set_path(bad).is_err(),
+                "{bad} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn the_change_set_bounds_bite() -> crate::SharedResult<()> {
+        use base64::Engine;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let file = |path: &str, bytes: usize| ChangeSetFile {
+            path: path.to_string(),
+            content_base64: engine.encode(vec![b'x'; bytes]),
+        };
+        // over 100 paths (changed + deleted together)
+        let over_paths = ChangeSet {
+            files: (0..60).map(|i| file(&format!("f{i}"), 1)).collect(),
+            deletions: (0..41).map(|i| format!("d{i}")).collect(),
+        };
+        assert!(
+            over_paths.validate().is_err(),
+            "101 paths are over the bound"
+        );
+        let at_paths = ChangeSet {
+            files: (0..60).map(|i| file(&format!("f{i}"), 1)).collect(),
+            deletions: (0..40).map(|i| format!("d{i}")).collect(),
+        };
+        at_paths
+            .validate()
+            .map_err(|e| format!("100 paths fit: {e}"))?;
+        // an oversize file
+        let oversize = ChangeSet {
+            files: vec![file("big.bin", CHANGE_SET_MAX_FILE_BYTES + 1)],
+            deletions: vec![],
+        };
+        assert!(oversize.validate().is_err(), "an oversize file is refused");
+        // over the decoded total
+        let over_total = ChangeSet {
+            files: (0..5)
+                .map(|i| file(&format!("part{i}"), CHANGE_SET_MAX_FILE_BYTES - 100 * 1024))
+                .collect(),
+            deletions: vec![],
+        };
+        assert!(
+            over_total.validate().is_err(),
+            "the decoded total is bounded"
+        );
+        // invalid base64 is a validation error, never a panic
+        let corrupt = ChangeSet {
+            files: vec![ChangeSetFile {
+                path: "x".to_string(),
+                content_base64: "not base64 !!!".to_string(),
+            }],
+            deletions: vec![],
+        };
+        assert!(corrupt.validate().is_err());
+        // a deletion path follows the same rules
+        let bad_deletion = ChangeSet {
+            files: vec![],
+            deletions: vec!["../gone".to_string()],
+        };
+        assert!(bad_deletion.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn the_change_set_rejects_duplicates() -> crate::SharedResult<()> {
+        use base64::Engine;
+        let engine = base64::engine::general_purpose::STANDARD;
+        let file = |path: &str| ChangeSetFile {
+            path: path.to_string(),
+            content_base64: engine.encode(b"x"),
+        };
+        // a duplicate within files
+        let dup_files = ChangeSet {
+            files: vec![file("src/a.rs"), file("src/a.rs")],
+            deletions: vec![],
+        };
+        assert!(
+            dup_files.validate().is_err(),
+            "a path changed twice is refused"
+        );
+        // a duplicate within deletions
+        let dup_deletions = ChangeSet {
+            files: vec![],
+            deletions: vec!["src/a.rs".to_string(), "src/a.rs".to_string()],
+        };
+        assert!(
+            dup_deletions.validate().is_err(),
+            "a path deleted twice is refused"
+        );
+        // a path both changed and deleted
+        let both = ChangeSet {
+            files: vec![file("src/a.rs")],
+            deletions: vec!["src/a.rs".to_string()],
+        };
+        assert!(
+            both.validate().is_err(),
+            "a path changed and deleted is refused"
+        );
+        // distinct paths across both halves stay valid
+        let distinct = ChangeSet {
+            files: vec![file("src/a.rs")],
+            deletions: vec!["src/b.rs".to_string()],
+        };
+        distinct.validate().map_err(|e| format!("valid: {e}"))?;
+        Ok(())
+    }
 
     #[test]
     fn the_wire_round_trips() -> crate::SharedResult<()> {

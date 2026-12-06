@@ -465,7 +465,7 @@ async fn parse_body<T: serde::de::DeserializeOwned>(
 }
 
 /// Layered configuration of the sandbox daemon:
-/// struct defaults <- config file <- `SANDBOX_` env vars <- `--set`,
+/// serde defaults <- config file <- `SANDBOX_` env vars <- `--set`,
 /// through [`aioverload_shared::config`].
 pub mod config {
     use aioverload_shared::SharedResult;
@@ -574,7 +574,7 @@ pub mod config {
     }
 
     /// Where the daemon serves.
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct HttpConfig {
         /// Bind address, `IP:PORT`.
@@ -585,6 +585,17 @@ pub mod config {
     /// Field default: [`DEFAULT_BIND`].
     fn default_bind() -> String {
         DEFAULT_BIND.to_string()
+    }
+
+    // A manual Default, not derived: an entirely absent `[http]` section
+    // deserializes through `Default`, so it must match the serde field
+    // default above — a derived Default would blank the bind address.
+    impl Default for HttpConfig {
+        fn default() -> Self {
+            HttpConfig {
+                bind: DEFAULT_BIND.to_string(),
+            }
+        }
     }
 
     /// The event backbone configuration.
@@ -633,7 +644,7 @@ pub mod config {
 
     /// The guard configuration: the platform identity this service
     /// verifies tokens and reads fresh principals against.
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     #[serde(deny_unknown_fields)]
     pub struct GuardConfig {
         /// The iam API base URL, e.g. `http://127.0.0.1:8080` — fresh
@@ -655,6 +666,20 @@ pub mod config {
         /// milliseconds ([`DEFAULT_IAM_TIMEOUT_MS`], five seconds).
         #[serde(default = "default_iam_timeout_ms")]
         pub iam_timeout_ms: u64,
+    }
+
+    // A manual Default, not derived: an entirely absent `[guard]` section
+    // deserializes through `Default`, so it must match the serde field
+    // defaults above — a derived Default would zero the timeouts.
+    impl Default for GuardConfig {
+        fn default() -> Self {
+            GuardConfig {
+                iam_url: String::new(),
+                token_public_key: String::new(),
+                iam_connect_timeout_ms: DEFAULT_IAM_CONNECT_TIMEOUT_MS,
+                iam_timeout_ms: DEFAULT_IAM_TIMEOUT_MS,
+            }
+        }
     }
 
     /// Field default: [`DEFAULT_IAM_CONNECT_TIMEOUT_MS`].
@@ -767,5 +792,45 @@ mod tests {
             .map(|error| error.error)
             .unwrap_or_default();
         assert_eq!(message, "the manifest name `demo_` is invalid");
+    }
+
+    /// A config section the layers leave out — entirely or partially — keeps
+    /// its documented defaults: an absent section deserializes through the
+    /// matching `Default`, a partial one through the serde field defaults.
+    #[test]
+    fn missing_sections_keep_their_documented_defaults() -> SharedResult<()> {
+        let load = |file: Option<&std::path::Path>| {
+            aioverload_shared::config::load_with_env::<config::SandboxConfig, _, _, _>(
+                aioverload_shared::config::ConfigRequest {
+                    file,
+                    env_prefix: "SANDBOX_",
+                    overrides: &[],
+                },
+                std::iter::empty::<(&str, &str)>(),
+            )
+        };
+
+        let config = load(None)?;
+        assert_eq!(config.http.bind, config::DEFAULT_BIND);
+        assert_eq!(
+            config.guard.iam_connect_timeout_ms,
+            config::DEFAULT_IAM_CONNECT_TIMEOUT_MS
+        );
+        assert_eq!(config.guard.iam_timeout_ms, config::DEFAULT_IAM_TIMEOUT_MS);
+        assert_eq!(config.gc.max_age_secs, config::DEFAULT_GC_MAX_AGE_SECS);
+        assert_eq!(config.gc.interval_secs, config::DEFAULT_GC_INTERVAL_SECS);
+        assert_eq!(config.commands.stream, crate::commands::DEFAULT_STREAM);
+
+        let file = std::env::temp_dir().join(format!("sandbox-config-{}.toml", std::process::id()));
+        std::fs::write(&file, "[guard]\niam_url = \"http://127.0.0.1:8080\"\n")?;
+        let config = load(Some(&file))?;
+        assert_eq!(config.guard.iam_url, "http://127.0.0.1:8080");
+        assert_eq!(
+            config.guard.iam_connect_timeout_ms,
+            config::DEFAULT_IAM_CONNECT_TIMEOUT_MS
+        );
+        assert_eq!(config.guard.iam_timeout_ms, config::DEFAULT_IAM_TIMEOUT_MS);
+        std::fs::remove_file(&file).ok();
+        Ok(())
     }
 }

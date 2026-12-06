@@ -25,6 +25,9 @@ never interleaved with the merges.
   sandbox/workflows→iam contract fixtures).
 - `tools/ci-extras.json` — per-crate CI extras (feature configurations,
   test args, doc pre-clean), carried verbatim per crate as it migrates.
+- `docs/` — the platform runbooks (`storage-security.md`: transport,
+  at-rest and access-control posture, retention operations — the
+  deployment-validated half of ADR-0027 §8).
 - Root `Cargo.toml` (`[workspace]` + `[workspace.dependencies]`),
   `Cargo.lock`, `rust-toolchain.toml` (MSRV 1.97.1), Apache-2.0 `LICENSE`.
 

@@ -135,6 +135,10 @@ async fn run(args: Args) -> SharedResult<()> {
             config.story_workflow.name.clone(),
             config.story_workflow.version,
         ),
+        (
+            config.implementation_workflow.name.clone(),
+            config.implementation_workflow.version,
+        ),
     );
 
     // the NATS command face
@@ -191,6 +195,10 @@ async fn run(args: Args) -> SharedResult<()> {
         (
             config.story_workflow.name.clone(),
             config.story_workflow.version,
+        ),
+        (
+            config.implementation_workflow.name.clone(),
+            config.implementation_workflow.version,
         ),
     ));
     let reconcile_task = spawn_reconciler(

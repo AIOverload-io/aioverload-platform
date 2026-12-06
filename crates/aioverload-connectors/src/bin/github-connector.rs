@@ -22,10 +22,14 @@ use aioverload_shared::tracing;
 use clap::Parser;
 
 use aioverload_connectors::consumer::{self, Timing};
+use aioverload_connectors::github::actions::{self, GithubActions};
 use aioverload_connectors::github::client::{GithubClient, warn_if_insecure_api_base};
+use aioverload_connectors::github::comment::CommentHandler;
 use aioverload_connectors::github::config::GithubConnectorConfig;
+use aioverload_connectors::github::publish::PublishHandler;
+use aioverload_connectors::github::snapshot::SnapshotHandler;
 use aioverload_connectors::github::trigger::TriggerState;
-use aioverload_connectors::github::{comment, contracts, manifest};
+use aioverload_connectors::github::{contracts, manifest};
 use aioverload_connectors::guard::IamProofMinter;
 use aioverload_connectors::start::StartClient;
 use aioverload_connectors::store::ConnectorStore;
@@ -112,11 +116,12 @@ async fn run(args: Args) -> SharedResult<()> {
         store.clone(),
         bus.clone(),
         aioverload_connectors::github::SERVICE,
-        comment::registry()?,
+        actions::registry()?,
     ));
     tracing::info!(iam = %config.guard.iam_url, "the platform guard is armed");
 
-    // The GitHub App client and the action consumer.
+    // The GitHub App client, the object store of the snapshot/publish
+    // hand-off, and the action consumer.
     let client = GithubClient::new(
         &config.github.api_base,
         &config.github.app_id,
@@ -127,19 +132,62 @@ async fn run(args: Args) -> SharedResult<()> {
             .ok_or("github.private_key is required")?
             .expose(),
     )?;
+    let objects: Option<Arc<dyn aioverload_shared::object_store::ObjectStore>> = match &config
+        .objects
+        .s3
+    {
+        Some(s3) => Some(Arc::new(s3.client()?)),
+        None => {
+            tracing::warn!(
+                "objects.s3 is not configured — the snapshot/publish actions fail deterministically; a deployment without the object store cannot implement stories (ADR-0026)"
+            );
+            None
+        }
+    };
+    let repositories = Arc::new(config.github.repositories.clone());
     let timing = Timing::default();
-    let handler = Arc::new(comment::CommentHandler::new(
+    let actions = Arc::new(GithubActions::new(
         store.clone(),
-        client,
         bus.clone(),
         timing,
+        CommentHandler::new(client.clone(), timing),
+        SnapshotHandler::new(
+            client.clone(),
+            timing,
+            repositories.clone(),
+            objects.clone(),
+            store.clone(),
+            config.retention,
+        ),
+        PublishHandler::new(
+            client,
+            timing,
+            repositories,
+            objects.clone(),
+            config.objects.change_set_prefix.clone(),
+        ),
     ));
-    let action_task = comment::serve(command_guard, handler, bus.clone(), timing.ack_wait).await?;
+    let action_task = actions::serve(command_guard, actions, bus.clone(), timing.ack_wait).await?;
     tracing::info!(
-        stream = comment::ACTION_STREAM,
-        durable = comment::ACTION_DURABLE,
+        stream = actions::ACTION_STREAM,
+        durable = actions::ACTION_DURABLE,
         "serving the github action face"
     );
+
+    // the snapshot retention loop (ADR-0027 §5): destructive, disabled by
+    // default — with the default config nothing spawns and nothing is ever
+    // deleted; the first pass runs only after one full interval
+    let retention_loops = aioverload_connectors::github::retention::RetentionLoops::start(
+        store.clone(),
+        objects,
+        config.retention,
+    );
+    if retention_loops.is_active() {
+        tracing::info!(
+            retention = config.retention.enabled,
+            "the snapshot retention loop is armed (opt-in, ADR-0027)"
+        );
+    }
 
     // The public webhook ingress.
     let service_token = config
@@ -172,6 +220,9 @@ async fn run(args: Args) -> SharedResult<()> {
     .with_graceful_shutdown(shutdown_signal())
     .await
     .map_err(|e| format!("the webhook ingress server failed: {e}"))?;
+
+    // stop the retention loop between sweeps, never mid-delete
+    retention_loops.shutdown().await;
 
     // stop the action face: an interrupted command stays reserved until its
     // lease and is then reconciled honestly by the journal and the marker

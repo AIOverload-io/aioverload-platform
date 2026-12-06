@@ -23,6 +23,13 @@ pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>
 
 pub mod integrated;
 
+/// The simulated GitHub of the factory vertical (ADR-0026 §9) — the ONE
+/// simulator, shared from the connectors' test support by path so the two
+/// suites can never drift apart. The vendor API is the only doubled
+/// external service beside the model endpoint.
+#[path = "../../../aioverload-connectors/tests/support/github_sim.rs"]
+pub mod github_sim;
+
 // ---------------------------------------------------------------------------
 // Containers through bollard (the org's precedent — no testcontainers).
 // ---------------------------------------------------------------------------
@@ -607,7 +614,7 @@ impl WorkflowsService {
                 app_version: config.engine.app_version.clone(),
                 database_url: config.db.url.clone(),
             },
-            deps,
+            deps.clone(),
         )
         .await?;
 
@@ -623,7 +630,7 @@ impl WorkflowsService {
             )
             .await?;
 
-        let ops = Ops::new(store.clone(), engine, events.clone());
+        let ops = Ops::new(store.clone(), engine, events.clone(), deps);
         let command_guard = Arc::new(commands::assemble_guard(
             guard::TokenVerifier::from_public_key(&config.guard.token_public_key)?,
             command_delegations,
@@ -862,4 +869,125 @@ impl Api {
         let body = response.json::<Value>().await.unwrap_or(Value::Null);
         Ok((status, body))
     }
+}
+
+// ---------------------------------------------------------------------------
+// The workitems NATS command face, driven by the tests.
+// ---------------------------------------------------------------------------
+
+/// Publishes a command on the workitems NATS face and awaits its reply.
+pub async fn nats_command(
+    stack: &Stack,
+    caller_token: &str,
+    item_id: Uuid,
+    verb: &str,
+    payload: Value,
+) -> TestResult<Value> {
+    let envelope = aioverload_events::events::EventEnvelope::new("test-client", payload);
+    nats_command_envelope(
+        &stack.bus,
+        &stack.iam_base,
+        caller_token,
+        item_id,
+        verb,
+        envelope,
+    )
+    .await
+}
+
+/// Publishes one command envelope on the workitems NATS face and awaits its
+/// reply — the envelope carries the command id, so publishing the SAME
+/// envelope twice exercises the journal's replay. Takes the bus and the iam
+/// base directly so both the domain and the integrated stacks can drive it.
+pub async fn nats_command_envelope(
+    bus: &aioverload_events::EventBus,
+    iam_base: &str,
+    caller_token: &str,
+    item_id: Uuid,
+    verb: &str,
+    envelope: aioverload_events::events::EventEnvelope<Value>,
+) -> TestResult<Value> {
+    let subject = aioverload_workitems::commands::item_command_subject(item_id, verb)?;
+    let command_id = envelope.id;
+    let reply_subject = format!("workitems.v0.item.{item_id}.evt.reply");
+    let mut replies = bus.client().subscribe(reply_subject).await?;
+    let payload_bytes = serde_json::to_vec(&envelope)?;
+    let hash = aioverload_events::command::payload_hash(&payload_bytes);
+    let response = reqwest::Client::new()
+        .post(format!("{iam_base}/v0/command-proofs"))
+        .bearer_auth(caller_token)
+        .json(&json!({ "subject": subject.to_string(), "payload_hash": hash }))
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Err(format!("the proof mint failed: {}", response.text().await?).into());
+    }
+    let proof = response.json::<Value>().await?["proof"]
+        .as_str()
+        .expect("a proof")
+        .to_string();
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert("x-aioverload-publisher-proof", proof.as_str());
+    headers.insert(async_nats::header::NATS_MESSAGE_ID, command_id.to_string());
+    bus.jetstream()
+        .publish_with_headers(&subject, headers, payload_bytes)
+        .await?;
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        use futures::StreamExt;
+        replies.next().await
+    })
+    .await
+    .map_err(|_| "the command reply timed out".to_string())?
+    .ok_or_else(|| "the reply subscription ended".to_string())?;
+    let reply_envelope: aioverload_events::events::EventEnvelope<Value> =
+        serde_json::from_slice(&reply.payload)?;
+    Ok(reply_envelope.payload["outcome"].clone())
+}
+
+/// Publishes one command envelope on ANY guarded NATS command subject and
+/// awaits its correlated reply on `reply_subject` — the generic driver of
+/// the workflows/launcher faces (the factory vertical's envelope-duplication
+/// and staged-cancel proofs). The proof is minted through iam's own
+/// `POST /v0/command-proofs` as `caller_token`.
+pub async fn guarded_command_envelope(
+    bus: &aioverload_events::EventBus,
+    iam_base: &str,
+    caller_token: &str,
+    subject: &aioverload_events::subject::Subject,
+    reply_subject: &str,
+    envelope: aioverload_events::events::EventEnvelope<Value>,
+) -> TestResult<Value> {
+    let command_id = envelope.id;
+    let mut replies = bus.client().subscribe(reply_subject.to_string()).await?;
+    let payload_bytes = serde_json::to_vec(&envelope)?;
+    let hash = aioverload_events::command::payload_hash(&payload_bytes);
+    let response = reqwest::Client::new()
+        .post(format!("{iam_base}/v0/command-proofs"))
+        .bearer_auth(caller_token)
+        .json(&json!({ "subject": subject.to_string(), "payload_hash": hash }))
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Err(format!("the proof mint failed: {}", response.text().await?).into());
+    }
+    let proof = response.json::<Value>().await?["proof"]
+        .as_str()
+        .expect("a proof")
+        .to_string();
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert("x-aioverload-publisher-proof", proof.as_str());
+    headers.insert(async_nats::header::NATS_MESSAGE_ID, command_id.to_string());
+    bus.jetstream()
+        .publish_with_headers(subject, headers, payload_bytes)
+        .await?;
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        use futures::StreamExt;
+        replies.next().await
+    })
+    .await
+    .map_err(|_| "the command reply timed out".to_string())?
+    .ok_or_else(|| "the reply subscription ended".to_string())?;
+    let reply_envelope: aioverload_events::events::EventEnvelope<Value> =
+        serde_json::from_slice(&reply.payload)?;
+    Ok(reply_envelope.payload)
 }

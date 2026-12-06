@@ -92,7 +92,7 @@ The consumer-side guard mirrors the platform pattern (ADR-0003, sandbox's accept
 
 ## Configuration
 
-Layered the shared way (struct defaults <- `--config` `.toml`/`.json` <- `HARNESS_*` env vars <- `--set`), key knobs:
+Layered the shared way (serde defaults <- `--config` `.toml`/`.json` <- `HARNESS_*` env vars <- `--set`), key knobs:
 
 ```toml
 [http]
@@ -110,6 +110,10 @@ bucket = "aioverload-harness"
 max_turn_steps = 32
 max_context_tokens = 32000
 ephemeral = false
+[events_quota]           # ADR-0027 §6: the append rides the session row's counters; a refusal aborts the turn explicitly
+max_events_per_stream = 50000
+max_event_payload_bytes = 262144
+max_stream_bytes = 268435456
 [tools]
 sandbox_transport = "nats"            # "http" (needs sandbox_url) or "none" (tools refuse honestly)
 sandbox_timeout_secs = 120

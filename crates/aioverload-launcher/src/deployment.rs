@@ -382,7 +382,12 @@ impl Launcher {
                 for event in reply.events {
                     seq += 1;
                     raw_lines.push(serde_json::to_string(&event).unwrap_or_default());
-                    self.record(run_id, seq, event).await?;
+                    if self
+                        .record_or_finalize(run_id, seq, event, started, &mut raw_lines, None)
+                        .await?
+                    {
+                        return Ok(());
+                    }
                 }
                 if reply.outcome == "answered" {
                     None
@@ -394,7 +399,9 @@ impl Launcher {
         };
         if let Some(error) = error {
             // the deployment never served: the run fails and the
-            // environment dies with it, exactly like a failed launch
+            // environment dies with it, exactly like a failed launch. A
+            // deployment never carries a workspace (the launch refuses the
+            // combination), so there is no change-set to collect.
             self.finalize(
                 run_id,
                 crate::state::RunStatus::Failed,
@@ -402,6 +409,7 @@ impl Launcher {
                 Some(&error),
                 started,
                 raw_lines,
+                None,
             )
             .await
             .map(|_| ())?;

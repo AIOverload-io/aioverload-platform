@@ -1,0 +1,161 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Read the attempt of one implementation execution (the reconciler's\n-- re-drive reads the persisted canonical input verbatim).\nSELECT id, work_item_id, effect_id, execution_id, input, run_id, pr_provider, pr_url, pr_ref, base_sha, branch, created_at\nFROM implementation_attempts WHERE work_item_id = $1 AND execution_id = $2\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "implementation_attempts",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "work_item_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "implementation_attempts",
+            "name": "work_item_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "effect_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "implementation_attempts",
+            "name": "effect_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "execution_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "implementation_attempts",
+            "name": "execution_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "input",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "implementation_attempts",
+            "name": "input"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "run_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "implementation_attempts",
+            "name": "run_id"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "pr_provider",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "implementation_attempts",
+            "name": "pr_provider"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "pr_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "implementation_attempts",
+            "name": "pr_url"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "pr_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "implementation_attempts",
+            "name": "pr_ref"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "base_sha",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "implementation_attempts",
+            "name": "base_sha"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "branch",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "implementation_attempts",
+            "name": "branch"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "implementation_attempts",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "1090cc7117e2bb85fd7bb0195ef8382f2f1667995b324f22fdf2d80190595b62"
+}

@@ -44,6 +44,9 @@ pub struct AgentOutcome {
     /// guarded output route after the terminal reconciliation (ADR-0022 §8);
     /// `None` when the run recorded none.
     pub text: Option<String>,
+    /// The change-set artifact's object-store key, when the succeeded run
+    /// recorded one (ADR-0026 §3) — the key, never the bytes.
+    pub change_set_key: Option<String>,
 }
 
 /// Runs one agent step: publish the create command, await the correlated
@@ -77,6 +80,7 @@ pub async fn run_agent(
         harness: agent.harness.clone(),
         prompt: agent.prompt.clone(),
         profile: agent.profile.clone(),
+        workspace: agent.workspace.clone(),
         job_id,
         workflow_execution_id,
         step_execution_id,
@@ -139,6 +143,7 @@ pub async fn run_agent(
                             outcome: envelope.payload.outcome,
                             exit_code: envelope.payload.exit_code,
                             text: None,
+                            change_set_key: None,
                         },
                     )
                     .await;
@@ -152,12 +157,22 @@ pub async fn run_agent(
 
 /// Attaches the run's last assistant text to a terminal outcome (ADR-0022
 /// §8): the guarded output read replays the stored events of the terminal
-/// run; a run without assistant text completes with `text: None`.
+/// run; a run without assistant text completes with `text: None`. A
+/// succeeded run's change-set key comes from the run record (ADR-0026 §3):
+/// the reconciliation path already holds it; the completion-event fast path
+/// re-reads the record once — the launcher's collect-before-finish ordering
+/// guarantees the artifact is recorded by the time `succeeded` is visible.
 async fn finish(
     deps: &crate::effects::EffectDeps,
     mut outcome: AgentOutcome,
 ) -> SharedResult<AgentOutcome> {
     outcome.text = deps.launcher.run_output_text(outcome.run_id).await;
+    if outcome.outcome == RunOutcome::Succeeded
+        && outcome.change_set_key.is_none()
+        && let Some(view) = deps.launcher.run(outcome.run_id).await
+    {
+        outcome.change_set_key = view.change_set_key();
+    }
     Ok(outcome)
 }
 
@@ -177,5 +192,6 @@ fn terminal_outcome(run_id: Uuid, view: &crate::effects::LauncherRunView) -> Opt
         outcome,
         exit_code: view.exit_code,
         text: None,
+        change_set_key: view.change_set_key(),
     })
 }

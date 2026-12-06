@@ -101,8 +101,13 @@ async fn run(args: Args) -> SharedResult<()> {
     .await
     .map_err(|e| format!("failed to connect to NATS at {nats_url}: {e}"))?;
 
-    // run artifacts: the object store when configured, off otherwise
-    let artifacts = aioverload_launcher::artifacts::Artifacts::from_config(&config.artifacts)?;
+    // run artifacts: the object store when configured, off otherwise —
+    // the retention policy ([retention], disabled by default) rides the
+    // sink so new uploads compute their expiry from it (ADR-0027 §2)
+    let artifacts = aioverload_launcher::artifacts::Artifacts::from_config(
+        &config.artifacts,
+        &config.retention,
+    )?;
     if artifacts.is_none() {
         tracing::warn!(
             "artifacts.s3 is unset: run logs and event logs are not uploaded — configure the object store to keep them"
@@ -161,7 +166,7 @@ async fn run(args: Args) -> SharedResult<()> {
         registry,
         config.clone(),
         LauncherEvents::connected(bus.clone()),
-        artifacts,
+        artifacts.clone(),
     );
 
     // the boot reconciler: close what a previous launcher process left
@@ -218,6 +223,23 @@ async fn run(args: Args) -> SharedResult<()> {
     let state = Arc::new(AppState { launcher });
     let router = aioverload_launcher::http::router(state, guard_state);
 
+    // the retention loops (ADR-0027 §4/§6): destructive, disabled by
+    // default — with the default config nothing spawns and nothing is
+    // ever deleted; the first pass runs only after one full interval
+    let retention_loops = aioverload_launcher::retention::RetentionLoops::start(
+        store.clone(),
+        artifacts,
+        config.retention,
+        config.events_retention,
+    );
+    if retention_loops.is_active() {
+        tracing::info!(
+            retention = config.retention.enabled,
+            events_retention = config.events_retention.enabled,
+            "the retention loops are armed (opt-in, ADR-0027)"
+        );
+    }
+
     let listener = tokio::net::TcpListener::bind(&config.http.bind)
         .await
         .map_err(|e| format!("failed to bind {}: {e}", config.http.bind))?;
@@ -230,6 +252,9 @@ async fn run(args: Args) -> SharedResult<()> {
     .with_graceful_shutdown(aioverload_shared::http::shutdown_signal())
     .await
     .map_err(|e| format!("the launch API server failed: {e}"))?;
+
+    // stop the retention loops between sweeps, never mid-delete
+    retention_loops.shutdown().await;
 
     // stop the command face: an interrupted command stays reserved until
     // its lease and is then reconciled honestly by the store — aborting

@@ -9,7 +9,12 @@
 //! - the envelope, with its payload treated as opaque JSON
 //!   (`contracts/schemas/envelope.schema.json`),
 //! - the command reply, with its outcome treated as opaque JSON
-//!   (`contracts/schemas/command.reply.schema.json`), and
+//!   (`contracts/schemas/command.reply.schema.json`),
+//! - the generic action wire's command and outcome payloads
+//!   (`contracts/schemas/action.command.schema.json`,
+//!   `contracts/schemas/action.outcome.schema.json`),
+//! - the change-set artifact payload of ADR-0026 §3
+//!   (`contracts/schemas/change-set.schema.json`), and
 //! - every lifecycle event payload, named after its subject
 //!   (`contracts/schemas/sandbox.v0.env.created.schema.json`, ...).
 //!
@@ -117,18 +122,36 @@ pub fn action_contracts() -> SharedResult<Vec<EventContract>> {
     ])
 }
 
+/// The contract of the change-set artifact payload (ADR-0026 §3): the
+/// provider-neutral hand-off the launcher uploads and a connector
+/// publishes. It rides the object store, never a subject, so it is named
+/// after the artifact rather than a subject.
+///
+/// # Errors
+///
+/// Returns an error if the schema cannot be serialized (cannot happen with
+/// JSON schemas, but the boundary stays honest).
+pub fn change_set_contract() -> SharedResult<EventContract> {
+    let schema = schemars::schema_for!(crate::action::ChangeSet);
+    Ok(EventContract {
+        file_name: "change-set.schema.json".to_owned(),
+        schema_json: render(&schema)?,
+    })
+}
+
 /// All the event contracts of the crate: the envelope first, then the
-/// command reply, then the action wire, then the lifecycle events in
-/// registry order. This is exactly the set of files that must be committed
-/// under [`CONTRACTS_DIR`].
+/// command reply, then the action wire, then the change-set, then the
+/// lifecycle events in registry order. This is exactly the set of files
+/// that must be committed under [`CONTRACTS_DIR`].
 ///
 /// # Errors
 ///
 /// Same as [`envelope_contract`], [`command_reply_contract`],
-/// [`action_contracts`] and [`lifecycle_contracts`].
+/// [`action_contracts`], [`change_set_contract`] and [`lifecycle_contracts`].
 pub fn contracts() -> SharedResult<Vec<EventContract>> {
     let mut all = vec![envelope_contract()?, command_reply_contract()?];
     all.extend(action_contracts()?);
+    all.push(change_set_contract()?);
     all.extend(lifecycle_contracts()?);
     Ok(all)
 }
@@ -176,6 +199,7 @@ mod tests {
                 "command.reply.schema.json",
                 "action.command.schema.json",
                 "action.outcome.schema.json",
+                "change-set.schema.json",
                 "sandbox.v0.env.created.schema.json",
                 "sandbox.v0.env.ready.schema.json",
                 "sandbox.v0.env.destroyed.schema.json",

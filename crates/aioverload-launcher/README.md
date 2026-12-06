@@ -82,14 +82,26 @@ Run reads, output, and stop are owner-gated: the `LauncherRun` resource resolves
 | `POST /v0/agents` | `launcher.agents.create` | roles `[]` — any signed-in principal |
 | `GET /v0/agents/{id}` | `launcher.agents.read` | owner or `org-admin` |
 | `GET /v0/agents/{id}/output` | `launcher.agents.output` (SSE) | owner or `org-admin` |
+| `GET /v0/agents/{id}/artifacts/{artifact_id}` | `launcher.agents.read` (artifact bytes) | owner or `org-admin` |
 | `POST /v0/agents/{id}/stop` | `launcher.agents.stop` | owner or `org-admin` |
 | `GET /v0/harnesses` | `launcher.harnesses.list` | any signed-in principal |
+
+The artifact read (ADR-0027) shares `read_run`'s contract byte for byte, so one Cedar decision covers the run record and its bytes. The body streams from the object store — constant memory, no presigned URL, no credential ever leaving the platform; a single `Range: bytes=…` is honored with a streamed `206` (an end past EOF clamps per RFC 7233, a start at or past the size is a `416`, a malformed or multi-range header serves the full `200`). An artifact of another run is a uniform `404`; a retention-tombstoned one is a `410` until its row is hard-deleted. Every new upload records its lifecycle metadata — SHA-256 over the uploaded bytes, content type, schema version, retention class — additively on the run DTO; rows written before migration `0008` keep NULL metadata and read as `application/octet-stream`.
 
 The OpenAPI document is served at `GET /openapi.json` and committed as the drift-gated baseline ([`contracts/openapi.json`](contracts/openapi.json)); the Cedar schema and baseline policies generated from the same contracts live under [`contracts/cedar/`](contracts/cedar). `UPDATE_CONTRACTS=1 cargo test` regenerates both; the drift tests fail when either side changes without the other.
 
 ## Configuration
 
-[`config.example.toml`](config.example.toml) documents the whole surface: the API bind, the Postgres store (SQL-first: the queries live in [`queries/`](queries) with the offline cache committed under `.sqlx/`, the migrations in [`migrations/`](migrations) — immutable once committed), the NATS bus, the iam/sandbox/harness-api URLs, the catalog and the launch profiles, the object store for artifacts, and the platform token public key the guard verifies with. Every field also arrives from the environment with the `LAUNCHER_` prefix; secrets never live in committed files.
+[`config.example.toml`](config.example.toml) documents the whole surface: the API bind, the Postgres store (SQL-first: the queries live in [`queries/`](queries) with the offline cache committed under `.sqlx/`, the migrations in [`migrations/`](migrations) — immutable once committed), the NATS bus, the iam/sandbox/harness-api URLs, the catalog and the launch profiles, the object store for artifacts, the retention policies, and the platform token public key the guard verifies with. Every field also arrives from the environment with the `LAUNCHER_` prefix; secrets never live in committed files.
+
+## Retention (ADR-0027 §4/§6)
+
+Retention is destructive, so it is **disabled by default**: with the default config no row and no object is ever deleted, nothing spawns, and the first sweep runs only after one full interval — a boot never destroys data. Two opt-in loops, each strictly sequential, bounded (`batch_size` per pass) and honest about its crash windows:
+
+- **`[retention]`** — the artifact sweep: per class (`run-output`, `run-events`, `change-set`), tombstone the expired artifacts of **terminal runs only** (reads answer 410 from that instant), delete their objects idempotently (a crash between the steps is healed by the next pass re-deleting the same keys), then hard-delete the rows past the tombstone grace (the id becomes a 404). The orphan pass reaps row-less objects under the service's own run prefix only when they are older than `orphan_grace_hours` — an in-flight upload is always younger, and objects outside the prefix are never listed. New uploads compute `expires_at` from the class durations (a duration of `0` keeps the class forever; legacy NULL rows are never selected). **The operator invariant: a class duration must exceed the longest consumer workflow's deadline** — the longest committed definition runs 5400 s, the shipped durations start at 90 days.
+- **`[events_retention]`** — the run-event row purge: bounded deletes of `run_events` rows whose run is terminal and past `terminal_after_days`. The runs rows, the artifacts and the command journals (the idempotence authority) are never selected, and the per-run counters stay historical. The ADR's honesty caveat applies verbatim: the event-log artifact is a best-effort archive, so enabling the purge accepts that the rows may be the only complete copy.
+
+Sweeps log classes, counts and object keys — never payload bytes, never credentials — and count into `retention_deleted_total{class}`, `retention_errors_total{class}` and `retention_orphans_deleted_total`. JetStream stream retention is broker configuration, not code.
 
 ## Integration surfaces (honest)
 

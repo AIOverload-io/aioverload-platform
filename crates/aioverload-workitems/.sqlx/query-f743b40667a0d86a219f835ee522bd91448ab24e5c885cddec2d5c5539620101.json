@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Create a work item.\nINSERT INTO work_items (id, type_name, parent_id, title, description, acceptance_criteria, status, reporter_id, target_repo)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f743b40667a0d86a219f835ee522bd91448ab24e5c885cddec2d5c5539620101"
+}

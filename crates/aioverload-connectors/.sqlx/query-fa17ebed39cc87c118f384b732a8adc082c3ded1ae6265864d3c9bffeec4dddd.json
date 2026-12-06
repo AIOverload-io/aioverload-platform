@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The snapshot-specific guard of ADR-0027 §5: re-verify the row is still\n-- tombstoned immediately before its object delete. A resurrection (the\n-- upsert's `deleted_at = NULL`) that landed since the batch selection\n-- skips the delete, so a re-put object is never re-deleted.\nSELECT EXISTS(\n    SELECT 1\n    FROM github_snapshots\n    WHERE sha256 = $1\n      AND deleted_at IS NOT NULL\n) AS \"still_tombstoned!\"\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "still_tombstoned!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "fa17ebed39cc87c118f384b732a8adc082c3ded1ae6265864d3c9bffeec4dddd"
+}

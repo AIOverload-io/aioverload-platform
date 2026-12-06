@@ -410,6 +410,7 @@ pub async fn boot_real_harness(
         store.clone(),
         bus.clone(),
         Some(aioverload_harness::session::RolloutLog::new(local)),
+        aioverload_harness::EventsQuotaConfig::default(),
     ));
 
     let catalog = aioverload_harness::tools::ToolCatalog::load_committed()?;

@@ -18,9 +18,31 @@
   "handler": {
     "hold_secs": 30,
     "max_short_retry_after_secs": 5,
-    "body_bound_chars": 65536,
-    "marker": "<!-- aioverload:effect:<step_execution_id> -->",
-    "marker_search": "newest-first, per_page=100, at most 3 pages"
+    "operations": [
+      {
+        "operation": "issue.comment",
+        "body_bound_chars": 65536,
+        "marker": "<!-- aioverload:effect:<step_execution_id> -->",
+        "marker_search": "newest-first, per_page=100, at most 3 pages"
+      },
+      {
+        "operation": "github.repo.snapshot",
+        "output": "{base_sha, snapshot_key, snapshot_sha256, size_bytes}",
+        "snapshot_prefix": "connectors/github/snapshots/",
+        "max_compressed_bytes": 26214400,
+        "max_decompressed_bytes": 104857600,
+        "max_entries": 10000,
+        "archive_rules": "the GitHub top-level prefix is stripped (one root); regular files and directories only; absolute paths, `..`, symlinks/hardlinks/devices and a root `.aioverload` are deterministic errors; the repackaged tar.gz is canonicalized and stored content-addressed"
+      },
+      {
+        "operation": "github.pull_request.publish",
+        "output": "{provider, url, number, branch, base_sha, adopted}",
+        "branch": "aioverload/change-<step_execution_id>",
+        "change_set_prefix": "<objects.change_set_prefix>/runs/",
+        "change_set_bounds": "100 paths, 512 KiB per file, 2 MiB decoded total; a `.git` component at any depth (ASCII case-insensitive) and root `.github/workflows/**` refused; text content only",
+        "api_calls": "get commit, create tree, create commit, create ref, pull-request head search, pull-request create — never an update-ref, never a force; a 422 ref create adopts the existing ref only when it points at the same commit; a found head pull request is adopted"
+      }
+    ]
   },
   "outcome": {
     "subject_pattern": "workflows.v0.action.github.<step_execution_id>.evt.completed",

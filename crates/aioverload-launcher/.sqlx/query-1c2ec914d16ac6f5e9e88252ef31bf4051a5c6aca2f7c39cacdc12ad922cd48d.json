@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The run-event row purge of ADR-0027 §6: one bounded batch of events whose\n-- run is terminal and past the configured delay, backed by the\n-- (status, finished_at) composite index of migration 0008. The runs rows,\n-- the artifacts, the command journals and the per-run counters (they stay\n-- historical) are never touched.\nDELETE FROM run_events\nWHERE (run_id, seq) IN (\n    SELECT e.run_id, e.seq\n    FROM run_events e\n    JOIN runs r ON r.id = e.run_id\n    WHERE r.status IN ('succeeded', 'failed', 'stopped')\n      AND r.finished_at < $1\n    ORDER BY r.finished_at, e.run_id, e.seq\n    LIMIT $2\n)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "1c2ec914d16ac6f5e9e88252ef31bf4051a5c6aca2f7c39cacdc12ad922cd48d"
+}

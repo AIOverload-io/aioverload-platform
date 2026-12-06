@@ -342,6 +342,62 @@ fn default_command_proof_ttl() -> u64 {
     60
 }
 
+/// The audit trail's retention floor, in days (ADR-0027 §7): even enabled,
+/// the purge never touches rows younger than one year — the boot
+/// validation refuses a lower `max_age_days`.
+pub const AUDIT_RETENTION_FLOOR_DAYS: u32 = 365;
+
+/// The audit trail retention of ADR-0027 §7: optional, off by default, and
+/// decision-independent — the trail is a sink, never an input (no guard
+/// decision, ownership resolution or delegation check reads
+/// `audit_events`), so purging old rows never changes a decision.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditRetentionConfig {
+    /// The master switch — default keep-forever. With the default config
+    /// no row is ever deleted, and the loop's first pass runs only after
+    /// one full interval, so a boot never destroys data.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Purge only rows older than this, in days. The floor is
+    /// [`AUDIT_RETENTION_FLOOR_DAYS`] even when enabled.
+    #[serde(default = "default_audit_max_age_days")]
+    pub max_age_days: u32,
+    /// Rows per pass.
+    #[serde(default = "default_audit_retention_batch_size")]
+    pub batch_size: i64,
+    /// How often the sweep runs, in seconds; `0` disables the loop
+    /// entirely (the first pass included).
+    #[serde(default = "default_audit_retention_interval_secs")]
+    pub interval_secs: u64,
+}
+
+impl Default for AuditRetentionConfig {
+    fn default() -> Self {
+        AuditRetentionConfig {
+            enabled: false,
+            max_age_days: default_audit_max_age_days(),
+            batch_size: default_audit_retention_batch_size(),
+            interval_secs: default_audit_retention_interval_secs(),
+        }
+    }
+}
+
+/// The default audit retention floor: one year.
+fn default_audit_max_age_days() -> u32 {
+    AUDIT_RETENTION_FLOOR_DAYS
+}
+
+/// The default audit purge batch size.
+fn default_audit_retention_batch_size() -> i64 {
+    500
+}
+
+/// The default audit retention sweep interval: one hour.
+fn default_audit_retention_interval_secs() -> u64 {
+    3_600
+}
+
 /// Day-one bootstrap configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BootstrapConfig {
@@ -364,7 +420,7 @@ fn default_admin_password() -> String {
     "admin-bootstrap-change-me".to_string()
 }
 
-/// The layered configuration of the IAM service: struct defaults <- file <-
+/// The layered configuration of the IAM service: serde defaults <- file <-
 /// `IAM_`-prefixed environment <- `--set` overrides.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -398,6 +454,9 @@ pub struct Config {
     /// Command proofs.
     #[serde(default)]
     pub command_proof: CommandProofConfig,
+    /// The audit trail retention (ADR-0027 §7); off when unset.
+    #[serde(default)]
+    pub audit_retention: AuditRetentionConfig,
     /// Day-one bootstrap.
     #[serde(default)]
     pub bootstrap: BootstrapConfig,
@@ -461,6 +520,18 @@ impl Config {
                 self.command_proof.max_ttl_seconds
             )
             .into());
+        }
+        // ADR-0027 §7: the audit retention floor holds even when the purge
+        // is enabled — one year, never less.
+        if self.audit_retention.max_age_days < AUDIT_RETENTION_FLOOR_DAYS {
+            return Err(format!(
+                "audit_retention.max_age_days = {} is below the floor: the audit trail keeps at least {} days (ADR-0027 §7)",
+                self.audit_retention.max_age_days, AUDIT_RETENTION_FLOOR_DAYS
+            )
+            .into());
+        }
+        if self.audit_retention.batch_size <= 0 {
+            return Err("audit_retention.batch_size must be positive".into());
         }
         // The operator section must build: a broken custody fails the boot,
         // never a request.
@@ -685,6 +756,14 @@ mod tests {
         assert_eq!(config.http.bind, "0.0.0.0:9999");
         assert_eq!(config.token.ttl_seconds, 300);
         assert_eq!(config.db.url, "postgres://env:env@host:5432/iam");
+        // sections no layer touched keep their documented defaults — the
+        // partially overridden [token] keeps its optional keys unset
+        assert_eq!(config.token.signing_key, None);
+        assert_eq!(config.policy.reload_seconds, 30);
+        assert_eq!(config.exchange.rate_limit_per_minute, 20);
+        assert_eq!(config.delegation.max_ttl_seconds, 3600);
+        assert_eq!(config.command_proof.max_ttl_seconds, 60);
+        assert_eq!(config.bootstrap.admin_password, "admin-bootstrap-change-me");
         Ok(())
     }
 

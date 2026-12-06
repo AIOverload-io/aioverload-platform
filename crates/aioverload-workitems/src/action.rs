@@ -1,14 +1,21 @@
-//! The `record-proposal` action consumer (ADR-0025 §6): the terminal step
-//! of the story-refinement workflow, served by workitems' own consumer on
+//! The workitems action consumer (ADR-0025 §6, ADR-0026 §6): the terminal
+//! step of the story-refinement and story-implementation workflows, served
+//! by workitems' own consumer on
 //! `workflows.v0.action.workitems.<step_execution_id>.cmd.invoke` — not in
-//! aioverload-connectors, because this effect has no vendor credential and
-//! its effect *is* workitems' own state transition. Resource kind
-//! `StoryProposal`, `who` = any verified publisher (documented deliberately,
-//! the ADR-0022 C7 pattern); confinement of who may publish is the exact
-//! per-service NATS ACL (`workflows.v0.action.workitems.>` belongs to
-//! workitems alone). The handler inserts the deduped proposal, transitions
-//! `in_progress → in_review` and writes the activity row in one transaction;
-//! a redelivery replays the shared journal — no duplicate proposal.
+//! aioverload-connectors, because these effects have no vendor credential
+//! and their effect *is* workitems' own state transition. Resource kind
+//! `WorkItemEffect` (one contract covers both operations), `who` = any
+//! verified publisher (documented deliberately, the ADR-0022 C7 pattern);
+//! confinement of who may publish is the exact per-service NATS ACL
+//! (`workflows.v0.action.workitems.>` belongs to workitems alone). The
+//! handler dispatches on `command.action.operation` before parsing params:
+//! `record-proposal` inserts the deduped proposal, transitions
+//! `in_progress → in_review` and writes the activity row in one
+//! transaction; `record-implementation` completes the attempt row the
+//! decide inserted (first-writer-wins), transitions
+//! `implementing → pr_review` and writes the activity row in one
+//! transaction; any other operation is a deterministic error. A redelivery
+//! replays the shared journal — no duplicate effect.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,7 +35,7 @@ use aioverload_shared::tracing;
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::contracts::RecordProposalParams;
+use crate::contracts::{RecordImplementationParams, RecordProposalParams};
 use crate::ids;
 use crate::ops::Ops;
 use crate::store::Store;
@@ -41,6 +48,11 @@ pub const ACTION_STREAM_SUBJECT: &str = "workflows.v0.action.workitems.*.cmd.>";
 pub const ACTION_DURABLE: &str = "workitems-action";
 /// The connector id of the workitems action segment.
 pub const CONNECTOR: &str = "workitems";
+/// The record-proposal operation (the story-refinement terminal step).
+pub const OPERATION_RECORD_PROPOSAL: &str = "record-proposal";
+/// The record-implementation operation (the story-implementation terminal
+/// step).
+pub const OPERATION_RECORD_IMPLEMENTATION: &str = "record-implementation";
 /// The handler hold: 30 s end to end.
 pub const HOLD: Duration = Duration::from_secs(30);
 /// The durable's ack wait: 60 s (over the hold).
@@ -48,7 +60,7 @@ pub const ACK_WAIT: Duration = Duration::from_secs(60);
 
 /// The connector's command contract: kind `action`, verb `invoke`, the
 /// `workitems` connector segment, action `workflows.action.invoke`, resource
-/// kind `StoryProposal`, `who` = any verified publisher.
+/// kind `WorkItemEffect`, `who` = any verified publisher.
 #[must_use]
 pub fn action_contracts() -> Vec<CommandContract> {
     vec![CommandContract {
@@ -58,7 +70,7 @@ pub fn action_contracts() -> Vec<CommandContract> {
         connector: Some(CONNECTOR.to_string()),
         verb: "invoke".to_string(),
         action: "workflows.action.invoke".to_string(),
-        resource_kind: "StoryProposal".to_string(),
+        resource_kind: "WorkItemEffect".to_string(),
         who: CommandWho::default(),
     }]
 }
@@ -149,7 +161,7 @@ impl ActionIdempotency {
     }
 }
 
-/// The record-proposal handler: the ops layer and the bus.
+/// The action handler: the ops layer and the bus.
 pub struct ActionHandler {
     /// The operations.
     ops: Arc<Ops>,
@@ -188,7 +200,8 @@ impl ActionHandler {
                 status: EffectStatus::Error,
                 result: Value::Null,
                 error: Some(format!(
-                    "the record-proposal action exceeded its {}s hold",
+                    "the {} action exceeded its {}s hold",
+                    command.action.operation,
                     HOLD.as_secs()
                 )),
             },
@@ -205,9 +218,26 @@ impl ActionHandler {
         Ok(outcome)
     }
 
-    /// The effect itself, inside the hold.
+    /// The effect itself, inside the hold: dispatch on the operation
+    /// BEFORE parsing params (ADR-0026 §6) — each operation parses its own
+    /// params contract; an unknown operation is a deterministic error.
     async fn execute(&self, request: &CommandRequest<ActionCommand>) -> EffectOutcome {
         let command = &request.envelope.payload;
+        match command.action.operation.as_str() {
+            OPERATION_RECORD_PROPOSAL => self.record_proposal(command).await,
+            OPERATION_RECORD_IMPLEMENTATION => self.record_implementation(command).await,
+            other => EffectOutcome {
+                status: EffectStatus::Error,
+                result: Value::Null,
+                error: Some(format!(
+                    "the workitems connector serves no `{other}` operation"
+                )),
+            },
+        }
+    }
+
+    /// The record-proposal effect (ADR-0025 §6).
+    async fn record_proposal(&self, command: &ActionCommand) -> EffectOutcome {
         let params: RecordProposalParams =
             match serde_json::from_value(command.action.params.clone()) {
                 Ok(params) => params,
@@ -229,6 +259,43 @@ impl ActionHandler {
             Ok(proposal) => EffectOutcome {
                 status: EffectStatus::Success,
                 result: serde_json::json!({ "proposal_id": proposal.id, "work_item_id": proposal.work_item_id }),
+                error: None,
+            },
+            Err(error) => EffectOutcome {
+                status: EffectStatus::Error,
+                result: Value::Null,
+                error: Some(error.to_string()),
+            },
+        }
+    }
+
+    /// The record-implementation effect (ADR-0026 §6).
+    async fn record_implementation(&self, command: &ActionCommand) -> EffectOutcome {
+        let params: RecordImplementationParams =
+            match serde_json::from_value(command.action.params.clone()) {
+                Ok(params) => params,
+                Err(error) => {
+                    return EffectOutcome {
+                        status: EffectStatus::Error,
+                        result: Value::Null,
+                        error: Some(format!(
+                            "the record-implementation params do not match the contract: {error}"
+                        )),
+                    };
+                }
+            };
+        match self
+            .ops
+            .record_implementation(command.step_execution_id, &params)
+            .await
+        {
+            Ok(attempt) => EffectOutcome {
+                status: EffectStatus::Success,
+                result: serde_json::json!({
+                    "attempt_id": attempt.id,
+                    "work_item_id": attempt.work_item_id,
+                    "pr": { "provider": attempt.pr_provider, "url": attempt.pr_url, "ref": attempt.pr_ref },
+                }),
                 error: None,
             },
             Err(error) => EffectOutcome {

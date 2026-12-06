@@ -1,0 +1,280 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Read one work item, with the provider-neutral reference of its latest\n-- completed implementation attempt (the PR fields stay null while in\n-- flight).\nSELECT i.id, i.type_name, i.parent_id, i.title, i.description, i.acceptance_criteria, i.status, i.reporter_id, i.assignee_id, i.delegation_id, i.assignment_seq, i.current_job_id, i.analysis_execution_id, i.target_repo, i.implementation_seq, i.implementation_job_id, i.implementation_execution_id, i.created_at, i.updated_at,\n       a.pr_provider, a.pr_url, a.pr_ref\nFROM work_items i\nLEFT JOIN LATERAL (\n    SELECT pr_provider, pr_url, pr_ref\n    FROM implementation_attempts\n    WHERE work_item_id = i.id AND run_id IS NOT NULL\n    ORDER BY created_at DESC, id DESC\n    LIMIT 1\n) a ON true\nWHERE i.id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "type_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "type_name"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "parent_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "parent_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "title",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "title"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "description",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "description"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "acceptance_criteria",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "acceptance_criteria"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "reporter_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "reporter_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "assignee_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "assignee_id"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "delegation_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "delegation_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "assignment_seq",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "assignment_seq"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "current_job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "current_job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "analysis_execution_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "analysis_execution_id"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "target_repo",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "target_repo"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "implementation_seq",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "implementation_seq"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "implementation_job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "implementation_job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "implementation_execution_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "implementation_execution_id"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "pr_provider",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "implementation_attempts",
+            "name": "pr_provider"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "pr_url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "implementation_attempts",
+            "name": "pr_url"
+          }
+        }
+      },
+      {
+        "ordinal": 21,
+        "name": "pr_ref",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "implementation_attempts",
+            "name": "pr_ref"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      false,
+      true,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "0f1c75d38d9b2e7f51cef54dbc1d2eb8a56c79469c005a273ae01290234eb1ef"
+}

@@ -638,9 +638,10 @@ impl CommandHandler {
                 serde_json::to_value(item).map_err(|e| e.to_string())
             }
             "get" => {
-                let (item, proposals, activity) = self.ops.item_detail(id).await.map_err(op_err)?;
+                let (item, proposals, activity, attempts) =
+                    self.ops.item_detail(id).await.map_err(op_err)?;
                 serde_json::to_value(
-                    json!({ "item": item, "proposals": proposals, "activity": activity }),
+                    json!({ "item": item, "proposals": proposals, "activity": activity, "attempts": attempts }),
                 )
                 .map_err(|e| e.to_string())
             }

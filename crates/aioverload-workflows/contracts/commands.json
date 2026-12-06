@@ -261,12 +261,51 @@
                   "null"
                 ],
                 "default": null
+              },
+              "workspace": {
+                "description": "The workspace hand-off of ADR-0026 §3: a seeded snapshot in, a\ncollected change-set out. Every field may carry `${dotted.path}`\ntemplates, resolved with the prompt's rules — a missing path fails\nthe step deterministically before any run is created.",
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/WorkspaceSpec"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
               }
             },
             "required": [
               "harness",
               "prompt"
             ]
+          },
+          "WorkspaceSpec": {
+            "description": "The workspace hand-off an agent step asks the launcher for (ADR-0026\n§3), mirrored field for field on the launcher run-face create contract.",
+            "type": "object",
+            "properties": {
+              "seed_key": {
+                "description": "The object-store key of the seed snapshot archive.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "seed_sha256": {
+                "description": "The SHA-256 the downloaded seed must hash to.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "change_set_path": {
+                "description": "The workspace-relative path of the change-set manifest the run\ncollects at finalize.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "additionalProperties": false
           },
           "ActionSpec": {
             "description": "A deterministic connector call — the definition vocabulary. The wire\ntype lives in aioverload-events (ADR-0023 §4) with the identical JSON\nshape; [`From`] converts at the effects boundary. The step's command\nrides `workflows.v0.action.<connector>.<step_execution_id>.cmd.invoke` —\nthe connector segment scopes each connector to its own exact stream,\ndurable and transport ACLs (ADR-0022 §6). String values in `params` (and\nthe agent step's `prompt`) may reference the execution view with\n`${dotted.path}` templates: a whole-string reference substitutes the\ntyped value, an embedded one stringifies, `$${` escapes, and a missing\npath fails the step deterministically before any effect (ADR-0022 §8).",

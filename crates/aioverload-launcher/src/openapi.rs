@@ -45,6 +45,7 @@ pub const BASELINE_PATH: &str = "contracts/openapi.json";
         http::launch_agent,
         http::read_run,
         http::stream_output,
+        http::read_artifact,
         http::stop_run,
         http::list_harnesses,
     ),
@@ -181,7 +182,7 @@ fn fill_positional<T: serde::Serialize + serde::de::DeserializeOwned>(
 }
 
 /// The startup check: every route declares a complete contract, and the
-/// five planned v0 routes are all present. The daemon refuses to serve
+/// six planned v0 routes are all present. The daemon refuses to serve
 /// without it.
 ///
 /// # Errors
@@ -193,6 +194,11 @@ pub fn check() -> SharedResult<()> {
         ("POST", "/v0/agents", "launcher.agents.create"),
         ("GET", "/v0/agents/{id}", "launcher.agents.read"),
         ("GET", "/v0/agents/{id}/output", "launcher.agents.output"),
+        (
+            "GET",
+            "/v0/agents/{id}/artifacts/{artifact_id}",
+            "launcher.agents.read",
+        ),
         ("POST", "/v0/agents/{id}/stop", "launcher.agents.stop"),
         ("GET", "/v0/harnesses", "launcher.harnesses.list"),
     ];
@@ -245,7 +251,7 @@ mod tests {
     #[test]
     fn every_route_declares_a_complete_contract() -> SharedResult<()> {
         let contracts = contracts()?;
-        assert_eq!(contracts.len(), 5, "the five planned v0 routes");
+        assert_eq!(contracts.len(), 6, "the six planned v0 routes");
         for contract in &contracts {
             assert!(!contract.action.is_empty(), "{:?}", contract.route_name());
             assert!(!contract.resource.kind.is_empty());
@@ -329,8 +335,9 @@ mod tests {
             .and_then(|p| p.as_object())
             .cloned()
             .unwrap();
-        assert_eq!(paths.len(), 5, "five path templates cover the five routes");
+        assert_eq!(paths.len(), 6, "six path templates cover the six routes");
         assert!(paths.contains_key("/v0/agents"));
+        assert!(paths.contains_key("/v0/agents/{id}/artifacts/{artifact_id}"));
         assert!(paths.contains_key("/v0/harnesses"));
         let doc_title = doc
             .pointer("/info/title")

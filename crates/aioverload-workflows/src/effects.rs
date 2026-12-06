@@ -47,6 +47,19 @@ pub struct LauncherRunView {
     pub status: String,
     /// The harness exit code, when the run reached an exit.
     pub exit_code: Option<i32>,
+    /// The artifacts recorded on the run (the read face surfaces them);
+    /// the change-set of ADR-0026 §3 rides here.
+    #[serde(default)]
+    pub artifacts: Vec<LauncherArtifactView>,
+}
+
+/// One artifact of the launcher run record, as the agent step reads it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct LauncherArtifactView {
+    /// The artifact kind (`output-log`, `event-log`, `change-set`).
+    pub kind: String,
+    /// The object-store key of the artifact.
+    pub uri: String,
 }
 
 impl LauncherRunView {
@@ -54,6 +67,20 @@ impl LauncherRunView {
     #[must_use]
     pub fn is_terminal(&self) -> bool {
         matches!(self.status.as_str(), "succeeded" | "failed" | "stopped")
+    }
+
+    /// The change-set artifact's object-store key, when the run recorded
+    /// one (ADR-0026 §3): surfaced from a `succeeded` record only — the
+    /// launcher's collect-before-finish ordering makes the pair atomic.
+    #[must_use]
+    pub fn change_set_key(&self) -> Option<String> {
+        if self.status != "succeeded" {
+            return None;
+        }
+        self.artifacts
+            .iter()
+            .find(|artifact| artifact.kind == "change-set")
+            .map(|artifact| artifact.uri.clone())
     }
 }
 
@@ -215,6 +242,42 @@ fn last_assistant_text(body: &[u8]) -> Option<String> {
         }
     }
     last.map(|text| text.chars().take(ASSISTANT_TEXT_CAP).collect())
+}
+
+/// Publishes the launcher run stop of ADR-0026 §7 for one derived run id —
+/// the cancel operation's leg and the interpreter's terminal-failure leg
+/// share it. Best-effort, honestly: a stop for a run that never existed is
+/// a logged, harmless refusal at the launcher, and a publish failure is
+/// warned, never fatal — a lost stop leaves the run to its natural finish
+/// (the agent completes on its own) or to the launcher's next boot
+/// reconciler, which closes what is still dangling then. The envelope id
+/// is the deterministic derivation of the run id, so a re-driven cancel or
+/// a replayed step republishes a stop the launcher's journal deduplicates.
+pub async fn stop_run(deps: &EffectDeps, run_id: Uuid) {
+    let subject = match aioverload_events::command::command_subject(
+        "launcher",
+        aioverload_events::subject::Version::V0,
+        "run",
+        run_id.to_string(),
+        "stop",
+    ) {
+        Ok(subject) => subject,
+        Err(error) => {
+            tracing::warn!(error = %error, %run_id, "the run-stop subject does not build");
+            return;
+        }
+    };
+    // the stop payload is empty — the subject names the run
+    let mut envelope = EventEnvelope::new("workflows-service", serde_json::json!({}));
+    envelope.id = ids::run_stop_command_id(run_id);
+    envelope.causation_id = Some(run_id);
+    if let Err(error) = deps
+        .bus
+        .publish_command(&subject, &envelope, deps.minter.as_ref())
+        .await
+    {
+        tracing::warn!(error = %error, %run_id, "the run stop could not be published; the run finishes naturally or is closed by the launcher's next boot reconciler");
+    }
 }
 
 /// Publishes the action command for one step and waits for its correlated

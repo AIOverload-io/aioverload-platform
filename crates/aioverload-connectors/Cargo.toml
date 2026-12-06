@@ -7,13 +7,18 @@ license = "Apache-2.0"
 description = "Vendor-boundary connectors for the AiOverload platform (ADR-0023): a vendor-neutral library (webhook ingress, delivery ledger, command journal, action consumer) plus vendor modules and independently deployable binaries — the first vendor is GitHub. Connectors never import the orchestrator or its engine; they speak the guarded, journaled NATS action wire of aioverload-events."
 
 [dependencies]
-aioverload-shared = { version = "0.1.0", path = "../aioverload-shared" }
+aioverload-shared = { version = "0.1.0", path = "../aioverload-shared", features = ["objects"] }
 aioverload-events = { version = "0.1.0", path = "../aioverload-events" }
 aioverload-iam = { version = "0.1.0", path = "../aioverload-iam" }
 async-nats = "0.50"
 axum = { version = "0.8", features = ["json"] }
+# The change-set contents decode (ADR-0026 §3) — already in the lock.
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+# The snapshot repackaging (ADR-0026 §3): gzip the clean tar — MIT/Apache-2.0,
+# the pure-Rust miniz_oxide backend, the ADR's one new dependency.
+flate2 = "1"
 futures = "0.3"
 # The webhook HMAC (ADR-0022 §4) — MIT/Apache-2.0, already in the lock
 # transitively.
@@ -24,7 +29,7 @@ hmac = "0.12"
 # 0.7 — clears RUSTSEC-2023-0071 and RUSTSEC-2026-0387); the ADR's "10"
 # pinned the then-current major, the intent is the backend.
 jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto", "use_pem"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 schemars = { version = "1.2.3", features = ["uuid1", "chrono04"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -39,11 +44,17 @@ sqlx = { version = "0.9.1", default-features = false, features = [
     "tls-rustls",
     "uuid",
 ] }
+# The snapshot repackaging (ADR-0026 §3): stream-validate and rewrite the
+# tarball — already in the workspace lock.
+tar = "0.4"
 tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
 uuid = { version = "1", features = ["v5", "v7", "serde"] }
 
 [dev-dependencies]
 aioverload-iam-server = { version = "0.1.0", path = "../aioverload-iam-server" }
+# The retention suite's failing-delete object store wrapper (the trait is
+# #[async_trait]-defined) — already in the workspace lock.
+async-trait = "0.1"
 # The acceptance drives the REAL services composed in process (ADR-0023 §5):
 # the workflows engine (the generic segmented subjects, templating and
 # launcher-output capture) for every test, and the launcher, sandbox and

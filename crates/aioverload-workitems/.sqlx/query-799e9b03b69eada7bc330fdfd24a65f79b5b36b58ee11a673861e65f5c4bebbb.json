@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The record-implementation effect's transition (ADR-0026 §6): pr_review\n-- only when the completed attempt is the CURRENT one and the Story is still\n-- implementing — a late effect on an old attempt, or on a cancelled Story,\n-- never moves the Story (the attempt row still completes honestly).\nUPDATE work_items SET status = 'pr_review', updated_at = now()\nWHERE id = $1 AND status = 'implementing' AND implementation_execution_id = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "799e9b03b69eada7bc330fdfd24a65f79b5b36b58ee11a673861e65f5c4bebbb"
+}
