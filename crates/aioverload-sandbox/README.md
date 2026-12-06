@@ -82,7 +82,7 @@ image = "denoland/deno:v2.0.0"
 user = "1000"
 ```
 
-Config entries layer on top of the built-ins by id (an entry with a built-in's id overrides it). Configuration is layered the shared way: struct defaults <- `--config` file (`.toml`/`.json`) <- `SANDBOX_*` env vars <- `--set` overrides.
+Config entries layer on top of the built-ins by id (an entry with a built-in's id overrides it). Configuration is layered the shared way: serde defaults <- `--config` file (`.toml`/`.json`) <- `SANDBOX_*` env vars <- `--set` overrides.
 
 For every attached service the orchestrator generates fresh credentials, waits for the healthcheck, and injects connection info into the workspace: `.aioverload/services.json` (structured) and `.aioverload/services.env` (`KEY=value` lines: `POSTGRES_URL`, `REDIS_URL`, `S3_ENDPOINT`, ...). Services are reachable only inside the environment network — no ports are published to the host.
 
