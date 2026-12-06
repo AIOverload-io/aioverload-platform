@@ -12,7 +12,7 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
-use crate::contracts::{Activity, Proposal, WorkItem, WorkItemType};
+use crate::contracts::{Activity, ImplementationAttempt, Proposal, WorkItem, WorkItemType};
 
 /// The command journal lease: 45 s (over the action handler's 30 s hold plus
 /// margin).
@@ -121,6 +121,18 @@ impl Store {
             assignment_seq: row.assignment_seq,
             current_job_id: row.current_job_id,
             analysis_execution_id: row.analysis_execution_id,
+            target_repo: row.target_repo,
+            implementation_seq: row.implementation_seq,
+            implementation_job_id: row.implementation_job_id,
+            implementation_execution_id: row.implementation_execution_id,
+            current_pr: match (row.pr_provider, row.pr_url, row.pr_ref) {
+                (Some(provider), Some(url), Some(pr_ref)) => Some(crate::contracts::CurrentPr {
+                    provider,
+                    url,
+                    pr_ref,
+                }),
+                _ => None,
+            },
             created_at: row.created_at,
             updated_at: row.updated_at,
         }))
@@ -196,6 +208,163 @@ impl Store {
                 )
             })
             .collect())
+    }
+
+    /// The reconciler sweep: every implementing item.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn implementing_items(
+        &self,
+    ) -> SharedResult<Vec<(Uuid, i32, Option<Uuid>, Option<Uuid>)>> {
+        let rows = sqlx::query_file!("queries/item_list_implementing.sql")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to sweep the implementing items: {e}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.id,
+                    row.implementation_seq,
+                    row.implementation_job_id,
+                    row.implementation_execution_id,
+                )
+            })
+            .collect())
+    }
+
+    /// The reconciler's cancel sweep: every cancelled item still carrying
+    /// an execution id.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn cancelled_items(&self) -> SharedResult<Vec<(Uuid, Option<Uuid>, Option<Uuid>)>> {
+        let rows = sqlx::query_file!("queries/item_list_cancelled.sql")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to sweep the cancelled items: {e}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| {
+                (
+                    row.id,
+                    row.analysis_execution_id,
+                    row.implementation_execution_id,
+                )
+            })
+            .collect())
+    }
+
+    /// The implementation attempts of an item, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn attempts(&self, work_item_id: Uuid) -> SharedResult<Vec<ImplementationAttempt>> {
+        let rows = sqlx::query_file_as!(AttemptRow, "queries/attempts_for_item.sql", work_item_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to read the attempts of `{work_item_id}`: {e}"))?;
+        Ok(rows.into_iter().map(attempt_from_row).collect())
+    }
+
+    /// Reads one attempt by its dedup key.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn attempt(
+        &self,
+        work_item_id: Uuid,
+        effect_id: Uuid,
+    ) -> SharedResult<Option<ImplementationAttempt>> {
+        let row = sqlx::query_file_as!(
+            AttemptRow,
+            "queries/attempt_get.sql",
+            work_item_id,
+            effect_id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("failed to read the attempt `{effect_id}`: {e}"))?;
+        Ok(row.map(attempt_from_row))
+    }
+
+    /// Reads the attempt of one implementation execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn attempt_for_execution(
+        &self,
+        work_item_id: Uuid,
+        execution_id: Uuid,
+    ) -> SharedResult<Option<ImplementationAttempt>> {
+        let row = sqlx::query_file_as!(
+            AttemptRow,
+            "queries/attempt_for_execution.sql",
+            work_item_id,
+            execution_id
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("failed to read the attempt of `{execution_id}`: {e}"))?;
+        Ok(row.map(attempt_from_row))
+    }
+
+    /// Whether the Story's cancel chain already produced an executed-but-
+    /// Err'd cancel (ADR-0026 §7) — the drive's envelope-discipline marker.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn cancel_failed(&self, work_item_id: Uuid) -> SharedResult<bool> {
+        let row = sqlx::query_file!("queries/item_cancel_failed.sql", work_item_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to read the cancel marker of `{work_item_id}`: {e}"))?;
+        // the IS NOT NULL expression never yields NULL; sqlx types it
+        // nullable anyway
+        Ok(row
+            .map(|row| row.answered_err.unwrap_or(false))
+            .unwrap_or(false))
+    }
+}
+
+/// The shared row shape of the attempt queries (`query_file_as!`).
+pub(crate) struct AttemptRow {
+    id: Uuid,
+    work_item_id: Uuid,
+    effect_id: Uuid,
+    execution_id: Uuid,
+    input: serde_json::Value,
+    run_id: Option<Uuid>,
+    pr_provider: Option<String>,
+    pr_url: Option<String>,
+    pr_ref: Option<String>,
+    base_sha: Option<String>,
+    branch: Option<String>,
+    created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Maps one attempt row onto the DTO.
+fn attempt_from_row(row: AttemptRow) -> ImplementationAttempt {
+    ImplementationAttempt {
+        id: row.id,
+        work_item_id: row.work_item_id,
+        effect_id: row.effect_id,
+        execution_id: row.execution_id,
+        input: row.input,
+        run_id: row.run_id,
+        pr_provider: row.pr_provider,
+        pr_url: row.pr_url,
+        pr_ref: row.pr_ref,
+        base_sha: row.base_sha,
+        branch: row.branch,
+        created_at: row.created_at,
     }
 }
 

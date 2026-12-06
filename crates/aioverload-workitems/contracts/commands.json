@@ -64,6 +64,14 @@
             "description": "The acceptance criteria.",
             "type": "string",
             "default": ""
+          },
+          "target_repo": {
+            "description": "The provider-neutral repository catalog key the implementation\ntargets (ADR-0026 §4) — an opaque key, never a URL.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
           }
         },
         "required": [
@@ -119,6 +127,14 @@
             "description": "The acceptance criteria.",
             "type": "string",
             "default": ""
+          },
+          "target_repo": {
+            "description": "The provider-neutral repository catalog key the implementation\ntargets (ADR-0026 §4) — an opaque key, never a URL.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
           }
         },
         "required": [
@@ -203,15 +219,15 @@
       "payload_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
         "title": "DecideRequest",
-        "description": "`POST /v0/items/{id}/decide` — the human decision on a proposal.",
+        "description": "`POST /v0/items/{id}/decide` — the human decision (ADR-0026 §1): at\n`in_review`, approve starts the implementation and reject returns to\n`ready`; at `pr_review`, approve marks the Story `done` (the human's\nattestation the PR was merged or accepted) and reject — with the\nrequired review comment — starts a new implementation attempt.",
         "type": "object",
         "properties": {
           "approved": {
-            "description": "Approve (`done`) or reject (`ready`).",
+            "description": "Approve or reject — the meaning of the verdict depends on the\nstatus decided at.",
             "type": "boolean"
           },
           "comment": {
-            "description": "An optional comment.",
+            "description": "The decision comment. Required non-empty (trimmed) on a rejection\nat `pr_review`: it is the review feedback handed to the new\nimplementation attempt's prompt.",
             "type": "string",
             "default": ""
           }

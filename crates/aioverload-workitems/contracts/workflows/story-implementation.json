@@ -1,0 +1,72 @@
+{
+  "name": "story-implementation",
+  "version": 1,
+  "deadline_secs": 5400,
+  "steps": [
+    {
+      "id": "snapshot",
+      "timeout_secs": 120,
+      "attempts": 2,
+      "kind": "action",
+      "action": {
+        "connector": "github",
+        "operation": "github.repo.snapshot",
+        "params": {
+          "repository": "${input.target_repo}"
+        }
+      }
+    },
+    {
+      "id": "implement",
+      "timeout_secs": 1800,
+      "attempts": 1,
+      "kind": "agent",
+      "agent": {
+        "harness": "ours",
+        "profile": "story-implementer",
+        "prompt": "Implement the work item \"${input.title}\" in the seeded workspace.\n\nDescription:\n${input.description}\n\nAcceptance criteria:\n${input.acceptance_criteria}\n\nThe approved proposal you are implementing:\n${input.proposal_body}\n\nReview feedback on the previous attempt (empty on the first attempt):\n${input.review_feedback}\n\nThe workspace root holds the repository source at the base commit, with a pristine reference copy under .aioverload/base/. Edit the workspace with your normal tools. When the implementation is complete, write the change-set manifest at .aioverload/changes.json as JSON: {\"changed\": [\"<workspace-relative path>\", ...], \"deleted\": [\"<workspace-relative path>\", ...]} — every file you created or modified under \"changed\", every file you removed under \"deleted\"; both lists may be empty but are never omitted; paths are workspace-relative and never under .aioverload/. The run fails without a valid manifest. Answer with a short summary of the change.",
+        "workspace": {
+          "seed_key": "${steps.snapshot.output.snapshot_key}",
+          "seed_sha256": "${steps.snapshot.output.snapshot_sha256}",
+          "change_set_path": ".aioverload/changes.json"
+        }
+      }
+    },
+    {
+      "id": "publish",
+      "timeout_secs": 120,
+      "attempts": 2,
+      "kind": "action",
+      "action": {
+        "connector": "github",
+        "operation": "github.pull_request.publish",
+        "params": {
+          "repository": "${input.target_repo}",
+          "base_sha": "${steps.snapshot.output.base_sha}",
+          "change_set_key": "${steps.implement.output.change_set_key}",
+          "title": "${input.title}",
+          "body": "Implements the work item ${input.work_item_id}: ${input.title}\n\n${input.proposal_body}"
+        }
+      }
+    },
+    {
+      "id": "record-implementation",
+      "timeout_secs": 90,
+      "attempts": 2,
+      "kind": "action",
+      "action": {
+        "connector": "workitems",
+        "operation": "record-implementation",
+        "params": {
+          "work_item_id": "${input.work_item_id}",
+          "run_id": "${steps.implement.output.run_id}",
+          "provider": "${steps.publish.output.provider}",
+          "url": "${steps.publish.output.url}",
+          "ref": "${steps.publish.output.number}",
+          "base_sha": "${steps.publish.output.base_sha}",
+          "branch": "${steps.publish.output.branch}"
+        }
+      }
+    }
+  ]
+}

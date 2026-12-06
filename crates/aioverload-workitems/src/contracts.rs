@@ -48,10 +48,73 @@ pub struct WorkItem {
     pub current_job_id: Option<Uuid>,
     /// The current analysis execution (a foreign UUID owned by workflows).
     pub analysis_execution_id: Option<Uuid>,
+    /// The provider-neutral repository catalog key the implementation
+    /// targets (ADR-0026 §4) — never a URL, never credentials.
+    pub target_repo: Option<String>,
+    /// The implementation attempt counter; a new implementation intention
+    /// increments it.
+    pub implementation_seq: i32,
+    /// The current implementation Job (a foreign UUID owned by workflows).
+    pub implementation_job_id: Option<Uuid>,
+    /// The current implementation execution (a foreign UUID owned by
+    /// workflows).
+    pub implementation_execution_id: Option<Uuid>,
+    /// The provider-neutral reference of the latest completed
+    /// implementation attempt, filled at read time — `None` while no
+    /// attempt completed.
+    pub current_pr: Option<CurrentPr>,
     /// When the item was created.
     pub created_at: DateTime<Utc>,
     /// When the item was last updated.
     pub updated_at: DateTime<Utc>,
+}
+
+/// The provider-neutral pull-request reference of a completed
+/// implementation attempt (ADR-0026 §6): an opaque provider tag, the URL
+/// and the provider's own reference — workitems never interprets them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct CurrentPr {
+    /// The opaque provider tag — the publishing connector's id.
+    pub provider: String,
+    /// The pull request URL.
+    pub url: String,
+    /// The opaque provider reference (e.g. the PR number as text).
+    #[serde(rename = "ref")]
+    pub pr_ref: String,
+}
+
+/// One implementation attempt (ADR-0026 §1): inserted at decide time with
+/// the canonical start input, completed first-writer-wins by the
+/// record-implementation effect. Visible from decide time, the PR fields
+/// null while in flight.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct ImplementationAttempt {
+    /// The attempt id.
+    pub id: Uuid,
+    /// The item the attempt implements.
+    pub work_item_id: Uuid,
+    /// The effect id (the record-implementation step-execution id) — the
+    /// dedup key.
+    pub effect_id: Uuid,
+    /// The implementation execution (a foreign UUID owned by workflows).
+    pub execution_id: Uuid,
+    /// The canonical serialized start input, persisted at decide time —
+    /// the exact value the start command carried.
+    pub input: Value,
+    /// The launcher run that implemented, when the attempt completed.
+    pub run_id: Option<Uuid>,
+    /// The opaque provider tag, when the attempt completed.
+    pub pr_provider: Option<String>,
+    /// The pull request URL, when the attempt completed.
+    pub pr_url: Option<String>,
+    /// The opaque provider reference, when the attempt completed.
+    pub pr_ref: Option<String>,
+    /// The base commit the attempt started from, when completed.
+    pub base_sha: Option<String>,
+    /// The branch the attempt published, when completed.
+    pub branch: Option<String>,
+    /// When the attempt was decided.
+    pub created_at: DateTime<Utc>,
 }
 
 /// An agent proposal: the structured result of one analysis.
@@ -112,6 +175,10 @@ pub struct CreateItemRequest {
     /// The acceptance criteria.
     #[serde(default)]
     pub acceptance_criteria: String,
+    /// The provider-neutral repository catalog key the implementation
+    /// targets (ADR-0026 §4) — an opaque key, never a URL.
+    #[serde(default)]
+    pub target_repo: Option<String>,
 }
 
 /// `POST /v0/items/{id}/edit` — edit an item's mutable fields.
@@ -125,6 +192,10 @@ pub struct EditItemRequest {
     /// The acceptance criteria.
     #[serde(default)]
     pub acceptance_criteria: String,
+    /// The provider-neutral repository catalog key the implementation
+    /// targets (ADR-0026 §4) — an opaque key, never a URL.
+    #[serde(default)]
+    pub target_repo: Option<String>,
 }
 
 /// `POST /v0/items/{id}/reparent` — re-parent an item.
@@ -146,12 +217,19 @@ pub struct AssignItemRequest {
     pub delegation_id: Uuid,
 }
 
-/// `POST /v0/items/{id}/decide` — the human decision on a proposal.
+/// `POST /v0/items/{id}/decide` — the human decision (ADR-0026 §1): at
+/// `in_review`, approve starts the implementation and reject returns to
+/// `ready`; at `pr_review`, approve marks the Story `done` (the human's
+/// attestation the PR was merged or accepted) and reject — with the
+/// required review comment — starts a new implementation attempt.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, ToSchema)]
 pub struct DecideRequest {
-    /// Approve (`done`) or reject (`ready`).
+    /// Approve or reject — the meaning of the verdict depends on the
+    /// status decided at.
     pub approved: bool,
-    /// An optional comment.
+    /// The decision comment. Required non-empty (trimmed) on a rejection
+    /// at `pr_review`: it is the review feedback handed to the new
+    /// implementation attempt's prompt.
     #[serde(default)]
     pub comment: String,
 }
@@ -178,6 +256,69 @@ pub struct RecordProposalParams {
     pub summary: String,
     /// The proposal body (the agent's analysis text).
     pub body: String,
+}
+
+/// The payload of the terminal `record-implementation` action step
+/// (ADR-0026 §6) — the params the implementation workflow templates from
+/// the publish step's output. The reference is provider-neutral; the
+/// numeric provider ids stay in the connector's journal.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct RecordImplementationParams {
+    /// The item the implementation is for.
+    pub work_item_id: Uuid,
+    /// The launcher run that implemented the change.
+    pub run_id: Uuid,
+    /// The opaque provider tag — the publishing connector's id.
+    pub provider: String,
+    /// The pull request URL.
+    pub url: String,
+    /// The opaque provider reference (e.g. the PR number as text). The
+    /// publish step outputs the number as a JSON number; the wire accepts
+    /// both and stores text.
+    #[serde(rename = "ref", deserialize_with = "string_or_number")]
+    pub pr_ref: String,
+    /// The base commit the attempt started from.
+    #[serde(default)]
+    pub base_sha: String,
+    /// The branch the attempt published.
+    #[serde(default)]
+    pub branch: String,
+}
+
+/// Accepts a JSON string or number and keeps text — the publish step's
+/// `number` output is a JSON number, the attempt's `pr_ref` is text.
+fn string_or_number<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(text) => Ok(text),
+        serde_json::Value::Number(number) => Ok(number.to_string()),
+        other => Err(serde::de::Error::custom(format!(
+            "expected a string or a number, got {other}"
+        ))),
+    }
+}
+
+/// `workitems.v0.implementation.recorded` — an implementation attempt
+/// completed with its provider-neutral PR reference (ADR-0026 §6).
+/// Best-effort like every lifecycle event; the DB stays the truth.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct ImplementationRecorded {
+    /// The item id (the correlation root).
+    pub work_item_id: Uuid,
+    /// The attempt id.
+    pub attempt_id: Uuid,
+    /// The effect id (the dedup key).
+    pub effect_id: Uuid,
+    /// The launcher run that implemented the change.
+    pub run_id: Uuid,
+    /// The opaque provider tag.
+    pub pr_provider: String,
+    /// The pull request URL.
+    pub pr_url: String,
+    /// The opaque provider reference.
+    pub pr_ref: String,
 }
 
 /// `workitems.v0.item.created` — an item was created.

@@ -1,15 +1,18 @@
-//! The lifecycle events of the workitems service (ADR-0025 §9): versioned
-//! facts on the backbone — `workitems.v0.item.created`,
-//! `workitems.v0.item.assigned`, `workitems.v0.item.status_changed` and
-//! `workitems.v0.proposal.recorded`. Best effort: the workitems DB is the
-//! truth, the events its broadcast — never authoritative.
+//! The lifecycle events of the workitems service (ADR-0025 §9, ADR-0026
+//! §6): versioned facts on the backbone — `workitems.v0.item.created`,
+//! `workitems.v0.item.assigned`, `workitems.v0.item.status_changed`,
+//! `workitems.v0.proposal.recorded` and
+//! `workitems.v0.implementation.recorded`. Best effort: the workitems DB is
+//! the truth, the events its broadcast — never authoritative.
 
 use aioverload_events::bus::EventBus;
 use aioverload_events::events::EventEnvelope;
 use aioverload_events::subject::{Subject, Version};
 use serde::Serialize;
 
-use crate::contracts::{ItemAssigned, ItemCreated, ItemStatusChanged, ProposalRecorded};
+use crate::contracts::{
+    ImplementationRecorded, ItemAssigned, ItemCreated, ItemStatusChanged, ProposalRecorded,
+};
 
 /// The lifecycle publisher.
 #[derive(Clone)]
@@ -51,6 +54,12 @@ impl Events {
     /// Publishes `workitems.v0.proposal.recorded`.
     pub async fn proposal_recorded(&self, payload: &ProposalRecorded) {
         self.publish("proposal.recorded", payload, payload.work_item_id)
+            .await;
+    }
+
+    /// Publishes `workitems.v0.implementation.recorded`.
+    pub async fn implementation_recorded(&self, payload: &ImplementationRecorded) {
+        self.publish("implementation.recorded", payload, payload.work_item_id)
             .await;
     }
 

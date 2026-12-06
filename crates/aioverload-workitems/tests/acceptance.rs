@@ -413,9 +413,11 @@ async fn delegation_validation() -> TestResult {
     Ok(())
 }
 
-/// A8 — human-only decision: reporter approve → done, reject → ready;
-/// machine reporter, machine org-admin and the assignee agent → 403;
-/// conflicting double-decide → 409.
+/// A8 — human-only decision, amended by ADR-0026 §1: at `in_review` the
+/// reporter's approve starts the implementation (never `done` directly) and
+/// reject returns to `ready`; at `pr_review` approve marks `done` and reject
+/// requires the review comment; machine reporter, machine org-admin and the
+/// assignee agent → 403; conflicting double-decide → 409.
 #[tokio::test(flavor = "multi_thread")]
 async fn human_only_decision() -> TestResult {
     let wired = wire_domain().await?;
@@ -428,15 +430,17 @@ async fn human_only_decision() -> TestResult {
     let epic_id = epic["id"].as_str().expect("an id").to_string();
     let story = create_story(&reporter, &epic_id, "Login").await?;
     let story_id = story["id"].as_str().expect("an id").to_string();
-    // drive the story to in_review (the domain path has no workflow: the
-    // service-internal in_progress → in_review transition is set directly)
-    let (status, _) = reporter
+    // the story targets the `platform` repository catalog key
+    let (status, body) = reporter
         .post(
-            &format!("/v0/items/{story_id}/transition"),
-            &json!({ "to": "in_progress" }),
+            &format!("/v0/items/{story_id}/edit"),
+            &json!({ "title": "Login", "description": "the story", "acceptance_criteria": "it works", "target_repo": "platform" }),
         )
         .await?;
-    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["target_repo"], "platform");
+    // drive the story to in_review (the domain path has no workflow: the
+    // service-internal in_progress → in_review transition is set directly)
     sqlx::query("UPDATE work_items SET status = 'in_review' WHERE id = $1::uuid")
         .bind(&story_id)
         .execute(&wired.stack.pool)
@@ -485,7 +489,10 @@ async fn human_only_decision() -> TestResult {
     );
     let _ = (agent_id, delegation_id);
 
-    // the reporter approves → done
+    // the reporter approves → the implementation starts: in the domain wire
+    // (no workflows service) the start fails — a 500 naming the start — but
+    // the decide transaction committed: `implementing`, the derived ids and
+    // the attempt row with the canonical input
     let (status, body) = reporter
         .post(
             &format!("/v0/items/{story_id}/decide"),
@@ -494,11 +501,41 @@ async fn human_only_decision() -> TestResult {
         .await?;
     assert_eq!(
         status,
-        reqwest::StatusCode::OK,
-        "the reporter approves: {body}"
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        "the approve passes the gate; only the start fails: {body}"
     );
-    assert_eq!(body["status"], "done");
-    // a conflicting double-decide → 409
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("implementation start failed"),
+        "the failure is the start, not the decision: {body}"
+    );
+    let (_, detail) = reporter.get(&format!("/v0/items/{story_id}")).await?;
+    assert_eq!(detail["item"]["status"], "implementing");
+    assert_eq!(detail["item"]["implementation_seq"], 1);
+    let expected_execution =
+        aioverload_workitems::ids::implementation_job_id(Uuid::parse_str(&story_id)?, 1)
+            .to_string();
+    assert_eq!(
+        detail["item"]["implementation_execution_id"], expected_execution,
+        "the deterministic implementation id"
+    );
+    let attempts = detail["attempts"].as_array().expect("attempts");
+    assert_eq!(attempts.len(), 1, "the decide inserted the attempt row");
+    assert!(
+        attempts[0]["run_id"].is_null(),
+        "the attempt is in flight — the PR fields stay null"
+    );
+    assert_eq!(
+        attempts[0]["input"]["target_repo"], "platform",
+        "the canonical input carries the catalog key"
+    );
+    assert_eq!(
+        attempts[0]["input"]["review_feedback"], "",
+        "the first attempt carries no review feedback"
+    );
+    // a conflicting double-decide → 409 (the story is implementing)
     let (status, _) = reporter
         .post(
             &format!("/v0/items/{story_id}/decide"),
@@ -511,7 +548,7 @@ async fn human_only_decision() -> TestResult {
         "a double-decide is refused"
     );
 
-    // reject → ready
+    // reject at in_review → ready
     let story2 = create_story(&reporter, &epic_id, "Logout").await?;
     let story2_id = story2["id"].as_str().expect("an id").to_string();
     sqlx::query("UPDATE work_items SET status = 'in_review' WHERE id = $1::uuid")
@@ -693,75 +730,6 @@ async fn provider_neutral_contract() -> TestResult {
     }
     wired.stack.teardown().await;
     Ok(())
-}
-
-/// Publishes a command on the workitems NATS face and awaits its reply.
-async fn nats_command(
-    stack: &Stack,
-    caller_token: &str,
-    item_id: Uuid,
-    verb: &str,
-    payload: Value,
-) -> TestResult<Value> {
-    let envelope = aioverload_events::events::EventEnvelope::new("test-client", payload);
-    nats_command_envelope(
-        &stack.bus,
-        &stack.iam_base,
-        caller_token,
-        item_id,
-        verb,
-        envelope,
-    )
-    .await
-}
-
-/// Publishes one command envelope on the workitems NATS face and awaits its
-/// reply — the envelope carries the command id, so publishing the SAME
-/// envelope twice exercises the journal's replay. Takes the bus and the iam
-/// base directly so both the domain and the integrated stacks can drive it.
-async fn nats_command_envelope(
-    bus: &aioverload_events::EventBus,
-    iam_base: &str,
-    caller_token: &str,
-    item_id: Uuid,
-    verb: &str,
-    envelope: aioverload_events::events::EventEnvelope<Value>,
-) -> TestResult<Value> {
-    let subject = aioverload_workitems::commands::item_command_subject(item_id, verb)?;
-    let command_id = envelope.id;
-    let reply_subject = format!("workitems.v0.item.{item_id}.evt.reply");
-    let mut replies = bus.client().subscribe(reply_subject).await?;
-    let payload_bytes = serde_json::to_vec(&envelope)?;
-    let hash = aioverload_events::command::payload_hash(&payload_bytes);
-    let response = reqwest::Client::new()
-        .post(format!("{iam_base}/v0/command-proofs"))
-        .bearer_auth(caller_token)
-        .json(&json!({ "subject": subject.to_string(), "payload_hash": hash }))
-        .send()
-        .await?;
-    if !response.status().is_success() {
-        return Err(format!("the proof mint failed: {}", response.text().await?).into());
-    }
-    let proof = response.json::<Value>().await?["proof"]
-        .as_str()
-        .expect("a proof")
-        .to_string();
-    let mut headers = async_nats::HeaderMap::new();
-    headers.insert("x-aioverload-publisher-proof", proof.as_str());
-    headers.insert(async_nats::header::NATS_MESSAGE_ID, command_id.to_string());
-    bus.jetstream()
-        .publish_with_headers(&subject, headers, payload_bytes)
-        .await?;
-    let reply = tokio::time::timeout(std::time::Duration::from_secs(15), async {
-        use futures::StreamExt;
-        replies.next().await
-    })
-    .await
-    .map_err(|_| "the command reply timed out".to_string())?
-    .ok_or_else(|| "the reply subscription ended".to_string())?;
-    let reply_envelope: aioverload_events::events::EventEnvelope<Value> =
-        serde_json::from_slice(&reply.payload)?;
-    Ok(reply_envelope.payload["outcome"].clone())
 }
 
 /// A4 — assignment idempotence: a replayed/concurrent assign → one Job, one
@@ -1659,4 +1627,914 @@ async fn panic_after_run_env(
     // the deliberate mid-scenario panic: no teardown, so the unwind through
     // the stack's Drop guard is the only cleanup
     panic!("the deliberate mid-scenario panic");
+}
+
+// ---------------------------------------------------------------------------
+// ADR-0026 round 5 — the implementation track: decide semantics, the
+// record-implementation consumer, the reconciler's implementation arm and
+// the cancel chain.
+// ---------------------------------------------------------------------------
+
+/// The story-implementation definition the decide starts.
+const IMPL_DEFINITION: &str = include_str!("../contracts/workflows/story-implementation.json");
+
+/// R5-1 — the decide guards (ADR-0026 §1): approve at `in_review` without a
+/// `target_repo` is a 422 that commits nothing; at `pr_review` approve marks
+/// `done`, a rejection without a non-empty comment is a 422 on BOTH faces,
+/// and a rejection with a comment starts a new attempt carrying the feedback.
+#[tokio::test(flavor = "multi_thread")]
+async fn decide_requires_target_repo_and_retry_comment() -> TestResult {
+    let wired = wire_domain().await?;
+    let (reporter_token, _) = wired
+        .stack
+        .create_human("reporter", "reporter-password")
+        .await?;
+    let reporter = Api::new(&wired.service.base, &reporter_token);
+    let epic = create_epic(&reporter, "Platform").await?;
+    let epic_id = epic["id"].as_str().expect("an id").to_string();
+
+    // approve at in_review without target_repo → 422, nothing committed
+    let story = create_story(&reporter, &epic_id, "No repo").await?;
+    let story_id = story["id"].as_str().expect("an id").to_string();
+    sqlx::query("UPDATE work_items SET status = 'in_review' WHERE id = $1::uuid")
+        .bind(&story_id)
+        .execute(&wired.stack.pool)
+        .await?;
+    let (status, body) = reporter
+        .post(
+            &format!("/v0/items/{story_id}/decide"),
+            &json!({ "approved": true }),
+        )
+        .await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::BAD_REQUEST,
+        "an approve without target_repo is a 422: {body}"
+    );
+    let (_, detail) = reporter.get(&format!("/v0/items/{story_id}")).await?;
+    assert_eq!(detail["item"]["status"], "in_review", "nothing committed");
+    assert_eq!(detail["item"]["implementation_seq"], 0);
+    assert_eq!(
+        detail["attempts"].as_array().expect("attempts").len(),
+        0,
+        "no attempt row"
+    );
+
+    // pr_review: approve → done (the human's attestation; no target_repo
+    // needed for a verdict that starts nothing)
+    let story2 = create_story(&reporter, &epic_id, "Merge attest").await?;
+    let story2_id = story2["id"].as_str().expect("an id").to_string();
+    sqlx::query("UPDATE work_items SET status = 'pr_review' WHERE id = $1::uuid")
+        .bind(&story2_id)
+        .execute(&wired.stack.pool)
+        .await?;
+    let (status, body) = reporter
+        .post(
+            &format!("/v0/items/{story2_id}/decide"),
+            &json!({ "approved": true, "comment": "merged on GitHub" }),
+        )
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "done");
+
+    // pr_review: a rejection without a non-empty comment is a 422 — on the
+    // HTTP face AND on the NATS face (the shared ops predicate, F12's
+    // dual-face component)
+    let story3 = create_story(&reporter, &epic_id, "Send back").await?;
+    let story3_id = story3["id"].as_str().expect("an id").to_string();
+    sqlx::query(
+        "UPDATE work_items SET status = 'pr_review', target_repo = 'platform' WHERE id = $1::uuid",
+    )
+    .bind(&story3_id)
+    .execute(&wired.stack.pool)
+    .await?;
+    for comment in ["", "   \n  "] {
+        let (status, body) = reporter
+            .post(
+                &format!("/v0/items/{story3_id}/decide"),
+                &json!({ "approved": false, "comment": comment }),
+            )
+            .await?;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST,
+            "an empty comment is a 422: {body}"
+        );
+    }
+    let outcome = nats_command(
+        &wired.stack,
+        &reporter_token,
+        Uuid::parse_str(&story3_id)?,
+        "decide",
+        json!({ "approved": false, "comment": "  " }),
+    )
+    .await?;
+    assert!(
+        outcome["Err"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("review comment"),
+        "the NATS face enforces the same 422: {outcome}"
+    );
+    let (_, detail) = reporter.get(&format!("/v0/items/{story3_id}")).await?;
+    assert_eq!(
+        detail["item"]["status"], "pr_review",
+        "the 422s committed nothing"
+    );
+
+    // pr_review: a rejection with a comment starts a new attempt — in the
+    // domain wire the start fails (500) but the transaction committed: the
+    // seq, the derived ids and the attempt carrying the review feedback
+    let (status, body) = reporter
+        .post(
+            &format!("/v0/items/{story3_id}/decide"),
+            &json!({ "approved": false, "comment": "the error handling is missing" }),
+        )
+        .await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::INTERNAL_SERVER_ERROR,
+        "the rejection passes the gate; only the start fails: {body}"
+    );
+    let (_, detail) = reporter.get(&format!("/v0/items/{story3_id}")).await?;
+    assert_eq!(detail["item"]["status"], "implementing");
+    assert_eq!(detail["item"]["implementation_seq"], 1);
+    let attempts = detail["attempts"].as_array().expect("attempts");
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        attempts[0]["input"]["review_feedback"], "the error handling is missing",
+        "the comment is the new attempt's review feedback"
+    );
+    wired.stack.teardown().await;
+    Ok(())
+}
+
+/// Publishes one action command on the workitems action face and awaits its
+/// outcome event — the direct drive of the consumer (the workflows engine
+/// rides the same wire).
+async fn action_invoke(
+    stack: &Stack,
+    caller_token: &str,
+    step_execution_id: Uuid,
+    execution_id: Uuid,
+    operation: &str,
+    params: Value,
+) -> TestResult<Value> {
+    let command = json!({
+        "step_execution_id": step_execution_id,
+        "execution_id": execution_id.to_string(),
+        "step_id": "record-implementation",
+        "action": { "connector": "workitems", "operation": operation, "params": params },
+        "context": {},
+    });
+    let envelope = aioverload_events::events::EventEnvelope::new("test-client", command);
+    let subject = aioverload_events::action::action_invoke_subject("workitems", step_execution_id)?;
+    let completed =
+        aioverload_events::action::action_completed_subject("workitems", step_execution_id)?;
+    let mut outcomes = stack.bus.client().subscribe(completed.to_string()).await?;
+    let command_id = envelope.id;
+    let payload_bytes = serde_json::to_vec(&envelope)?;
+    let hash = aioverload_events::command::payload_hash(&payload_bytes);
+    let response = reqwest::Client::new()
+        .post(format!("{}/v0/command-proofs", stack.iam_base))
+        .bearer_auth(caller_token)
+        .json(&json!({ "subject": subject.to_string(), "payload_hash": hash }))
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Err(format!("the proof mint failed: {}", response.text().await?).into());
+    }
+    let proof = response.json::<Value>().await?["proof"]
+        .as_str()
+        .expect("a proof")
+        .to_string();
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert("x-aioverload-publisher-proof", proof.as_str());
+    headers.insert(async_nats::header::NATS_MESSAGE_ID, command_id.to_string());
+    stack
+        .bus
+        .jetstream()
+        .publish_with_headers(&subject, headers, payload_bytes)
+        .await?;
+    let outcome = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        use futures::StreamExt;
+        outcomes.next().await
+    })
+    .await
+    .map_err(|_| "the action outcome timed out".to_string())?
+    .ok_or_else(|| "the outcome subscription ended".to_string())?;
+    let envelope: aioverload_events::events::EventEnvelope<Value> =
+        serde_json::from_slice(&outcome.payload)?;
+    Ok(envelope.payload)
+}
+
+/// Forces the decide-committed implementation state directly (the domain
+/// wire has no workflows): the item implementing with the deterministic
+/// ids and the attempt row carrying the canonical input.
+async fn force_implementing(
+    pool: &sqlx::PgPool,
+    story_id: Uuid,
+    target_repo: &str,
+    title: &str,
+) -> TestResult<(Uuid, Uuid, Value)> {
+    let execution_id = aioverload_workitems::ids::implementation_job_id(story_id, 1);
+    let effect_id =
+        aioverload_workitems::ids::step_execution_id(execution_id, "record-implementation");
+    let input = json!({
+        "work_item_id": story_id,
+        "title": title,
+        "description": "the story",
+        "acceptance_criteria": "it works",
+        "proposal_body": "the approved proposal",
+        "review_feedback": "",
+        "target_repo": target_repo,
+    });
+    sqlx::query(
+        "UPDATE work_items SET status = 'implementing', target_repo = $2, implementation_seq = 1, \
+         implementation_job_id = $3, implementation_execution_id = $3 WHERE id = $1",
+    )
+    .bind(story_id)
+    .bind(target_repo)
+    .bind(execution_id)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO implementation_attempts (id, work_item_id, effect_id, execution_id, input) \
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(story_id)
+    .bind(effect_id)
+    .bind(execution_id)
+    .bind(&input)
+    .execute(pool)
+    .await?;
+    Ok((execution_id, effect_id, input))
+}
+
+/// R5-2 — the record-implementation consumer (ADR-0026 §6): completes the
+/// attempt row first-writer-wins, transitions `implementing → pr_review`,
+/// records the activity and the provider-neutral reference; a redelivery
+/// replays; an unknown operation or effect is a deterministic error; a
+/// concurrently cancelled Story keeps its status — the attempt still
+/// completes.
+#[tokio::test(flavor = "multi_thread")]
+async fn record_implementation_effect() -> TestResult {
+    let wired = wire_domain().await?;
+    let (reporter_token, _) = wired
+        .stack
+        .create_human("reporter", "reporter-password")
+        .await?;
+    let reporter = Api::new(&wired.service.base, &reporter_token);
+    let epic = create_epic(&reporter, "Platform").await?;
+    let epic_id = epic["id"].as_str().expect("an id").to_string();
+    let story = create_story(&reporter, &epic_id, "Implement me").await?;
+    let story_id: Uuid = story["id"].as_str().expect("an id").parse()?;
+    let (execution_id, effect_id, _) =
+        force_implementing(&wired.stack.pool, story_id, "platform", "Implement me").await?;
+
+    // the happy path: the effect completes the attempt and lands pr_review
+    let run_id = Uuid::now_v7();
+    let outcome = action_invoke(
+        &wired.stack,
+        &reporter_token,
+        effect_id,
+        execution_id,
+        "record-implementation",
+        json!({
+            "work_item_id": story_id,
+            "run_id": run_id,
+            "provider": "github",
+            "url": "https://github.example/pull/42",
+            "ref": 42,
+            "base_sha": "abc123",
+            "branch": format!("aioverload/change-{effect_id}"),
+        }),
+    )
+    .await?;
+    assert_eq!(outcome["status"], "success", "{outcome}");
+    assert_eq!(outcome["result"]["pr"]["ref"], "42", "the number as text");
+    let (_, detail) = reporter.get(&format!("/v0/items/{story_id}")).await?;
+    assert_eq!(detail["item"]["status"], "pr_review");
+    assert_eq!(
+        detail["item"]["current_pr"],
+        json!({ "provider": "github", "url": "https://github.example/pull/42", "ref": "42" }),
+        "the read face surfaces the provider-neutral reference"
+    );
+    let attempts = detail["attempts"].as_array().expect("attempts");
+    assert_eq!(attempts.len(), 1, "no duplicate attempt");
+    assert_eq!(attempts[0]["run_id"], run_id.to_string());
+    assert_eq!(attempts[0]["pr_ref"], "42");
+    assert_eq!(attempts[0]["base_sha"], "abc123");
+    let activity = detail["activity"].as_array().expect("activity");
+    assert_eq!(
+        activity
+            .iter()
+            .filter(|row| row["kind"] == "implementation_recorded")
+            .count(),
+        1,
+        "one implementation_recorded activity row"
+    );
+
+    // a redelivery of the SAME effect replays: still one attempt, one row
+    let outcome = action_invoke(
+        &wired.stack,
+        &reporter_token,
+        effect_id,
+        execution_id,
+        "record-implementation",
+        json!({
+            "work_item_id": story_id,
+            "run_id": run_id,
+            "provider": "github",
+            "url": "https://github.example/pull/42",
+            "ref": "42",
+            "base_sha": "abc123",
+            "branch": format!("aioverload/change-{effect_id}"),
+        }),
+    )
+    .await?;
+    assert_eq!(
+        outcome["status"], "success",
+        "the redelivery replays: {outcome}"
+    );
+    let (_, detail) = reporter.get(&format!("/v0/items/{story_id}")).await?;
+    let activity = detail["activity"].as_array().expect("activity");
+    assert_eq!(
+        activity
+            .iter()
+            .filter(|row| row["kind"] == "implementation_recorded")
+            .count(),
+        1,
+        "the replay writes no second activity row"
+    );
+
+    // an unknown operation is a deterministic error
+    let outcome = action_invoke(
+        &wired.stack,
+        &reporter_token,
+        Uuid::now_v7(),
+        execution_id,
+        "record-nonsense",
+        json!({}),
+    )
+    .await?;
+    assert_eq!(outcome["status"], "error");
+    assert!(
+        outcome["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("record-nonsense"),
+        "the error names the operation: {outcome}"
+    );
+
+    // an unknown effect id is a deterministic error (the decide inserts the
+    // attempt before any start — an unknown effect is a contract violation)
+    let outcome = action_invoke(
+        &wired.stack,
+        &reporter_token,
+        Uuid::now_v7(),
+        execution_id,
+        "record-implementation",
+        json!({
+            "work_item_id": story_id,
+            "run_id": Uuid::now_v7(),
+            "provider": "github",
+            "url": "https://github.example/pull/43",
+            "ref": "43",
+        }),
+    )
+    .await?;
+    assert_eq!(outcome["status"], "error", "{outcome}");
+
+    // a concurrently cancelled Story keeps its status — the attempt is
+    // still completed (no late effect resurrects it)
+    let story2 = create_story(&reporter, &epic_id, "Cancel me").await?;
+    let story2_id: Uuid = story2["id"].as_str().expect("an id").parse()?;
+    let (execution2, effect2, _) =
+        force_implementing(&wired.stack.pool, story2_id, "platform", "Cancel me").await?;
+    sqlx::query("UPDATE work_items SET status = 'cancelled' WHERE id = $1")
+        .bind(story2_id)
+        .execute(&wired.stack.pool)
+        .await?;
+    let outcome = action_invoke(
+        &wired.stack,
+        &reporter_token,
+        effect2,
+        execution2,
+        "record-implementation",
+        json!({
+            "work_item_id": story2_id,
+            "run_id": Uuid::now_v7(),
+            "provider": "github",
+            "url": "https://github.example/pull/44",
+            "ref": "44",
+        }),
+    )
+    .await?;
+    assert_eq!(outcome["status"], "success", "{outcome}");
+    let (_, detail) = reporter.get(&format!("/v0/items/{story2_id}")).await?;
+    assert_eq!(
+        detail["item"]["status"], "cancelled",
+        "the late effect never resurrects a cancelled Story"
+    );
+    assert_eq!(
+        detail["attempts"].as_array().expect("attempts")[0]["pr_url"],
+        "https://github.example/pull/44",
+        "the attempt is completed honestly"
+    );
+    let activity = detail["activity"].as_array().expect("activity");
+    let recorded = activity
+        .iter()
+        .find(|row| row["kind"] == "implementation_recorded")
+        .expect("the completion activity row");
+    assert_eq!(
+        recorded["detail"]["to_pr_review"], false,
+        "the transition guard kept the cancelled status"
+    );
+
+    // a late effect on an OLD attempt never moves the Story: attempt 1 is
+    // superseded by attempt 2 (the current execution) — its row completes
+    // honestly, the Story stays implementing on attempt 2
+    let story3 = create_story(&reporter, &epic_id, "Two attempts").await?;
+    let story3_id: Uuid = story3["id"].as_str().expect("an id").parse()?;
+    let (execution_a, effect_a, _) =
+        force_implementing(&wired.stack.pool, story3_id, "platform", "Two attempts").await?;
+    let execution_b = aioverload_workitems::ids::implementation_job_id(story3_id, 2);
+    sqlx::query(
+        "UPDATE work_items SET implementation_seq = 2, implementation_job_id = $2, \
+         implementation_execution_id = $2 WHERE id = $1",
+    )
+    .bind(story3_id)
+    .bind(execution_b)
+    .execute(&wired.stack.pool)
+    .await?;
+    let outcome = action_invoke(
+        &wired.stack,
+        &reporter_token,
+        effect_a,
+        execution_a,
+        "record-implementation",
+        json!({
+            "work_item_id": story3_id,
+            "run_id": Uuid::now_v7(),
+            "provider": "github",
+            "url": "https://github.example/pull/45",
+            "ref": "45",
+        }),
+    )
+    .await?;
+    assert_eq!(outcome["status"], "success", "{outcome}");
+    let (_, detail) = reporter.get(&format!("/v0/items/{story3_id}")).await?;
+    assert_eq!(
+        detail["item"]["status"], "implementing",
+        "the late effect on the old attempt never moves the Story"
+    );
+    assert_eq!(
+        detail["item"]["implementation_execution_id"],
+        execution_b.to_string(),
+        "the current execution is attempt 2's"
+    );
+    assert_eq!(
+        detail["attempts"].as_array().expect("attempts")[0]["pr_url"],
+        "https://github.example/pull/45",
+        "the old attempt's row completed honestly"
+    );
+    wired.stack.teardown().await;
+    Ok(())
+}
+
+/// R5-3 — the reconciler's implementation arm (ADR-0026 §1): a committed
+/// implementation whose start never landed is re-driven with the recorded
+/// ids, the same envelope and the attempt row's persisted input read
+/// verbatim; a terminal (cancelled) execution maps the Story back to
+/// `in_review` with the error activity — the approved proposal still
+/// stands, and a cancelled Story is never resurrected.
+#[tokio::test(flavor = "multi_thread")]
+async fn implementation_reconcile_heals_and_maps() -> TestResult {
+    let wired = wire_vertical().await?;
+    // publish the story-implementation definition (the real face validates
+    // the committed document, workspace field included)
+    let workflows_admin = Api::new(&wired.workflows.base, &wired.stack.admin.token);
+    let definition: Value = serde_json::from_str(IMPL_DEFINITION)?;
+    let (status, body) = workflows_admin
+        .post("/v0/definitions", &json!({ "definition": definition }))
+        .await?;
+    if !status.is_success() {
+        return Err(
+            format!("the implementation definition publish failed: {status} {body}").into(),
+        );
+    }
+    let (reporter_token, _) = wired
+        .stack
+        .create_human("reporter", "reporter-password")
+        .await?;
+    let reporter = Api::new(&wired.service.base, &reporter_token);
+    let epic = create_epic(&reporter, "Platform").await?;
+    let epic_id = epic["id"].as_str().expect("an id").to_string();
+    let story = create_story(&reporter, &epic_id, "Heal me").await?;
+    let story_id: Uuid = story["id"].as_str().expect("an id").parse()?;
+
+    // simulate the crash: the decide transaction committed (implementing,
+    // the deterministic ids, the attempt row) but the start never reached
+    // workflows
+    let (execution_id, _effect_id, input) =
+        force_implementing(&wired.stack.workitems_pool, story_id, "platform", "Heal me").await?;
+
+    // the reconciler re-drives with the recorded id: the execution appears
+    // under THAT id, carrying the attempt row's persisted input verbatim
+    let workflows_admin = Api::new(&wired.workflows.base, &wired.stack.admin.token);
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let (status, _) = workflows_admin
+            .get(&format!("/v0/executions/{execution_id}"))
+            .await?;
+        if status.is_success() {
+            break;
+        }
+        if attempt > 150 {
+            return Err("the reconciler never re-drove the missing implementation start".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    // the re-drive carried the attempt row's persisted input verbatim: the
+    // execution's recorded input hash is exactly the hash of the persisted
+    // input (read back through the same JSONB round-trip the reconciler
+    // uses), never a reconstruction from the mutable item row
+    let attempt_input: (Value,) = sqlx::query_as(
+        "SELECT input FROM implementation_attempts WHERE work_item_id = $1 AND execution_id = $2",
+    )
+    .bind(story_id)
+    .bind(execution_id)
+    .fetch_one(&wired.stack.workitems_pool)
+    .await?;
+    assert_eq!(
+        attempt_input.0, input,
+        "the attempt row carries the canonical input"
+    );
+    let expected_hash = aioverload_events::command::payload_hash(
+        serde_json::to_string(&attempt_input.0)?.as_bytes(),
+    );
+    let recorded: (String,) =
+        sqlx::query_as("SELECT input_hash FROM executions WHERE execution_id = $1")
+            .bind(execution_id.to_string())
+            .fetch_one(&wired.stack.workflows_pool)
+            .await?;
+    assert_eq!(
+        recorded.0, expected_hash,
+        "the re-drive carried the persisted input verbatim"
+    );
+
+    // cancel the execution (it pends on the snapshot step — no github
+    // connector in this wire): the reconciler maps the terminal state back
+    // to in_review with the error activity
+    let (status, body) = workflows_admin
+        .post(&format!("/v0/executions/{execution_id}/cancel"), &json!({}))
+        .await?;
+    assert!(status.is_success(), "the cancel failed: {status} {body}");
+    let mut attempt = 0;
+    let detail = loop {
+        attempt += 1;
+        let (_, body) = reporter.get(&format!("/v0/items/{story_id}")).await?;
+        if body["item"]["status"].as_str() == Some("in_review") {
+            break body;
+        }
+        if attempt > 150 {
+            return Err(
+                format!("the reconciler never mapped the terminal execution: {body}").into(),
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    };
+    let activity = detail["activity"].as_array().expect("activity");
+    assert!(
+        activity
+            .iter()
+            .any(|row| row["kind"] == "implementation_failed"
+                && row["detail"]["execution_status"] == "Cancelled"),
+        "the error activity row is recorded: {activity:?}"
+    );
+    // and the Story stays put — never resurrected to implementing
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let (_, detail) = reporter.get(&format!("/v0/items/{story_id}")).await?;
+    assert_eq!(detail["item"]["status"], "in_review");
+    wired.stack.teardown_asserting_no_envs().await?;
+    Ok(())
+}
+
+/// R5-4 — the cancel chain (ADR-0026 §7): a Story cancelled mid-analysis
+/// drives the workflows cancel inline — the execution ends `cancelled` (the
+/// authoritative GET), the run stops, the environment is destroyed, the
+/// deterministic envelope answers Ok (no `cancel_failed` row), and the
+/// reconciler never resurrects the Story.
+#[tokio::test(flavor = "multi_thread")]
+async fn story_cancel_drives_workflows_cancel() -> TestResult {
+    let wired = wire_vertical().await?;
+    let (reporter_token, _) = wired
+        .stack
+        .create_human("reporter", "reporter-password")
+        .await?;
+    let reporter = Api::new(&wired.service.base, &reporter_token);
+    let epic = create_epic(&reporter, "Platform").await?;
+    let epic_id = epic["id"].as_str().expect("an id").to_string();
+    let story = create_story(&reporter, &epic_id, "Cancel me").await?;
+    let story_id = story["id"].as_str().expect("an id").to_string();
+    let (_agent_token, agent_id, delegation_id) = wired
+        .stack
+        .create_agent_with_delegation("analyst", &reporter_token, &["events.agent"])
+        .await?;
+    // arm the model gate: the run stays open (its model call is held) so
+    // the cancel lands mid-analysis, deterministically
+    wired.model.arm();
+    let (status, assigned) = reporter
+        .post(
+            &format!("/v0/items/{story_id}/assign"),
+            &json!({ "assignee_id": agent_id, "delegation_id": delegation_id }),
+        )
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{assigned}");
+    let execution_id = assigned["analysis_execution_id"]
+        .as_str()
+        .expect("an execution id")
+        .to_string();
+    // wait until the run's environment exists — the analysis is really live
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let envs = wired.stack.run_env_names().await?;
+        if !envs.is_empty() {
+            break;
+        }
+        if attempt > 150 {
+            return Err("the run environment never appeared".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+
+    // cancel the Story: the status commits, the cancel drives inline
+    let (status, body) = reporter
+        .post(
+            &format!("/v0/items/{story_id}/transition"),
+            &json!({ "to": "cancelled" }),
+        )
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "cancelled");
+
+    // the execution ends cancelled (the authoritative read)
+    let workflows_admin = Api::new(&wired.workflows.base, &wired.stack.admin.token);
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let (_, body) = workflows_admin
+            .get(&format!("/v0/executions/{execution_id}"))
+            .await?;
+        if body["status"].as_str() == Some("cancelled") {
+            break;
+        }
+        if attempt > 150 {
+            return Err(format!("the execution never cancelled: {body}").into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    // the run stops (the workflows cancel's derived run stop): the agent
+    // step's run id is the deterministic step-execution derivation
+    let run_id =
+        aioverload_workitems::ids::step_execution_id(Uuid::parse_str(&execution_id)?, "analyze");
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let run = wired.stack.launcher_store.run(run_id).await?;
+        if matches!(
+            run.as_ref().map(|run| &run.status),
+            Some(aioverload_launcher::state::RunStatus::Stopped)
+        ) {
+            break;
+        }
+        if attempt > 300 {
+            return Err(format!("the run never stopped: {:?}", run.map(|r| r.status)).into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    // the Ok path left no cancel_failed row, and several sweeps later the
+    // Story is still cancelled — never resurrected
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let (_, detail) = reporter.get(&format!("/v0/items/{story_id}")).await?;
+    assert_eq!(detail["item"]["status"], "cancelled");
+    let activity = detail["activity"].as_array().expect("activity");
+    assert!(
+        !activity.iter().any(|row| row["kind"] == "cancel_failed"),
+        "the deterministic envelope answered Ok: {activity:?}"
+    );
+
+    // the chain settles (review follow-up): the terminal authoritative read
+    // marks cancel_settled_at with exactly one cancel_settled activity, the
+    // item leaves the cancelled sweep for good, and later sweeps never
+    // duplicate the row
+    let story_uuid = Uuid::parse_str(&story_id)?;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let settled: (bool,) =
+            sqlx::query_as("SELECT cancel_settled_at IS NOT NULL FROM work_items WHERE id = $1")
+                .bind(story_uuid)
+                .fetch_one(&wired.stack.workitems_pool)
+                .await?;
+        if settled.0 {
+            break;
+        }
+        if attempt > 75 {
+            return Err("the cancel chain never settled".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let excluded: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM work_items WHERE id = $1 AND status = 'cancelled' \
+         AND cancel_settled_at IS NULL \
+         AND (analysis_execution_id IS NOT NULL OR implementation_execution_id IS NOT NULL)",
+    )
+    .bind(story_uuid)
+    .fetch_one(&wired.stack.workitems_pool)
+    .await?;
+    assert_eq!(excluded.0, 0, "the settled item left the cancelled sweep");
+    // several more sweeps pass: exactly one cancel_settled row, no
+    // cancel_failed, no duplicate
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let (_, detail) = reporter.get(&format!("/v0/items/{story_id}")).await?;
+    let activity = detail["activity"].as_array().expect("activity");
+    assert_eq!(
+        activity
+            .iter()
+            .filter(|row| row["kind"] == "cancel_settled")
+            .count(),
+        1,
+        "exactly one cancel_settled activity across sweeps: {activity:?}"
+    );
+    assert!(
+        !activity.iter().any(|row| row["kind"] == "cancel_failed"),
+        "still no cancel_failed after settlement: {activity:?}"
+    );
+    wired.stack.teardown_asserting_no_envs().await?;
+    Ok(())
+}
+
+/// R5-5 — the cancel chain's settlement and markers (ADR-0026 §7 review
+/// follow-up): a cancel that never reaches an execution (the guard
+/// fail-closes on the unresolvable owner — no correlated reply, so the
+/// drive is transport-unknown) is never marked and writes no cancel_failed;
+/// the sweep then reads the authoritative NotFound and settles the chain by
+/// absence with exactly one cancel_settled activity, the item leaving the
+/// sweep for good. The marker writes the bounded activities rely on are
+/// atomic first-writer-wins under real concurrency (the exact committed
+/// queries). An executed-but-Err'd cancel (the handler's Final Err) is not
+/// deterministically stageable on the real stack — its bounded-activity
+/// and fresh-envelope sweep proofs land with F8 in round 6; the envelope
+/// discipline itself is unit-tested in `ops::tests`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_settles_by_absence_and_markers_are_atomic_first_winner() -> TestResult {
+    let wired = wire_vertical().await?;
+    let (reporter_token, _) = wired
+        .stack
+        .create_human("reporter", "reporter-password")
+        .await?;
+    let reporter = Api::new(&wired.service.base, &reporter_token);
+    let epic = create_epic(&reporter, "Platform").await?;
+    let epic_id = epic["id"].as_str().expect("an id").to_string();
+    let story = create_story(&reporter, &epic_id, "Ghost execution").await?;
+    let story_id: Uuid = story["id"].as_str().expect("an id").parse()?;
+    let (_agent_token, agent_id, delegation_id) = wired
+        .stack
+        .create_agent_with_delegation("analyst", &reporter_token, &["events.agent"])
+        .await?;
+
+    // the item transaction committed (in_progress, the deterministic ids)
+    // but the start never reached workflows — the execution does not exist
+    let recorded_id = aioverload_workitems::ids::job_id(story_id, 1);
+    sqlx::query(
+        "UPDATE work_items SET status = 'in_progress', assignee_id = $2, delegation_id = $3, \
+         assignment_seq = 1, current_job_id = $4, analysis_execution_id = $5 WHERE id = $1",
+    )
+    .bind(story_id)
+    .bind(agent_id)
+    .bind(delegation_id)
+    .bind(recorded_id)
+    .bind(recorded_id)
+    .execute(&wired.stack.workitems_pool)
+    .await?;
+
+    // cancel the Story: the inline drive's cancel never reaches an
+    // execution (the guard fail-closes on the unresolvable owner — no
+    // correlated reply): transport-unknown, so NO marker and NO
+    // cancel_failed activity — an unexecuted cancel is neither
+    let (status, body) = reporter
+        .post(
+            &format!("/v0/items/{story_id}/transition"),
+            &json!({ "to": "cancelled" }),
+        )
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "cancelled");
+    let marked: (bool,) =
+        sqlx::query_as("SELECT cancel_failed_at IS NOT NULL FROM work_items WHERE id = $1")
+            .bind(story_id)
+            .fetch_one(&wired.stack.workitems_pool)
+            .await?;
+    assert!(
+        !marked.0,
+        "a transport-unknown cancel never marks the chain"
+    );
+    let (_, detail) = reporter.get(&format!("/v0/items/{story_id}")).await?;
+    let activity = detail["activity"].as_array().expect("activity");
+    assert!(
+        !activity.iter().any(|row| row["kind"] == "cancel_failed"),
+        "an unexecuted cancel writes no cancel_failed: {activity:?}"
+    );
+
+    // the sweep reads the authoritative NotFound: nothing to cancel (a
+    // start is never re-driven), the chain settles by absence — one
+    // cancel_settled, the item leaves the sweep, later sweeps never
+    // duplicate the row
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let settled: (bool,) =
+            sqlx::query_as("SELECT cancel_settled_at IS NOT NULL FROM work_items WHERE id = $1")
+                .bind(story_id)
+                .fetch_one(&wired.stack.workitems_pool)
+                .await?;
+        if settled.0 {
+            break;
+        }
+        if attempt > 75 {
+            return Err("the absent execution's chain never settled".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    let excluded: (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM work_items WHERE id = $1 AND status = 'cancelled' \
+         AND cancel_settled_at IS NULL \
+         AND (analysis_execution_id IS NOT NULL OR implementation_execution_id IS NOT NULL)",
+    )
+    .bind(story_id)
+    .fetch_one(&wired.stack.workitems_pool)
+    .await?;
+    assert_eq!(excluded.0, 0, "the settled item left the cancelled sweep");
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let (_, detail) = reporter.get(&format!("/v0/items/{story_id}")).await?;
+    let activity = detail["activity"].as_array().expect("activity");
+    assert_eq!(
+        activity
+            .iter()
+            .filter(|row| row["kind"] == "cancel_settled")
+            .count(),
+        1,
+        "exactly one cancel_settled activity across sweeps: {activity:?}"
+    );
+    assert!(
+        !activity.iter().any(|row| row["kind"] == "cancel_failed"),
+        "still no cancel_failed: {activity:?}"
+    );
+    assert_eq!(detail["item"]["status"], "cancelled", "never resurrected");
+
+    // the marker writes are atomic first-writer-wins under real
+    // concurrency — the exact committed queries, fired twice concurrently
+    // against fresh cancelled stories the service never sweeps (no
+    // execution ids): one winner each
+    let story2 = create_story(&reporter, &epic_id, "Concurrent marks").await?;
+    let story2_id: Uuid = story2["id"].as_str().expect("an id").parse()?;
+    sqlx::query("UPDATE work_items SET status = 'cancelled' WHERE id = $1")
+        .bind(story2_id)
+        .execute(&wired.stack.workitems_pool)
+        .await?;
+    let mark = include_str!("../queries/item_mark_cancel_failed.sql");
+    let (a, b) = tokio::join!(
+        sqlx::query(mark)
+            .bind(story2_id)
+            .execute(&wired.stack.workitems_pool),
+        sqlx::query(mark)
+            .bind(story2_id)
+            .execute(&wired.stack.workitems_pool),
+    );
+    let won = [a?, b?]
+        .iter()
+        .map(sqlx::postgres::PgQueryResult::rows_affected)
+        .sum::<u64>();
+    assert_eq!(won, 1, "two concurrent marks, exactly one winner");
+    let settle = include_str!("../queries/item_settle_cancel.sql");
+    let (a, b) = tokio::join!(
+        sqlx::query(settle)
+            .bind(story2_id)
+            .execute(&wired.stack.workitems_pool),
+        sqlx::query(settle)
+            .bind(story2_id)
+            .execute(&wired.stack.workitems_pool),
+    );
+    let won = [a?, b?]
+        .iter()
+        .map(sqlx::postgres::PgQueryResult::rows_affected)
+        .sum::<u64>();
+    assert_eq!(won, 1, "two concurrent settles, exactly one winner");
+    wired.stack.teardown_asserting_no_envs().await?;
+    Ok(())
 }

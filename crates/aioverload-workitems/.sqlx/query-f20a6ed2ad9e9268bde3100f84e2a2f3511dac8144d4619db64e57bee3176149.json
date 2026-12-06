@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Mark the cancel chain's first executed-but-Err'd cancel (journaled\n-- Final — ADR-0026 §7). Atomic first-writer-wins: only the winner writes\n-- the one `cancel_failed` activity, in the same transaction; later Errs of\n-- the chain only trace. The marker also drives the envelope discipline — a\n-- marked chain is re-driven with fresh envelopes.\nUPDATE work_items SET cancel_failed_at = now()\nWHERE id = $1 AND cancel_failed_at IS NULL\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f20a6ed2ad9e9268bde3100f84e2a2f3511dac8144d4619db64e57bee3176149"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The reconciler on a terminal Failed/TimedOut/Cancelled implementation\n-- execution (ADR-0026 §1): back to in_review — the approved proposal still\n-- stands, the human decides again. First-writer-wins on `implementing`; a\n-- concurrently cancelled Story keeps its status.\nUPDATE work_items SET status = 'in_review', updated_at = now() WHERE id = $1 AND status = 'implementing'\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4578d4dffb3ae5c7f6e416e8d4710255f7dc05dc34cd5f3aa152e720e57bd025"
+}

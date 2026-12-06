@@ -1,0 +1,50 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The reconciler's cancel sweep (ADR-0026 §7): every cancelled item still\n-- carrying an execution id whose cancel chain is not settled yet — the\n-- authoritative execution read decides whether a cancel must be (re-)driven\n-- and whether the chain settles.\nSELECT id, analysis_execution_id, implementation_execution_id FROM work_items\nWHERE status = 'cancelled' AND cancel_settled_at IS NULL\n  AND (analysis_execution_id IS NOT NULL OR implementation_execution_id IS NOT NULL)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "analysis_execution_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "analysis_execution_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "implementation_execution_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "implementation_execution_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "263ec4b698c31326e93a4387fe61618d85c17f9a67377fcd9863bffafe8aeb7a"
+}

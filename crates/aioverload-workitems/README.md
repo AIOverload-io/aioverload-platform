@@ -1,113 +1,118 @@
-# aioverload-connectors
+# aioverload-workitems
 
-Vendor-boundary connectors for the AiOverload platform (ADR-0023): a
-vendor-neutral library plus vendor modules and independently deployable
-binaries. Connectors are vendor adapters, not orchestration — they run
-**out of process** from aioverload-workflows and speak only the guarded,
-journaled NATS action wire of aioverload-events. A connector never imports
-the orchestrator or its engine, and no agent ever sees a connector
-credential.
+The agent-native work-item service (ADR-0025), extended into the Software
+Factory's Story-to-PR loop (ADR-0026): the provider-neutral WorkItem domain —
+the type catalog, the Epic→Story hierarchy, the status machines, the
+delegation-validated assignment, agent proposals, implementation attempts and
+the append-only activity history — with dual guarded HTTP/NATS faces over one
+ops layer. workflows owns Jobs and execution state; workitems stores only
+foreign UUIDs. No vendor fields, no `WorkItemProvider` trait: a future Jira
+integration arrives through aioverload-connectors with the same contract.
 
-The first vendor is **GitHub**: an issue labeled with the configured triage
-label starts a durable workflow; a bounded agent step runs through the real
-launcher; a comment is published back by the GitHub App bot.
+## The Story machine (ADR-0026 §1)
 
-## Layout
-
-One crate, no workspace, no plugin machinery:
-
-- `src/ingress.rs` — the public webhook boundary's neutral half: raw-body
-  HMAC-SHA256, constant-time, 1 MiB, and the response vocabulary.
-- `src/store.rs` — the delivery ledger (audit and fast path, **never a
-  gate**) and the connector command journal (its own idempotence
-  authority), exactly two tables (`migrations/0001`).
-- `src/start.rs` — the idempotent start client: deterministic
-  WorkItem/Job/execution/envelope ids, the guarded journaled start command.
-- `src/consumer.rs` — the guarded action consumer: the hold/lease/ack_wait
-  budget, the outcome publish and replay.
-- `src/guard.rs` — the iam/events guard adapters (proof, delegation, Cedar,
-  audit, minting).
-- `src/ids.rs` — the deterministic UUIDv5 derivations.
-- `src/config.rs` — the redacted-secret configuration helper.
-- `src/github/` — the GitHub vendor module: the committed ConnectorManifest
-  (`contracts/github/manifest.json`), the `GITHUB_CONNECTOR_` configuration,
-  the App API client (RS256 App JWT, installation tokens, marker search,
-  comment create), the `issues.labeled[triage_label]` trigger, and the
-  `issue.comment` action.
-- `src/bin/github-connector.rs` — the independently deployable binary.
-
-Adding a vendor = one module + one binary + one manifest, with zero
-neutral-library change.
-
-## Safety rules (ADR-0022 C1–C8, unchanged)
-
-- GitHub App installation tokens, never a PAT; permissions **Issues: write**
-  only; in-memory cache with a re-mint margin.
-- HMAC-SHA256 over the raw body, constant-time, 1 MiB cap, GitHub's official
-  test vector committed. GitHub does **not** automatically redeliver after a
-  502/timeout — re-delivery is manual (UI/API) or a new label = a new Job.
-- Exactly one configurable trigger: `issues.labeled` with `triage_label`.
-- The delivery ledger is audit and fast path, never a gate; every incomplete
-  redelivery re-drives the idempotent start.
-- Bounded hold ≤ 30 s, journal lease 45 s, `ack_wait` 60 s; long retry
-  belongs to step attempts, never the handler.
-- Invisible-marker comment dedup (`<!-- aioverload:effect:<seid> -->`), the
-  300-newest-comments shortcut honestly recorded; body ≤ 65,536.
-- The `ConnectorAction` contract (any verified publisher, deliberate) with
-  confinement by exact per-service NATS ACLs and the connector subject
-  segment.
-- Secrets only via connector env/file config (`GITHUB_CONNECTOR_` prefix),
-  redacted `Debug`, never in agents, the database, JetStream or logs —
-  proven by test.
-
-No exactly-once claim: at-least-once with the journal's replay,
-lease-reclaim + marker adoption, and the deterministic outcome id.
-
-## Configuration
-
-The binary loads layered configuration (defaults <- file <- env
-`GITHUB_CONNECTOR_` <- `--set`), validated at boot. Secrets arrive only
-through it:
-
-- `GITHUB_CONNECTOR_GITHUB__PRIVATE_KEY` — the App's RS256 private key (PEM).
-- `GITHUB_CONNECTOR_GITHUB__WEBHOOK_SECRET` — the webhook HMAC secret.
-- `GITHUB_CONNECTOR_IAM__SERVICE_TOKEN` — the connector's iam credential.
-
-Rotation: webhook-secret/private-key rotation = env update + rolling
-restart (GitHub redelivers manually; the ledger fast path and deterministic
-ids dedup); installation tokens self-rotate hourly.
-
-## Acceptance and the live-GitHub limit
-
-The acceptance suite (`tests/github_acceptance.rs`) proves A1–A14 of the
-design against the REAL workflows service, real IAM/NATS/Postgres, and a
-simulated GitHub — the only doubled external service. **No live GitHub App
-is claimed.** The later human smoke checklist:
-
-1. Register a real GitHub App (Issues: write, a webhook secret, a private
-   key), install it on a test repository.
-2. Configure the connector with the real App credentials and a public
-   webhook URL.
-3. Apply the triage label to a real issue; observe one delivery, one
-   workflow run, one bot-authored comment (the marker invisible).
-4. Redeliver the delivery from the GitHub UI; observe the fast-path ack and
-   no duplicate.
-5. Observe the real rate-limit headers and the 10-second ack under real
-   latency.
-
-## Development
-
-```sh
-cargo test --locked -- --test-threads=2   # SQLX_OFFLINE=true; real containers
-cargo clippy --locked --all-targets -- -D warnings
-cargo sqlx prepare --check                # against a migrated Postgres
+```text
+ready → in_progress → in_review → implementing → pr_review → done
+  ↑__________│____________│_____________│             │
+  │          │            │             └─────────────┘ (decide reject at
+  │          │            │                              pr_review: a new
+  └──────────┴────────────┴── cancelled, from any         implementation
+                              non-terminal state          attempt)
 ```
 
-The acceptance composes the workflows service in process from its published
-library; the A12 real-launcher acceptance is blocked on the launcher,
-sandbox and harness adapting to the events lane's `CommandContract.connector`
-field (a cross-repo publication dependency, documented in the test file).
+- `assign` validates the delegation through iam introspection (active,
+  `agent == assignee`, `delegator == reporter` — fail closed, audited) and
+  starts the `story-refinement` workflow: one Job per assignment,
+  deterministic UUIDv5 ids, the workflows journal deduplicating replays.
+- The terminal `record-proposal` action effect lands the agent's analysis
+  and moves the Story to `in_review` (service-internal).
+- `decide` is **human-only** (ADR-0025 §7): at `in_review`, approve starts
+  the implementation — it validates `target_repo`, commits the item
+  transaction (status, `implementation_seq + 1`, derived ids, the attempt
+  row carrying the canonical start input) first, then publishes the
+  `story-implementation` start — and reject returns to `ready`. At
+  `pr_review`, approve marks the Story `done` (the human's attestation the
+  PR was merged) and reject — with the required review comment, 422
+  otherwise — starts a new implementation attempt carrying the feedback.
+- The terminal `record-implementation` action effect completes the attempt
+  row first-writer-wins and moves the Story to `pr_review`
+  (service-internal).
+- The **reconciler** sweeps `in_progress`, `implementing` and `cancelled`
+  items through the authoritative `GET /v0/executions/{id}` tri-state read:
+  a missing start is re-driven with the recorded ids, the same envelope and
+  the attempt row's persisted input (only ever on a NotFound read — a fresh
+  insert, never a bypass of an existing execution's input-hash check); a
+  terminal execution maps back to `ready`/`in_review` with an error
+  activity row; a cancelled Story is never resurrected.
+- **Cancellation** (ADR-0026 §7): `transition → cancelled` commits the
+  status, then drives `workflows.v0.execution.<id>.cmd.cancel` inline —
+  the deterministic `v5(execution_id, cancel)` envelope for first attempts
+  and transport retries, a fresh v7 envelope after an executed-but-Err'd
+  cancel (journaled Final) — until the authoritative read is terminal. The
+  chain's settlement is persisted (`cancel_settled_at`, atomic
+  first-writer-wins, one `cancel_settled` activity): settled items leave
+  the sweep for good. The first Err of a chain writes the one
+  `cancel_failed` activity (`cancel_failed_at`, same atomic discipline);
+  later Errs only trace, the retries keep driving with fresh envelopes.
 
-## License
+## Faces (ADR-0013)
 
-Apache-2.0.
+- **HTTP** (`src/http.rs`): `POST /v0/items`, `GET /v0/items/{id}`,
+  `edit`, `reparent`, `assign`, `decide`, `transition` — every route
+  guarded deny-by-default, its action/resource contract committed in
+  `contracts/openapi.json`.
+- **NATS** (`src/commands.rs`): the same operations as durable commands on
+  `workitems.v0.item.<id>.cmd.>`, replies on
+  `workitems.v0.item.<id>.evt.reply`, contracts committed in
+  `contracts/commands.json`.
+- **Action consumer** (`src/action.rs`): the terminal steps of both
+  workflows on `workflows.v0.action.workitems.<seid>.cmd.invoke`, resource
+  kind `WorkItemEffect`, `who` = any verified publisher (confinement by the
+  per-service NATS ACL); the handler dispatches on
+  `command.action.operation` before parsing params.
+
+Both item faces share one operation layer (`src/ops.rs`), one Cedar
+baseline (generated from the same contracts), fresh owner resolution
+(ADR-0012) and one audit trail.
+
+## Storage (SQL-first)
+
+Migration `0001` (never edited): the type catalog, `work_items`,
+`proposals`, `activity`, `command_journal`. Migration `0002` (ADR-0026 §1):
+`target_repo` (a provider-neutral catalog key — never a URL, never
+credentials), the implementation Job coordinates, and
+`implementation_attempts` — one row per attempt, inserted at decide time
+with the canonical serialized start input, completed first-writer-wins by
+the record-implementation effect. Queries live in `queries/*.sql`,
+compile-time checked by sqlx, the offline cache committed under `.sqlx/`.
+
+## The committed workflow definitions
+
+`contracts/workflows/story-refinement.json` (one `agent` analysis step,
+one `record-proposal` action step) and
+`contracts/workflows/story-implementation.json` (ADR-0026 §2: `snapshot` →
+`implement` (workspace-seeded agent run) → `publish` →
+`record-implementation`, `deadline_secs: 5400`). An operator publishes them
+through workflows' guarded face; the crate config binds them as
+`[story_workflow]` and `[implementation_workflow]`.
+
+## Tests
+
+Unit tests everywhere; the acceptance suite (`tests/acceptance.rs`) runs
+the real in-workspace stack — Postgres, NATS, iam, workflows, launcher,
+sandbox, harness — with only the model endpoint simulated, and proves the
+hierarchy invariants, the status machines, the delegation validation, the
+assignment/implementation idempotence, the human-only decision on both
+faces, the reconciler's crash-heal and terminal mappings, the cancel
+chain, and zero container residue on every path (panic included).
+
+The factory suite (`tests/factory.rs`, ADR-0026 §9 F1–F13) extends the
+stack with the REAL github-connector binary, the simulated GitHub (shared
+from the connectors' test support) and a real SeaweedFS container as the
+hand-off object store, and proves the whole Story → PR loop: the happy
+path with the `succeeded` ⇒ change-set ordering, the review-feedback
+retry, the envelope replays, the cancel chain (including the
+executed-but-Err'd cancel re-driven with a fresh envelope), the
+collect/publish validation boundaries, the snapshot integrity, the secret
+hygiene and the panic-safe zero residue. The live GitHub App smoke runbook
+(never executed) lives in the connectors crate's README.
