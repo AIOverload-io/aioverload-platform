@@ -914,9 +914,18 @@ impl CommandHandler {
                 let mut command: CreateItemRequest =
                     serde_json::from_value(payload).map_err(|e| malformed("create", e))?;
                 command.id = Some(id);
+                // the membership gate's admin arm narrows on the proof's
+                // roles — proofs never carry roles, so it is honestly
+                // false here (the edit_project precedent); the owner and
+                // member arms decide, the predicate lives in the ops
+                // layer, audited there
                 let item = self
                     .ops
-                    .create_item(&command, actor)
+                    .create_item(
+                        &command,
+                        actor,
+                        principal.roles.iter().any(|role| role == "org-admin"),
+                    )
                     .await
                     .map_err(op_err)?;
                 serde_json::to_value(item).map_err(|e| e.to_string())
@@ -932,9 +941,16 @@ impl CommandHandler {
             "edit" => {
                 let command: EditItemRequest =
                     serde_json::from_value(payload).map_err(|e| malformed("edit", e))?;
+                // the filing's membership gate narrows on the proof's
+                // roles — honestly false here, like the create above
                 let item = self
                     .ops
-                    .edit_item(id, &command, actor)
+                    .edit_item(
+                        id,
+                        &command,
+                        actor,
+                        principal.roles.iter().any(|role| role == "org-admin"),
+                    )
                     .await
                     .map_err(op_err)?;
                 serde_json::to_value(item).map_err(|e| e.to_string())

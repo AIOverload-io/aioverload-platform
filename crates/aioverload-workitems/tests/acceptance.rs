@@ -107,12 +107,34 @@ async fn wire_vertical() -> TestResult<VerticalWire> {
     })
 }
 
-/// Creates an epic through the HTTP face.
-async fn create_epic(admin: &Api, title: &str) -> TestResult<Value> {
-    let (status, body) = admin
+/// Creates a project the caller owns, with the `platform` repository
+/// catalog key registered on it (ADR-0029 §5, M4): the item fixtures'
+/// filing home — every item create now requires a project whose decide
+/// paths find the registered key.
+async fn create_project(api: &Api, name: &str) -> TestResult<Value> {
+    let (status, project) = api.post("/v0/projects", &json!({ "name": name })).await?;
+    if !status.is_success() {
+        return Err(format!("the project create failed: {status} {project}").into());
+    }
+    let id = project["id"].as_str().expect("an id").to_string();
+    let (status, body) = api
+        .post(
+            &format!("/v0/projects/{id}/repositories"),
+            &json!({ "key": "platform", "provider": "github" }),
+        )
+        .await?;
+    if !status.is_success() {
+        return Err(format!("the repository registration failed: {status} {body}").into());
+    }
+    Ok(project)
+}
+
+/// Creates an epic through the HTTP face, filed under the project.
+async fn create_epic(api: &Api, project_id: &str, title: &str) -> TestResult<Value> {
+    let (status, body) = api
         .post(
             "/v0/items",
-            &json!({ "type_name": "epic", "title": title, "description": "the epic" }),
+            &json!({ "type_name": "epic", "title": title, "description": "the epic", "project_id": project_id }),
         )
         .await?;
     if !status.is_success() {
@@ -121,12 +143,17 @@ async fn create_epic(admin: &Api, title: &str) -> TestResult<Value> {
     Ok(body)
 }
 
-/// Creates a story under an epic.
-async fn create_story(admin: &Api, epic_id: &str, title: &str) -> TestResult<Value> {
-    let (status, body) = admin
+/// Creates a story under an epic, in the epic's project.
+async fn create_story(
+    api: &Api,
+    project_id: &str,
+    epic_id: &str,
+    title: &str,
+) -> TestResult<Value> {
+    let (status, body) = api
         .post(
             "/v0/items",
-            &json!({ "type_name": "story", "parent_id": epic_id, "title": title, "description": "the story", "acceptance_criteria": "it works" }),
+            &json!({ "type_name": "story", "parent_id": epic_id, "title": title, "description": "the story", "acceptance_criteria": "it works", "project_id": project_id }),
         )
         .await?;
     if !status.is_success() {
@@ -141,9 +168,11 @@ async fn create_story(admin: &Api, epic_id: &str, title: &str) -> TestResult<Val
 #[tokio::test(flavor = "multi_thread")]
 async fn hierarchy_and_cycles() -> TestResult {
     let wired = wire_domain().await?;
-    let epic = create_epic(&wired.admin, "Platform").await?;
+    let project = create_project(&wired.admin, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&wired.admin, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&wired.admin, &epic_id, "Login").await?;
+    let story = create_story(&wired.admin, &project_id, &epic_id, "Login").await?;
     let story_id = story["id"].as_str().expect("an id").to_string();
     assert_eq!(story["status"], "ready");
 
@@ -152,7 +181,7 @@ async fn hierarchy_and_cycles() -> TestResult {
         .admin
         .post(
             "/v0/items",
-            &json!({ "type_name": "story", "parent_id": story_id, "title": "nested" }),
+            &json!({ "type_name": "story", "parent_id": story_id, "title": "nested", "project_id": project_id }),
         )
         .await?;
     assert_eq!(
@@ -165,7 +194,7 @@ async fn hierarchy_and_cycles() -> TestResult {
         .admin
         .post(
             "/v0/items",
-            &json!({ "type_name": "epic", "parent_id": epic_id, "title": "nested epic" }),
+            &json!({ "type_name": "epic", "parent_id": epic_id, "title": "nested epic", "project_id": project_id }),
         )
         .await?;
     assert_eq!(
@@ -178,7 +207,7 @@ async fn hierarchy_and_cycles() -> TestResult {
         .admin
         .post(
             "/v0/items",
-            &json!({ "type_name": "story", "parent_id": story_id, "title": "self" }),
+            &json!({ "type_name": "story", "parent_id": story_id, "title": "self", "project_id": project_id }),
         )
         .await?;
     assert_eq!(
@@ -191,7 +220,7 @@ async fn hierarchy_and_cycles() -> TestResult {
         .admin
         .post(
             "/v0/items",
-            &json!({ "type_name": "story", "parent_id": Uuid::now_v7(), "title": "orphan" }),
+            &json!({ "type_name": "story", "parent_id": Uuid::now_v7(), "title": "orphan", "project_id": project_id }),
         )
         .await?;
     assert_eq!(
@@ -226,7 +255,9 @@ async fn hierarchy_and_cycles() -> TestResult {
 #[tokio::test(flavor = "multi_thread")]
 async fn status_machines() -> TestResult {
     let wired = wire_domain().await?;
-    let epic = create_epic(&wired.admin, "Platform").await?;
+    let project = create_project(&wired.admin, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&wired.admin, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
     assert_eq!(epic["status"], "backlog");
     // epic: backlog → ready → done
@@ -261,7 +292,7 @@ async fn status_machines() -> TestResult {
         "done → ready is refused"
     );
     // cancelled → anything is refused
-    let epic2 = create_epic(&wired.admin, "Other").await?;
+    let epic2 = create_epic(&wired.admin, &project_id, "Other").await?;
     let epic2_id = epic2["id"].as_str().expect("an id").to_string();
     wired
         .admin
@@ -296,9 +327,11 @@ async fn delegation_validation() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &epic_id, "Login").await?;
+    let story = create_story(&reporter, &project_id, &epic_id, "Login").await?;
     let story_id = story["id"].as_str().expect("an id").to_string();
 
     // a valid agent + delegation from the reporter
@@ -426,9 +459,11 @@ async fn human_only_decision() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &epic_id, "Login").await?;
+    let story = create_story(&reporter, &project_id, &epic_id, "Login").await?;
     let story_id = story["id"].as_str().expect("an id").to_string();
     // the story targets the `platform` repository catalog key
     let (status, body) = reporter
@@ -549,7 +584,7 @@ async fn human_only_decision() -> TestResult {
     );
 
     // reject at in_review → ready
-    let story2 = create_story(&reporter, &epic_id, "Logout").await?;
+    let story2 = create_story(&reporter, &project_id, &epic_id, "Logout").await?;
     let story2_id = story2["id"].as_str().expect("an id").to_string();
     sqlx::query("UPDATE work_items SET status = 'in_review' WHERE id = $1::uuid")
         .bind(&story2_id)
@@ -569,12 +604,29 @@ async fn human_only_decision() -> TestResult {
     assert_eq!(body["status"], "ready");
 
     // a machine reporter (the owner) still cannot decide: the kind gate
-    let (machine_token, _) = wired
+    let (machine_token, machine_id) = wired
         .stack
         .create_machine("machine-reporter", &["events.agent"])
         .await?;
     let machine = Api::new(&wired.service.base, &machine_token);
-    let machine_epic = create_epic(&machine, "Machine work").await?;
+    // the machine cannot create a project (human-only): the org-admin owns
+    // the fixture and adds the machine as a member — a member may be a
+    // machine principal (ADR-0029 §4)
+    let machine_project = create_project(&wired.admin, "Machine land").await?;
+    let machine_project_id = machine_project["id"].as_str().expect("an id").to_string();
+    let (status, _) = wired
+        .admin
+        .post(
+            &format!("/v0/projects/{machine_project_id}/members"),
+            &json!({ "principal_id": machine_id }),
+        )
+        .await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CREATED,
+        "the machine joins the project"
+    );
+    let machine_epic = create_epic(&machine, &machine_project_id, "Machine work").await?;
     let machine_epic_id = machine_epic["id"].as_str().expect("an id").to_string();
     sqlx::query("UPDATE work_items SET status = 'in_review' WHERE id = $1::uuid")
         .bind(&machine_epic_id)
@@ -605,7 +657,9 @@ async fn foreign_denial() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
     let (mallory_token, mallory_id) = wired
         .stack
@@ -644,9 +698,11 @@ async fn no_secrets_anywhere() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let _ = create_story(&reporter, &epic_id, "Login").await?;
+    let _ = create_story(&reporter, &project_id, &epic_id, "Login").await?;
     // the DB dump
     let mut dump = String::new();
     for table in ["work_items", "proposals", "activity", "command_journal"] {
@@ -703,13 +759,26 @@ async fn provider_neutral_contract() -> TestResult {
         .stack
         .create_machine("future-connector", &["events.sandbox"])
         .await?;
+    // M4 (ADR-0029 §5): the create needs a project, and the service
+    // principal passes the membership gate as a project member (the
+    // org-admin arm never fires on the NATS face — proofs carry no roles)
+    let project = create_project(&wired.admin, "Connector land").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let (status, _) = wired
+        .admin
+        .post(
+            &format!("/v0/projects/{project_id}/members"),
+            &json!({ "principal_id": service_id }),
+        )
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::CREATED);
     let item_id = Uuid::now_v7();
     let outcome = nats_command(
         &wired.stack,
         &service_token,
         item_id,
         "create",
-        json!({ "type_name": "epic", "title": "Synced issue", "description": "from a connector" }),
+        json!({ "type_name": "epic", "title": "Synced issue", "description": "from a connector", "project_id": project_id }),
     )
     .await?;
     assert!(
@@ -743,9 +812,11 @@ async fn assignment_idempotence() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &epic_id, "Login").await?;
+    let story = create_story(&reporter, &project_id, &epic_id, "Login").await?;
     let story_id = story["id"].as_str().expect("an id").to_string();
     let (_agent_token, agent_id, delegation_id) = wired
         .stack
@@ -801,9 +872,11 @@ async fn one_proposal_per_analysis() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &epic_id, "Login").await?;
+    let story = create_story(&reporter, &project_id, &epic_id, "Login").await?;
     let story_id = story["id"].as_str().expect("an id").to_string();
     let (_agent_token, agent_id, delegation_id) = wired
         .stack
@@ -869,9 +942,11 @@ async fn reassignment_new_job() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &epic_id, "Login").await?;
+    let story = create_story(&reporter, &project_id, &epic_id, "Login").await?;
     let story_id = story["id"].as_str().expect("an id").to_string();
     let (_agent_token, agent_id, delegation_id) = wired
         .stack
@@ -927,9 +1002,11 @@ async fn failure_downtime_reconciliation() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &epic_id, "Login").await?;
+    let story = create_story(&reporter, &project_id, &epic_id, "Login").await?;
     let story_id = story["id"].as_str().expect("an id").to_string();
     let (_agent_token, agent_id, delegation_id) = wired
         .stack
@@ -1032,11 +1109,13 @@ async fn dual_face_parity() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story_http = create_story(&reporter, &epic_id, "Http story").await?;
+    let story_http = create_story(&reporter, &project_id, &epic_id, "Http story").await?;
     let http_id = story_http["id"].as_str().expect("an id").to_string();
-    let story_nats = create_story(&reporter, &epic_id, "Nats story").await?;
+    let story_nats = create_story(&reporter, &project_id, &epic_id, "Nats story").await?;
     let nats_id: Uuid = story_nats["id"].as_str().expect("an id").parse()?;
 
     let payload = json!({ "title": "refined", "description": "d", "acceptance_criteria": "ac" });
@@ -1123,9 +1202,11 @@ async fn nats_decide_human_only() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &epic_id, "Login").await?;
+    let story = create_story(&reporter, &project_id, &epic_id, "Login").await?;
     let story_id: Uuid = story["id"].as_str().expect("an id").parse()?;
     sqlx::query("UPDATE work_items SET status = 'in_review' WHERE id = $1::uuid")
         .bind(story_id)
@@ -1172,7 +1253,24 @@ async fn nats_decide_human_only() -> TestResult {
         .grant_roles(machine_id, &["org-admin".to_string()])
         .await?;
     let machine = Api::new(&wired.service.base, &machine_token);
-    let machine_epic = create_epic(&machine, "Machine work").await?;
+    // proofs never carry roles, so the org-admin arm cannot fire on the
+    // NATS face — the machine joins the project as a member instead
+    // (ADR-0029 §4), keeping the create's shape exactly as before M4
+    let machine_project = create_project(&wired.admin, "Machine land").await?;
+    let machine_project_id = machine_project["id"].as_str().expect("an id").to_string();
+    let (status, _) = wired
+        .admin
+        .post(
+            &format!("/v0/projects/{machine_project_id}/members"),
+            &json!({ "principal_id": machine_id }),
+        )
+        .await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CREATED,
+        "the machine joins the project"
+    );
+    let machine_epic = create_epic(&machine, &machine_project_id, "Machine work").await?;
     let machine_epic_id: Uuid = machine_epic["id"].as_str().expect("an id").parse()?;
     sqlx::query("UPDATE work_items SET status = 'in_review' WHERE id = $1::uuid")
         .bind(machine_epic_id)
@@ -1216,9 +1314,11 @@ async fn reconciler_crash_heal_redrives_missing_start() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &epic_id, "Login").await?;
+    let story = create_story(&reporter, &project_id, &epic_id, "Login").await?;
     let story_id: Uuid = story["id"].as_str().expect("an id").parse()?;
     let (_agent_token, agent_id, delegation_id) = wired
         .stack
@@ -1284,9 +1384,11 @@ async fn manual_transition_starts_no_workflow() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &epic_id, "Login").await?;
+    let story = create_story(&reporter, &project_id, &epic_id, "Login").await?;
     let story_id = story["id"].as_str().expect("an id").to_string();
 
     // a valid manual transition, with no assignment behind it
@@ -1334,9 +1436,11 @@ async fn nats_assign_happy_path_and_replay() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &epic_id, "Login").await?;
+    let story = create_story(&reporter, &project_id, &epic_id, "Login").await?;
     let story_id: Uuid = story["id"].as_str().expect("an id").parse()?;
     let (_agent_token, agent_id, delegation_id) = wired
         .stack
@@ -1424,9 +1528,11 @@ async fn expired_delegation_denied() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &epic_id, "Login").await?;
+    let story = create_story(&reporter, &project_id, &epic_id, "Login").await?;
     let story_id = story["id"].as_str().expect("an id").to_string();
 
     // a delegation with a one-second TTL (the reporter holds a superset of
@@ -1568,9 +1674,11 @@ async fn panic_after_run_env(
     .await?;
     let (reporter_token, _) = stack.create_human("reporter", "reporter-password").await?;
     let reporter = Api::new(&service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &epic_id, "Login").await?;
+    let story = create_story(&reporter, &project_id, &epic_id, "Login").await?;
     let story_id = story["id"].as_str().expect("an id").to_string();
     let (_agent_token, agent_id, delegation_id) = stack
         .create_agent_with_delegation("analyst", &reporter_token, &["events.agent"])
@@ -1650,11 +1758,13 @@ async fn decide_requires_target_repo_and_retry_comment() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
 
     // approve at in_review without target_repo → 422, nothing committed
-    let story = create_story(&reporter, &epic_id, "No repo").await?;
+    let story = create_story(&reporter, &project_id, &epic_id, "No repo").await?;
     let story_id = story["id"].as_str().expect("an id").to_string();
     sqlx::query("UPDATE work_items SET status = 'in_review' WHERE id = $1::uuid")
         .bind(&story_id)
@@ -1682,7 +1792,7 @@ async fn decide_requires_target_repo_and_retry_comment() -> TestResult {
 
     // pr_review: approve → done (the human's attestation; no target_repo
     // needed for a verdict that starts nothing)
-    let story2 = create_story(&reporter, &epic_id, "Merge attest").await?;
+    let story2 = create_story(&reporter, &project_id, &epic_id, "Merge attest").await?;
     let story2_id = story2["id"].as_str().expect("an id").to_string();
     sqlx::query("UPDATE work_items SET status = 'pr_review' WHERE id = $1::uuid")
         .bind(&story2_id)
@@ -1700,7 +1810,7 @@ async fn decide_requires_target_repo_and_retry_comment() -> TestResult {
     // pr_review: a rejection without a non-empty comment is a 422 — on the
     // HTTP face AND on the NATS face (the shared ops predicate, F12's
     // dual-face component)
-    let story3 = create_story(&reporter, &epic_id, "Send back").await?;
+    let story3 = create_story(&reporter, &project_id, &epic_id, "Send back").await?;
     let story3_id = story3["id"].as_str().expect("an id").to_string();
     sqlx::query(
         "UPDATE work_items SET status = 'pr_review', target_repo = 'platform' WHERE id = $1::uuid",
@@ -1886,9 +1996,11 @@ async fn record_implementation_effect() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &epic_id, "Implement me").await?;
+    let story = create_story(&reporter, &project_id, &epic_id, "Implement me").await?;
     let story_id: Uuid = story["id"].as_str().expect("an id").parse()?;
     let (execution_id, effect_id, _) =
         force_implementing(&wired.stack.pool, story_id, "platform", "Implement me").await?;
@@ -2009,7 +2121,7 @@ async fn record_implementation_effect() -> TestResult {
 
     // a concurrently cancelled Story keeps its status — the attempt is
     // still completed (no late effect resurrects it)
-    let story2 = create_story(&reporter, &epic_id, "Cancel me").await?;
+    let story2 = create_story(&reporter, &project_id, &epic_id, "Cancel me").await?;
     let story2_id: Uuid = story2["id"].as_str().expect("an id").parse()?;
     let (execution2, effect2, _) =
         force_implementing(&wired.stack.pool, story2_id, "platform", "Cancel me").await?;
@@ -2056,7 +2168,7 @@ async fn record_implementation_effect() -> TestResult {
     // a late effect on an OLD attempt never moves the Story: attempt 1 is
     // superseded by attempt 2 (the current execution) — its row completes
     // honestly, the Story stays implementing on attempt 2
-    let story3 = create_story(&reporter, &epic_id, "Two attempts").await?;
+    let story3 = create_story(&reporter, &project_id, &epic_id, "Two attempts").await?;
     let story3_id: Uuid = story3["id"].as_str().expect("an id").parse()?;
     let (execution_a, effect_a, _) =
         force_implementing(&wired.stack.pool, story3_id, "platform", "Two attempts").await?;
@@ -2130,9 +2242,11 @@ async fn implementation_reconcile_heals_and_maps() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &epic_id, "Heal me").await?;
+    let story = create_story(&reporter, &project_id, &epic_id, "Heal me").await?;
     let story_id: Uuid = story["id"].as_str().expect("an id").parse()?;
 
     // simulate the crash: the decide transaction committed (implementing,
@@ -2236,9 +2350,11 @@ async fn story_cancel_drives_workflows_cancel() -> TestResult {
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &epic_id, "Cancel me").await?;
+    let story = create_story(&reporter, &project_id, &epic_id, "Cancel me").await?;
     let story_id = story["id"].as_str().expect("an id").to_string();
     let (_agent_token, agent_id, delegation_id) = wired
         .stack
@@ -2399,9 +2515,11 @@ async fn cancel_settles_by_absence_and_markers_are_atomic_first_winner() -> Test
         .create_human("reporter", "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    let project = create_project(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &epic_id, "Ghost execution").await?;
+    let story = create_story(&reporter, &project_id, &epic_id, "Ghost execution").await?;
     let story_id: Uuid = story["id"].as_str().expect("an id").parse()?;
     let (_agent_token, agent_id, delegation_id) = wired
         .stack
@@ -2501,7 +2619,7 @@ async fn cancel_settles_by_absence_and_markers_are_atomic_first_winner() -> Test
     // concurrency — the exact committed queries, fired twice concurrently
     // against fresh cancelled stories the service never sweeps (no
     // execution ids): one winner each
-    let story2 = create_story(&reporter, &epic_id, "Concurrent marks").await?;
+    let story2 = create_story(&reporter, &project_id, &epic_id, "Concurrent marks").await?;
     let story2_id: Uuid = story2["id"].as_str().expect("an id").parse()?;
     sqlx::query("UPDATE work_items SET status = 'cancelled' WHERE id = $1")
         .bind(story2_id)

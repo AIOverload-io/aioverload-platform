@@ -317,6 +317,56 @@ async fn project_create_is_human_only_and_idempotent_on_both_faces() -> TestResu
         .await?;
     assert_eq!(status, reqwest::StatusCode::CONFLICT);
 
+    // the M4 entry gate (the M3 review's SHOULD-FIX): a DIFFERENT human
+    // re-POSTing the taken id is never a replay — `same_content` requires
+    // `owner_id == actor`, so the same content AND a different content
+    // both conflict, and the standing row is neither re-read nor hijacked
+    let (other_token, _other_id) = wired
+        .stack
+        .create_human("squatter", "squatter-password")
+        .await?;
+    let other = Api::new(&wired.service.base, &other_token);
+    let (status, refusal) = other
+        .post(
+            "/v0/projects",
+            &json!({ "id": id, "name": "Platform", "description": "the platform work" }),
+        )
+        .await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CONFLICT,
+        "a different human's same-content re-POST conflicts: {refusal}"
+    );
+    let (status, refusal) = other
+        .post(
+            "/v0/projects",
+            &json!({ "id": id, "name": "Hijacked", "description": "" }),
+        )
+        .await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CONFLICT,
+        "a different human's different-content re-POST conflicts: {refusal}"
+    );
+    // no hijack, no rewrite: the standing row still answers its first
+    // owner's replay — the owner and the creation unmoved
+    let (status, standing) = human
+        .post(
+            "/v0/projects",
+            &json!({ "id": id, "name": "Platform", "description": "the platform work" }),
+        )
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{standing}");
+    assert_eq!(
+        standing["owner_id"],
+        human_id.to_string(),
+        "the first owner stands"
+    );
+    assert_eq!(
+        standing["created_at"], replay["created_at"],
+        "the creation stands"
+    );
+
     // a machine is denied by the human-only predicate, audited
     let (machine_token, machine_id) = wired
         .stack
@@ -412,6 +462,24 @@ async fn project_create_is_human_only_and_idempotent_on_both_faces() -> TestResu
         outcome["Ok"]["created_at"],
         created["created_at"].clone(),
         "a fresh envelope with the same subject id replays the standing row"
+    );
+
+    // the NATS twin of the entry gate: a DIFFERENT human's create over the
+    // taken subject id is never a replay either — the same ops rule refuses
+    let outcome = project_command_once(
+        &wired.stack,
+        &other_token,
+        nats_id,
+        "create",
+        json!({ "name": "Factory", "description": "the nats one" }),
+    )
+    .await?;
+    assert!(
+        outcome["Err"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("already stands"),
+        "a different human's NATS create over the taken id conflicts: {outcome}"
     );
 
     // the NATS face: a machine's create is denied with the audited
@@ -1462,11 +1530,13 @@ async fn an_m2_command_stream_is_extended_at_boot() -> TestResult {
         "the project command flows on the extended stream: {outcome}"
     );
 
-    // the item arm still flows
+    // the item arm still flows — the epic filed under the standing project
+    // (M4: an item create requires a project; the org-admin's arm admits
+    // the admin caller)
     let (status, epic) = admin
         .post(
             "/v0/items",
-            &json!({ "type_name": "epic", "title": "Platform work" }),
+            &json!({ "type_name": "epic", "title": "Platform work", "project_id": project_id }),
         )
         .await?;
     assert_eq!(status, reqwest::StatusCode::CREATED, "{epic}");

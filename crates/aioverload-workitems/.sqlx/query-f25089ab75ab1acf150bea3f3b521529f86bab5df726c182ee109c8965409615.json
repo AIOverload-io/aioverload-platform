@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The project filings of an item's children (ADR-0029 §2, M4): the\n-- one-time filing of a legacy item moves every edge below it too — a child\n-- filed under a different project would leave the hierarchy provably\n-- cross-project, so the filing reads them and refuses.\nSELECT project_id FROM work_items WHERE parent_id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "project_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_items",
+            "name": "project_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "f25089ab75ab1acf150bea3f3b521529f86bab5df726c182ee109c8965409615"
+}

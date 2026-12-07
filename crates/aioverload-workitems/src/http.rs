@@ -132,7 +132,13 @@ pub struct ProjectDetail {
     pub repositories: Vec<ProjectRepository>,
 }
 
-/// Creates a work item.
+/// Creates a work item. The guard's Cedar contract is signed-in (a
+/// to-be-created resource has no resolvable id, so no attribute arm could
+/// fire); since ADR-0029 §5 (M4) the create is membership-gated by the
+/// `project_member_allowed` ops predicate beside it — the caller must be
+/// the project's owner, a member or an org-admin, denials audited, shared
+/// with the NATS face (the B1 precedent). The `project_id` is required:
+/// absent, unknown or archived projects are refused (422).
 #[utoipa::path(
     post,
     path = "/v0/items",
@@ -141,8 +147,8 @@ pub struct ProjectDetail {
     request_body = CreateItemRequest,
     responses(
         (status = 201, description = "The item was created", body = WorkItem),
-        (status = 400, description = "A hierarchy invariant is violated", body = ErrorDto),
-        (status = 403, description = "Denied by the guard", body = ErrorDto),
+        (status = 400, description = "A hierarchy invariant is violated, or the project is absent, unknown or archived (422 semantics)", body = ErrorDto),
+        (status = 403, description = "Denied by the guard, or the caller is not a project member (audited)", body = ErrorDto),
     ),
     extensions(
         ("x-aioverload-contract" = json!({
@@ -158,9 +164,12 @@ async fn create_item(
     Authenticated(caller): Authenticated,
     Json(request): Json<CreateItemRequest>,
 ) -> Result<(StatusCode, Json<WorkItem>), ApiError> {
+    // the membership gate narrows on the guard-verified roles — the
+    // iam-server admin-vs-caller pattern; the predicate itself lives in
+    // the ops layer, shared with the NATS face and audited there
     let item = state
         .ops
-        .create_item(&request, caller.id)
+        .create_item(&request, caller.id, caller.roles.contains("org-admin"))
         .await
         .map_err(ApiError::from)?;
     Ok((StatusCode::CREATED, Json(item)))
@@ -201,7 +210,11 @@ async fn read_item(
     }))
 }
 
-/// Edits an item's mutable fields.
+/// Edits an item's mutable fields — and, since ADR-0029 §5 (M4), may file
+/// a legacy unfiled item exactly once: the `project_id` moves only from
+/// NULL to a value, the same membership predicate as the create gating
+/// the filing (audited); an already-filed item never moves (cross-project
+/// moves are a v1 non-goal, 422).
 #[utoipa::path(
     post,
     path = "/v0/items/{id}/edit",
@@ -211,7 +224,8 @@ async fn read_item(
     request_body = EditItemRequest,
     responses(
         (status = 200, description = "The item was edited", body = WorkItem),
-        (status = 403, description = "Denied by the guard", body = ErrorDto),
+        (status = 400, description = "The filing would break the one-project hierarchy, moves a filed item, or names an unknown/archived project (422 semantics)", body = ErrorDto),
+        (status = 403, description = "Denied by the guard, or the filing caller is not a project member (audited)", body = ErrorDto),
         (status = 404, description = "No such item", body = ErrorDto),
     ),
     extensions(
@@ -229,9 +243,11 @@ async fn edit_item(
     Path(id): Path<Uuid>,
     Json(request): Json<EditItemRequest>,
 ) -> Result<Json<WorkItem>, ApiError> {
+    // the filing's membership gate narrows on the guard-verified roles,
+    // in the ops layer — audited denial, identical on both faces
     let item = state
         .ops
-        .edit_item(id, &request, caller.id)
+        .edit_item(id, &request, caller.id, caller.roles.contains("org-admin"))
         .await
         .map_err(ApiError::from)?;
     Ok(Json(item))
@@ -284,6 +300,7 @@ async fn reparent_item(
     request_body = AssignItemRequest,
     responses(
         (status = 200, description = "The item was assigned and the refinement started", body = WorkItem),
+        (status = 400, description = "The item's project is archived — assignment is refused, the reason in an activity row (422 semantics)", body = ErrorDto),
         (status = 403, description = "Denied by the guard or the delegation validation", body = ErrorDto),
         (status = 404, description = "No such item", body = ErrorDto),
         (status = 409, description = "The item is not ready, or was assigned concurrently", body = ErrorDto),
@@ -336,7 +353,7 @@ async fn assign_item(
     request_body = DecideRequest,
     responses(
         (status = 200, description = "The decision was recorded", body = WorkItem),
-        (status = 400, description = "A missing target_repo, or a missing review comment on a pr_review rejection", body = ErrorDto),
+        (status = 400, description = "A missing target_repo, a missing review comment on a pr_review rejection, an archived project or an unregistered repository key on a Job-starting path (422 semantics)", body = ErrorDto),
         (status = 403, description = "Denied by the guard, or the caller is not a human", body = ErrorDto),
         (status = 404, description = "No such item", body = ErrorDto),
         (status = 409, description = "The item is not decidable in its current status, or a conflicting decision stands", body = ErrorDto),

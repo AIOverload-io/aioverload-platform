@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Edit an item's mutable fields (title, description, acceptance criteria,\n-- target repository catalog key) and file a legacy item exactly once\n-- (ADR-0029 §5, M4): the filing moves only from NULL to a value — an\n-- already-filed item never moves (cross-project moves are a v1 non-goal,\n-- refused in the ops layer before this write; a same-project re-file is\n-- the idempotent no-op).\nUPDATE work_items SET title = $2, description = $3, acceptance_criteria = $4, target_repo = $5, project_id = COALESCE(project_id, $6), updated_at = now()\nWHERE id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8ac4ad1355c6ff05a6299b27d60cdf0d0cbf507dfdf58d28d9ffca65d5084e47"
+}

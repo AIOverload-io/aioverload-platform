@@ -65,6 +65,10 @@ pub struct WorkItem {
     /// implementation attempt, filled at read time — `None` while no
     /// attempt completed.
     pub current_pr: Option<CurrentPr>,
+    /// The project the item is filed under (ADR-0029 §5): `None` only for
+    /// a legacy unfiled item (the §11 transition) — every item created
+    /// since M4 carries one, and a filed item never moves projects.
+    pub project_id: Option<Uuid>,
     /// When the item was created.
     pub created_at: DateTime<Utc>,
     /// When the item was last updated.
@@ -177,6 +181,12 @@ pub struct CreateItemRequest {
     /// The acceptance criteria.
     #[serde(default)]
     pub acceptance_criteria: String,
+    /// The project the item is filed under (ADR-0029 §5, M4): REQUIRED —
+    /// an absent, unknown or archived project is refused (422); the caller
+    /// must be the project's owner, a member or an org-admin (the
+    /// `project_member_allowed` ops predicate, audited).
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
     /// The provider-neutral repository catalog key the implementation
     /// targets (ADR-0026 §4) — an opaque key, never a URL.
     #[serde(default)]
@@ -194,6 +204,13 @@ pub struct EditItemRequest {
     /// The acceptance criteria.
     #[serde(default)]
     pub acceptance_criteria: String,
+    /// The project filing (ADR-0029 §5, M4): may file a legacy unfiled
+    /// item exactly once (`project_id` NULL → set, the same membership
+    /// predicate as the create, audited); an already-filed item never
+    /// moves — cross-project moves are a v1 non-goal (422). `None` leaves
+    /// the filing untouched.
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
     /// The provider-neutral repository catalog key the implementation
     /// targets (ADR-0026 §4) — an opaque key, never a URL.
     #[serde(default)]

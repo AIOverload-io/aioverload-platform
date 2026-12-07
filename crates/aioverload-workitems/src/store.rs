@@ -139,6 +139,7 @@ impl Store {
                 }),
                 _ => None,
             },
+            project_id: row.project_id,
             created_at: row.created_at,
             updated_at: row.updated_at,
         }))
@@ -914,6 +915,7 @@ impl Store {
                     }
                     _ => None,
                 },
+                project_id: row.project_id,
                 created_at: row.created_at,
                 updated_at: row.updated_at,
             })
@@ -934,6 +936,23 @@ impl Store {
             .await
             .map_err(|e| format!("failed to read the project of the item `{id}`: {e}"))?;
         Ok(row.map(|row| row.project_id))
+    }
+
+    /// The project filings of an item's children (ADR-0029 §2, M4): the
+    /// one-time filing of a legacy item moves every edge below it too —
+    /// a child filed under a different project would leave the hierarchy
+    /// provably cross-project, so the filing reads them and refuses. The
+    /// §11 backfill stays honest: file the epic first, then its stories.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn child_projects(&self, id: Uuid) -> SharedResult<Vec<Option<Uuid>>> {
+        let rows = sqlx::query_file!("queries/item_child_projects.sql", id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to read the children of the item `{id}`: {e}"))?;
+        Ok(rows.into_iter().map(|row| row.project_id).collect())
     }
 
     /// The Project authorization facts (ADR-0029 §4): the owner and the
