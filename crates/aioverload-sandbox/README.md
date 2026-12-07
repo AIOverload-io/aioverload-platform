@@ -162,9 +162,18 @@ The crate is instrumented with the `tracing` re-exported by `aioverload-shared` 
 
 ## Builds
 
-The crate consumes its siblings as git dependencies (the `AIOverload-io` public remotes). One exception: the unit test `the_contract_fixture_is_iam_s_committed_artifact` reads iam's committed contract from a sibling `aioverload-iam` checkout (`../aioverload-iam/contracts/openapi.json`), so that one repository must still sit side by side for `cargo test` — CI's test job fetches it; nothing else needs any checkout.
+The crate is a workspace member: it consumes its siblings
+(`aioverload-shared`, `aioverload-events`, `aioverload-iam`) as workspace
+path dependencies. The unit test `the_contract_fixture_is_iam_s_committed_artifact`
+reads iam's committed contract from the sibling crate
+(`../aioverload-iam/contracts/openapi.json`), which the monorepo layout
+provides — one checkout, `cargo test` needs nothing else (the non-Cargo
+edge is committed in `tools/xtask/non-cargo-edges.txt`, so an iam change
+affects this crate in CI).
 
-Releases are automated by release-plz (git-only: git tags + GitHub Releases, no crates.io publishing); the crate is consumed as a git dependency, never from crates.io.
+Releases are automated by release-plz (git-only: git tags + GitHub
+Releases, no crates.io publishing); the crate is consumed by path inside
+the workspace, never from crates.io.
 
 ## License
 

@@ -54,6 +54,26 @@ Both faces share one operation layer (`src/ops.rs`), one Cedar baseline
 (generated from the same contracts), fresh owner resolution (ADR-0012) and
 one audit trail.
 
+## The action step and the connector lane (ADR-0022 §6, §8)
+
+An `action` step reaches its connector through the generic action wire
+(ADR-0023 §4; the wire types live in `aioverload-events` with the identical
+JSON shape, converted at the effects boundary): the command rides the
+connector-segment subject
+`workflows.v0.action.<connector>.<step_execution_id>.cmd.invoke`, and the
+correlated outcome — success or a deterministic error, never an engine
+retry — mirrors on `workflows.v0.action.<connector>.<step_execution_id>.evt.completed`.
+The connector segment scopes each connector to its own exact subject
+subtree, so streams, durables and transport ACLs stay per-connector; the
+outcomes land on the effects stream (`WORKFLOWS_EFFECTS`, Limits
+retention, filter `workflows.v0.action.*.*.evt.completed`).
+
+String values in an action's `params`, the agent step's `prompt` and the
+workspace spec's fields may reference the execution view with
+`${dotted.path}` templates (ADR-0022 §8): a whole-string reference
+substitutes the typed value, an embedded one stringifies, `$${` escapes,
+and a missing path fails the step deterministically before any effect.
+
 ## The agent step and the launcher
 
 An `agent` step publishes the launcher run face's create command carrying
@@ -68,25 +88,36 @@ restart is recovered. The real end-to-end path is proven in the launcher's
 `workflow_acceptance` suite; this repo's scenarios cover the wire contract
 against a test double.
 
+The terminal outcome captures the run's **last assistant text** through
+the launcher's guarded output route (ADR-0022 §8) — the step's answer
+without a second face — and, for a succeeded run, the **change-set
+artifact's object-store key** (ADR-0026 §3): the step's optional
+`workspace` spec asks the launcher for the workspace hand-off — a seeded
+snapshot in (`seed_key` + `seed_sha256`), a collected change-set out
+(`change_set_path`), every field templatable with the prompt's rules.
+The generic capability suites (`tests/generic_capabilities.rs`) prove
+the segmented routing and the text capture against the real service,
+Postgres+DBOS, NATS and iam.
+
 ## Develop
 
 Requires Docker (testcontainers) and the Rust 1.97.1 toolchain.
 
 ```sh
-# unit tests + contract drift tests (no Docker; needs the iam sibling
-# checkout next to this repo for one fixture test)
+# unit tests + contract drift tests (no Docker; one fixture test reads the
+# sibling iam crate's committed contract, ../aioverload-iam/contracts/openapi.json)
 cargo test --lib
 
 # regenerate the committed contracts after changing routes or commands
 UPDATE_CONTRACTS=1 cargo test --lib
 
 # the sqlx offline cache. The committed .sqlx/ covers only THIS crate's own
-# queries (the own schema); iam's macros use iam's own committed cache. A
-# regeneration with DATABASE_URL set needs a dev Postgres carrying both
-# schemas, because iam-server's macros then also check online: this repo's
-# migrations via `sqlx migrate run`, iam's applied out-of-band with psql —
-# both repos number from 0001, so one _sqlx_migrations history cannot hold
-# both (see ci.yml).
+# queries (the own schema); iam-server's macros use iam-server's own
+# committed cache. A regeneration with DATABASE_URL set needs a dev Postgres
+# carrying both schemas, because iam-server's macros then also check online:
+# this crate's migrations via `sqlx migrate run`, iam-server's applied
+# out-of-band with psql — both crates number from 0001, so one
+# _sqlx_migrations history cannot hold both (see ci.yml).
 cargo sqlx prepare
 
 # the integration suites (real Postgres+NATS+IAM, the service binary killed

@@ -83,8 +83,12 @@ Migration `0001` (never edited): the type catalog, `work_items`,
 credentials), the implementation Job coordinates, and
 `implementation_attempts` — one row per attempt, inserted at decide time
 with the canonical serialized start input, completed first-writer-wins by
-the record-implementation effect. Queries live in `queries/*.sql`,
-compile-time checked by sqlx, the offline cache committed under `.sqlx/`.
+the record-implementation effect. Migration `0003` (ADR-0026 §7): the
+cancel chain's settlement markers — `cancel_settled_at` and
+`cancel_failed_at`, the atomic first-writer-wins columns that settle a
+cancelled Story for good and bound the cancel activities to one row.
+Queries live in `queries/*.sql`, compile-time checked by sqlx, the
+offline cache committed under `.sqlx/`.
 
 ## The committed workflow definitions
 

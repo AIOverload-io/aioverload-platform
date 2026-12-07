@@ -139,12 +139,47 @@ The ports keep the crate IAM-free (IAM already depends on this crate): services 
 IAM's verifier, introspection, authorizer and audit publisher behind them — the
 integration tests wire exactly that, against the real IAM.
 
+## The generic action wire (ADR-0023 §4)
+
+Commands a connector executes ride the connector-segment form of the
+command subjects — [`action`](src/action.rs):
+
+- **Invoke**: `workflows.v0.action.<connector>.<step_execution_id>.cmd.invoke`
+  ([`action_invoke_subject`](src/action.rs), built on
+  [`command::connector_command_subject`](src/command.rs)) — the exact
+  subject an orchestrator publishes and the connector's durable consumes.
+- **Outcome**: `workflows.v0.action.<connector>.<step_execution_id>.evt.completed`
+  ([`action_completed_subject`](src/action.rs)) — the correlated result the
+  waiting step reads on the effects stream.
+
+The connector segment (`[a-z0-9_-]`, wildcards refused) scopes each
+connector to its own exact subject subtree, so streams, durables and
+transport ACLs stay per-connector; the guard's contract is
+`ConnectorAction` with any verified publisher (ADR-0022 §6). The payloads
+— [`ActionCommand`](src/action.rs) (the step execution id, the execution
+and step ids, the [`ActionSpec`](src/action.rs) connector/operation/params
+call, the execution view) and [`EffectOutcome`](src/action.rs) (success or
+a deterministic error, never an engine retry) — are the wire types a
+connector compiles against: a connector never imports the orchestrator or
+its engine.
+
+The same module carries the **change-set artifact payload** (ADR-0026
+§3): [`ChangeSet`](src/action.rs) — full files (base64) plus deleted
+paths, never diffs — the provider-neutral hand-off between the launcher's
+collect and a connector's publish. It never rides a subject (the object
+store carries it between the two boundaries) and both sides validate it:
+relative paths only (no `..`, nothing under `.aioverload/`), no path
+changed or deleted twice, at most 100 paths, 512 KiB decoded per file and
+2 MiB decoded in total.
+
 ## The schema contract gate
 
-The JSON Schemas of the envelope, of the command reply and of every lifecycle payload are
-generated from the Rust types (schemars) and committed under
-[contracts/schemas/](contracts/schemas/). `tests/schemas.rs` regenerates them and fails on
-any drift:
+The JSON Schemas of the envelope, of the command reply, of the action
+wire's command and outcome payloads, of the change-set artifact payload,
+and of every lifecycle payload are generated from the Rust types
+(schemars) and committed under
+[contracts/schemas/](contracts/schemas/). `tests/schemas.rs` regenerates
+them and fails on any drift:
 
 ```
 UPDATE_SCHEMAS=1 cargo test --test schemas   # regenerate after an intentional change
@@ -222,13 +257,15 @@ Errors follow the shared convention: `SharedResult<T>` — plain
 
 ## Builds
 
-The crate consumes its sibling `aioverload-shared` as a git dependency
-(`https://github.com/AIOverload-io/aioverload-shared.git`), so no side-by-side
-checkout layout is needed — cargo fetches the public remote like any other
-dependency.
+The crate is a workspace member: it consumes its sibling
+`aioverload-shared` as a workspace path dependency
+(`crates/aioverload-shared`), and the workspace's IAM crates are its
+dev-dependencies for the command-guard integration tests — one checkout,
+no side-by-side layout needed.
 
-Releases are automated by release-plz (git-only: git tags + GitHub Releases, no crates.io
-publishing); the crate is consumed as a git dependency, never from crates.io.
+Releases are automated by release-plz (git-only: git tags + GitHub
+Releases, no crates.io publishing); the crate is consumed by path inside
+the workspace, never from crates.io.
 
 ## License
 
