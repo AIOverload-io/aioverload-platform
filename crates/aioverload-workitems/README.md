@@ -1,12 +1,16 @@
 # aioverload-workitems
 
 The agent-native work-item service (ADR-0025), extended into the Software
-Factory's Story-to-PR loop (ADR-0026): the provider-neutral WorkItem domain —
-the type catalog, the Epic→Story hierarchy, the status machines, the
-delegation-validated assignment, agent proposals, implementation attempts and
-the append-only activity history — with dual guarded HTTP/NATS faces over one
-ops layer. workflows owns Jobs and execution state; workitems stores only
-foreign UUIDs. No vendor fields, no `WorkItemProvider` trait: a future Jira
+Factory's Story-to-PR loop (ADR-0026) and its Project-governed form
+(ADR-0029): the provider-neutral WorkItem domain — the type catalog, the
+Epic→Story hierarchy, the status machines, the delegation-validated
+assignment, agent proposals, implementation attempts and the append-only
+activity history — plus the Project aggregate: projects, membership and
+repository references, the one governable identity that aggregates people,
+repositories and work. Dual guarded HTTP/NATS faces over one ops layer.
+workflows owns Jobs and execution state; workitems stores only foreign
+UUIDs (project owners and members are iam principals, no cross-service
+FK). No vendor fields, no `WorkItemProvider` trait: a future Jira
 integration arrives through aioverload-connectors with the same contract.
 
 ## The Story machine (ADR-0026 §1)
@@ -27,7 +31,8 @@ ready → in_progress → in_review → implementing → pr_review → done
 - The terminal `record-proposal` action effect lands the agent's analysis
   and moves the Story to `in_review` (service-internal).
 - `decide` is **human-only** (ADR-0025 §7): at `in_review`, approve starts
-  the implementation — it validates `target_repo`, commits the item
+  the implementation — it validates `target_repo` (against the project's
+  registered keys, ADR-0029 §5), commits the item
   transaction (status, `implementation_seq + 1`, derived ids, the attempt
   row carrying the canonical start input) first, then publishes the
   `story-implementation` start — and reject returns to `ready`. At
@@ -55,25 +60,93 @@ ready → in_progress → in_review → implementing → pr_review → done
   `cancel_failed` activity (`cancel_failed_at`, same atomic discipline);
   later Errs only trace, the retries keep driving with fresh envelopes.
 
+## Projects (ADR-0029)
+
+The Project is the aggregate root of the work-organization domain:
+`projects` (an owner, `active`/`archived` — names are display only, the
+id is the identity), `project_members` (any principal kind — belonging,
+never authority: membership never substitutes for a delegation) and
+`project_repositories` (the business axis: which repositories belong to
+which project, keyed by the opaque catalog key — the SINGLE join point
+with the connector's provider catalog; the connector stays the provider
+axis and never learns projects). Registration shape-validates the key
+but never validates it against the connector: a registered key with no
+connector entry is honest drift, unusable until configured, failing
+closed at effect time. **Deletion does not exist**: archive is the
+terminal, reversible move (`restore`), and no delete route or command
+verb is declared on either face — the guards deny them undeclared.
+
+Authorization — Core evaluates, Factory owns the rows, the ADR-0012
+service-side resolver carries the facts into the decision: the Project
+kind carries the `owner` and `members` attribute arms. `get`/`items`
+admit owner ∨ member ∨ org-admin; `edit`, `archive`, `restore`, the
+member and the repository operations are owner ∨ org-admin (the
+`owner_id` transfer is org-admin only); the list face is signed-in with
+SQL-scoped rows (own ∨ member, the org-admin unfiltered); the create is
+human-only — agents never self-organize. Six best-effort lifecycle
+events (`workitems.v0.project.created`, `status_changed`,
+`project_member.added`/`removed`, `project_repository.registered`/
+`removed`, `correlation_id` = the project id) publish on the real
+effect only — never on replays, never authoritative.
+
+The WorkItem integration (ADR-0029 §5): `create` requires a
+`project_id` (absent, unknown or archived project → 400, the house
+realization of the ADR's 422 language) and the caller must be the
+project's owner, a member or an org-admin — the `project_member_allowed`
+audited ops predicate beside the unchanged Cedar signed-in contract (the
+B1 precedent: a to-be-created item has no resolvable id, so no attribute
+arm could fire). `edit` files a legacy unfiled item exactly once;
+cross-project moves are a v1 non-goal, and the Epic→Story hierarchy
+stays inside one project. `decide` re-checks `target_repo` against the
+project's registered keys before starting the implementation (the
+connector axis still refuses unconfigured keys at effect time).
+Archived projects refuse item creation, assignment and the decide's
+Job-starting paths (400; on assignment and the decide's Job-starting
+paths the reason also lands in an activity row — a refused creation has
+no item to attach one to, so its reason rides the 400 body); reads, edits,
+the verdict-only decides, manual transitions and cancellation stay
+open; in-flight executions are never auto-cancelled; the reconciler
+keeps healing. Legacy items created before the project concept stay
+unfiled and keep today's exact behavior until an operator files them —
+a transitional state (§11), visible as a null `project_id`.
+
+Two honest limits, pinned as behaviors: an owner who loses their Core
+identity (a disabled principal) cannot act at all — iam refuses their
+authentication, and a still-signed token fails closed at the fresh
+principal read — while the org-admin administrates the whole project
+surface and can transfer the ownership away; no cleanup cascade exists.
+And membership removal revokes nothing: an in-flight execution of the
+removed member runs to terminal, and their still-valid delegation keeps
+answering for re-assignment of their items until Core revokes or
+expires it — assignment is delegation-gated (`delegator == reporter`
+through iam introspection), not membership-gated; the membership gates
+are item create and legacy filing.
+
 ## Faces (ADR-0013)
 
-- **HTTP** (`src/http.rs`): `POST /v0/items`, `GET /v0/items/{id}`,
-  `edit`, `reparent`, `assign`, `decide`, `transition` — every route
-  guarded deny-by-default, its action/resource contract committed in
-  `contracts/openapi.json`.
-- **NATS** (`src/commands.rs`): the same operations as durable commands on
-  `workitems.v0.item.<id>.cmd.>`, replies on
-  `workitems.v0.item.<id>.evt.reply`, contracts committed in
-  `contracts/commands.json`.
+- **HTTP** (`src/http.rs`): the item routes `POST /v0/items`,
+  `GET /v0/items/{id}`, `edit`, `reparent`, `assign`, `decide`,
+  `transition`, and the project routes `POST /v0/projects` (with
+  `GET /v0/projects` as the SQL-scoped list), `GET /v0/projects/{id}`,
+  `GET /v0/projects/{id}/items`, `edit`, `archive`, `restore`,
+  `members`, `members/remove`, `repositories`, `repositories/remove` —
+  every route guarded deny-by-default, its action/resource contract
+  committed in `contracts/openapi.json`.
+- **NATS** (`src/commands.rs`): the same operations as durable commands —
+  the item arm on `workitems.v0.item.<id>.cmd.>`, the project arm on
+  `workitems.v0.project.<id>.cmd.>` (`create`, `get`, `edit`, `archive`,
+  `restore`, `add_member`, `remove_member`, `add_repository`,
+  `remove_repository`), replies on `workitems.v0.<kind>.<id>.evt.reply`,
+  contracts committed in `contracts/commands.json`.
 - **Action consumer** (`src/action.rs`): the terminal steps of both
   workflows on `workflows.v0.action.workitems.<seid>.cmd.invoke`, resource
   kind `WorkItemEffect`, `who` = any verified publisher (confinement by the
   per-service NATS ACL); the handler dispatches on
   `command.action.operation` before parsing params.
 
-Both item faces share one operation layer (`src/ops.rs`), one Cedar
-baseline (generated from the same contracts), fresh owner resolution
-(ADR-0012) and one audit trail.
+Both kinds' faces share one operation layer (`src/ops.rs`), one Cedar
+baseline (generated from the same contracts), fresh owner and member
+resolution (ADR-0012) and one audit trail.
 
 ## Storage (SQL-first)
 
@@ -87,6 +160,10 @@ the record-implementation effect. Migration `0003` (ADR-0026 §7): the
 cancel chain's settlement markers — `cancel_settled_at` and
 `cancel_failed_at`, the atomic first-writer-wins columns that settle a
 cancelled Story for good and bound the cancel activities to one row.
+Migration `0004` (ADR-0029 §2): `projects`, `project_members`,
+`project_repositories` and the nullable `work_items.project_id` (the §11
+transition — existing rows stay unfiled until an operator files them),
+plus the membership and filing indexes.
 Queries live in `queries/*.sql`, compile-time checked by sqlx, the
 offline cache committed under `.sqlx/`.
 
@@ -109,6 +186,20 @@ hierarchy invariants, the status machines, the delegation validation, the
 assignment/implementation idempotence, the human-only decision on both
 faces, the reconciler's crash-heal and terminal mappings, the cancel
 chain, and zero container residue on every path (panic included).
+
+The project suites: `tests/projects.rs` (the storage layer — the
+project/membership/reference queries and the kind-dispatched attribute
+resolver, real Postgres only), `tests/projects_face.rs` (the M3 dual
+faces — parity, journal replay, the live members arm, the first-writer
+wins edit, the org-admin-only transfer, the SQL-scoped list, the six
+lifecycle events, the stream extension at boot), `tests/project_items.rs`
+(the M4 WorkItem integration — the membership-gated create, the
+one-project hierarchy, the one-time legacy filing, the decide's repository
+re-check, the archived refusals with reads open, the unfiled transition)
+and `tests/project_scenarios.rs` (the M5 close-out of ADR-0029 §10 — the
+nine-scenario map in its header, with the disabled-owner and the
+member-removed-mid-execution behaviors and the deletion-does-not-exist
+posture pinned on the real stack).
 
 The factory suite (`tests/factory.rs`, ADR-0026 §9 F1–F13) extends the
 stack with the REAL github-connector binary, the simulated GitHub (shared
