@@ -1,8 +1,11 @@
 //! The service's own Postgres state, SQL-first (ADR-0025 §9): the type
-//! catalog, the work items, the proposals, the append-only activity and the
-//! shared command journal. Queries live in `queries/*.sql`, compile-time
-//! checked by sqlx, the offline cache committed under `.sqlx/`. workflows
-//! owns Jobs and execution state — only foreign UUIDs are stored here.
+//! catalog, the work items, the proposals, the append-only activity and
+//! the shared command journal — and, since ADR-0029 §2, the Project
+//! concept: the projects, their members, their repository references and
+//! the items' nullable project filing. Queries live in `queries/*.sql`,
+//! compile-time checked by sqlx, the offline cache committed under
+//! `.sqlx/`. workflows owns Jobs and execution state — only foreign UUIDs
+//! are stored here.
 
 use std::time::Duration;
 
@@ -450,5 +453,520 @@ impl Store {
             .await
             .map_err(|e| format!("failed to read the outcome subject of {command_id}: {e}"))?;
         Ok(row.and_then(|row| row.outcome_subject))
+    }
+}
+
+/// One project (ADR-0029 §2): the aggregate root — display metadata, the
+/// owner and the status machine. The stable identity is the id; names are
+/// NOT unique.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Project {
+    /// The project id — caller-supplied or `Uuid::now_v7()` at the ops
+    /// layer (the item pattern); the DB never generates ids.
+    pub id: Uuid,
+    /// The display name.
+    pub name: String,
+    /// The display description.
+    pub description: String,
+    /// The owner (an iam principal, no FK — cross-service, like
+    /// `reporter_id`). Rides the `owner` attribute arm; never duplicated
+    /// into the member rows.
+    pub owner_id: Uuid,
+    /// The status: `active` or `archived` — archive is reversible,
+    /// deletion does not exist in v1.
+    pub status: String,
+    /// When the project was created.
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    /// When the project was last updated.
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// One project membership row (ADR-0029 §2): idempotent by
+/// `(project_id, principal_id)`, no role column in v1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectMember {
+    /// The project.
+    pub project_id: Uuid,
+    /// The member principal — human or agent (an iam principal, no FK).
+    pub principal_id: Uuid,
+    /// Who added the member.
+    pub added_by: Uuid,
+    /// When the membership was created — the first writer's row; a
+    /// replayed add never moves it.
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// One project repository reference (ADR-0029 §3): the business axis —
+/// which repositories belong to which project. The opaque key is the
+/// single join point with the connector's provider catalog; the reference
+/// fields are display only, never authoritative, never used for calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRepository {
+    /// The project.
+    pub project_id: Uuid,
+    /// The opaque catalog key — project-scoped, the SAME key space as the
+    /// connector catalog, shape-validated at registration (a non-empty
+    /// slug without `/` or whitespace).
+    pub key: String,
+    /// The provider tag: `github` in v1 (== the connector segment on the
+    /// action wire).
+    pub provider: String,
+    /// The `owner/repo` display reference.
+    pub external_ref: Option<String>,
+    /// The display URL.
+    pub url: Option<String>,
+    /// Who registered the reference.
+    pub added_by: Uuid,
+    /// When the reference was registered.
+    pub created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// The Project authorization facts (ADR-0029 §4): the owner (the `owner`
+/// arm) and the members (the `members` arm), resolved fresh at decision
+/// time from workitems' own tables — the attribute resolver's one source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectAttributes {
+    /// The project owner.
+    pub owner_id: Uuid,
+    /// The project members, oldest first; the owner is never among them
+    /// (not duplicated into the member rows, §2).
+    pub members: Vec<Uuid>,
+}
+
+/// The Project storage (ADR-0029 §2/§3): the aggregate root, membership
+/// and repository references, the item filing reads and the authorization
+/// facts — the storage layer the M3 faces compose their operations over.
+/// These are plain storage writes: validation, activity rows and events
+/// belong to the ops layer (M3); every add is idempotent — the replay
+/// shape returns the existing row.
+impl Store {
+    /// Creates a project and reads it back. The id is caller-supplied
+    /// (the item pattern: the ops layer generates v7 when absent); the
+    /// status starts `active`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn create_project(
+        &self,
+        id: Uuid,
+        name: &str,
+        description: &str,
+        owner_id: Uuid,
+    ) -> SharedResult<Project> {
+        sqlx::query_file!(
+            "queries/project_insert.sql",
+            id,
+            name,
+            description,
+            owner_id
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("failed to create the project `{id}`: {e}"))?;
+        self.project(id)
+            .await?
+            .ok_or_else(|| format!("the created project `{id}` is missing").into())
+    }
+
+    /// Reads one project.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn project(&self, id: Uuid) -> SharedResult<Option<Project>> {
+        let row = sqlx::query_file!("queries/project_get.sql", id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to read the project `{id}`: {e}"))?;
+        Ok(row.map(|row| Project {
+            id: row.id,
+            name: row.name,
+            description: row.description,
+            owner_id: row.owner_id,
+            status: row.status,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+        }))
+    }
+
+    /// Every project, oldest first. The storage read is unscoped; the M3
+    /// list face SQL-scopes rows to the caller's own and member projects
+    /// (org-admin unfiltered).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn projects(&self) -> SharedResult<Vec<Project>> {
+        let rows = sqlx::query_file!("queries/project_list.sql")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to read the projects: {e}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| Project {
+                id: row.id,
+                name: row.name,
+                description: row.description,
+                owner_id: row.owner_id,
+                status: row.status,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            })
+            .collect())
+    }
+
+    /// Edits a project's mutable metadata (name, description); `false`
+    /// when the project does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn update_project(
+        &self,
+        id: Uuid,
+        name: &str,
+        description: &str,
+    ) -> SharedResult<bool> {
+        Ok(
+            sqlx::query_file!("queries/project_update.sql", id, name, description)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| format!("failed to edit the project `{id}`: {e}"))?
+                .rows_affected()
+                == 1,
+        )
+    }
+
+    /// The atomic first-writer-wins status change (archive/restore):
+    /// only the expected current status transitions; `false` when the
+    /// project is unknown or lost the race — the caller replays.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn set_project_status(
+        &self,
+        id: Uuid,
+        to: &str,
+        expected: &str,
+    ) -> SharedResult<bool> {
+        Ok(
+            sqlx::query_file!("queries/project_set_status.sql", id, to, expected)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| format!("failed to set the status of the project `{id}`: {e}"))?
+                .rows_affected()
+                == 1,
+        )
+    }
+
+    /// Adds a project member — idempotent by the composite primary key:
+    /// the first writer's row wins, a replayed add returns the existing
+    /// row (the M3 replay shape).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn add_project_member(
+        &self,
+        project_id: Uuid,
+        principal_id: Uuid,
+        added_by: Uuid,
+    ) -> SharedResult<ProjectMember> {
+        sqlx::query_file!(
+            "queries/project_member_insert.sql",
+            project_id,
+            principal_id,
+            added_by
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            format!("failed to add the member `{principal_id}` to the project `{project_id}`: {e}")
+        })?;
+        // whether this call created the row or a replay conflicted, the
+        // first writer's row is the answer
+        self.project_member(project_id, principal_id)
+            .await?
+            .ok_or_else(|| {
+                format!(
+                    "the membership of `{principal_id}` in the project `{project_id}` is missing"
+                )
+                .into()
+            })
+    }
+
+    /// Reads one membership row (the add's replay read).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn project_member(
+        &self,
+        project_id: Uuid,
+        principal_id: Uuid,
+    ) -> SharedResult<Option<ProjectMember>> {
+        let row = sqlx::query_file!("queries/project_member_get.sql", project_id, principal_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| {
+                format!("failed to read the membership of `{principal_id}` in the project `{project_id}`: {e}")
+            })?;
+        Ok(row.map(|row| ProjectMember {
+            project_id: row.project_id,
+            principal_id: row.principal_id,
+            added_by: row.added_by,
+            created_at: row.created_at,
+        }))
+    }
+
+    /// Removes a project member — absent-tolerant: `false` when the
+    /// member was already removed (the replay shape).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn remove_project_member(
+        &self,
+        project_id: Uuid,
+        principal_id: Uuid,
+    ) -> SharedResult<bool> {
+        Ok(sqlx::query_file!(
+            "queries/project_member_remove.sql",
+            project_id,
+            principal_id
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            format!(
+                "failed to remove the member `{principal_id}` from the project `{project_id}`: {e}"
+            )
+        })?
+        .rows_affected()
+            == 1)
+    }
+
+    /// The members of a project, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn members(&self, project_id: Uuid) -> SharedResult<Vec<ProjectMember>> {
+        let rows = sqlx::query_file!("queries/members_for_project.sql", project_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| {
+                format!("failed to read the members of the project `{project_id}`: {e}")
+            })?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ProjectMember {
+                project_id: row.project_id,
+                principal_id: row.principal_id,
+                added_by: row.added_by,
+                created_at: row.created_at,
+            })
+            .collect())
+    }
+
+    /// Registers a project's repository reference — idempotent by
+    /// `(project_id, key)`: the first writer's row wins, a replayed
+    /// registration returns the existing row (the M3 replay shape).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn add_project_repository(
+        &self,
+        project_id: Uuid,
+        key: &str,
+        provider: &str,
+        external_ref: Option<&str>,
+        url: Option<&str>,
+        added_by: Uuid,
+    ) -> SharedResult<ProjectRepository> {
+        sqlx::query_file!(
+            "queries/project_repository_insert.sql",
+            project_id,
+            key,
+            provider,
+            external_ref,
+            url,
+            added_by
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| {
+            format!("failed to register the repository `{key}` on the project `{project_id}`: {e}")
+        })?;
+        // whether this call created the row or a replay conflicted, the
+        // first writer's row is the answer
+        self.project_repository(project_id, key)
+            .await?
+            .ok_or_else(|| {
+                format!("the repository reference `{key}` of the project `{project_id}` is missing")
+                    .into()
+            })
+    }
+
+    /// Reads one repository reference (the registration's replay read).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn project_repository(
+        &self,
+        project_id: Uuid,
+        key: &str,
+    ) -> SharedResult<Option<ProjectRepository>> {
+        let row = sqlx::query_file!("queries/project_repository_get.sql", project_id, key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| {
+                format!("failed to read the repository reference `{key}` of the project `{project_id}`: {e}")
+            })?;
+        Ok(row.map(|row| ProjectRepository {
+            project_id: row.project_id,
+            key: row.key,
+            provider: row.provider,
+            external_ref: row.external_ref,
+            url: row.url,
+            added_by: row.added_by,
+            created_at: row.created_at,
+        }))
+    }
+
+    /// Removes a project's repository reference — absent-tolerant:
+    /// `false` when the reference was already removed (the replay shape).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn remove_project_repository(
+        &self,
+        project_id: Uuid,
+        key: &str,
+    ) -> SharedResult<bool> {
+        Ok(sqlx::query_file!("queries/project_repository_remove.sql", project_id, key)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                format!("failed to remove the repository reference `{key}` of the project `{project_id}`: {e}")
+            })?
+            .rows_affected()
+            == 1)
+    }
+
+    /// The repository references of a project, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn repositories(&self, project_id: Uuid) -> SharedResult<Vec<ProjectRepository>> {
+        let rows = sqlx::query_file!("queries/repositories_for_project.sql", project_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| {
+                format!(
+                    "failed to read the repository references of the project `{project_id}`: {e}"
+                )
+            })?;
+        Ok(rows
+            .into_iter()
+            .map(|row| ProjectRepository {
+                project_id: row.project_id,
+                key: row.key,
+                provider: row.provider,
+                external_ref: row.external_ref,
+                url: row.url,
+                added_by: row.added_by,
+                created_at: row.created_at,
+            })
+            .collect())
+    }
+
+    /// The items filed under a project, oldest first — the same row shape
+    /// as [`Store::item`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn project_items(&self, project_id: Uuid) -> SharedResult<Vec<WorkItem>> {
+        let rows = sqlx::query_file!("queries/items_for_project.sql", project_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to read the items of the project `{project_id}`: {e}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| WorkItem {
+                id: row.id,
+                type_name: row.type_name,
+                parent_id: row.parent_id,
+                title: row.title,
+                description: row.description,
+                acceptance_criteria: row.acceptance_criteria,
+                status: row.status,
+                reporter_id: row.reporter_id,
+                assignee_id: row.assignee_id,
+                delegation_id: row.delegation_id,
+                assignment_seq: row.assignment_seq,
+                current_job_id: row.current_job_id,
+                analysis_execution_id: row.analysis_execution_id,
+                target_repo: row.target_repo,
+                implementation_seq: row.implementation_seq,
+                implementation_job_id: row.implementation_job_id,
+                implementation_execution_id: row.implementation_execution_id,
+                current_pr: match (row.pr_provider, row.pr_url, row.pr_ref) {
+                    (Some(provider), Some(url), Some(pr_ref)) => {
+                        Some(crate::contracts::CurrentPr {
+                            provider,
+                            url,
+                            pr_ref,
+                        })
+                    }
+                    _ => None,
+                },
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            })
+            .collect())
+    }
+
+    /// The project an item is filed under (ADR-0029 §11): `Ok(None)` when
+    /// the item is unknown, `Ok(Some(None))` when it is a legacy unfiled
+    /// item. The M4 create/edit hierarchy validation reads the parent's
+    /// filing from here.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn item_project(&self, id: Uuid) -> SharedResult<Option<Option<Uuid>>> {
+        let row = sqlx::query_file!("queries/item_project.sql", id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to read the project of the item `{id}`: {e}"))?;
+        Ok(row.map(|row| row.project_id))
+    }
+
+    /// The Project authorization facts (ADR-0029 §4): the owner and the
+    /// members, one read fresh at decision time — `None` when the project
+    /// is unknown (the guard denies, fail closed).
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn project_attributes(&self, id: Uuid) -> SharedResult<Option<ProjectAttributes>> {
+        let row = sqlx::query_file!("queries/project_attributes.sql", id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to resolve the attributes of the project `{id}`: {e}"))?;
+        Ok(row.map(|row| ProjectAttributes {
+            owner_id: row.owner_id,
+            // the aggregate is nullable in Postgres, empty when NULL (the
+            // project has no members)
+            members: row.members.unwrap_or_default(),
+        }))
     }
 }

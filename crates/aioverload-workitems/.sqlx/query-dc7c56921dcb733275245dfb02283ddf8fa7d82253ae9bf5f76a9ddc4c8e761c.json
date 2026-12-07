@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The Project authorization facts (ADR-0029 §4): the owner (the `owner`\n-- arm) and every member (the `members` arm), one row fresh at decision\n-- time — the attribute resolver's only source. The owner is NOT\n-- duplicated into project_members (§2), so the two arms never carry one\n-- fact twice.\nSELECT p.owner_id,\n       COALESCE(ARRAY_AGG(m.principal_id ORDER BY m.created_at, m.principal_id) FILTER (WHERE m.principal_id IS NOT NULL), '{}') AS members\nFROM projects p\nLEFT JOIN project_members m ON m.project_id = p.id\nWHERE p.id = $1\nGROUP BY p.id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "projects",
+            "name": "owner_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "members",
+        "type_info": "UuidArray",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "dc7c56921dcb733275245dfb02283ddf8fa7d82253ae9bf5f76a9ddc4c8e761c"
+}

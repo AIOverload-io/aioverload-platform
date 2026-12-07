@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Remove a project's repository reference; an absent remove is a no-op\n-- (the replay shape).\nDELETE FROM project_repositories WHERE project_id = $1 AND key = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c8124068282f8c822e03b06c07a9318919e430dfa27de668cdf24d0c46a7a07b"
+}
