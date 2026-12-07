@@ -51,6 +51,17 @@ pub struct GeneratedContracts {
     pub policies: Vec<PolicyText>,
 }
 
+/// The `who` attribute arms the routes of one resource kind use, so its
+/// entity type declares exactly the attributes the generated policies
+/// reference.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct AttributeArms {
+    /// The kind carries at least one `who.owner` route.
+    owner: bool,
+    /// The kind carries at least one `who.members` route.
+    members: bool,
+}
+
 /// Generates the Cedar schema and the baseline policies from route contracts.
 ///
 /// # Errors
@@ -58,10 +69,10 @@ pub struct GeneratedContracts {
 /// Returns an error when a contract is malformed (empty action or resource
 /// kind, an access mode without a known policy shape).
 pub fn generate(contracts: &[RouteContract]) -> SharedResult<GeneratedContracts> {
-    // Sorted resource kinds, one Cedar entity type each — and which of
-    // them carry owner-gated routes, so their entity type declares the
-    // `owner` attribute the generated policies reference.
-    let mut resource_kinds: BTreeMap<String, bool> = BTreeMap::new();
+    // Sorted resource kinds, one Cedar entity type each — and which of them
+    // carry owner- or member-gated routes, so their entity type declares the
+    // `owner` / `members` attributes the generated policies reference.
+    let mut resource_kinds: BTreeMap<String, AttributeArms> = BTreeMap::new();
     for contract in contracts {
         if contract.action.is_empty() || contract.resource.kind.is_empty() {
             return Err(format!(
@@ -70,10 +81,11 @@ pub fn generate(contracts: &[RouteContract]) -> SharedResult<GeneratedContracts>
             )
             .into());
         }
-        let kind = resource_kinds
+        let arms = resource_kinds
             .entry(contract.resource.kind.clone())
-            .or_insert(false);
-        *kind = *kind || contract.who.owner;
+            .or_default();
+        arms.owner |= contract.who.owner;
+        arms.members |= contract.who.members;
     }
 
     let request_context = json!({
@@ -107,16 +119,26 @@ pub fn generate(contracts: &[RouteContract]) -> SharedResult<GeneratedContracts>
             }),
         );
     }
-    for (kind, owner_gated) in &resource_kinds {
-        // The owner attribute is resolved by the owning service at decision
-        // time and fed into the entity; `required: false` because the schema
-        // serves non-owner routes on the same kind, and a policy referencing
-        // an absent attribute fails closed.
+    for (kind, arms) in &resource_kinds {
+        // The `owner` and `members` attributes are resolved by the owning
+        // service at decision time and fed into the entity; `required:
+        // false` because the schema serves non-gated routes on the same
+        // kind, and a policy referencing an absent attribute fails closed.
         let mut attributes = serde_json::Map::new();
         attributes.insert("id".to_string(), json!({ "type": "String" }));
-        if *owner_gated {
+        if arms.owner {
             attributes.insert(
                 "owner".to_string(),
+                json!({
+                    "type": "Set",
+                    "element": { "type": "String" },
+                    "required": false
+                }),
+            );
+        }
+        if arms.members {
+            attributes.insert(
+                "members".to_string(),
                 json!({
                     "type": "Set",
                     "element": { "type": "String" },
@@ -198,6 +220,11 @@ fn baseline_policy(contract: &RouteContract) -> String {
         // resolver, never from client input — may act.
         conditions.push("resource.owner.contains(principal.id)".to_string());
     }
+    if contract.who.members {
+        // The resource members — resolved beside the owners by the owning
+        // service's attribute resolver, never from client input — may act.
+        conditions.push("resource.members.contains(principal.id)".to_string());
+    }
     let target = format!(
         "principal,\n    action == {NAMESPACE}::Action::\"{}\",\n    resource is {NAMESPACE}::{}",
         contract.action, contract.resource.kind
@@ -269,6 +296,7 @@ mod tests {
                 roles: roles.iter().map(|role| role.to_string()).collect(),
                 self_resource,
                 owner: false,
+                members: false,
             },
         }
     }
@@ -319,6 +347,88 @@ mod tests {
                 .get("owner")
                 .is_none(),
             "kinds without owner routes carry no owner attribute: {entity}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn members_conditions_render() -> SharedResult<()> {
+        // A members route with no roles: only the resolved members may act.
+        let mut members_only = contract("iam.project.get", "Project", &[], false);
+        members_only.who.members = true;
+        let policy = baseline_policy(&members_only);
+        assert!(
+            policy.contains("when { resource.members.contains(principal.id) };"),
+            "the members clause is the whole condition: {policy}"
+        );
+
+        // A members route with roles: admins or the resolved members.
+        let mut with_roles = contract("iam.project.items", "Project", &["org-admin"], false);
+        with_roles.who.members = true;
+        let policy = baseline_policy(&with_roles);
+        assert!(
+            policy.contains(
+                "principal.roles.contains(\"org-admin\") || resource.members.contains(principal.id)"
+            ),
+            "the members clause joins the conditions: {policy}"
+        );
+
+        // A mixed route: the owners and the members, beside the roles.
+        let mut mixed = contract("iam.project.read", "Project", &["org-admin"], false);
+        mixed.who.owner = true;
+        mixed.who.members = true;
+        let policy = baseline_policy(&mixed);
+        assert!(
+            policy.contains(
+                "principal.roles.contains(\"org-admin\") || resource.owner.contains(principal.id) || resource.members.contains(principal.id)"
+            ),
+            "the owner and members clauses join the conditions: {policy}"
+        );
+
+        // The schema: member-gated kinds declare the members attribute,
+        // owner-gated kinds do not, and ungated kinds declare neither.
+        let generated = generate(&[members_only, mixed.clone(), with_roles.clone()])?;
+        let project = &generated.schema[NAMESPACE]["entityTypes"]["Project"]["shape"]["attributes"];
+        assert!(
+            project["members"]["type"] == "Set",
+            "the members attribute is a set of principal ids: {project}"
+        );
+        assert!(
+            project["members"]["required"] == false,
+            "the members attribute is optional — absent attributes can only deny: {project}"
+        );
+        assert!(
+            project["owner"]["type"] == "Set",
+            "the mixed kind declares the owner attribute too: {project}"
+        );
+        let mut owned = contract("iam.env.exec", "Environment", &[], false);
+        owned.who.owner = true;
+        let generated = generate(&[owned])?;
+        let environment =
+            &generated.schema[NAMESPACE]["entityTypes"]["Environment"]["shape"]["attributes"];
+        assert!(
+            environment
+                .as_object()
+                .expect("the shape")
+                .get("members")
+                .is_none(),
+            "owner-gated kinds without members routes carry no members attribute: {environment}"
+        );
+        let plain = contract("iam.widget.list", "Widget", &["org-admin"], false);
+        let generated = generate(&[plain])?;
+        let widget = &generated.schema[NAMESPACE]["entityTypes"]["Widget"]["shape"]["attributes"];
+        assert!(
+            widget
+                .as_object()
+                .expect("the shape")
+                .get("members")
+                .is_none()
+                && widget
+                    .as_object()
+                    .expect("the shape")
+                    .get("owner")
+                    .is_none(),
+            "kinds without gated routes carry neither attribute: {widget}"
         );
         Ok(())
     }

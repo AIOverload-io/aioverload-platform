@@ -92,6 +92,7 @@ pub fn contracts() -> Vec<CommandContract> {
                 who: CommandWho {
                     roles: roles.iter().map(|role| role.to_string()).collect(),
                     owner,
+                    ..CommandWho::default()
                 },
             }
         };
@@ -407,6 +408,7 @@ impl CommandAuthorizer for CedarCommandAuthorizer {
                     decision.resource_id,
                     aioverload_iam::resource::ResourceAttributes {
                         owner: attributes.owner.clone(),
+                        members: attributes.members.clone(),
                     },
                 ),
                 None => Resource::new(decision.resource_kind, decision.resource_id),
@@ -570,7 +572,10 @@ impl OwnerResolver for WorkflowOwners {
                 }
                 _ => None,
             };
-            Ok(owner.map(|owner| OwnerAttributes { owner }))
+            Ok(owner.map(|owner| OwnerAttributes {
+                owner,
+                members: Vec::new(),
+            }))
         })
     }
 }
@@ -605,7 +610,12 @@ impl aioverload_iam::resource::AttributeResolver for WorkflowOwners {
                 }
                 _ => None,
             };
-            Ok(owner.map(|owner| aioverload_iam::resource::ResourceAttributes { owner }))
+            Ok(
+                owner.map(|owner| aioverload_iam::resource::ResourceAttributes {
+                    owner,
+                    ..aioverload_iam::resource::ResourceAttributes::default()
+                }),
+            )
         })
     }
 }

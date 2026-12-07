@@ -67,7 +67,7 @@ impl Resource {
     }
 
     /// Builds a resource carrying the attributes the owning service
-    /// resolved for it — the shape owner-gated routes use.
+    /// resolved for it — the shape owner- and member-gated routes use.
     #[must_use]
     pub fn with_attributes(
         kind: impl Into<String>,
@@ -268,15 +268,31 @@ fn entities_for(
     let mut resource_attrs = json!({ "id": resource.id });
     if let Some(attributes) = &resource.attributes {
         // The owning service resolved these at decision time; the schema
-        // declares `owner` optional, and a policy referencing an absent
-        // attribute fails closed (the clause cannot be satisfied).
-        resource_attrs["owner"] = json!(
-            attributes
-                .owner
-                .iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-        );
+        // declares `owner` and `members` optional, and a policy referencing
+        // an absent attribute fails closed (the clause cannot be satisfied).
+        // Each attribute rides the entity only when the resolver named
+        // somebody in it: an empty set stays absent — the deny shape — and a
+        // kind whose routes declare only one arm never receives the other,
+        // because the schema would reject an undeclared attribute and turn
+        // every decision on the resource into a deny.
+        if !attributes.owner.is_empty() {
+            resource_attrs["owner"] = json!(
+                attributes
+                    .owner
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+            );
+        }
+        if !attributes.members.is_empty() {
+            resource_attrs["members"] = json!(
+                attributes
+                    .members
+                    .iter()
+                    .map(|id| id.to_string())
+                    .collect::<Vec<_>>()
+            );
+        }
     }
     let entities = json!([
         {
@@ -792,6 +808,252 @@ mod tests {
                 )
                 .await
                 .allowed
+        );
+        Ok(())
+    }
+
+    /// The members arm mirrors the owner arm over the real Cedar engine:
+    /// the resolved members allow, everybody else denies, an empty or
+    /// absent members attribute can only deny — and the role arm stays
+    /// alive when it does.
+    #[tokio::test]
+    async fn the_members_arm_decides_over_real_cedar() -> SharedResult<()> {
+        let store = Arc::new(PolicyStore::new());
+        // The schema and policy policy_gen emits for a `who.members`
+        // contract with an org-admin role: the kind declares `members`
+        // optional, and only the members clause beside the roles.
+        let schema = serde_json::json!({
+            "AiOverload": {
+                "commonTypes": {
+                    "RequestContext": { "type": "Record", "attributes": {
+                        "actor_id": { "type": "String" }, "actor_kind": { "type": "String" },
+                        "source": { "type": "String" }, "method": { "type": "String" },
+                        "path": { "type": "String" } } }
+                },
+                "entityTypes": {
+                    "Human": { "shape": { "type": "Record", "attributes": {
+                        "id": { "type": "String" }, "name": { "type": "String" },
+                        "kind": { "type": "String" },
+                        "roles": { "type": "Set", "element": { "type": "String" } },
+                        "scopes": { "type": "Set", "element": { "type": "String" } },
+                        "disabled": { "type": "Boolean" } } } },
+                    "Project": { "shape": { "type": "Record", "attributes": {
+                        "id": { "type": "String" },
+                        "members": {
+                            "type": "Set",
+                            "element": { "type": "String" },
+                            "required": false
+                        } } } }
+                },
+                "actions": {
+                    "project.open": { "appliesTo": {
+                        "principalTypes": ["Human"],
+                        "resourceTypes": ["Project"],
+                        "context": { "type": "RequestContext" } } }
+                }
+            }
+        });
+        let policies = vec![crate::policy::PolicyText {
+            id: "project-open".to_string(),
+            cedar: r#"
+                permit(
+                    principal,
+                    action == AiOverload::Action::"project.open",
+                    resource is AiOverload::Project
+                )
+                when { principal.roles.contains("org-admin") || resource.members.contains(principal.id) };
+            "#
+            .to_string(),
+        }];
+        store.reload(&schema, &policies)?;
+        let authorizer = Authorizer::new(store);
+
+        let member = principal(PrincipalKind::Human, &[]);
+        let foreign = principal(PrincipalKind::Human, &[]);
+        let admin = principal(PrincipalKind::Human, &["org-admin"]);
+        let project = Uuid::now_v7().to_string();
+        let with_members = |members: &[Uuid]| {
+            Resource::with_attributes(
+                "Project",
+                project.clone(),
+                crate::resource::ResourceAttributes {
+                    owner: Vec::new(),
+                    members: members.to_vec(),
+                },
+            )
+        };
+
+        // The resolver names the caller as a member: allowed.
+        assert!(
+            authorizer
+                .authorize(
+                    &member,
+                    "project.open",
+                    &with_members(&[member.id]),
+                    &AuthContext::default()
+                )
+                .await
+                .allowed,
+            "a resolved member is allowed"
+        );
+        // The resolver names somebody else: denied.
+        assert!(
+            !authorizer
+                .authorize(
+                    &foreign,
+                    "project.open",
+                    &with_members(&[member.id]),
+                    &AuthContext::default()
+                )
+                .await
+                .allowed,
+            "a foreign principal is denied"
+        );
+        // An empty members set — the resource members nobody — denies...
+        assert!(
+            !authorizer
+                .authorize(
+                    &member,
+                    "project.open",
+                    &with_members(&[]),
+                    &AuthContext::default()
+                )
+                .await
+                .allowed,
+            "an empty members set denies"
+        );
+        // ...and so does an absent attribute: the clause cannot fire. In
+        // both shapes the role arm stays alive — the org-admin passes.
+        let unresolved = Resource::new("Project", project.clone());
+        assert!(
+            !authorizer
+                .authorize(
+                    &member,
+                    "project.open",
+                    &unresolved,
+                    &AuthContext::default()
+                )
+                .await
+                .allowed,
+            "no resolved members means no member can be proven"
+        );
+        assert!(
+            authorizer
+                .authorize(&admin, "project.open", &unresolved, &AuthContext::default())
+                .await
+                .allowed,
+            "the role arm needs no attributes"
+        );
+        assert!(
+            authorizer
+                .authorize(
+                    &admin,
+                    "project.open",
+                    &with_members(&[]),
+                    &AuthContext::default()
+                )
+                .await
+                .allowed,
+            "the role arm stays alive on attribute trouble"
+        );
+        Ok(())
+    }
+
+    /// The conformance premise of the entity feed: a members set on a kind
+    /// whose schema declares only `owner` is a schema conformance error —
+    /// Cedar rejects the undeclared attribute and the decision denies.
+    /// The feed therefore carries each attribute only when the resolver
+    /// named somebody, and a kind never receives an arm its routes do not
+    /// declare: an undeclared attribute can only deny.
+    #[tokio::test]
+    async fn an_undeclared_members_attribute_denies() -> SharedResult<()> {
+        let store = Arc::new(PolicyStore::new());
+        // The schema of an owner-only kind: `Widget` declares `owner`, and
+        // no members clause exists anywhere for it.
+        let schema = serde_json::json!({
+            "AiOverload": {
+                "commonTypes": {
+                    "RequestContext": { "type": "Record", "attributes": {
+                        "actor_id": { "type": "String" }, "actor_kind": { "type": "String" },
+                        "source": { "type": "String" }, "method": { "type": "String" },
+                        "path": { "type": "String" } } }
+                },
+                "entityTypes": {
+                    "Human": { "shape": { "type": "Record", "attributes": {
+                        "id": { "type": "String" }, "name": { "type": "String" },
+                        "kind": { "type": "String" },
+                        "roles": { "type": "Set", "element": { "type": "String" } },
+                        "scopes": { "type": "Set", "element": { "type": "String" } },
+                        "disabled": { "type": "Boolean" } } } },
+                    "Widget": { "shape": { "type": "Record", "attributes": {
+                        "id": { "type": "String" },
+                        "owner": {
+                            "type": "Set",
+                            "element": { "type": "String" },
+                            "required": false
+                        } } } }
+                },
+                "actions": {
+                    "widget.stash": { "appliesTo": {
+                        "principalTypes": ["Human"],
+                        "resourceTypes": ["Widget"],
+                        "context": { "type": "RequestContext" } } }
+                }
+            }
+        });
+        let policies = vec![crate::policy::PolicyText {
+            id: "widget-stash".to_string(),
+            cedar: r#"
+                permit(
+                    principal,
+                    action == AiOverload::Action::"widget.stash",
+                    resource is AiOverload::Widget
+                )
+                when { resource.owner.contains(principal.id) };
+            "#
+            .to_string(),
+        }];
+        store.reload(&schema, &policies)?;
+        let authorizer = Authorizer::new(store);
+        let owner = principal(PrincipalKind::Human, &[]);
+        let widget = Uuid::now_v7().to_string();
+
+        // The control: the declared owner attribute still allows.
+        let declared = Resource::with_attributes(
+            "Widget",
+            widget.clone(),
+            crate::resource::ResourceAttributes::owned_by([owner.id]),
+        );
+        assert!(
+            authorizer
+                .authorize(&owner, "widget.stash", &declared, &AuthContext::default())
+                .await
+                .allowed,
+            "the owner arm still decides over the declared attribute"
+        );
+
+        // The premise: a non-empty members set on the owner-only kind makes
+        // the entity violate the schema — Cedar rejects the undeclared
+        // attribute and the decision denies, never widens.
+        let undeclared = Resource::with_attributes(
+            "Widget",
+            widget,
+            crate::resource::ResourceAttributes {
+                owner: vec![owner.id],
+                members: vec![Uuid::now_v7()],
+            },
+        );
+        let decision = authorizer
+            .authorize(&owner, "widget.stash", &undeclared, &AuthContext::default())
+            .await;
+        assert!(
+            !decision.allowed,
+            "an undeclared members attribute can only deny"
+        );
+        assert!(
+            decision.reason.contains("invalid entities"),
+            "the deny names the entity conformance failure: {}",
+            decision.reason
         );
         Ok(())
     }

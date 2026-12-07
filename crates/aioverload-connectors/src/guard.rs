@@ -227,6 +227,7 @@ impl CommandAuthorizer for CedarCommandAuthorizer {
                     decision.resource_id,
                     aioverload_iam::resource::ResourceAttributes {
                         owner: attributes.owner.clone(),
+                        members: attributes.members.clone(),
                     },
                 ),
                 None => Resource::new(decision.resource_kind, decision.resource_id),

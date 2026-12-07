@@ -59,6 +59,7 @@ pub fn contracts() -> Vec<CommandContract> {
         who: CommandWho {
             roles: roles.iter().map(|role| role.to_string()).collect(),
             owner,
+            ..CommandWho::default()
         },
     };
     vec![
@@ -315,6 +316,7 @@ impl CommandAuthorizer for CedarCommandAuthorizer {
                     decision.resource_id,
                     aioverload_iam::resource::ResourceAttributes {
                         owner: attributes.owner.clone(),
+                        members: attributes.members.clone(),
                     },
                 ),
                 None => Resource::new(decision.resource_kind, decision.resource_id),
@@ -452,7 +454,12 @@ impl aioverload_events::command::OwnerResolver for ItemOwners {
                 )
                 .await?
                 .map(|item| vec![item.reporter_id]);
-            Ok(owner.map(|owner| aioverload_events::command::OwnerAttributes { owner }))
+            Ok(
+                owner.map(|owner| aioverload_events::command::OwnerAttributes {
+                    owner,
+                    members: Vec::new(),
+                }),
+            )
         })
     }
 }
@@ -482,7 +489,12 @@ impl aioverload_iam::resource::AttributeResolver for ItemOwners {
                 )
                 .await?
                 .map(|item| vec![item.reporter_id]);
-            Ok(owner.map(|owner| aioverload_iam::resource::ResourceAttributes { owner }))
+            Ok(
+                owner.map(|owner| aioverload_iam::resource::ResourceAttributes {
+                    owner,
+                    ..aioverload_iam::resource::ResourceAttributes::default()
+                }),
+            )
         })
     }
 }

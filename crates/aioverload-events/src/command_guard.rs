@@ -498,14 +498,15 @@ impl CommandGuard {
                     .await;
             }
         };
-        // 9. owner-gated contracts resolve the resource's owners from the
-        // owning service at decision time — never from client input. A
+        // 9. owner- and member-gated contracts resolve the resource's
+        // attributes — the owners and the members — from the owning
+        // service at decision time, never from client input. A
         // resolver that answers "unknown" denies uniformly; a failing
         // resolver fails closed. With no resolver registered the attributes
-        // stay absent and the owner arm of the policy cannot fire — the
+        // stay absent and neither gated arm of the policy can fire — the
         // org-admin arm, when the contract declares one, stays independent
         // of the resolver.
-        let attributes = if contract.who.owner {
+        let attributes = if contract.who.owner || contract.who.members {
             match &self.owners {
                 None => None,
                 Some(resolver) => {
@@ -1120,6 +1121,7 @@ mod tests {
                 roles: vec!["org-admin".to_string()],
                 self_resource: false,
                 owner: true,
+                members: false,
             },
         }
     }
@@ -1182,8 +1184,10 @@ mod tests {
         let admin = iam_principal(&["org-admin"]);
         let owner = iam_principal(&[]);
         let foreign = iam_principal(&[]);
-        let attributes =
-            |owners: Vec<Uuid>| aioverload_iam::resource::ResourceAttributes { owner: owners };
+        let attributes = |owners: Vec<Uuid>| aioverload_iam::resource::ResourceAttributes {
+            owner: owners,
+            ..aioverload_iam::resource::ResourceAttributes::default()
+        };
         async fn decide(
             authorizer: &aioverload_iam::authorizer::Authorizer,
             principal: &aioverload_iam::principal::Principal,
@@ -1356,7 +1360,10 @@ mod tests {
                 Ok(self
                     .owners
                     .clone()
-                    .map(|owner| crate::command::OwnerAttributes { owner }))
+                    .map(|owner| crate::command::OwnerAttributes {
+                        owner,
+                        members: Vec::new(),
+                    }))
             })
         }
     }
@@ -1374,6 +1381,7 @@ mod tests {
             who: CommandWho {
                 roles: vec!["org-admin".to_string()],
                 owner: true,
+                members: false,
             },
         }])
         .expect("the owner registry builds")
@@ -1490,7 +1498,10 @@ mod tests {
         assert_eq!(runs, 1, "the handler ran");
         assert_eq!(
             seen,
-            vec![Some(crate::command::OwnerAttributes { owner: owners })],
+            vec![Some(crate::command::OwnerAttributes {
+                owner: owners,
+                members: Vec::new(),
+            })],
             "the decision carried the resolved owners"
         );
     }

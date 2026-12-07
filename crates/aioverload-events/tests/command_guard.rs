@@ -617,6 +617,7 @@ impl CommandAuthorizer for IamCommandAuthorizer {
                     decision.resource_id,
                     aioverload_iam::resource::ResourceAttributes {
                         owner: attributes.owner.clone(),
+                        members: attributes.members.clone(),
                     },
                 ),
                 None => aioverload_iam::authorizer::Resource::new(
@@ -865,6 +866,7 @@ fn contracts(kind: &str) -> Vec<CommandContract> {
         who: CommandWho {
             roles: roles.iter().map(|role| role.to_string()).collect(),
             owner: false,
+            members: false,
         },
     };
     vec![
@@ -899,6 +901,7 @@ fn route_contracts_for(contracts: &[CommandContract]) -> Vec<aioverload_iam::gua
                 roles: contract.who.roles.clone(),
                 self_resource: false,
                 owner: contract.who.owner,
+                members: contract.who.members,
             },
         })
         .collect()
@@ -2161,6 +2164,7 @@ impl OwnerResolver for MapOwners {
                 .get(id)
                 .map(|owner| OwnerAttributes {
                     owner: owner.clone(),
+                    members: Vec::new(),
                 }))
         })
     }
@@ -2180,6 +2184,7 @@ fn ownership_contracts(kind: &str) -> Vec<CommandContract> {
         who: CommandWho {
             roles: vec!["org-admin".to_string()],
             owner: true,
+            members: false,
         },
     }]
 }

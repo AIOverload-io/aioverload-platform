@@ -876,6 +876,7 @@ fn launcher_guard(
                 roles: contract.who.roles.clone(),
                 self_resource: false,
                 owner: contract.who.owner,
+                ..aioverload_iam::guard::Who::default()
             },
         })
         .collect();

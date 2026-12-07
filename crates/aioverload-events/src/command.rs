@@ -243,17 +243,25 @@ pub fn payload_hash(bytes: &[u8]) -> String {
     hex
 }
 
+/// Whether a `who` flag is false — the additive vocabulary terms serialize
+/// only when a contract declares them, so the committed `commands.json`
+/// artifacts stay byte-identical until a route actually uses the arm.
+fn is_false(flag: &bool) -> bool {
+    !*flag
+}
+
 /// Who a command is for, as the authorization decision consumes it — the
 /// command twin of the HTTP `Who`: the roles that grant access (any of them
-/// suffices), and whether the resource's owners may act. An empty `who`
-/// means any verified publisher may send the command — the transport ACL
-/// and the proof already confine and authenticate the publisher.
+/// suffices), and whether the resource's owners or members may act. An
+/// empty `who` means any verified publisher may send the command — the
+/// transport ACL and the proof already confine and authenticate the
+/// publisher.
 ///
 /// Roles are resolved by the publisher's identity provider at proof time;
 /// they never ride the proof itself, and they are never delegated — a
 /// role-gated command is for direct human administration through channels
-/// that load fresh roles, not for service-to-service traffic. Owners are
-/// resolved fresh at decision time by the owning service's
+/// that load fresh roles, not for service-to-service traffic. Owners and
+/// members are resolved fresh at decision time by the owning service's
 /// [`OwnerResolver`], never from client input; a delegated agent evaluates
 /// on behalf of its delegator, so the owner compared is the delegator
 /// (ADR-0012).
@@ -267,6 +275,12 @@ pub struct CommandWho {
     /// environment's creator. Never derived from client input.
     #[serde(default)]
     pub owner: bool,
+    /// Whether the resource members may act: the principals the owning
+    /// service's [`OwnerResolver`] names as the resource's members beside
+    /// its owners, e.g. a project's members. Never derived from client
+    /// input; an absent member set can only deny (ADR-0029).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub members: bool,
 }
 
 /// The action/resource/who contract of one command, versioned with its
@@ -643,22 +657,29 @@ pub trait DelegationSource: Send + Sync {
     ) -> BoxFuture<'a, SharedResult<Option<CommandDelegation>>>;
 }
 
-/// The owners of a resource, as the owning service resolved them at
-/// decision time — the command twin of IAM's `ResourceAttributes`.
+/// The attributes of a command's target resource, as the owning service
+/// resolved them at decision time — the command twin of IAM's
+/// `ResourceAttributes`: the owners with intrinsic access, and the
+/// members the owning service granted access beside them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OwnerAttributes {
     /// The principal ids that own the resource.
     pub owner: Vec<Uuid>,
+    /// The principal ids the owning service names as the resource's
+    /// members beside its owners — empty until the owning service grows
+    /// its member resolution, and an empty set can only deny.
+    pub members: Vec<Uuid>,
 }
 
-/// Resolves the owners of a command's target resource, fresh at decision
-/// time — the consumer-side port to the owning service's own data (its
-/// environment store, its run registry), never to client input. The
-/// production implementation mirrors IAM's `AttributeResolver` over the
-/// service's store; the guard calls it per decision on `who.owner`
-/// contracts, so ownership changes bite on the very next command.
+/// Resolves the attributes of a command's target resource — the owners and
+/// the members — fresh at decision time: the consumer-side port to the
+/// owning service's own data (its environment store, its run registry),
+/// never to client input. The production implementation mirrors IAM's
+/// `AttributeResolver` over the service's store; the guard calls it per
+/// decision on `who.owner` and `who.members` contracts, so ownership and
+/// membership changes bite on the very next command.
 pub trait OwnerResolver: Send + Sync {
-    /// Resolves the owners of the resource `kind`/`id` (the contract's
+    /// Resolves the attributes of the resource `kind`/`id` (the contract's
     /// resource kind and the subject's resource id).
     ///
     /// `Ok(None)` means the resource is unknown to the owning service.
@@ -690,10 +711,11 @@ pub struct CommandDecision<'a> {
     pub resource_id: &'a str,
     /// The concrete command subject.
     pub subject: &'a Subject,
-    /// The owners the [`OwnerResolver`] produced for this decision, on
-    /// `who.owner` contracts with a resolver registered; `None` otherwise —
-    /// and a Cedar `resource.owner` clause over an absent attribute fails
-    /// closed, so the owner arm can never fire without them.
+    /// The attributes the [`OwnerResolver`] produced for this decision —
+    /// the owners and the members — on `who.owner` and `who.members`
+    /// contracts with a resolver registered; `None` otherwise — and a
+    /// Cedar `resource.owner` / `resource.members` clause over an absent
+    /// attribute fails closed, so neither arm can ever fire without them.
     pub attributes: Option<&'a OwnerAttributes>,
 }
 
@@ -1217,10 +1239,65 @@ mod tests {
         let who: CommandWho = serde_json::from_str(r#"{"roles":["org-admin"]}"#)?;
         assert_eq!(who.roles, vec!["org-admin".to_string()]);
         assert!(!who.owner);
+        assert!(!who.members);
         let who: CommandWho = serde_json::from_str(r#"{}"#)?;
         assert_eq!(who, CommandWho::default());
         let who: CommandWho = serde_json::from_str(r#"{"roles":["org-admin"],"owner":true}"#)?;
         assert!(who.owner);
+        Ok(())
+    }
+
+    #[test]
+    fn who_round_trips_with_and_without_the_members_field() -> SharedResult<()> {
+        // The committed commands.json shape — every who-object written
+        // before the members arm existed — parses identically: absent
+        // means false.
+        let who: CommandWho = serde_json::from_str(r#"{"roles":["org-admin"],"owner":true}"#)?;
+        assert!(who.owner);
+        assert!(!who.members);
+        assert_eq!(
+            who,
+            CommandWho {
+                roles: vec!["org-admin".to_string()],
+                owner: true,
+                members: false,
+            }
+        );
+
+        // A who-object declaring the arm parses and round-trips.
+        let who: CommandWho = serde_json::from_str(r#"{"roles":[],"owner":true,"members":true}"#)?;
+        assert!(who.members);
+        let json = serde_json::to_value(&who)?;
+        assert_eq!(json["members"], true, "a declared arm serializes");
+        assert_eq!(
+            serde_json::from_value::<CommandWho>(json)?,
+            who,
+            "the members arm round-trips"
+        );
+
+        // An undeclared arm stays out of the serialized shape: the
+        // committed contracts are byte-identical until a command uses it.
+        let json = serde_json::to_value(&CommandWho {
+            roles: Vec::new(),
+            owner: false,
+            members: false,
+        })?;
+        assert!(
+            json.as_object()
+                .expect("the who object")
+                .get("members")
+                .is_none(),
+            "an unset members arm serializes to nothing: {json}"
+        );
+        let json = serde_json::to_value(&CommandWho {
+            roles: Vec::new(),
+            owner: true,
+            members: false,
+        })?;
+        assert!(
+            json.get("members").is_none(),
+            "members false stays absent beside a declared owner: {json}"
+        );
         Ok(())
     }
 
