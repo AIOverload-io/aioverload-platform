@@ -605,6 +605,873 @@
           }
         }
       }
+    },
+    "/v0/projects": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Lists the projects the caller may see (ADR-0029 §4/§8): the guard's\ncontract is signed-in; the rows are SQL-scoped to the caller's own and\nmember projects, the org-admin caller unfiltered — a row filter, never\na denial.",
+        "operationId": "list_projects",
+        "responses": {
+          "200": {
+            "description": "The caller's visible projects, oldest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Project"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.projects.list",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Project",
+            "selector": {
+              "from": "literal",
+              "id": "all"
+            }
+          },
+          "who": {
+            "roles": [],
+            "self_resource": false
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Creates a project (ADR-0029 §4/§8). The guard's Cedar contract is\nsigned-in (a to-be-created resource has no resolvable id, so no\nattribute arm could fire); the human-only rule — agents never\nself-organize — is the ops-layer predicate beside it, with audited\ndenials, shared with the NATS face. The id is caller-supplied or v7;\na create with an id that already exists replays the standing row.",
+        "operationId": "create_project",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateProjectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The project already stood — the create replays it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The project was created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard, or the caller is not a human",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.projects.create",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Project",
+            "selector": {
+              "from": "literal",
+              "id": "new"
+            }
+          },
+          "who": {
+            "roles": [],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/projects/{id}": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Reads one project with its members and repository references.",
+        "operationId": "read_project",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The project detail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard (an unknown project denies too — fail closed)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.projects.get",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Project",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true,
+            "members": true
+          }
+        }
+      }
+    },
+    "/v0/projects/{id}/archive": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Archives a project (ADR-0029 §8): atomic first-writer-wins on the\ncurrent status — a re-run of the settled archive replays. Archived\nprojects refuse item-level creates, assignment and decide-starts\n(M4); the project faces themselves stay open.",
+        "operationId": "archive_project",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The project was archived (or already stood archived — a replay)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The project changed concurrently",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.projects.archive",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Project",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/projects/{id}/edit": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Edits a project's metadata (ADR-0029 §8): first-writer-wins on the\n`updated_at` version the caller saw — a lost race with the same content\nreplays, with different content conflicts. The optional owner transfer\nis org-admin only; the owner (or a member — denied, members do not\nmanage) cannot hand the project over.",
+        "operationId": "edit_project",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EditProjectRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The project was edited (or the same edit already stood — a replay)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard, or a non-admin owner transfer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The project changed concurrently",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.projects.edit",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Project",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/projects/{id}/items": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Lists the items filed under a project (ADR-0029 §8), oldest first.",
+        "operationId": "list_project_items",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The project's items, oldest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/WorkItem"
+                  }
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.projects.items",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Project",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true,
+            "members": true
+          }
+        }
+      }
+    },
+    "/v0/projects/{id}/members": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Adds a project member (ADR-0029 §8): idempotent by the composite\nprimary key — the first writer's row wins, a replayed add answers the\nstanding detail unchanged.",
+        "operationId": "add_project_member",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddProjectMemberRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The membership already stood — the add replays",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectDetail"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The member was added",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.projects.members_add",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Project",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/projects/{id}/members/remove": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Removes a project member (ADR-0029 §8): absent-tolerant — a re-run\nreplays the standing detail.",
+        "operationId": "remove_project_member",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoveProjectMemberRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The member was removed (or already stood removed — a replay)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.projects.members_remove",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Project",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/projects/{id}/repositories": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Registers a project's repository reference (ADR-0029 §3/§8): the key\nis shape-validated (the connector's own slug rule), never validated\nagainst the connector — drift fails closed at effect time.",
+        "operationId": "add_project_repository",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddProjectRepositoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The reference already stood — the registration replays",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectDetail"
+                }
+              }
+            }
+          },
+          "201": {
+            "description": "The repository reference was registered",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectDetail"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The catalog key is not a valid slug",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.projects.repositories_add",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Project",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/projects/{id}/repositories/remove": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Removes a project's repository reference (ADR-0029 §8):\nabsent-tolerant — a re-run replays the standing detail.",
+        "operationId": "remove_project_repository",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoveProjectRepositoryRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The reference was removed (or already stood removed — a replay)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.projects.repositories_remove",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Project",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
+    "/v0/projects/{id}/restore": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Restores an archived project (ADR-0029 §8) — archive is reversible.",
+        "operationId": "restore_project",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The project id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The project was restored (or already stood active — a replay)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectDetail"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Denied by the guard",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The project changed concurrently",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "workitems.projects.restore",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Project",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
     }
   },
   "components": {
@@ -649,6 +1516,52 @@
             "type": "string",
             "format": "uuid",
             "description": "The item it belongs to."
+          }
+        }
+      },
+      "AddProjectMemberRequest": {
+        "type": "object",
+        "description": "`POST /v0/projects/{id}/members` — add a project member. Idempotent by\nthe composite primary key: the first writer's row wins, a replayed add\nreturns the existing row unchanged.",
+        "required": [
+          "principal_id"
+        ],
+        "properties": {
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The principal to add — a human or an agent principal."
+          }
+        }
+      },
+      "AddProjectRepositoryRequest": {
+        "type": "object",
+        "description": "`POST /v0/projects/{id}/repositories` — register a project's repository\nreference (the business axis, ADR-0029 §3). The key is shape-validated\n(the connector's own slug rule) but never validated against the\nconnector: drift fails closed at effect time. Idempotent by\n`(project, key)`.",
+        "required": [
+          "key",
+          "provider"
+        ],
+        "properties": {
+          "external_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `owner/repo` display reference — never authoritative."
+          },
+          "key": {
+            "type": "string",
+            "description": "The opaque catalog key — the single join point with the connector's\nprovider catalog (SAME key space)."
+          },
+          "provider": {
+            "type": "string",
+            "description": "The provider tag — the connector segment on the action wire."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The display URL."
           }
         }
       },
@@ -721,6 +1634,31 @@
           }
         }
       },
+      "CreateProjectRequest": {
+        "type": "object",
+        "description": "`POST /v0/projects` — create a project. The create is human-only\n(agents never self-organize, ADR-0029 §4) — the ops-layer predicate\nwith audited denials, beside the Cedar signed-in contract.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "The display description."
+          },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The project id, when the caller supplies one (the NATS face's\nsubject id, for idempotence); generated when absent. A create with\nan id that already exists replays the existing row."
+          },
+          "name": {
+            "type": "string",
+            "description": "The display name (display only — names are not unique)."
+          }
+        }
+      },
       "CurrentPr": {
         "type": "object",
         "description": "The provider-neutral pull-request reference of a completed\nimplementation attempt (ADR-0026 §6): an opaque provider tag, the URL\nand the provider's own reference — workitems never interprets them.",
@@ -786,6 +1724,37 @@
           "title": {
             "type": "string",
             "description": "The title."
+          }
+        }
+      },
+      "EditProjectRequest": {
+        "type": "object",
+        "description": "`POST /v0/projects/{id}/edit` — edit a project's mutable metadata,\nfirst-writer-wins on the version the caller saw: only the writer\nholding the row's current `updated_at` wins; a lost race with the same\ncontent replays, with different content conflicts. The optional owner\ntransfer is org-admin only (ADR-0029 §8).",
+        "required": [
+          "name",
+          "expected_updated_at"
+        ],
+        "properties": {
+          "description": {
+            "type": "string",
+            "description": "The display description."
+          },
+          "expected_updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The `updated_at` version the caller saw — the first-writer-wins\nguard."
+          },
+          "name": {
+            "type": "string",
+            "description": "The display name."
+          },
+          "owner_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The new owner, when transferring ownership — an org-admin-only\nchange (audited denial otherwise); `None` leaves the owner\nuntouched."
           }
         }
       },
@@ -1052,6 +2021,291 @@
           }
         }
       },
+      "Project": {
+        "type": "object",
+        "description": "One project (ADR-0029 §2): the aggregate root — display metadata, the\nowner and the status machine. The stable identity is the id; names are\nNOT unique (display only).",
+        "required": [
+          "id",
+          "name",
+          "description",
+          "owner_id",
+          "status",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the project was created."
+          },
+          "description": {
+            "type": "string",
+            "description": "The display description."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The project id — caller-supplied or `Uuid::now_v7()` at the ops\nlayer (the item pattern); the DB never generates ids."
+          },
+          "name": {
+            "type": "string",
+            "description": "The display name."
+          },
+          "owner_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The owner (an iam principal, no FK — cross-service, like\n`reporter_id`). Rides the `owner` attribute arm; never duplicated\ninto the member rows."
+          },
+          "status": {
+            "type": "string",
+            "description": "The status: `active` or `archived` — archive is reversible,\ndeletion does not exist in v1."
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the project was last updated — the edit face's\nfirst-writer-wins version."
+          }
+        }
+      },
+      "ProjectCreated": {
+        "type": "object",
+        "description": "`workitems.v0.project.created` — a project was created (ADR-0029 §9).\nBest-effort like every lifecycle event; the DB stays the truth.",
+        "required": [
+          "project_id",
+          "owner_id"
+        ],
+        "properties": {
+          "owner_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The owner."
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The project id (the correlation root)."
+          }
+        }
+      },
+      "ProjectDetail": {
+        "type": "object",
+        "description": "The project detail (ADR-0029 §8): the project, its members and its\nrepository references — the reply shape of the project read and of\nevery project mutation, on both faces.",
+        "required": [
+          "project",
+          "members",
+          "repositories"
+        ],
+        "properties": {
+          "members": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectMember"
+            },
+            "description": "Its members, oldest first — the owner never among them (the owner\narm rides the attributes, §2)."
+          },
+          "project": {
+            "$ref": "#/components/schemas/Project",
+            "description": "The project."
+          },
+          "repositories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectRepository"
+            },
+            "description": "Its repository references, oldest first."
+          }
+        }
+      },
+      "ProjectMember": {
+        "type": "object",
+        "description": "One project membership row (ADR-0029 §2): idempotent by\n`(project_id, principal_id)`, no role column in v1. A member may be a\nhuman or an agent principal (attribution/visibility only — membership\nnever substitutes for a delegation).",
+        "required": [
+          "project_id",
+          "principal_id",
+          "added_by",
+          "created_at"
+        ],
+        "properties": {
+          "added_by": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Who added the member — the first writer; a replayed add never\nmoves it."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the membership was created."
+          },
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The member principal."
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The project."
+          }
+        }
+      },
+      "ProjectMemberAdded": {
+        "type": "object",
+        "description": "`workitems.v0.project_member.added` — a principal joined a project\n(ADR-0029 §9).",
+        "required": [
+          "project_id",
+          "principal_id"
+        ],
+        "properties": {
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The member principal."
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The project id (the correlation root)."
+          }
+        }
+      },
+      "ProjectMemberRemoved": {
+        "type": "object",
+        "description": "`workitems.v0.project_member.removed` — a principal left a project\n(ADR-0029 §9).",
+        "required": [
+          "project_id",
+          "principal_id"
+        ],
+        "properties": {
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The member principal."
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The project id (the correlation root)."
+          }
+        }
+      },
+      "ProjectRepository": {
+        "type": "object",
+        "description": "One project repository reference (ADR-0029 §3): the business axis —\nwhich repositories belong to which project. The opaque key is the\nsingle join point with the connector's provider catalog; the reference\nfields are display only, never authoritative, never used for calls.",
+        "required": [
+          "project_id",
+          "key",
+          "provider",
+          "added_by",
+          "created_at"
+        ],
+        "properties": {
+          "added_by": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Who registered the reference — the first writer; a replayed\nregistration never moves it."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the reference was registered."
+          },
+          "external_ref": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The `owner/repo` display reference."
+          },
+          "key": {
+            "type": "string",
+            "description": "The opaque catalog key — project-scoped, the SAME key space as the\nconnector catalog, shape-validated at registration (a non-empty\nslug without `/` or whitespace)."
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The project."
+          },
+          "provider": {
+            "type": "string",
+            "description": "The provider tag — the connector segment on the action wire\n(the v1 provider axis; provider-neutral, like every committed\ncontract)."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The display URL."
+          }
+        }
+      },
+      "ProjectRepositoryRegistered": {
+        "type": "object",
+        "description": "`workitems.v0.project_repository.registered` — a repository reference\nwas registered on a project (ADR-0029 §9).",
+        "required": [
+          "project_id",
+          "key",
+          "provider"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The opaque catalog key — the single join point with the connector's\nprovider catalog."
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The project id (the correlation root)."
+          },
+          "provider": {
+            "type": "string",
+            "description": "The provider tag."
+          }
+        }
+      },
+      "ProjectRepositoryRemoved": {
+        "type": "object",
+        "description": "`workitems.v0.project_repository.removed` — a repository reference was\nremoved from a project (ADR-0029 §9).",
+        "required": [
+          "project_id",
+          "key"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The opaque catalog key the reference carried."
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The project id (the correlation root)."
+          }
+        }
+      },
+      "ProjectStatusChanged": {
+        "type": "object",
+        "description": "`workitems.v0.project.status_changed` — a project was archived or\nrestored (ADR-0029 §9).",
+        "required": [
+          "project_id",
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "The previous status."
+          },
+          "project_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The project id (the correlation root)."
+          },
+          "to": {
+            "type": "string",
+            "description": "The new status."
+          }
+        }
+      },
       "Proposal": {
         "type": "object",
         "description": "An agent proposal: the structured result of one analysis.",
@@ -1199,6 +2453,33 @@
             "type": "string",
             "format": "uuid",
             "description": "The item the proposal is for."
+          }
+        }
+      },
+      "RemoveProjectMemberRequest": {
+        "type": "object",
+        "description": "`POST /v0/projects/{id}/members/remove` — remove a project member;\nabsent-tolerant (a re-run replays).",
+        "required": [
+          "principal_id"
+        ],
+        "properties": {
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The principal to remove."
+          }
+        }
+      },
+      "RemoveProjectRepositoryRequest": {
+        "type": "object",
+        "description": "`POST /v0/projects/{id}/repositories/remove` — remove a project's\nrepository reference; absent-tolerant (a re-run replays). The reference\nrow is a business fact — removing it is the only local change there is\n(no v1 synchronization with the provider).",
+        "required": [
+          "key"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "description": "The opaque catalog key of the reference to remove."
           }
         }
       },
@@ -1398,6 +2679,10 @@
     {
       "name": "items",
       "description": "Create, read, edit, assign, decide and transition work items"
+    },
+    {
+      "name": "projects",
+      "description": "Create, list, read and edit projects; manage membership and repository references (ADR-0029)"
     }
   ]
 }

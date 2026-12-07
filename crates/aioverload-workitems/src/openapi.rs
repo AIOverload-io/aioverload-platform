@@ -47,6 +47,17 @@ pub const BASELINE_PATH: &str = "contracts/openapi.json";
         http::assign_item,
         http::decide_item,
         http::transition_item,
+        http::create_project,
+        http::list_projects,
+        http::read_project,
+        http::list_project_items,
+        http::edit_project,
+        http::archive_project,
+        http::restore_project,
+        http::add_project_member,
+        http::remove_project_member,
+        http::add_project_repository,
+        http::remove_project_repository,
     ),
     components(schemas(
         crate::contracts::WorkItem,
@@ -68,11 +79,28 @@ pub const BASELINE_PATH: &str = "contracts/openapi.json";
         crate::contracts::ItemStatusChanged,
         crate::contracts::ProposalRecorded,
         crate::contracts::ImplementationRecorded,
+        crate::contracts::Project,
+        crate::contracts::ProjectMember,
+        crate::contracts::ProjectRepository,
+        crate::contracts::CreateProjectRequest,
+        crate::contracts::EditProjectRequest,
+        crate::contracts::AddProjectMemberRequest,
+        crate::contracts::RemoveProjectMemberRequest,
+        crate::contracts::AddProjectRepositoryRequest,
+        crate::contracts::RemoveProjectRepositoryRequest,
+        crate::contracts::ProjectCreated,
+        crate::contracts::ProjectStatusChanged,
+        crate::contracts::ProjectMemberAdded,
+        crate::contracts::ProjectMemberRemoved,
+        crate::contracts::ProjectRepositoryRegistered,
+        crate::contracts::ProjectRepositoryRemoved,
         http::ItemDetail,
+        http::ProjectDetail,
         http::ErrorDto,
     )),
     tags(
         (name = "items", description = "Create, read, edit, assign, decide and transition work items"),
+        (name = "projects", description = "Create, list, read and edit projects; manage membership and repository references (ADR-0029)"),
     )
 )]
 pub struct ApiDoc;
@@ -185,6 +213,41 @@ pub fn check() -> SharedResult<()> {
             "/v0/items/{id}/transition",
             "workitems.items.transition",
         ),
+        ("POST", "/v0/projects", "workitems.projects.create"),
+        ("GET", "/v0/projects", "workitems.projects.list"),
+        ("GET", "/v0/projects/{id}", "workitems.projects.get"),
+        ("GET", "/v0/projects/{id}/items", "workitems.projects.items"),
+        ("POST", "/v0/projects/{id}/edit", "workitems.projects.edit"),
+        (
+            "POST",
+            "/v0/projects/{id}/archive",
+            "workitems.projects.archive",
+        ),
+        (
+            "POST",
+            "/v0/projects/{id}/restore",
+            "workitems.projects.restore",
+        ),
+        (
+            "POST",
+            "/v0/projects/{id}/members",
+            "workitems.projects.members_add",
+        ),
+        (
+            "POST",
+            "/v0/projects/{id}/members/remove",
+            "workitems.projects.members_remove",
+        ),
+        (
+            "POST",
+            "/v0/projects/{id}/repositories",
+            "workitems.projects.repositories_add",
+        ),
+        (
+            "POST",
+            "/v0/projects/{id}/repositories/remove",
+            "workitems.projects.repositories_remove",
+        ),
     ];
     if contracts.len() != expected.len() {
         return Err(format!(
@@ -235,7 +298,7 @@ mod tests {
     #[test]
     fn every_route_declares_a_complete_contract() -> SharedResult<()> {
         let contracts = contracts()?;
-        assert_eq!(contracts.len(), 7, "the seven v0 item routes");
+        assert_eq!(contracts.len(), 18, "the eighteen v0 routes");
         for contract in &contracts {
             assert!(!contract.action.is_empty(), "{:?}", contract.route_name());
             assert!(!contract.resource.kind.is_empty());
@@ -277,6 +340,46 @@ mod tests {
             "workitems.items.transition",
         ] {
             assert!(find(gated).who.owner, "{gated} gates on the owner");
+        }
+        // the project routes (ADR-0029 §8): the create/list collections
+        // stay armless (signed-in; the list scopes rows in SQL), the
+        // per-project reads gate on owner ∨ members ∨ org-admin, the
+        // mutations on owner ∨ org-admin — the members arm is LIVE from
+        // M3, exactly as the ADR's matrix declares
+        assert_eq!(find("workitems.projects.get").resource.kind, "Project");
+        for armless in ["workitems.projects.create", "workitems.projects.list"] {
+            assert!(!find(armless).who.owner, "{armless} carries no owner arm");
+            assert!(
+                !find(armless).who.members,
+                "{armless} carries no members arm"
+            );
+            assert!(
+                find(armless).who.roles.is_empty(),
+                "{armless} carries no roles"
+            );
+        }
+        for members_gated in ["workitems.projects.get", "workitems.projects.items"] {
+            let who = &find(members_gated).who;
+            assert!(who.owner, "{members_gated} gates on the owner");
+            assert!(who.members, "{members_gated} gates on the members");
+            assert_eq!(who.roles, vec!["org-admin".to_string()]);
+        }
+        for owner_gated in [
+            "workitems.projects.edit",
+            "workitems.projects.archive",
+            "workitems.projects.restore",
+            "workitems.projects.members_add",
+            "workitems.projects.members_remove",
+            "workitems.projects.repositories_add",
+            "workitems.projects.repositories_remove",
+        ] {
+            let who = &find(owner_gated).who;
+            assert!(who.owner, "{owner_gated} gates on the owner");
+            assert!(
+                !who.members,
+                "{owner_gated} carries no members arm — members do not manage"
+            );
+            assert_eq!(who.roles, vec!["org-admin".to_string()]);
         }
     }
 

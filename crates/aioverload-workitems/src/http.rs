@@ -1,5 +1,7 @@
-//! The HTTP face of the workitems service (ADR-0013, ADR-0025 §9): item
-//! create/get/edit/reparent/assign/decide/transition, every route guarded
+//! The HTTP face of the workitems service (ADR-0013, ADR-0025 §9,
+//! ADR-0029 §8): item create/get/edit/reparent/assign/decide/transition
+//! and the project create/list/read/items/edit/archive/restore plus
+//! membership and repository-reference routes — every route guarded
 //! deny-by-default with its action/resource contract committed in the
 //! OpenAPI document. The handlers are thin adapters over
 //! [`crate::ops::Ops`], the operation layer both faces share.
@@ -13,6 +15,17 @@
 //! | `POST` | `/v0/items/{id}/assign` | `assign_item` | `workitems.items.assign` |
 //! | `POST` | `/v0/items/{id}/decide` | `decide_item` | `workitems.items.decide` |
 //! | `POST` | `/v0/items/{id}/transition` | `transition_item` | `workitems.items.transition` |
+//! | `POST` | `/v0/projects` | `create_project` | `workitems.projects.create` |
+//! | `GET`  | `/v0/projects` | `list_projects` | `workitems.projects.list` |
+//! | `GET`  | `/v0/projects/{id}` | `read_project` | `workitems.projects.get` |
+//! | `GET`  | `/v0/projects/{id}/items` | `list_project_items` | `workitems.projects.items` |
+//! | `POST` | `/v0/projects/{id}/edit` | `edit_project` | `workitems.projects.edit` |
+//! | `POST` | `/v0/projects/{id}/archive` | `archive_project` | `workitems.projects.archive` |
+//! | `POST` | `/v0/projects/{id}/restore` | `restore_project` | `workitems.projects.restore` |
+//! | `POST` | `/v0/projects/{id}/members` | `add_project_member` | `workitems.projects.members_add` |
+//! | `POST` | `/v0/projects/{id}/members/remove` | `remove_project_member` | `workitems.projects.members_remove` |
+//! | `POST` | `/v0/projects/{id}/repositories` | `add_project_repository` | `workitems.projects.repositories_add` |
+//! | `POST` | `/v0/projects/{id}/repositories/remove` | `remove_project_repository` | `workitems.projects.repositories_remove` |
 
 use std::sync::Arc;
 
@@ -28,8 +41,11 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::contracts::{
-    Activity, AssignItemRequest, CreateItemRequest, DecideRequest, EditItemRequest,
-    ImplementationAttempt, Proposal, ReparentRequest, TransitionRequest, WorkItem,
+    Activity, AddProjectMemberRequest, AddProjectRepositoryRequest, AssignItemRequest,
+    CreateItemRequest, CreateProjectRequest, DecideRequest, EditItemRequest, EditProjectRequest,
+    ImplementationAttempt, Project, ProjectMember, ProjectRepository, Proposal,
+    RemoveProjectMemberRequest, RemoveProjectRepositoryRequest, ReparentRequest, TransitionRequest,
+    WorkItem,
 };
 use crate::guard::{GuardState, guard_middleware};
 use crate::ops::{OpError, Ops};
@@ -100,6 +116,20 @@ pub struct ItemDetail {
     /// Its implementation attempts — visible from decide time, the PR
     /// fields null while in flight.
     pub attempts: Vec<ImplementationAttempt>,
+}
+
+/// The project detail (ADR-0029 §8): the project, its members and its
+/// repository references — the reply shape of the project read and of
+/// every project mutation, on both faces.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct ProjectDetail {
+    /// The project.
+    pub project: Project,
+    /// Its members, oldest first — the owner never among them (the owner
+    /// arm rides the attributes, §2).
+    pub members: Vec<ProjectMember>,
+    /// Its repository references, oldest first.
+    pub repositories: Vec<ProjectRepository>,
 }
 
 /// Creates a work item.
@@ -380,6 +410,470 @@ async fn transition_item(
     Ok(Json(item))
 }
 
+/// Creates a project (ADR-0029 §4/§8). The guard's Cedar contract is
+/// signed-in (a to-be-created resource has no resolvable id, so no
+/// attribute arm could fire); the human-only rule — agents never
+/// self-organize — is the ops-layer predicate beside it, with audited
+/// denials, shared with the NATS face. The id is caller-supplied or v7;
+/// a create with an id that already exists replays the standing row.
+#[utoipa::path(
+    post,
+    path = "/v0/projects",
+    operation_id = "create_project",
+    tag = "projects",
+    request_body = CreateProjectRequest,
+    responses(
+        (status = 200, description = "The project already stood — the create replays it", body = Project),
+        (status = 201, description = "The project was created", body = Project),
+        (status = 403, description = "Denied by the guard, or the caller is not a human", body = ErrorDto),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "workitems.projects.create",
+            "access": "signed_in",
+            "resource": {"kind": "Project", "selector": {"from": "literal", "id": "new"}},
+            "who": {"roles": [], "self_resource": false}
+        }))
+    )
+)]
+async fn create_project(
+    State(state): State<Arc<AppState>>,
+    Authenticated(caller): Authenticated,
+    Json(request): Json<CreateProjectRequest>,
+) -> Result<Response, ApiError> {
+    // the human-only rule (ADR-0029 §4) lives in the ops layer, shared
+    // with the NATS face and audited there; the handler threads the
+    // verified principal's kind and delegation state through
+    let (project, created) = state
+        .ops
+        .create_project(
+            &request,
+            caller.id,
+            caller.kind,
+            caller.on_behalf_of.is_some(),
+        )
+        .await
+        .map_err(ApiError::from)?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(project)).into_response())
+}
+
+/// Lists the projects the caller may see (ADR-0029 §4/§8): the guard's
+/// contract is signed-in; the rows are SQL-scoped to the caller's own and
+/// member projects, the org-admin caller unfiltered — a row filter, never
+/// a denial.
+#[utoipa::path(
+    get,
+    path = "/v0/projects",
+    operation_id = "list_projects",
+    tag = "projects",
+    responses(
+        (status = 200, description = "The caller's visible projects, oldest first", body = [Project]),
+        (status = 403, description = "Denied by the guard", body = ErrorDto),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "workitems.projects.list",
+            "access": "signed_in",
+            "resource": {"kind": "Project", "selector": {"from": "literal", "id": "all"}},
+            "who": {"roles": [], "self_resource": false}
+        }))
+    )
+)]
+async fn list_projects(
+    State(state): State<Arc<AppState>>,
+    Authenticated(caller): Authenticated,
+) -> Result<Json<Vec<Project>>, ApiError> {
+    // the org-admin narrowing reads the guard-verified roles — the
+    // iam-server admin-vs-caller pattern; the SQL scopes the rows
+    let projects = state
+        .ops
+        .list_projects(caller.id, caller.roles.contains("org-admin"))
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(projects))
+}
+
+/// Reads one project with its members and repository references.
+#[utoipa::path(
+    get,
+    path = "/v0/projects/{id}",
+    operation_id = "read_project",
+    tag = "projects",
+    params(("id" = Uuid, Path, description = "The project id")),
+    responses(
+        (status = 200, description = "The project detail", body = ProjectDetail),
+        (status = 403, description = "Denied by the guard (an unknown project denies too — fail closed)", body = ErrorDto),
+        (status = 404, description = "No such project", body = ErrorDto),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "workitems.projects.get",
+            "access": "signed_in",
+            "resource": {"kind": "Project", "selector": {"from": "path_param", "name": "id"}},
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true, "members": true}
+        }))
+    )
+)]
+async fn read_project(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ProjectDetail>, ApiError> {
+    let (project, members, repositories) =
+        state.ops.get_project(id).await.map_err(ApiError::from)?;
+    Ok(Json(ProjectDetail {
+        project,
+        members,
+        repositories,
+    }))
+}
+
+/// Lists the items filed under a project (ADR-0029 §8), oldest first.
+#[utoipa::path(
+    get,
+    path = "/v0/projects/{id}/items",
+    operation_id = "list_project_items",
+    tag = "projects",
+    params(("id" = Uuid, Path, description = "The project id")),
+    responses(
+        (status = 200, description = "The project's items, oldest first", body = [WorkItem]),
+        (status = 403, description = "Denied by the guard", body = ErrorDto),
+        (status = 404, description = "No such project", body = ErrorDto),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "workitems.projects.items",
+            "access": "signed_in",
+            "resource": {"kind": "Project", "selector": {"from": "path_param", "name": "id"}},
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true, "members": true}
+        }))
+    )
+)]
+async fn list_project_items(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Vec<WorkItem>>, ApiError> {
+    let items = state.ops.project_items(id).await.map_err(ApiError::from)?;
+    Ok(Json(items))
+}
+
+/// Edits a project's metadata (ADR-0029 §8): first-writer-wins on the
+/// `updated_at` version the caller saw — a lost race with the same content
+/// replays, with different content conflicts. The optional owner transfer
+/// is org-admin only; the owner (or a member — denied, members do not
+/// manage) cannot hand the project over.
+#[utoipa::path(
+    post,
+    path = "/v0/projects/{id}/edit",
+    operation_id = "edit_project",
+    tag = "projects",
+    params(("id" = Uuid, Path, description = "The project id")),
+    request_body = EditProjectRequest,
+    responses(
+        (status = 200, description = "The project was edited (or the same edit already stood — a replay)", body = ProjectDetail),
+        (status = 403, description = "Denied by the guard, or a non-admin owner transfer", body = ErrorDto),
+        (status = 404, description = "No such project", body = ErrorDto),
+        (status = 409, description = "The project changed concurrently", body = ErrorDto),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "workitems.projects.edit",
+            "access": "signed_in",
+            "resource": {"kind": "Project", "selector": {"from": "path_param", "name": "id"}},
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+        }))
+    )
+)]
+async fn edit_project(
+    State(state): State<Arc<AppState>>,
+    Authenticated(caller): Authenticated,
+    Path(id): Path<Uuid>,
+    Json(request): Json<EditProjectRequest>,
+) -> Result<Json<ProjectDetail>, ApiError> {
+    // the org-admin-only owner transfer narrows on the guard-verified
+    // roles, in the ops layer — audited denial, identical on both faces
+    let (project, members, repositories) = state
+        .ops
+        .edit_project(id, &request, caller.id, caller.roles.contains("org-admin"))
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(ProjectDetail {
+        project,
+        members,
+        repositories,
+    }))
+}
+
+/// Archives a project (ADR-0029 §8): atomic first-writer-wins on the
+/// current status — a re-run of the settled archive replays. Archived
+/// projects refuse item-level creates, assignment and decide-starts
+/// (M4); the project faces themselves stay open.
+#[utoipa::path(
+    post,
+    path = "/v0/projects/{id}/archive",
+    operation_id = "archive_project",
+    tag = "projects",
+    params(("id" = Uuid, Path, description = "The project id")),
+    responses(
+        (status = 200, description = "The project was archived (or already stood archived — a replay)", body = ProjectDetail),
+        (status = 403, description = "Denied by the guard", body = ErrorDto),
+        (status = 404, description = "No such project", body = ErrorDto),
+        (status = 409, description = "The project changed concurrently", body = ErrorDto),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "workitems.projects.archive",
+            "access": "signed_in",
+            "resource": {"kind": "Project", "selector": {"from": "path_param", "name": "id"}},
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+        }))
+    )
+)]
+async fn archive_project(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ProjectDetail>, ApiError> {
+    let (project, members, repositories) = state
+        .ops
+        .archive_project(id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(ProjectDetail {
+        project,
+        members,
+        repositories,
+    }))
+}
+
+/// Restores an archived project (ADR-0029 §8) — archive is reversible.
+#[utoipa::path(
+    post,
+    path = "/v0/projects/{id}/restore",
+    operation_id = "restore_project",
+    tag = "projects",
+    params(("id" = Uuid, Path, description = "The project id")),
+    responses(
+        (status = 200, description = "The project was restored (or already stood active — a replay)", body = ProjectDetail),
+        (status = 403, description = "Denied by the guard", body = ErrorDto),
+        (status = 404, description = "No such project", body = ErrorDto),
+        (status = 409, description = "The project changed concurrently", body = ErrorDto),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "workitems.projects.restore",
+            "access": "signed_in",
+            "resource": {"kind": "Project", "selector": {"from": "path_param", "name": "id"}},
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+        }))
+    )
+)]
+async fn restore_project(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ProjectDetail>, ApiError> {
+    let (project, members, repositories) = state
+        .ops
+        .restore_project(id)
+        .await
+        .map_err(ApiError::from)?;
+    Ok(Json(ProjectDetail {
+        project,
+        members,
+        repositories,
+    }))
+}
+
+/// Adds a project member (ADR-0029 §8): idempotent by the composite
+/// primary key — the first writer's row wins, a replayed add answers the
+/// standing detail unchanged.
+#[utoipa::path(
+    post,
+    path = "/v0/projects/{id}/members",
+    operation_id = "add_project_member",
+    tag = "projects",
+    params(("id" = Uuid, Path, description = "The project id")),
+    request_body = AddProjectMemberRequest,
+    responses(
+        (status = 200, description = "The membership already stood — the add replays", body = ProjectDetail),
+        (status = 201, description = "The member was added", body = ProjectDetail),
+        (status = 403, description = "Denied by the guard", body = ErrorDto),
+        (status = 404, description = "No such project", body = ErrorDto),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "workitems.projects.members_add",
+            "access": "signed_in",
+            "resource": {"kind": "Project", "selector": {"from": "path_param", "name": "id"}},
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+        }))
+    )
+)]
+async fn add_project_member(
+    State(state): State<Arc<AppState>>,
+    Authenticated(caller): Authenticated,
+    Path(id): Path<Uuid>,
+    Json(request): Json<AddProjectMemberRequest>,
+) -> Result<Response, ApiError> {
+    let ((project, members, repositories), created) = state
+        .ops
+        .add_project_member(id, &request, caller.id)
+        .await
+        .map_err(ApiError::from)?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(ProjectDetail {
+            project,
+            members,
+            repositories,
+        }),
+    )
+        .into_response())
+}
+
+/// Removes a project member (ADR-0029 §8): absent-tolerant — a re-run
+/// replays the standing detail.
+#[utoipa::path(
+    post,
+    path = "/v0/projects/{id}/members/remove",
+    operation_id = "remove_project_member",
+    tag = "projects",
+    params(("id" = Uuid, Path, description = "The project id")),
+    request_body = RemoveProjectMemberRequest,
+    responses(
+        (status = 200, description = "The member was removed (or already stood removed — a replay)", body = ProjectDetail),
+        (status = 403, description = "Denied by the guard", body = ErrorDto),
+        (status = 404, description = "No such project", body = ErrorDto),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "workitems.projects.members_remove",
+            "access": "signed_in",
+            "resource": {"kind": "Project", "selector": {"from": "path_param", "name": "id"}},
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+        }))
+    )
+)]
+async fn remove_project_member(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<RemoveProjectMemberRequest>,
+) -> Result<Json<ProjectDetail>, ApiError> {
+    let (project, members, repositories) = state
+        .ops
+        .remove_project_member(id, &request)
+        .await
+        .map_err(ApiError::from)?
+        .0;
+    Ok(Json(ProjectDetail {
+        project,
+        members,
+        repositories,
+    }))
+}
+
+/// Registers a project's repository reference (ADR-0029 §3/§8): the key
+/// is shape-validated (the connector's own slug rule), never validated
+/// against the connector — drift fails closed at effect time.
+#[utoipa::path(
+    post,
+    path = "/v0/projects/{id}/repositories",
+    operation_id = "add_project_repository",
+    tag = "projects",
+    params(("id" = Uuid, Path, description = "The project id")),
+    request_body = AddProjectRepositoryRequest,
+    responses(
+        (status = 200, description = "The reference already stood — the registration replays", body = ProjectDetail),
+        (status = 201, description = "The repository reference was registered", body = ProjectDetail),
+        (status = 400, description = "The catalog key is not a valid slug", body = ErrorDto),
+        (status = 403, description = "Denied by the guard", body = ErrorDto),
+        (status = 404, description = "No such project", body = ErrorDto),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "workitems.projects.repositories_add",
+            "access": "signed_in",
+            "resource": {"kind": "Project", "selector": {"from": "path_param", "name": "id"}},
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+        }))
+    )
+)]
+async fn add_project_repository(
+    State(state): State<Arc<AppState>>,
+    Authenticated(caller): Authenticated,
+    Path(id): Path<Uuid>,
+    Json(request): Json<AddProjectRepositoryRequest>,
+) -> Result<Response, ApiError> {
+    let ((project, members, repositories), created) = state
+        .ops
+        .add_project_repository(id, &request, caller.id)
+        .await
+        .map_err(ApiError::from)?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(ProjectDetail {
+            project,
+            members,
+            repositories,
+        }),
+    )
+        .into_response())
+}
+
+/// Removes a project's repository reference (ADR-0029 §8):
+/// absent-tolerant — a re-run replays the standing detail.
+#[utoipa::path(
+    post,
+    path = "/v0/projects/{id}/repositories/remove",
+    operation_id = "remove_project_repository",
+    tag = "projects",
+    params(("id" = Uuid, Path, description = "The project id")),
+    request_body = RemoveProjectRepositoryRequest,
+    responses(
+        (status = 200, description = "The reference was removed (or already stood removed — a replay)", body = ProjectDetail),
+        (status = 403, description = "Denied by the guard", body = ErrorDto),
+        (status = 404, description = "No such project", body = ErrorDto),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "workitems.projects.repositories_remove",
+            "access": "signed_in",
+            "resource": {"kind": "Project", "selector": {"from": "path_param", "name": "id"}},
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+        }))
+    )
+)]
+async fn remove_project_repository(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<Uuid>,
+    Json(request): Json<RemoveProjectRepositoryRequest>,
+) -> Result<Json<ProjectDetail>, ApiError> {
+    let (project, members, repositories) = state
+        .ops
+        .remove_project_repository(id, &request)
+        .await
+        .map_err(ApiError::from)?
+        .0;
+    Ok(Json(ProjectDetail {
+        project,
+        members,
+        repositories,
+    }))
+}
+
 /// The service router: the guarded `/v0` routes plus the public
 /// infrastructure routes.
 pub fn router(state: Arc<AppState>, guard: Arc<GuardState>) -> Router {
@@ -391,6 +885,25 @@ pub fn router(state: Arc<AppState>, guard: Arc<GuardState>) -> Router {
         .route("/v0/items/{id}/assign", post(assign_item))
         .route("/v0/items/{id}/decide", post(decide_item))
         .route("/v0/items/{id}/transition", post(transition_item))
+        .route("/v0/projects", post(create_project).get(list_projects))
+        .route("/v0/projects/{id}", get(read_project))
+        .route("/v0/projects/{id}/items", get(list_project_items))
+        .route("/v0/projects/{id}/edit", post(edit_project))
+        .route("/v0/projects/{id}/archive", post(archive_project))
+        .route("/v0/projects/{id}/restore", post(restore_project))
+        .route("/v0/projects/{id}/members", post(add_project_member))
+        .route(
+            "/v0/projects/{id}/members/remove",
+            post(remove_project_member),
+        )
+        .route(
+            "/v0/projects/{id}/repositories",
+            post(add_project_repository),
+        )
+        .route(
+            "/v0/projects/{id}/repositories/remove",
+            post(remove_project_repository),
+        )
         .route("/openapi.json", get(crate::openapi::serve))
         .route("/healthz", get(|| async { "ok" }))
         .layer(axum::middleware::from_fn_with_state(

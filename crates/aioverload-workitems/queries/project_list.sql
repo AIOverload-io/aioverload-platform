@@ -1,4 +1,5 @@
--- Every project, oldest first. The storage read stays unscoped; the M3
--- list face SQL-scopes rows to the caller's own and member projects
--- (org-admin unfiltered) per ADR-0029 §4.
+-- Every project, oldest first — the unscoped read (the org-admin view and
+-- the storage tests). The list face's rows come from
+-- project_list_visible.sql instead (ADR-0029 §4): own ∨ member, the
+-- org-admin caller unfiltered.
 SELECT id, name, description, owner_id, status, created_at, updated_at FROM projects ORDER BY created_at, id

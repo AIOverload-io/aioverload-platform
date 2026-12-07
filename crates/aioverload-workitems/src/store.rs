@@ -15,7 +15,10 @@ use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
-use crate::contracts::{Activity, ImplementationAttempt, Proposal, WorkItem, WorkItemType};
+use crate::contracts::{
+    Activity, ImplementationAttempt, Project, ProjectMember, ProjectRepository, Proposal, WorkItem,
+    WorkItemType,
+};
 
 /// The command journal lease: 45 s (over the action handler's 30 s hold plus
 /// margin).
@@ -456,74 +459,11 @@ impl Store {
     }
 }
 
-/// One project (ADR-0029 §2): the aggregate root — display metadata, the
-/// owner and the status machine. The stable identity is the id; names are
-/// NOT unique.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Project {
-    /// The project id — caller-supplied or `Uuid::now_v7()` at the ops
-    /// layer (the item pattern); the DB never generates ids.
-    pub id: Uuid,
-    /// The display name.
-    pub name: String,
-    /// The display description.
-    pub description: String,
-    /// The owner (an iam principal, no FK — cross-service, like
-    /// `reporter_id`). Rides the `owner` attribute arm; never duplicated
-    /// into the member rows.
-    pub owner_id: Uuid,
-    /// The status: `active` or `archived` — archive is reversible,
-    /// deletion does not exist in v1.
-    pub status: String,
-    /// When the project was created.
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    /// When the project was last updated.
-    pub updated_at: chrono::DateTime<chrono::Utc>,
-}
-
-/// One project membership row (ADR-0029 §2): idempotent by
-/// `(project_id, principal_id)`, no role column in v1.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectMember {
-    /// The project.
-    pub project_id: Uuid,
-    /// The member principal — human or agent (an iam principal, no FK).
-    pub principal_id: Uuid,
-    /// Who added the member.
-    pub added_by: Uuid,
-    /// When the membership was created — the first writer's row; a
-    /// replayed add never moves it.
-    pub created_at: chrono::DateTime<chrono::Utc>,
-}
-
-/// One project repository reference (ADR-0029 §3): the business axis —
-/// which repositories belong to which project. The opaque key is the
-/// single join point with the connector's provider catalog; the reference
-/// fields are display only, never authoritative, never used for calls.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectRepository {
-    /// The project.
-    pub project_id: Uuid,
-    /// The opaque catalog key — project-scoped, the SAME key space as the
-    /// connector catalog, shape-validated at registration (a non-empty
-    /// slug without `/` or whitespace).
-    pub key: String,
-    /// The provider tag: `github` in v1 (== the connector segment on the
-    /// action wire).
-    pub provider: String,
-    /// The `owner/repo` display reference.
-    pub external_ref: Option<String>,
-    /// The display URL.
-    pub url: Option<String>,
-    /// Who registered the reference.
-    pub added_by: Uuid,
-    /// When the reference was registered.
-    pub created_at: chrono::DateTime<chrono::Utc>,
-}
-
 /// The Project authorization facts (ADR-0029 §4): the owner (the `owner`
 /// arm) and the members (the `members` arm), resolved fresh at decision
 /// time from workitems' own tables — the attribute resolver's one source.
+/// The wire DTOs ([`Project`], [`ProjectMember`], [`ProjectRepository`])
+/// live in the contracts module, like [`WorkItem`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectAttributes {
     /// The project owner.
@@ -590,14 +530,14 @@ impl Store {
         }))
     }
 
-    /// Every project, oldest first. The storage read is unscoped; the M3
-    /// list face SQL-scopes rows to the caller's own and member projects
-    /// (org-admin unfiltered).
+    /// Every project, oldest first — the unscoped read (the org-admin view
+    /// and the storage tests); the list face SQL-scopes its rows through
+    /// [`Store::projects_visible_to`] instead (ADR-0029 §4).
     ///
     /// # Errors
     ///
     /// Returns the database error.
-    pub async fn projects(&self) -> SharedResult<Vec<Project>> {
+    pub async fn all_projects(&self) -> SharedResult<Vec<Project>> {
         let rows = sqlx::query_file!("queries/project_list.sql")
             .fetch_all(&self.pool)
             .await
@@ -616,8 +556,15 @@ impl Store {
             .collect())
     }
 
-    /// Edits a project's mutable metadata (name, description); `false`
-    /// when the project does not exist.
+    /// Edits a project's mutable metadata (name, description), atomic
+    /// first-writer-wins on the `updated_at` version the caller saw
+    /// (ADR-0029 §8, the M2 review's entry gate): only the writer holding
+    /// the row's current version wins; a lost race answers `false` — the
+    /// caller re-reads and replays (same content) or conflicts. The
+    /// optional owner transfer (`owner_id`, an org-admin-only operation at
+    /// the ops layer) rides the same atomic write, so a metadata edit and
+    /// an ownership change can never tear; `None` leaves the owner
+    /// untouched.
     ///
     /// # Errors
     ///
@@ -627,15 +574,54 @@ impl Store {
         id: Uuid,
         name: &str,
         description: &str,
+        expected_updated_at: chrono::DateTime<chrono::Utc>,
+        owner_id: Option<Uuid>,
     ) -> SharedResult<bool> {
-        Ok(
-            sqlx::query_file!("queries/project_update.sql", id, name, description)
-                .execute(&self.pool)
-                .await
-                .map_err(|e| format!("failed to edit the project `{id}`: {e}"))?
-                .rows_affected()
-                == 1,
+        Ok(sqlx::query_file!(
+            "queries/project_update.sql",
+            id,
+            name,
+            description,
+            expected_updated_at,
+            owner_id
         )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("failed to edit the project `{id}`: {e}"))?
+        .rows_affected()
+            == 1)
+    }
+
+    /// The list face's SQL-scoped rows (ADR-0029 §4/§8): the projects the
+    /// caller owns or belongs to, oldest first; the org-admin caller
+    /// (`admin`, narrowed at the handler from the guard-verified roles —
+    /// the iam-server admin-vs-caller read pattern) sees every row. The
+    /// scoping is a row filter, never a denial.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn projects_visible_to(
+        &self,
+        caller: Uuid,
+        admin: bool,
+    ) -> SharedResult<Vec<Project>> {
+        let rows = sqlx::query_file!("queries/project_list_visible.sql", caller, admin)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to list the projects visible to `{caller}`: {e}"))?;
+        Ok(rows
+            .into_iter()
+            .map(|row| Project {
+                id: row.id,
+                name: row.name,
+                description: row.description,
+                owner_id: row.owner_id,
+                status: row.status,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            })
+            .collect())
     }
 
     /// The atomic first-writer-wins status change (archive/restore):

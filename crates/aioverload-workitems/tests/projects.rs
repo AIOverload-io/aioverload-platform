@@ -98,7 +98,11 @@ async fn insert_item(
 /// list is oldest-first, edit moves `updated_at`, the unknown id reads
 /// `None` — and the status machine is atomic first-writer-wins: only the
 /// expected status transitions, the lost race returns `false`, archive
-/// is reversible.
+/// is reversible. Since M3 the edit is first-writer-wins too (the M2
+/// review's entry gate 1): only the writer holding the row's current
+/// `updated_at` wins, the owner transfer rides the same atomic write, and
+/// the list face's scoped read (entry gate 2) keeps own ∨ member apart
+/// from the org-admin's unfiltered view.
 #[tokio::test(flavor = "multi_thread")]
 async fn project_crud_and_the_status_machine_are_first_writer_wins() -> TestResult {
     let (docker, postgres, store) = boot_store().await?;
@@ -117,17 +121,29 @@ async fn project_crud_and_the_status_machine_are_first_writer_wins() -> TestResu
     // a second project lists after the first, oldest first
     let second = Uuid::now_v7();
     store.create_project(second, "Factory", "", owner).await?;
-    let listed = store.projects().await?;
+    let listed = store.all_projects().await?;
     assert_eq!(
         listed.iter().map(|p| p.id).collect::<Vec<_>>(),
         vec![first, second],
         "the list is oldest first"
     );
 
-    // the edit moves the mutable metadata and updated_at
+    // the edit moves the mutable metadata and updated_at — but only for
+    // the writer holding the row's current version (first-writer-wins)
+    let version = store
+        .project(first)
+        .await?
+        .expect("the project stands")
+        .updated_at;
     assert!(
         store
-            .update_project(first, "Platform v2", "the amended description")
+            .update_project(
+                first,
+                "Platform v2",
+                "the amended description",
+                version,
+                None
+            )
             .await?
     );
     let edited = store.project(first).await?.expect("the project stands");
@@ -136,6 +152,89 @@ async fn project_crud_and_the_status_machine_are_first_writer_wins() -> TestResu
     assert!(
         edited.updated_at > edited.created_at,
         "the edit advances updated_at"
+    );
+    assert!(
+        !store
+            .update_project(first, "Platform v3", "", version, None)
+            .await?,
+        "a writer holding the stale version loses the first-writer-wins race"
+    );
+    assert_eq!(
+        store
+            .project(first)
+            .await?
+            .expect("the project stands")
+            .name,
+        "Platform v2",
+        "the lost edit wrote nothing"
+    );
+
+    // the list face's SQL-scoped rows (entry gate 2): a foreign caller
+    // sees nothing, the owner sees both rows, a member sees the one they
+    // belong to, the org-admin sees every row — asserted while the owner
+    // still owns both (the transfer below moves the first)
+    let foreign = Uuid::now_v7();
+    let member = Uuid::now_v7();
+    store.add_project_member(second, member, owner).await?;
+    assert!(store.projects_visible_to(foreign, false).await?.is_empty());
+    let visible = store.projects_visible_to(owner, false).await?;
+    assert_eq!(
+        visible.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![first, second],
+        "the owner sees the rows they own"
+    );
+    let visible = store.projects_visible_to(member, false).await?;
+    assert_eq!(
+        visible.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![second],
+        "a member sees the rows they belong to"
+    );
+    let visible = store.projects_visible_to(foreign, true).await?;
+    assert_eq!(
+        visible.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![first, second],
+        "the org-admin sees every row"
+    );
+
+    // the owner transfer rides the same atomic write: NULL leaves the
+    // owner untouched, a transfer moves it under the same version rule
+    let version = store
+        .project(first)
+        .await?
+        .expect("the project stands")
+        .updated_at;
+    let successor = Uuid::now_v7();
+    assert!(
+        store
+            .update_project(
+                first,
+                "Platform v2",
+                "the amended description",
+                version,
+                Some(successor)
+            )
+            .await?
+    );
+    assert_eq!(
+        store
+            .project(first)
+            .await?
+            .expect("the project stands")
+            .owner_id,
+        successor,
+        "the owner transfer landed"
+    );
+    assert!(
+        !store
+            .update_project(
+                first,
+                "Platform v2",
+                "the amended description",
+                version,
+                Some(successor)
+            )
+            .await?,
+        "the stale-version transfer loses the same race"
     );
 
     // the status machine: archive wins once, the replayed archive loses,
@@ -165,10 +264,36 @@ async fn project_crud_and_the_status_machine_are_first_writer_wins() -> TestResu
             .await?
     );
 
+    // the list face's SQL-scoped rows, re-asserted after the transfer: the
+    // successor owns the first row now, the original owner the second
+    let visible = store.projects_visible_to(successor, false).await?;
+    assert_eq!(
+        visible.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![first],
+        "the successor sees the transferred row"
+    );
+    let visible = store.projects_visible_to(owner, false).await?;
+    assert_eq!(
+        visible.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![second],
+        "the original owner keeps the row they still own"
+    );
+    let visible = store.projects_visible_to(member, false).await?;
+    assert_eq!(
+        visible.iter().map(|p| p.id).collect::<Vec<_>>(),
+        vec![second],
+        "the member's row is unaffected by the transfer"
+    );
+
     // unknown ids: reads are None, writes lose silently
     let unknown = Uuid::now_v7();
     assert!(store.project(unknown).await?.is_none());
-    assert!(!store.update_project(unknown, "x", "").await?);
+    assert!(
+        !store
+            .update_project(unknown, "x", "", chrono::Utc::now(), None)
+            .await?
+    );
+    assert!(store.projects_visible_to(unknown, false).await?.is_empty());
     assert!(
         !store
             .set_project_status(unknown, "archived", "active")

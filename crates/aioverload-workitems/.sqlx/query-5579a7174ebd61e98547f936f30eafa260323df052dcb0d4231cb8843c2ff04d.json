@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- Every project, oldest first. The storage read stays unscoped; the M3\n-- list face SQL-scopes rows to the caller's own and member projects\n-- (org-admin unfiltered) per ADR-0029 §4.\nSELECT id, name, description, owner_id, status, created_at, updated_at FROM projects ORDER BY created_at, id\n",
+  "query": "-- Every project, oldest first — the unscoped read (the org-admin view and\n-- the storage tests). The list face's rows come from\n-- project_list_visible.sql instead (ADR-0029 §4): own ∨ member, the\n-- org-admin caller unfiltered.\nSELECT id, name, description, owner_id, status, created_at, updated_at FROM projects ORDER BY created_at, id\n",
   "describe": {
     "columns": [
       {
@@ -94,5 +94,5 @@
       false
     ]
   },
-  "hash": "642860ef14f010c451d0c84236ba65d0698b935db27d318cd3ee0fe7b8e835be"
+  "hash": "5579a7174ebd61e98547f936f30eafa260323df052dcb0d4231cb8843c2ff04d"
 }

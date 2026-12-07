@@ -44,3 +44,78 @@ permit(principal,
     action == AiOverload::Action::"workitems.items.transition",
     resource is AiOverload::WorkItem)
 when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
+
+// workitems.projects.archive
+@id("workitems.projects.archive")
+permit(principal,
+    action == AiOverload::Action::"workitems.projects.archive",
+    resource is AiOverload::Project)
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
+
+// workitems.projects.create
+@id("workitems.projects.create")
+permit(principal,
+    action == AiOverload::Action::"workitems.projects.create",
+    resource is AiOverload::Project);
+
+// workitems.projects.edit
+@id("workitems.projects.edit")
+permit(principal,
+    action == AiOverload::Action::"workitems.projects.edit",
+    resource is AiOverload::Project)
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
+
+// workitems.projects.get
+@id("workitems.projects.get")
+permit(principal,
+    action == AiOverload::Action::"workitems.projects.get",
+    resource is AiOverload::Project)
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) || resource.members.contains(principal.id) };
+
+// workitems.projects.items
+@id("workitems.projects.items")
+permit(principal,
+    action == AiOverload::Action::"workitems.projects.items",
+    resource is AiOverload::Project)
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) || resource.members.contains(principal.id) };
+
+// workitems.projects.list
+@id("workitems.projects.list")
+permit(principal,
+    action == AiOverload::Action::"workitems.projects.list",
+    resource is AiOverload::Project);
+
+// workitems.projects.members_add
+@id("workitems.projects.members_add")
+permit(principal,
+    action == AiOverload::Action::"workitems.projects.members_add",
+    resource is AiOverload::Project)
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
+
+// workitems.projects.members_remove
+@id("workitems.projects.members_remove")
+permit(principal,
+    action == AiOverload::Action::"workitems.projects.members_remove",
+    resource is AiOverload::Project)
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
+
+// workitems.projects.repositories_add
+@id("workitems.projects.repositories_add")
+permit(principal,
+    action == AiOverload::Action::"workitems.projects.repositories_add",
+    resource is AiOverload::Project)
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
+
+// workitems.projects.repositories_remove
+@id("workitems.projects.repositories_remove")
+permit(principal,
+    action == AiOverload::Action::"workitems.projects.repositories_remove",
+    resource is AiOverload::Project)
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
+
+// workitems.projects.restore
+@id("workitems.projects.restore")
+permit(principal,
+    action == AiOverload::Action::"workitems.projects.restore",
+    resource is AiOverload::Project)
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
