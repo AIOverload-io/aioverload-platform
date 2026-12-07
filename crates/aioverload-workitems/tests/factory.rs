@@ -132,12 +132,12 @@ async fn wire_factory() -> TestResult<FactoryWire> {
     })
 }
 
-/// Creates an epic through the HTTP face.
-async fn create_epic(admin: &Api, title: &str) -> TestResult<Value> {
-    let (status, body) = admin
+/// Creates an epic through the HTTP face, filed under the project.
+async fn create_epic(api: &Api, project_id: &str, title: &str) -> TestResult<Value> {
+    let (status, body) = api
         .post(
             "/v0/items",
-            &json!({ "type_name": "epic", "title": title, "description": "the epic" }),
+            &json!({ "type_name": "epic", "title": title, "description": "the epic", "project_id": project_id }),
         )
         .await?;
     if !status.is_success() {
@@ -146,9 +146,15 @@ async fn create_epic(admin: &Api, title: &str) -> TestResult<Value> {
     Ok(body)
 }
 
-/// Creates a story under an epic, targeting the factory catalog key.
-async fn create_story(admin: &Api, epic_id: &str, title: &str) -> TestResult<Value> {
-    let (status, body) = admin
+/// Creates a story under an epic, in the epic's project, targeting the
+/// factory catalog key.
+async fn create_story(
+    api: &Api,
+    project_id: &str,
+    epic_id: &str,
+    title: &str,
+) -> TestResult<Value> {
+    let (status, body) = api
         .post(
             "/v0/items",
             &json!({
@@ -158,6 +164,7 @@ async fn create_story(admin: &Api, epic_id: &str, title: &str) -> TestResult<Val
                 "description": "the story",
                 "acceptance_criteria": "it works",
                 "target_repo": integrated::FACTORY_CATALOG_KEY,
+                "project_id": project_id,
             }),
         )
         .await?;
@@ -173,6 +180,9 @@ async fn create_story(admin: &Api, epic_id: &str, title: &str) -> TestResult<Val
 struct StoryFixture {
     reporter: Api,
     reporter_token: String,
+    /// The fixture's project (M4, ADR-0029 §5): the reporter-owned filing
+    /// home with the factory catalog key registered on it.
+    project_id: String,
     story_id: String,
     agent_id: Uuid,
     delegation_id: Uuid,
@@ -192,9 +202,28 @@ async fn story_fixture(wired: &FactoryWire, tag: &str, title: &str) -> TestResul
         .create_human(&format!("reporter-{tag}"), "reporter-password")
         .await?;
     let reporter = Api::new(&wired.service.base, &reporter_token);
-    let epic = create_epic(&reporter, "Platform").await?;
+    // M4 (ADR-0029 §5): the reporter owns the fixture's project, with the
+    // factory catalog key registered on it — the items file under it and
+    // the decide paths find the registered key
+    let (status, project) = reporter
+        .post("/v0/projects", &json!({ "name": "Platform" }))
+        .await?;
+    if !status.is_success() {
+        return Err(format!("the project create failed: {status} {project}").into());
+    }
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let (status, body) = reporter
+        .post(
+            &format!("/v0/projects/{project_id}/repositories"),
+            &json!({ "key": integrated::FACTORY_CATALOG_KEY, "provider": "github" }),
+        )
+        .await?;
+    if !status.is_success() {
+        return Err(format!("the repository registration failed: {status} {body}").into());
+    }
+    let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &epic_id, title).await?;
+    let story = create_story(&reporter, &project_id, &epic_id, title).await?;
     let story_id = story["id"].as_str().expect("an id").to_string();
     let (_agent_token, agent_id, delegation_id) = wired
         .factory
@@ -208,6 +237,7 @@ async fn story_fixture(wired: &FactoryWire, tag: &str, title: &str) -> TestResul
     Ok(StoryFixture {
         reporter,
         reporter_token,
+        project_id,
         story_id,
         agent_id,
         delegation_id,
@@ -2030,6 +2060,22 @@ async fn f10_snapshot_integrity() -> TestResult {
     // an unknown target_repo key: a deterministic snapshot error
     let fixture2 = story_fixture(&wired, "f10b", "Unknown repo").await?;
     let story2_id = fixture2.story_id.clone();
+    // M4 (ADR-0029 §5): the decide re-checks the key against the project's
+    // registered references, so the `unknown` key registers on the
+    // business axis here — the run keeps its exact pre-M4 semantics: the
+    // connector axis still refuses the key at effect time, the snapshot
+    // step failing deterministically (the registered-but-unconfigured
+    // drift of ADR-0029 §3)
+    let (status, body) = fixture2
+        .reporter
+        .post(
+            &format!("/v0/projects/{}/repositories", fixture2.project_id),
+            &json!({ "key": "unknown", "provider": "github" }),
+        )
+        .await?;
+    if !status.is_success() {
+        return Err(format!("the unknown-key registration failed: {status} {body}").into());
+    }
     sqlx::query(
         "UPDATE work_items SET status = 'in_review', target_repo = 'unknown' WHERE id = $1::uuid",
     )

@@ -21,7 +21,7 @@
         "tags": [
           "items"
         ],
-        "summary": "Creates a work item.",
+        "summary": "Creates a work item. The guard's Cedar contract is signed-in (a\nto-be-created resource has no resolvable id, so no attribute arm could\nfire); since ADR-0029 §5 (M4) the create is membership-gated by the\n`project_member_allowed` ops predicate beside it — the caller must be\nthe project's owner, a member or an org-admin, denials audited, shared\nwith the NATS face (the B1 precedent). The `project_id` is required:\nabsent, unknown or archived projects are refused (422).",
         "operationId": "create_item",
         "requestBody": {
           "content": {
@@ -45,7 +45,7 @@
             }
           },
           "400": {
-            "description": "A hierarchy invariant is violated",
+            "description": "A hierarchy invariant is violated, or the project is absent, unknown or archived (422 semantics)",
             "content": {
               "application/json": {
                 "schema": {
@@ -55,7 +55,7 @@
             }
           },
           "403": {
-            "description": "Denied by the guard",
+            "description": "Denied by the guard, or the caller is not a project member (audited)",
             "content": {
               "application/json": {
                 "schema": {
@@ -191,6 +191,16 @@
               }
             }
           },
+          "400": {
+            "description": "The item's project is archived — assignment is refused, the reason in an activity row (422 semantics)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
           "403": {
             "description": "Denied by the guard or the delegation validation",
             "content": {
@@ -283,7 +293,7 @@
             }
           },
           "400": {
-            "description": "A missing target_repo, or a missing review comment on a pr_review rejection",
+            "description": "A missing target_repo, a missing review comment on a pr_review rejection, an archived project or an unregistered repository key on a Job-starting path (422 semantics)",
             "content": {
               "application/json": {
                 "schema": {
@@ -348,7 +358,7 @@
         "tags": [
           "items"
         ],
-        "summary": "Edits an item's mutable fields.",
+        "summary": "Edits an item's mutable fields — and, since ADR-0029 §5 (M4), may file\na legacy unfiled item exactly once: the `project_id` moves only from\nNULL to a value, the same membership predicate as the create gating\nthe filing (audited); an already-filed item never moves (cross-project\nmoves are a v1 non-goal, 422).",
         "operationId": "edit_item",
         "parameters": [
           {
@@ -383,8 +393,18 @@
               }
             }
           },
+          "400": {
+            "description": "The filing would break the one-project hierarchy, moves a filed item, or names an unknown/archived project (422 semantics)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorDto"
+                }
+              }
+            }
+          },
           "403": {
-            "description": "Denied by the guard",
+            "description": "Denied by the guard, or the filing caller is not a project member (audited)",
             "content": {
               "application/json": {
                 "schema": {
@@ -1617,6 +1637,14 @@
             "format": "uuid",
             "description": "The parent item (required for a story, forbidden for an epic)."
           },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The project the item is filed under (ADR-0029 §5, M4): REQUIRED —\nan absent, unknown or archived project is refused (422); the caller\nmust be the project's owner, a member or an org-admin (the\n`project_member_allowed` ops predicate, audited)."
+          },
           "target_repo": {
             "type": [
               "string",
@@ -1713,6 +1741,14 @@
           "description": {
             "type": "string",
             "description": "The description."
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The project filing (ADR-0029 §5, M4): may file a legacy unfiled\nitem exactly once (`project_id` NULL → set, the same membership\npredicate as the create, audited); an already-filed item never\nmoves — cross-project moves are a v1 non-goal (422). `None` leaves\nthe filing untouched."
           },
           "target_repo": {
             "type": [
@@ -2621,6 +2657,14 @@
             ],
             "format": "uuid",
             "description": "The parent item, when any (a story's epic)."
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The project the item is filed under (ADR-0029 §5): `None` only for\na legacy unfiled item (the §11 transition) — every item created\nsince M4 carries one, and a filed item never moves projects."
           },
           "reporter_id": {
             "type": "string",

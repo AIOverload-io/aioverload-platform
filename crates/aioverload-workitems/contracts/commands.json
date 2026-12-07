@@ -67,6 +67,15 @@
             "type": "string",
             "default": ""
           },
+          "project_id": {
+            "description": "The project the item is filed under (ADR-0029 §5, M4): REQUIRED —\nan absent, unknown or archived project is refused (422); the caller\nmust be the project's owner, a member or an org-admin (the\n`project_member_allowed` ops predicate, audited).",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "default": null
+          },
           "target_repo": {
             "description": "The provider-neutral repository catalog key the implementation\ntargets (ADR-0026 §4) — an opaque key, never a URL.",
             "type": [
@@ -129,6 +138,15 @@
             "description": "The acceptance criteria.",
             "type": "string",
             "default": ""
+          },
+          "project_id": {
+            "description": "The project filing (ADR-0029 §5, M4): may file a legacy unfiled\nitem exactly once (`project_id` NULL → set, the same membership\npredicate as the create, audited); an already-filed item never\nmoves — cross-project moves are a v1 non-goal (422). `None` leaves\nthe filing untouched.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "default": null
           },
           "target_repo": {
             "description": "The provider-neutral repository catalog key the implementation\ntargets (ADR-0026 §4) — an opaque key, never a URL.",

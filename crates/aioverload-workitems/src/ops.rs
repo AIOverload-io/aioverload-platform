@@ -119,6 +119,22 @@ pub fn human_project_create_allowed(is_human: bool, on_behalf_of: bool) -> bool 
     is_human && !on_behalf_of
 }
 
+/// The project-membership rule of item create and legacy filing (ADR-0029
+/// §4 matrix, M4): the caller must be the project's owner, one of its
+/// members or an org-admin. One pure predicate beside the Cedar signed-in
+/// contract, shared by the HTTP and NATS faces exactly like the human-only
+/// rules above — the B1 precedent: a to-be-created item has no resolvable
+/// id, so no attribute arm could fire (item create keeps its
+/// `who { roles: [], owner: false }` contract; the WorkItem resolver stays
+/// members-empty). The owner is NOT duplicated among the members (§2).
+/// The `admin` flag is narrowed from the guard-verified roles on the HTTP
+/// face and honestly false on the NATS face (proofs never carry roles) —
+/// the `edit_project` precedent.
+#[must_use]
+pub fn project_member_allowed(owner_id: Uuid, members: &[Uuid], caller: Uuid, admin: bool) -> bool {
+    admin || owner_id == caller || members.contains(&caller)
+}
+
 /// The repository key rule of project registration (ADR-0029 §3): a
 /// non-empty slug without `/` or whitespace — the connector catalog's
 /// own validation (`aioverload-connectors/src/github/config.rs`),
@@ -180,16 +196,41 @@ impl Ops {
     }
 
     /// Creates a work item (the hierarchy invariants validated in one
-    /// transaction).
+    /// transaction). Since ADR-0029 §5 (M4) the create is a project
+    /// operation: `project_id` is required (422 when absent, unknown or
+    /// archived), the caller must be the project's owner, a member or an
+    /// org-admin (the `project_member_allowed` predicate, audited denial),
+    /// and the hierarchy stays inside one project — a parent, when any,
+    /// must be filed under the very same project (422 otherwise, unfiled
+    /// legacy parents included: a new item never creates a mixed edge).
     ///
     /// # Errors
     ///
-    /// Unknown type, a hierarchy violation, or a store failure.
+    /// An absent, unknown or archived project (422), a non-member caller
+    /// (denied + audited), unknown type, a hierarchy violation, or a
+    /// store failure.
     pub async fn create_item(
         &self,
         request: &CreateItemRequest,
         reporter: Uuid,
+        admin: bool,
     ) -> Result<WorkItem, OpError> {
+        let Some(project_id) = request.project_id else {
+            return Err(OpError::BadRequest(
+                "the create requires a `project_id`: an item is filed under exactly one project (ADR-0029 §5)"
+                    .to_string(),
+            ));
+        };
+        let project = self.require_live_project(project_id).await?;
+        self.require_project_member(
+            "workitems.items.create",
+            &format!("Project::{project_id}"),
+            project_id,
+            project.owner_id,
+            reporter,
+            admin,
+        )
+        .await?;
         let catalog = self.store.type_catalog().await.map_err(internal)?;
         let parent_type = match request.parent_id {
             Some(parent_id) => {
@@ -201,6 +242,11 @@ impl Ops {
                     .ok_or_else(|| {
                         OpError::BadRequest(types::HierarchyError::ParentMissing.to_string())
                     })?;
+                if parent.project_id != Some(project_id) {
+                    return Err(OpError::BadRequest(format!(
+                        "the hierarchy stays inside one project (ADR-0029 §2): the parent `{parent_id}` is not filed under the project `{project_id}`"
+                    )));
+                }
                 Some(parent.type_name)
             }
             None => None,
@@ -220,9 +266,9 @@ impl Ops {
             initial,
             reporter,
             request.target_repo,
-            // the filing column (ADR-0029 §11) rides NULL from the faces
-            // until M4 makes the project part of the create request
-            None::<Uuid>
+            // the filing column (ADR-0029 §11) — required since M4, the
+            // gate above proved it stands and is live
+            request.project_id
         )
         .execute(self.store.pool())
         .await
@@ -261,25 +307,80 @@ impl Ops {
             .ok_or_else(|| OpError::NotFound(format!("no work item `{id}`")))
     }
 
-    /// Edits an item's mutable fields.
+    /// Edits an item's mutable fields. Since ADR-0029 §5 (M4) the edit may
+    /// also file a legacy unfiled item exactly once (`project_id` NULL →
+    /// set): the project must be live, the caller must pass the same
+    /// membership predicate as the create (audited denial), and no edge of
+    /// the item may end up provably cross-project — a parent or a child
+    /// filed under a different project refuses (422), unfiled relatives
+    /// stay transition-tolerant (the §11 backfill files the epic first,
+    /// then its stories). An already-filed item never moves:
+    /// cross-project moves are a v1 non-goal (422); re-filing the same
+    /// project is the idempotent no-op.
     ///
     /// # Errors
     ///
-    /// Not found or a store failure.
+    /// Not found, an unknown/archived project or a provably cross-project
+    /// edge (422), a non-member filing caller (denied + audited), or a
+    /// store failure.
     pub async fn edit_item(
         &self,
         id: Uuid,
         request: &EditItemRequest,
         actor: Uuid,
+        admin: bool,
     ) -> Result<WorkItem, OpError> {
-        self.get_item(id).await?;
+        let item = self.get_item(id).await?;
+        match (item.project_id, request.project_id) {
+            // an already-filed item never moves (v1 non-goal)
+            (Some(filed), Some(requested)) if filed != requested => {
+                return Err(OpError::BadRequest(format!(
+                    "the item is filed under the project `{filed}`; cross-project moves are a v1 non-goal (ADR-0029 §5)"
+                )));
+            }
+            // the one-time filing of a legacy unfiled item
+            (None, Some(project_id)) => {
+                let project = self.require_live_project(project_id).await?;
+                self.require_project_member(
+                    "workitems.items.edit",
+                    &format!("Project::{project_id}"),
+                    project_id,
+                    project.owner_id,
+                    actor,
+                    admin,
+                )
+                .await?;
+                // no edge may end up provably cross-project: the parent
+                // above, the children below (the backfill order — epic
+                // first — keeps them all unfiled or same-project)
+                if let Some(parent_id) = item.parent_id
+                    && let Some(parent) = self.store.item(parent_id).await.map_err(internal)?
+                    && parent.project_id.is_some_and(|filed| filed != project_id)
+                {
+                    return Err(OpError::BadRequest(format!(
+                        "the hierarchy stays inside one project (ADR-0029 §2): the parent `{parent_id}` is filed under another project"
+                    )));
+                }
+                for child in self.store.child_projects(id).await.map_err(internal)? {
+                    if child.is_some_and(|filed| filed != project_id) {
+                        return Err(OpError::BadRequest(
+                            "the hierarchy stays inside one project (ADR-0029 §2): a child of the item is filed under another project — file the items in the other direction (the parent first)"
+                                .to_string(),
+                        ));
+                    }
+                }
+            }
+            // no filing requested, or the idempotent same-project re-file
+            _ => {}
+        }
         sqlx::query_file!(
             "queries/item_update.sql",
             id,
             request.title,
             request.description,
             request.acceptance_criteria,
-            request.target_repo
+            request.target_repo,
+            request.project_id
         )
         .execute(self.store.pool())
         .await
@@ -289,11 +390,18 @@ impl Ops {
         self.get_item(id).await
     }
 
-    /// Re-parents an item (the hierarchy invariants re-validated).
+    /// Re-parents an item (the hierarchy invariants re-validated). Since
+    /// ADR-0029 §2 (M4) the re-validation includes the one-project rule:
+    /// a re-parent may never create a provably cross-project edge — when
+    /// both the item and the new parent are filed, they must be filed
+    /// under the same project (422 otherwise). A mixed edge (one side a
+    /// legacy unfiled item) stays transition-tolerant, exactly like the
+    /// §11 backfill states.
     ///
     /// # Errors
     ///
-    /// Not found, a hierarchy violation, or a store failure.
+    /// Not found, a hierarchy violation, a provably cross-project edge
+    /// (422), or a store failure.
     pub async fn reparent_item(
         &self,
         id: Uuid,
@@ -317,6 +425,14 @@ impl Ops {
                     .ok_or_else(|| {
                         OpError::BadRequest(types::HierarchyError::ParentMissing.to_string())
                     })?;
+                if let (Some(item_project), Some(parent_project)) =
+                    (item.project_id, parent.project_id)
+                    && item_project != parent_project
+                {
+                    return Err(OpError::BadRequest(format!(
+                        "the hierarchy stays inside one project (ADR-0029 §2): the reparent would cross from the project `{item_project}` to `{parent_project}` (cross-project moves are a v1 non-goal)"
+                    )));
+                }
                 Some(parent.type_name)
             }
             None => None,
@@ -340,7 +456,10 @@ impl Ops {
     /// Assigns an item to an agent: validates the delegation through iam
     /// introspection, commits the item transaction (status, seq, ids) first,
     /// then publishes the refinement start. The same open assignment replays;
-    /// a new assignment creates a new Job at seq+1.
+    /// a new assignment creates a new Job at seq+1. Since ADR-0029 §5 (M4)
+    /// an archived project refuses the assignment on its items (422, the
+    /// reason in an activity row); a legacy unfiled item has no project, so
+    /// no gate.
     ///
     /// The delegation introspection rides `reader_token` — the caller's own
     /// credential, which iam's owner-gated introspection route admits (the
@@ -350,8 +469,9 @@ impl Ops {
     ///
     /// # Errors
     ///
-    /// Not found, a delegation validation failure (denied + audited by the
-    /// caller), a conflict, or a start failure.
+    /// Not found, an archived project (422 + activity row), a delegation
+    /// validation failure (denied + audited by the caller), a conflict, or
+    /// a start failure.
     pub async fn assign_item(
         &self,
         id: Uuid,
@@ -373,6 +493,9 @@ impl Ops {
                 item.status
             )));
         }
+        // the archived-project work-entry gate (ADR-0029 §5, M4): the
+        // refusal lands its reason in an activity row
+        self.refuse_if_archived(&item, "assignment", actor).await?;
         // validate the delegation through iam introspection: active,
         // agent_id == assignee, delegator == reporter — fail closed
         self.validate_delegation(request, item.reporter_id, reader_token)
@@ -468,6 +591,114 @@ impl Ops {
         Ok(())
     }
 
+    /// The live-project read of the item gates (ADR-0029 §5, M4): the named
+    /// project must stand and be `active` — an unknown or archived project
+    /// refuses the operation (422) before any membership or hierarchy
+    /// check.
+    ///
+    /// # Errors
+    ///
+    /// An unknown or archived project, or a store failure.
+    async fn require_live_project(&self, project_id: Uuid) -> Result<Project, OpError> {
+        let project = self
+            .store
+            .project(project_id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| {
+                OpError::BadRequest(format!(
+                    "no project `{project_id}`: the item's `project_id` must reference a standing project (ADR-0029 §5)"
+                ))
+            })?;
+        if project.status != "active" {
+            return Err(OpError::BadRequest(format!(
+                "the project `{project_id}` is archived: it refuses new work on its items (restore it first; ADR-0029 §5)"
+            )));
+        }
+        Ok(project)
+    }
+
+    /// The membership gate of item create and legacy filing (ADR-0029 §4
+    /// matrix, M4): the caller must be the project's owner, one of its
+    /// members or an org-admin — the `project_member_allowed` predicate
+    /// beside the Cedar signed-in contract (the B1 precedent: a
+    /// to-be-created item has no resolvable id, so no attribute arm could
+    /// fire). Every denial is audited, identically on both faces.
+    ///
+    /// # Errors
+    ///
+    /// A non-member caller (denied + audited), or a store failure.
+    async fn require_project_member(
+        &self,
+        action: &str,
+        resource: &str,
+        project_id: Uuid,
+        owner_id: Uuid,
+        caller: Uuid,
+        admin: bool,
+    ) -> Result<(), OpError> {
+        let members = self.store.members(project_id).await.map_err(internal)?;
+        let member_ids = members
+            .iter()
+            .map(|member| member.principal_id)
+            .collect::<Vec<_>>();
+        if project_member_allowed(owner_id, &member_ids, caller, admin) {
+            return Ok(());
+        }
+        let reason = "the caller is not the project's owner, a member or an org-admin: item creation and filing are membership-gated (ADR-0029 §4)";
+        self.audit_project_denial(action, resource, caller, reason)
+            .await?;
+        Err(OpError::Denied(reason.to_string()))
+    }
+
+    /// The archived-project work-entry gate (ADR-0029 §5, M4): a filed item
+    /// whose project is archived refuses the operation (422) with the
+    /// reason recorded in an activity row — the gate the assignment and
+    /// the decide's Job-starting paths share. A legacy unfiled item has no
+    /// project, so no gate; reads, edits, manual transitions and
+    /// cancellation stay open everywhere, and in-flight executions are
+    /// never auto-cancelled (the reconciler keeps healing).
+    ///
+    /// # Errors
+    ///
+    /// An archived (or unreadable) project, or a store failure.
+    async fn refuse_if_archived(
+        &self,
+        item: &WorkItem,
+        operation: &str,
+        actor: Uuid,
+    ) -> Result<(), OpError> {
+        let Some(project_id) = item.project_id else {
+            return Ok(());
+        };
+        let project = self.store.project(project_id).await.map_err(internal)?;
+        if project
+            .as_ref()
+            .is_some_and(|project| project.status == "active")
+        {
+            return Ok(());
+        }
+        let reason = if project.is_some() {
+            format!(
+                "the project `{project_id}` is archived: it refuses {operation} on its items (restore the project first); reads, edits, manual transitions and cancellation stay open (ADR-0029 §5)"
+            )
+        } else {
+            // fail closed: the FK cannot dangle, but an unreadable
+            // project still refuses the work entry
+            format!(
+                "the project `{project_id}` of the item does not stand: {operation} is refused (ADR-0029 §5)"
+            )
+        };
+        self.record_activity(
+            item.id,
+            "refused",
+            Some(actor),
+            json!({ "operation": operation, "reason": reason, "project_id": project_id }),
+        )
+        .await?;
+        Err(OpError::BadRequest(reason))
+    }
+
     /// Decides a proposal (ADR-0026 §1, amending ADR-0025 §7): at
     /// `in_review`, approve starts the implementation (commits the item
     /// transaction — status, seq, ids, the attempt row carrying the
@@ -479,12 +710,17 @@ impl Ops {
     /// human-only rule (ADR-0025 §7) is enforced here, on the verified
     /// principal both faces thread through — a machine (org admin or not)
     /// and a delegated agent are refused, and the refusal is audited.
+    /// Since ADR-0029 §5 (M4) the two Job-starting paths also run the
+    /// project gates — an archived project refuses (422 + activity row),
+    /// an unregistered `target_repo` refuses (422); the verdict-only paths
+    /// stay open on an archived project.
     ///
     /// # Errors
     ///
     /// Not found, a non-human or delegated caller (denied + audited), a
-    /// missing `target_repo` or retry comment (422), a conflicting
-    /// decision (409), a start failure, or a store failure.
+    /// missing `target_repo` or retry comment (422), an archived project
+    /// or an unregistered repository key on a Job-starting path (422), a
+    /// conflicting decision (409), a start failure, or a store failure.
     pub async fn decide_item(
         &self,
         id: Uuid,
@@ -599,6 +835,14 @@ impl Ops {
     /// the same envelope and the attempt row's persisted input — a re-drive
     /// that only ever fires when workflows holds no execution, so an
     /// existing execution's input-hash check is never in play.
+    ///
+    /// Since ADR-0029 §5 (M4) the two decide paths that start a Job run
+    /// through the project gates: an archived project refuses the start
+    /// (422, the reason in an activity row), and the `target_repo` is
+    /// authoritatively re-checked against the item's project's registered
+    /// references — an unregistered key refuses (422). A legacy unfiled
+    /// item keeps today's exact behavior (the effect-time validation only,
+    /// §11 transitional).
     async fn start_implementation_attempt(
         &self,
         item: &WorkItem,
@@ -612,6 +856,25 @@ impl Ops {
                     .to_string(),
             ));
         };
+        // the archived-project work-entry gate (ADR-0029 §5, M4): the
+        // refusal lands its reason in an activity row
+        self.refuse_if_archived(item, "decide", actor).await?;
+        // the authoritative repository re-check (ADR-0029 §5, M4): a
+        // filed item's `target_repo` must be registered on its project —
+        // an unregistered key refuses before any Job starts (extending
+        // today's empty-check above; unfiled legacy items skip it)
+        if let Some(project_id) = item.project_id
+            && self
+                .store
+                .project_repository(project_id, &target_repo)
+                .await
+                .map_err(internal)?
+                .is_none()
+        {
+            return Err(OpError::BadRequest(format!(
+                "the repository catalog key `{target_repo}` is not registered on the project `{project_id}`: register the reference before approving an implementation (ADR-0029 §5)"
+            )));
+        }
         let seq = item.implementation_seq + 1;
         let execution_id = ids::implementation_job_id(item.id, seq);
         let job_id = execution_id;
@@ -1688,6 +1951,30 @@ mod tests {
         assert!(!human_project_create_allowed(false, false));
         assert!(!human_project_create_allowed(true, true));
         assert!(!human_project_create_allowed(false, true));
+    }
+
+    /// The membership rule of item create and filing (ADR-0029 §4): the
+    /// owner, a member and an org-admin pass; a foreign principal — even
+    /// one holding no role — is refused; the owner never rides the member
+    /// rows (§2), so the owner arm must stand alone.
+    #[test]
+    fn the_project_membership_rule() {
+        let owner = Uuid::now_v7();
+        let member = Uuid::now_v7();
+        let foreigner = Uuid::now_v7();
+        let members = vec![member];
+        // the owner arm (never duplicated among the member rows)
+        assert!(project_member_allowed(owner, &members, owner, false));
+        // the member arm
+        assert!(project_member_allowed(owner, &members, member, false));
+        // the org-admin arm
+        assert!(project_member_allowed(owner, &members, foreigner, true));
+        // a foreign caller is refused — deny by default
+        assert!(!project_member_allowed(owner, &members, foreigner, false));
+        // an empty member list leaves the owner and org-admin arms only
+        assert!(project_member_allowed(owner, &[], owner, false));
+        assert!(!project_member_allowed(owner, &[], member, false));
+        assert!(project_member_allowed(owner, &[], foreigner, true));
     }
 
     #[test]
