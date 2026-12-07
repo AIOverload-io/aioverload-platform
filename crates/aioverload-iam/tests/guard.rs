@@ -135,6 +135,7 @@ fn guarded_app(audit: Arc<dyn AuditSink>) -> TestResult<(axum::Router, String)> 
             roles: Vec::new(),
             self_resource: false,
             owner: false,
+            members: false,
         },
     };
     let guard = Arc::new(Guard::new(
@@ -391,6 +392,7 @@ fn owner_guarded_app(
             roles: Vec::new(),
             self_resource: false,
             owner: true,
+            members: false,
         },
     };
     let guard = Arc::new(
@@ -615,6 +617,409 @@ async fn an_empty_owner_set_denies() -> TestResult {
         status,
         axum::http::StatusCode::FORBIDDEN,
         "an empty owner set denies: {body}"
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// The membership vocabulary: the same resolver postures behind a members
+// route. The schema and policy mirror what policy_gen generates for a
+// `who.members` contract with an org-admin role arm — the project-route
+// shape of ADR-0029.
+// ---------------------------------------------------------------------------
+
+/// A resolver serving `Widget` resources with one fixed member set beside
+/// an owner nobody matches.
+struct MemberResolver(Vec<Uuid>);
+
+impl aioverload_iam::AttributeResolver for MemberResolver {
+    fn resolve(
+        &self,
+        kind: &str,
+        _id: &str,
+    ) -> aioverload_iam::BoxFuture<
+        '_,
+        aioverload_iam::SharedResult<Option<aioverload_iam::ResourceAttributes>>,
+    > {
+        let kind = kind.to_string();
+        let members = self.0.clone();
+        Box::pin(async move {
+            match kind.as_str() {
+                "Widget" => Ok(Some(aioverload_iam::ResourceAttributes {
+                    owner: Vec::new(),
+                    members,
+                })),
+                other => Err(format!("no attributes are served for kind `{other}`").into()),
+            }
+        })
+    }
+}
+
+/// The minimal schema and policy a members route gets — the same shape
+/// policy_gen emits for `who.members` beside an org-admin role arm.
+fn members_store() -> TestResult<Arc<PolicyStore>> {
+    let store = Arc::new(PolicyStore::new());
+    let schema = serde_json::json!({
+        "AiOverload": {
+            "commonTypes": {
+                "RequestContext": {
+                    "type": "Record",
+                    "attributes": {
+                        "actor_id": { "type": "String" },
+                        "actor_kind": { "type": "String" },
+                        "source": { "type": "String" },
+                        "method": { "type": "String" },
+                        "path": { "type": "String" }
+                    }
+                }
+            },
+            "entityTypes": {
+                "Human": {
+                    "shape": {
+                        "type": "Record",
+                        "attributes": {
+                            "id": { "type": "String" },
+                            "name": { "type": "String" },
+                            "kind": { "type": "String" },
+                            "roles": { "type": "Set", "element": { "type": "String" } },
+                            "scopes": { "type": "Set", "element": { "type": "String" } },
+                            "disabled": { "type": "Boolean" },
+                            "delegator_id": { "type": "String", "required": false }
+                        }
+                    }
+                },
+                "Widget": {
+                    "shape": {
+                        "type": "Record",
+                        "attributes": {
+                            "id": { "type": "String" },
+                            "members": {
+                                "type": "Set",
+                                "element": { "type": "String" },
+                                "required": false
+                            }
+                        }
+                    }
+                }
+            },
+            "actions": {
+                "iam.guard.members-check": {
+                    "appliesTo": {
+                        "principalTypes": ["Human"],
+                        "resourceTypes": ["Widget"],
+                        "context": { "type": "RequestContext" }
+                    }
+                }
+            }
+        }
+    });
+    let policies = [aioverload_iam::policy::PolicyText {
+        id: "iam.guard.members-check".to_string(),
+        cedar: "permit(principal,\n    action == AiOverload::Action::\"iam.guard.members-check\",\n    resource is AiOverload::Widget)\nwhen { principal.roles.contains(\"org-admin\") || resource.members.contains(principal.id) };".to_string(),
+    }];
+    store.reload(&schema, &policies)?;
+    Ok(store)
+}
+
+/// One member-gated app: `GET /guard/widget/{id}` whose contract names the
+/// Widget with `who.members` beside the org-admin role arm, behind the
+/// given resolver posture, speaking for the given principal.
+fn members_guarded_app(
+    audit: Arc<dyn AuditSink>,
+    resolver: Option<Arc<dyn aioverload_iam::AttributeResolver>>,
+    principal_id: Uuid,
+    roles: Vec<String>,
+) -> TestResult<(axum::Router, String)> {
+    let authorizer = Arc::new(Authorizer::new(members_store()?));
+    let authority = Arc::new(TokenAuthority::generate()?);
+    let record = PrincipalRecord {
+        id: principal_id,
+        kind: PrincipalKind::Human,
+        name: "widget-user".to_string(),
+        roles,
+        scopes: Vec::new(),
+        disabled: false,
+    };
+    let source = Arc::new(FixedSource(record));
+    let contract = RouteContract {
+        method: "GET".to_string(),
+        path: "/guard/widget/{id}".to_string(),
+        operation_id: "guard_members_check".to_string(),
+        action: "iam.guard.members-check".to_string(),
+        resource: ResourceSpec {
+            kind: "Widget".to_string(),
+            selector: ResourceSelector::PathParam {
+                name: "id".to_string(),
+            },
+        },
+        access: Access::SignedIn,
+        who: Who {
+            roles: vec!["org-admin".to_string()],
+            self_resource: false,
+            owner: false,
+            members: true,
+        },
+    };
+    let guard = Arc::new(
+        Guard::new(
+            vec![contract],
+            authority.clone(),
+            source,
+            authorizer,
+            audit,
+            Vec::new(),
+            "iam-test",
+        )
+        .attributes(resolver),
+    );
+    let app = axum::Router::new()
+        .route(
+            "/guard/widget/{id}",
+            axum::routing::get(|| async { "the widget" }),
+        )
+        .layer(axum::middleware::from_fn_with_state(
+            guard,
+            aioverload_iam::guard::guard_middleware,
+        ));
+    let issued = authority.issue(TokenRequest {
+        subject: principal_id,
+        kind: PrincipalKind::Human,
+        scopes: &[],
+        on_behalf_of: None,
+        audience: None,
+        payload_hash: None,
+        ttl: Duration::from_secs(60),
+    })?;
+    Ok((app, issued.token))
+}
+
+/// A GET on the member-gated route, speaking for the widget `w-42`.
+async fn members_request(
+    app: axum::Router,
+    token: &str,
+) -> TestResult<(axum::http::StatusCode, String)> {
+    let mut request = axum::http::Request::builder()
+        .method("GET")
+        .uri("/guard/widget/w-42")
+        .header("authorization", format!("Bearer {token}"))
+        .body(axum::body::Body::empty())?;
+    request.extensions_mut().insert(axum::extract::ConnectInfo(
+        "127.0.0.1:42424".parse::<std::net::SocketAddr>()?,
+    ));
+    let response = app.oneshot(request).await?;
+    let status = response.status();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
+}
+
+#[tokio::test]
+async fn members_routes_allow_the_resolved_member() -> TestResult {
+    let caller = Uuid::now_v7();
+    let sink = Arc::new(RecordingSink(std::sync::Mutex::new(Vec::new())));
+    let (app, token) = members_guarded_app(
+        sink.clone(),
+        Some(Arc::new(MemberResolver(vec![caller]))),
+        caller,
+        Vec::new(),
+    )?;
+
+    // The resolver names the caller as the widget's member: allowed,
+    // without any role.
+    let (status, body) = members_request(app, &token).await?;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::OK,
+        "the resolved member passes: {body}"
+    );
+    assert_eq!(body, "the widget", "the handler ran");
+
+    // And the allow is on the trail with the route's action.
+    let recorded = sink.0.lock().expect("the recording sink");
+    assert!(
+        recorded
+            .iter()
+            .any(|event| event.kind == aioverload_iam::AuditKind::Allow
+                && event.action == "iam.guard.members-check"),
+        "the member allow is audited"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn members_routes_deny_everyone_but_the_resolved_member() -> TestResult {
+    // The resolver names somebody else as the member.
+    let caller = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    let sink = Arc::new(RecordingSink(std::sync::Mutex::new(Vec::new())));
+    let (app, token) = members_guarded_app(
+        sink.clone(),
+        Some(Arc::new(MemberResolver(vec![other]))),
+        caller,
+        Vec::new(),
+    )?;
+
+    let (status, body) = members_request(app, &token).await?;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::FORBIDDEN,
+        "a non-member is denied: {body}"
+    );
+    let recorded = sink.0.lock().expect("the recording sink");
+    assert!(
+        recorded
+            .iter()
+            .any(|event| event.kind == aioverload_iam::AuditKind::Deny),
+        "the member denial is audited"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn members_routes_fail_closed_on_a_failing_resolver() -> TestResult {
+    let caller = Uuid::now_v7();
+    let sink = Arc::new(RecordingSink(std::sync::Mutex::new(Vec::new())));
+    let (app, token) = members_guarded_app(
+        sink.clone(),
+        Some(Arc::new(FailingResolver)),
+        caller,
+        Vec::new(),
+    )?;
+
+    // The owning service's data source is down: deny (fail closed), never a
+    // silent allow through a missing attribute.
+    let (status, body) = members_request(app, &token).await?;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+        "a broken resolver fails closed: {body}"
+    );
+
+    // The denial is on the trail and names the resolution failure.
+    let recorded = sink.0.lock().expect("the recording sink");
+    assert!(
+        recorded
+            .iter()
+            .any(|event| event.kind == aioverload_iam::AuditKind::Deny
+                && event.action == "iam.guard.members-check"
+                && event
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("could not be resolved"))),
+        "the audited deny names the action and the attribute failure: {:?}",
+        recorded
+            .iter()
+            .map(|event| (event.action.clone(), event.reason.clone()))
+            .collect::<Vec<_>>()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn members_routes_fail_closed_without_a_resolver() -> TestResult {
+    let caller = Uuid::now_v7();
+    let sink = Arc::new(RecordingSink(std::sync::Mutex::new(Vec::new())));
+    // No resolver registered at all: every members contract denies.
+    let (app, token) = members_guarded_app(sink.clone(), None, caller, Vec::new())?;
+
+    let (status, body) = members_request(app, &token).await?;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::FORBIDDEN,
+        "an unregistered resolver denies: {body}"
+    );
+    let recorded = sink.0.lock().expect("the recording sink");
+    assert!(
+        recorded
+            .iter()
+            .any(|event| event.kind == aioverload_iam::AuditKind::Deny
+                && event
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("no attribute resolver"))),
+        "the audited deny names the missing resolver"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn members_routes_fail_closed_on_an_unknown_resource() -> TestResult {
+    let caller = Uuid::now_v7();
+    let sink = Arc::new(RecordingSink(std::sync::Mutex::new(Vec::new())));
+    // The resolver answers Ok(None): the resource is unknown to it.
+    let (app, token) = members_guarded_app(
+        sink.clone(),
+        Some(Arc::new(UnknownResolver)),
+        caller,
+        Vec::new(),
+    )?;
+
+    let (status, body) = members_request(app, &token).await?;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::FORBIDDEN,
+        "an unknown resource denies: {body}"
+    );
+    let recorded = sink.0.lock().expect("the recording sink");
+    assert!(
+        recorded
+            .iter()
+            .any(|event| event.kind == aioverload_iam::AuditKind::Deny
+                && event
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("unknown to the attribute resolver"))),
+        "the audited deny names the unknown resource"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_members_set_denies_but_the_role_arm_stays_alive() -> TestResult {
+    // The resource is known but members nobody.
+    struct MemberlessResolver;
+    impl aioverload_iam::AttributeResolver for MemberlessResolver {
+        fn resolve(
+            &self,
+            _kind: &str,
+            _id: &str,
+        ) -> aioverload_iam::BoxFuture<
+            '_,
+            aioverload_iam::SharedResult<Option<aioverload_iam::ResourceAttributes>>,
+        > {
+            Box::pin(std::future::ready(Ok(Some(
+                aioverload_iam::ResourceAttributes::empty(),
+            ))))
+        }
+    }
+    let resolver: Arc<dyn aioverload_iam::AttributeResolver> = Arc::new(MemberlessResolver);
+    let caller = Uuid::now_v7();
+    let sink = Arc::new(RecordingSink(std::sync::Mutex::new(Vec::new())));
+
+    // A role-less caller is denied: the members arm cannot fire on an
+    // empty set — fail closed.
+    let (app, token) =
+        members_guarded_app(sink.clone(), Some(resolver.clone()), caller, Vec::new())?;
+    let (status, body) = members_request(app, &token).await?;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::FORBIDDEN,
+        "an empty members set denies: {body}"
+    );
+
+    // The org-admin passes on the same empty-attribute resource: the role
+    // arm stays alive when the members attribute is absent.
+    let admin = Uuid::now_v7();
+    let (app, token) = members_guarded_app(
+        sink.clone(),
+        Some(resolver),
+        admin,
+        vec!["org-admin".to_string()],
+    )?;
+    let (status, body) = members_request(app, &token).await?;
+    assert_eq!(
+        status,
+        axum::http::StatusCode::OK,
+        "the role arm needs no members: {body}"
     );
     Ok(())
 }

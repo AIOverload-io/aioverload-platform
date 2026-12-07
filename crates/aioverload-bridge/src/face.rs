@@ -136,6 +136,7 @@ pub fn contracts() -> Vec<CommandContract> {
     let owner_or_admin = || CommandWho {
         roles: vec!["org-admin".to_string()],
         owner: true,
+        ..CommandWho::default()
     };
     vec![
         CommandContract {
@@ -261,6 +262,7 @@ pub fn cedar_route_contracts() -> Vec<aioverload_iam::guard::RouteContract> {
                 roles: contract.who.roles.clone(),
                 self_resource: false,
                 owner: contract.who.owner,
+                members: contract.who.members,
             },
         })
         .collect()
@@ -695,6 +697,7 @@ impl CommandAuthorizer for CedarCommandAuthorizer {
                     decision.resource_id,
                     aioverload_iam::resource::ResourceAttributes {
                         owner: attributes.owner.clone(),
+                        members: attributes.members.clone(),
                     },
                 ),
                 None => Resource::new(decision.resource_kind, decision.resource_id),
@@ -805,6 +808,7 @@ impl OwnerResolver for ConfigOwners {
             }
             Ok(Some(OwnerAttributes {
                 owner: vec![self.owner_id],
+                members: Vec::new(),
             }))
         })
     }

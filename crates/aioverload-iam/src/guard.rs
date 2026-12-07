@@ -129,6 +129,17 @@ pub struct Who {
     /// misdeclare-safe, but an accidental trip.
     #[serde(default)]
     pub owner: bool,
+    /// Whether the resource members may act: the principals the owning
+    /// service's [`crate::resource::AttributeResolver`] names as the
+    /// resource's members, e.g. a project's members beside its owner. Never
+    /// derived from client input.
+    ///
+    /// The same fit as [`Who::owner`]: declare `members` only on
+    /// per-request resource routes (a path or query param id) — a
+    /// to-be-created resource on a collection route has no resolvable id,
+    /// so no member set can be resolved for it.
+    #[serde(default)]
+    pub members: bool,
 }
 
 /// The action/resource contract a route declares with its OpenAPI annotation.
@@ -327,8 +338,8 @@ pub struct Guard {
     authorizer: Arc<Authorizer>,
     audit: Arc<dyn AuditSink>,
     /// The resource attribute resolver of the owning service, when this
-    /// composition guards owner routes. `None` denies every `who.owner`
-    /// contract — fail closed.
+    /// composition guards owner or member routes. `None` denies every
+    /// `who.owner` and `who.members` contract — fail closed.
     attributes: Option<Arc<dyn crate::resource::AttributeResolver>>,
     /// Infrastructure routes reachable without a contract, e.g.
     /// `("GET", "/openapi.json")`. Everything else denies.
@@ -362,9 +373,10 @@ impl Guard {
     }
 
     /// Registers the resource attribute resolver of the owning service —
-    /// the composition step owner-gated routes need. Without it every
-    /// `who.owner` contract denies: fail closed. Call it with the owning
-    /// service's resolver when the guarded routes gate on ownership.
+    /// the composition step owner- and member-gated routes need. Without it
+    /// every `who.owner` and `who.members` contract denies: fail closed.
+    /// Call it with the owning service's resolver when the guarded routes
+    /// gate on ownership or membership.
     #[must_use]
     pub fn attributes(
         mut self,
@@ -522,17 +534,18 @@ impl Guard {
             };
         let mut context = context;
         context.actor = principal.on_behalf_of.clone();
-        // Owner-gated contracts resolve the resource's attributes from the
-        // owning service at decision time — never from client input. Every
-        // failure denies; an audited deny can only be wrong about *denying*.
-        if contract.who.owner {
+        // Owner- and member-gated contracts resolve the resource's
+        // attributes from the owning service at decision time — never from
+        // client input. Every failure denies; an audited deny can only be
+        // wrong about *denying*.
+        if contract.who.owner || contract.who.members {
             match self.attributes.as_ref() {
                 None => {
                     return GuardDecision::Denied {
                         principal_id: Some(principal_id),
                         action: contract.action.to_string(),
                         resource: format!("{}::{}", resource.kind, resource.id),
-                        reason: "the route gates on resource ownership but no attribute resolver is registered"
+                        reason: "the route gates on resource ownership or membership but no attribute resolver is registered"
                             .to_string(),
                         context,
                     }
@@ -843,6 +856,7 @@ mod tests {
                 roles: vec!["org-admin".to_string()],
                 self_resource: false,
                 owner: false,
+                members: false,
             },
         }
     }
@@ -893,6 +907,7 @@ mod tests {
                 roles: vec!["org-admin".to_string()],
                 self_resource: true,
                 owner: false,
+                members: false,
             },
         };
         let json = serde_json::to_value(&contract)?;

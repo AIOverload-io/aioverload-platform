@@ -317,6 +317,9 @@ fn bridge_specs(config: &McpServerConfig, listed: &[Tool]) -> Vec<ToolSpec> {
                     roles: contract.roles.clone(),
                     self_resource: false,
                     owner: false,
+                    // An MCP tool contract gates on roles only — no owner or
+                    // member arm exists for a tool route.
+                    members: false,
                 },
             },
         });

@@ -2489,6 +2489,7 @@ impl CommandAuthorizer for CedarCommandAuthorizer {
                     decision.resource_id,
                     aioverload_iam::resource::ResourceAttributes {
                         owner: attributes.owner.clone(),
+                        members: attributes.members.clone(),
                     },
                 ),
                 None => aioverload_iam::authorizer::Resource::new(
@@ -2612,6 +2613,7 @@ impl OwnerResolver for MapOwners {
                 .get(id)
                 .map(|owner| OwnerAttributes {
                     owner: owner.clone(),
+                    members: Vec::new(),
                 }))
         })
     }
@@ -2631,6 +2633,7 @@ fn session_message_contract() -> CommandContract {
         who: CommandWho {
             roles: Vec::new(),
             owner: true,
+            members: false,
         },
     }
 }
@@ -2742,6 +2745,7 @@ async fn the_command_owner_gate_accepts_the_chain_and_refuses_its_absence() -> T
             roles: contract.who.roles.clone(),
             self_resource: false,
             owner: contract.who.owner,
+            members: contract.who.members,
         },
     };
     let generated = aioverload_iam::policy_gen::generate(&[route_contract])?;

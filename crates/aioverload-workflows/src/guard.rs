@@ -104,8 +104,8 @@ pub struct GuardState {
     /// subscriber persists into the queryable trail.
     audit: Arc<dyn aioverload_iam::audit::AuditSink>,
     /// The resource attribute resolver of the owning service, when this
-    /// composition guards owner routes. `None` denies every `who.owner`
-    /// contract — fail closed (ADR-0012).
+    /// composition guards owner or member routes. `None` denies every
+    /// `who.owner` and `who.members` contract — fail closed (ADR-0012).
     attributes: Option<Arc<dyn aioverload_iam::resource::AttributeResolver>>,
     /// Infrastructure routes reachable without a contract, e.g.
     /// `("GET", "/openapi.json")`. Everything else denies.
@@ -137,8 +137,9 @@ impl GuardState {
     }
 
     /// Registers the resource attribute resolver of the owning service —
-    /// the composition step owner-gated routes need (ADR-0012). Without
-    /// it every `who.owner` contract denies: fail closed.
+    /// the composition step owner- and member-gated routes need
+    /// (ADR-0012). Without it every `who.owner` and `who.members`
+    /// contract denies: fail closed.
     #[must_use]
     pub fn attributes(
         mut self,
@@ -368,11 +369,12 @@ impl GuardState {
             method: method.to_string(),
             path: path.to_string(),
         };
-        // Owner-gated contracts resolve the resource's attributes from
-        // the owning service at decision time — never from client
-        // input. Every failure denies; attributes can only grant the
-        // owner arm, never widen beyond it (ADR-0012).
-        if contract.who.owner {
+        // Owner- and member-gated contracts resolve the resource's
+        // attributes from the owning service at decision time — never
+        // from client input. Every failure denies; attributes can only
+        // grant the owner and members arms, never widen beyond them
+        // (ADR-0012).
+        if contract.who.owner || contract.who.members {
             match self.attributes.as_ref() {
                 None => {
                     return GuardDecision::Denied {
@@ -380,7 +382,7 @@ impl GuardState {
                         action: contract.action.to_string(),
                         resource: format!("{}::{}", resource.kind, resource.id),
                         reason:
-                            "the route gates on resource ownership but no attribute resolver is registered"
+                            "the route gates on resource ownership or membership but no attribute resolver is registered"
                                 .to_string(),
                         context,
                     };

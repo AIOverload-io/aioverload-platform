@@ -41,6 +41,7 @@ fn route_contracts() -> Vec<aioverload_iam::guard::RouteContract> {
                 roles: contract.who.roles.clone(),
                 self_resource: false,
                 owner: contract.who.owner,
+                members: contract.who.members,
             },
         })
         .collect()

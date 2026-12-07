@@ -543,6 +543,7 @@ fn double_route_contracts() -> Vec<aioverload_iam::guard::RouteContract> {
                 roles: contract.who.roles.clone(),
                 self_resource: false,
                 owner: contract.who.owner,
+                ..aioverload_iam::guard::Who::default()
             },
         })
         .collect()
