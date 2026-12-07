@@ -134,6 +134,13 @@
           "attributes": {
             "id": {
               "type": "String"
+            },
+            "owner": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              },
+              "required": false
             }
           }
         }
@@ -225,6 +232,21 @@
     },
     "actions": {
       "iam.apikey.create": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "ApiKey"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.apikey.revoke": {
         "appliesTo": {
           "principalTypes": [
             "Human",
@@ -405,6 +427,36 @@
         }
       },
       "iam.principal.read": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Principal"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.principal.disable": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Principal"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "iam.principal.enable": {
         "appliesTo": {
           "principalTypes": [
             "Human",

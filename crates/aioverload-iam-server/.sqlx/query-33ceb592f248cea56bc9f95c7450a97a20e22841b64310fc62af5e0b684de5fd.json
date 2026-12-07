@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Enable one principal, first writer wins: no row returned means the\n-- principal was already enabled, so a duplicate call is an idempotent\n-- no-op and the recorded state never moves. The row id is the\n-- first-writer-wins signal; the fresh state for the answer is re-read\n-- after the write.\nUPDATE principals\nSET disabled = false,\n    updated_at = now()\nWHERE id = $1\n  AND disabled\nRETURNING id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "principals",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "33ceb592f248cea56bc9f95c7450a97a20e22841b64310fc62af5e0b684de5fd"
+}

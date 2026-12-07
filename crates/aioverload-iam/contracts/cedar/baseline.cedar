@@ -5,6 +5,13 @@ permit(principal,
     resource is AiOverload::ApiKey)
 when { principal.roles.contains("org-admin") };
 
+// iam.apikey.revoke
+@id("iam.apikey.revoke")
+permit(principal,
+    action == AiOverload::Action::"iam.apikey.revoke",
+    resource is AiOverload::ApiKey)
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
+
 // iam.audit.query
 @id("iam.audit.query")
 permit(principal,
@@ -65,6 +72,20 @@ when { principal.roles.contains("org-admin") || resource.id == principal.id };
 @id("iam.principal.create")
 permit(principal,
     action == AiOverload::Action::"iam.principal.create",
+    resource is AiOverload::Principal)
+when { principal.roles.contains("org-admin") };
+
+// iam.principal.disable
+@id("iam.principal.disable")
+permit(principal,
+    action == AiOverload::Action::"iam.principal.disable",
+    resource is AiOverload::Principal)
+when { principal.roles.contains("org-admin") };
+
+// iam.principal.enable
+@id("iam.principal.enable")
+permit(principal,
+    action == AiOverload::Action::"iam.principal.enable",
     resource is AiOverload::Principal)
 when { principal.roles.contains("org-admin") };
 

@@ -134,18 +134,18 @@ async fn await_audit_deny_of_action(
 
 /// S5 (ADR-0029 §10) — a project owner loses their Core identity: the
 /// honest testable slice of "the guard denies the disabled/revoked principal
-/// everywhere; the project stays administrable by org-admin". iam creates
-/// principals disabled at creation (its admin door carries `disabled`, the
-/// one identity-state lever that exists today), so the owner here is born
-/// disabled through that real door: iam's exchange then refuses them
-/// outright (403, "the principal is disabled") — they cannot authenticate
-/// at all. A still-signed token minted through iam's own `TokenAuthority`
-/// — the exact artifact the exchange mints for a live principal, standing
-/// in for a token issued before a mid-life disable (a state iam's own doors
-/// cannot produce today: there is no disable/enable route after creation,
-/// the recorded iam follow-up F2) — is then denied by the workitems guard on
-/// every project decision: iam refuses the fresh principal self-read
-/// ("the principal is disabled"), the guard fails closed with 503, audited.
+/// everywhere; the project stays administrable by org-admin". The owner here
+/// is born disabled through iam's real admin door (`disabled` at creation —
+/// one of its identity-state levers beside the mid-life F2 lifecycle routes,
+/// `POST /v0/principals/{id}/disable`/`enable`, shipped with the iam
+/// lifecycle hardening round): iam's exchange then refuses them outright
+/// (403, "the principal is disabled") — they cannot authenticate at all. A
+/// still-signed token minted through iam's own `TokenAuthority` — the exact
+/// artifact the exchange mints for a live principal, standing in for a
+/// token issued before a mid-life disable — is then denied by the workitems
+/// guard on every project decision: iam refuses the fresh principal
+/// self-read ("the principal is disabled"), the guard fails closed with
+/// 503, audited.
 /// The org-admin administrates the whole project surface meanwhile — read,
 /// edit, the org-admin-only owner transfer (the honest way a disabled
 /// principal comes to own a project: Factory never checks the new owner's
@@ -224,7 +224,9 @@ async fn the_disabled_owner_cannot_act_and_org_admin_administrates() -> TestResu
     // a still-signed token for the disabled principal — minted through iam's
     // own TokenAuthority, exactly what the exchange mints for a live
     // principal; it stands in for a token issued before a mid-life disable
-    // (unreachable through iam's doors today, F2)
+    // (iam's F2 routes produce that state today; minting directly keeps
+    // this slice on the one mechanism under test — the guard's fail-closed
+    // refusal of the fresh principal read)
     let issued = wired
         .stack
         .iam_state
