@@ -49,7 +49,10 @@ pub const CONTRACT_EXTENSION: &str = "x-aioverload-contract";
         admin::create_principal,
         admin::read_principal,
         admin::assign_roles,
+        admin::disable_principal,
+        admin::enable_principal,
         admin::create_api_key,
+        admin::revoke_api_key,
         admin::query_audit,
     ),
     components(schemas(
@@ -73,6 +76,8 @@ pub const CONTRACT_EXTENSION: &str = "x-aioverload-contract";
         admin::RolesResponse,
         admin::CreateApiKeyRequest,
         admin::ApiKeyResponse,
+        admin::ApiKeyState,
+        admin::PrincipalLifecycleResponse,
         admin::AuditEntry,
         admin::AuditPage,
     )),
@@ -192,8 +197,8 @@ mod tests {
         let contracts = contracts()?;
         assert_eq!(
             contracts.len(),
-            15,
-            "the fifteen planned endpoints carry fifteen contracts"
+            18,
+            "the eighteen planned endpoints carry eighteen contracts"
         );
         for contract in &contracts {
             assert!(!contract.action.is_empty(), "{:?}", contract.path);
@@ -218,6 +223,7 @@ mod tests {
                 "GET /v0/principals",
                 "GET /v0/principals/{id}",
                 "POST /v0/api-keys",
+                "POST /v0/api-keys/{id}/revoke",
                 "POST /v0/command-proofs",
                 "POST /v0/delegations",
                 "POST /v0/delegations/{id}/revoke",
@@ -226,6 +232,8 @@ mod tests {
                 "POST /v0/deployment-credentials/{id}/revoke",
                 "POST /v0/nats-credentials",
                 "POST /v0/principals",
+                "POST /v0/principals/{id}/disable",
+                "POST /v0/principals/{id}/enable",
                 "POST /v0/principals/{id}/roles",
                 "POST /v0/tokens/exchange",
             ]

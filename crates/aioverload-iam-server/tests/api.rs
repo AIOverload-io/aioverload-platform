@@ -2094,6 +2094,558 @@ async fn a_delegation_revoke_is_idempotent_and_reserved_to_the_delegator_or_an_a
 }
 
 // ---------------------------------------------------------------------------
+// The lifecycle hardening round (the domain-boundaries follow-ups F1/F2):
+// the api-key revocation and the principal disable/enable cut.
+// ---------------------------------------------------------------------------
+
+/// Creates an API key for a principal, as the org-admin does; returns the
+/// key id and the plaintext, shown exactly once.
+async fn create_api_key_full(
+    api: &Api,
+    admin: &Token,
+    principal_id: Uuid,
+    name: &str,
+) -> TestResult<(Uuid, String)> {
+    let response = api
+        .client(admin)
+        .post(format!("{}/v0/api-keys", api.base))
+        .json(&json!({ "principal_id": principal_id, "name": name }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 201, "the api key must be created");
+    let body: Value = response.json().await?;
+    Ok((
+        body["id"].as_str().expect("the id").parse()?,
+        body["plaintext"]
+            .as_str()
+            .expect("the plaintext")
+            .to_string(),
+    ))
+}
+
+/// Revokes an api key as the given caller; returns the status and body.
+async fn revoke_api_key(
+    api: &Api,
+    caller: &reqwest::Client,
+    key_id: Uuid,
+) -> TestResult<(u16, Value)> {
+    let response = caller
+        .post(format!("{}/v0/api-keys/{key_id}/revoke", api.base))
+        .send()
+        .await?;
+    Ok((response.status().as_u16(), response.json().await?))
+}
+
+/// Calls a principal lifecycle route (`disable` or `enable`) as the given
+/// caller; returns the status and body.
+async fn lifecycle(
+    api: &Api,
+    caller: &reqwest::Client,
+    id: Uuid,
+    verb: &str,
+) -> TestResult<(u16, Value)> {
+    let response = caller
+        .post(format!("{}/v0/principals/{id}/{verb}", api.base))
+        .send()
+        .await?;
+    Ok((response.status().as_u16(), response.json().await?))
+}
+
+/// A direct store handle on the test Postgres — the store-level proof of a
+/// guard key the HTTP surface reaches only structurally.
+async fn store_of(api: &Api) -> TestResult<aioverload_iam_server::db::Store> {
+    let pool = sqlx::postgres::PgPool::connect(&api.db_url).await?;
+    Ok(aioverload_iam_server::db::Store::new(pool))
+}
+
+/// One page of the audit trail, filtered by kind.
+async fn audit_of_kind(api: &Api, admin: &Token, kind: &str) -> TestResult<Value> {
+    let response = api
+        .client(admin)
+        .get(format!("{}/v0/audit?kind={kind}&limit=500", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    Ok(response.json().await?)
+}
+
+#[tokio::test]
+async fn an_api_key_revoke_is_idempotent_and_reserved_to_the_owner_or_an_admin() -> TestResult {
+    let (api, admin) = start_api().await?;
+
+    // A machine principal holding two keys: the cut must take exactly one.
+    let response = api
+        .client(&admin)
+        .post(format!("{}/v0/principals", api.base))
+        .json(&json!({
+            "kind": "machine",
+            "name": "worker",
+            "roles": ["service"],
+            "scopes": ["events.run"],
+        }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 201, "the machine must be created");
+    let machine: Value = response.json().await?;
+    let machine_id: Uuid = machine["id"].as_str().expect("the id").parse()?;
+    let (first_id, first) = create_api_key_full(&api, &admin, machine_id, "first").await?;
+    let (second_id, second) = create_api_key_full(&api, &admin, machine_id, "second").await?;
+
+    // Baseline: the key exchanges, and the machine holds a token of its own
+    // — the owner arm's client.
+    let (status, body) = exchange_key(&api, &first, None).await?;
+    assert_eq!(status, 200, "the fresh key exchanges: {body}");
+    let owner = agent_client(body["token"].as_str().expect("the token"))?;
+
+    // A foreign principal is outside the owner gate — denied and audited.
+    let mallory = create_user(&api, &admin, "mallory-key", "pw-mallory-key", &[], &[]).await?;
+    let (status, body) = revoke_api_key(&api, &api.client(&mallory), first_id).await?;
+    assert_eq!(status, 403, "a foreign principal is denied: {body}");
+    let page = audit_of_kind(&api, &admin, "deny").await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["action"] == "iam.apikey.revoke"
+                && entry["resource"]
+                    .as_str()
+                    .is_some_and(|resource| resource == format!("ApiKey::{first_id}"))),
+        "the foreign revoke attempt is audited: {page}"
+    );
+
+    // An unknown key id denies uniformly — no existence oracle.
+    let (status, _) = revoke_api_key(&api, &api.client(&mallory), Uuid::now_v7()).await?;
+    assert_eq!(status, 403, "an unknown key denies uniformly");
+    // ...for an org admin too: the role arm grants no existence oracle.
+    let (status, _) = revoke_api_key(&api, &api.client(&admin), Uuid::now_v7()).await?;
+    assert_eq!(
+        status, 403,
+        "an unknown key denies uniformly for an org admin"
+    );
+
+    // The key's principal revokes its own key; the state and its time
+    // surface.
+    let (status, body) = revoke_api_key(&api, &owner, first_id).await?;
+    assert_eq!(
+        status, 200,
+        "the key's principal revokes its own key: {body}"
+    );
+    assert_eq!(body["revoked"], json!(true), "the revoked state surfaces");
+    assert_eq!(
+        body["principal_id"].as_str().expect("the owner"),
+        machine_id.to_string()
+    );
+    assert_eq!(
+        body["id"].as_str().expect("the key id"),
+        first_id.to_string()
+    );
+    let revoked_at = body["revoked_at"]
+        .as_str()
+        .expect("the revocation time")
+        .to_string();
+
+    // The exchange denies the revoked key from its next attempt, and the
+    // denial is audited.
+    let (status, body) = exchange_key(&api, &first, None).await?;
+    assert_eq!(status, 401, "a revoked key never exchanges again: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("revoked"),
+        "the denial names it: {body}"
+    );
+    let page = audit_of_kind(&api, &admin, "deny").await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["action"] == "iam.token.exchange"
+                && entry["reason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("the api key was revoked")),
+        "the refused exchange is audited: {page}"
+    );
+
+    // The revocation itself is on the audit trail as `revoked`.
+    let page = audit_of_kind(&api, &admin, "revoked").await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["action"] == "iam.apikey.revoke"
+                && entry["resource"]
+                    .as_str()
+                    .is_some_and(|resource| resource == format!("ApiKey::{first_id}"))),
+        "the revocation is audited: {page}"
+    );
+
+    // Idempotent, first writer wins: the duplicate succeeds through the
+    // org-admin arm and the recorded revocation never moves.
+    let (status, body) = revoke_api_key(&api, &api.client(&admin), first_id).await?;
+    assert_eq!(status, 200, "a duplicate revoke is an idempotent success");
+    assert_eq!(
+        body["revoked_at"].as_str().expect("the revocation time"),
+        revoked_at,
+        "the original revocation time is preserved"
+    );
+    assert_eq!(body["revoked"], json!(true));
+
+    // The replay through the key's principal's own path is the same
+    // idempotent success — the owner arm replays exactly like the admin
+    // arm, with the recorded time still frozen.
+    let (status, body) = revoke_api_key(&api, &owner, first_id).await?;
+    assert_eq!(
+        status, 200,
+        "the owner's duplicate revoke is an idempotent success"
+    );
+    assert_eq!(
+        body["revoked_at"].as_str().expect("the revocation time"),
+        revoked_at,
+        "the original revocation time is preserved on the owner path too"
+    );
+
+    // The sibling key of the same principal survives.
+    let (status, _) = exchange_key(&api, &second, None).await?;
+    assert_eq!(status, 200, "the sibling key survives the cut");
+
+    // An org admin revokes any key — the administrative arm.
+    let (status, body) = revoke_api_key(&api, &api.client(&admin), second_id).await?;
+    assert_eq!(status, 200, "an org admin revokes any key: {body}");
+    assert_eq!(body["revoked"], json!(true));
+    let (status, _) = exchange_key(&api, &second, None).await?;
+    assert_eq!(status, 401, "the admin's cut denies the sibling too");
+
+    // The delegation boundary on revoke: iam's guard builds the Cedar
+    // principal from the token subject — the agent — never the
+    // on-behalf-of delegator, so the resolved owner arm can only ever
+    // match the agent's OWN keys. An agent acting through a real chain is
+    // denied on its delegator's key and admitted on its own — the test
+    // that falls if a future round ever widens the substitution.
+    let ada = create_user(
+        &api,
+        &admin,
+        "ada-keys",
+        "pw-ada-keys",
+        &[],
+        &["events.sandbox", "events.agent"],
+    )
+    .await?;
+    let (agent_token, _, agent_id) =
+        mint_delegation_full(&api, &ada, "ada-keys-agent", &["events.sandbox"]).await?;
+    let (ada_key_id, _) = create_api_key_full(&api, &admin, ada.principal_id, "ada-root").await?;
+    let (agent_key_id, _) = create_api_key_full(&api, &admin, agent_id, "agent-own").await?;
+    let agent = agent_client(&agent_token)?;
+    let (status, body) = revoke_api_key(&api, &agent, ada_key_id).await?;
+    assert_eq!(
+        status, 403,
+        "an agent never reaches its delegator's keys: {body}"
+    );
+    let (status, body) = revoke_api_key(&api, &agent, agent_key_id).await?;
+    assert_eq!(
+        status, 200,
+        "an agent revokes its own key through the owner arm: {body}"
+    );
+    assert_eq!(body["revoked"], json!(true), "the agent's cut surfaces");
+    assert_eq!(
+        body["principal_id"].as_str().expect("the owner"),
+        agent_id.to_string()
+    );
+    let (_, agent_key) = create_api_key_full(&api, &admin, agent_id, "agent-own-2").await?;
+    let (status, _) = exchange_key(&api, &agent_key, None).await?;
+    assert_eq!(status, 200, "the agent's fresh key still exchanges");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_principal_disable_cuts_every_freshness_path_and_enable_restores() -> TestResult {
+    let (api, admin) = start_api().await?;
+    let victim = create_user(&api, &admin, "victim", "pw-victim", &[], &["events.run"]).await?;
+    let bystander = create_user(&api, &admin, "bystander", "pw-bystander", &[], &[]).await?;
+
+    // Baseline: the victim exchanges and acts (the self-read is the exact
+    // freshness path every service's guard consumes).
+    let response = api
+        .client(&victim)
+        .get(format!(
+            "{}/v0/principals/{}",
+            api.base, victim.principal_id
+        ))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200, "the live principal acts");
+
+    // A non-admin is outside the role arm — denied and audited.
+    let (status, body) = lifecycle(
+        &api,
+        &api.client(&bystander),
+        victim.principal_id,
+        "disable",
+    )
+    .await?;
+    assert_eq!(status, 403, "a non-admin cannot disable: {body}");
+    let page = audit_of_kind(&api, &admin, "deny").await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["action"] == "iam.principal.disable"
+                && entry["resource"].as_str().is_some_and(
+                    |resource| resource == format!("Principal::{}", victim.principal_id)
+                )),
+        "the non-admin disable attempt is audited: {page}"
+    );
+
+    // The org admin disables; the state surfaces.
+    let (status, body) =
+        lifecycle(&api, &api.client(&admin), victim.principal_id, "disable").await?;
+    assert_eq!(status, 200, "the org admin disables: {body}");
+    assert_eq!(body["disabled"], json!(true), "the disabled state surfaces");
+    assert_eq!(
+        body["id"].as_str().expect("the id"),
+        victim.principal_id.to_string()
+    );
+
+    // The cut is audited as `revoked` — authority pulled from a principal.
+    let page = audit_of_kind(&api, &admin, "revoked").await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["action"] == "iam.principal.disable"
+                && entry["principal_id"]
+                    .as_str()
+                    .is_some_and(|principal| principal == victim.principal_id.to_string())),
+        "the disable is audited: {page}"
+    );
+
+    // The exchange refuses the disabled principal outright — the password
+    // path.
+    let response = api
+        .anon()
+        .post(format!("{}/v0/tokens/exchange", api.base))
+        .json(&json!({ "username": "victim", "password": "pw-victim" }))
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        403,
+        "the exchange refuses the disabled principal"
+    );
+    let body: Value = response.json().await?;
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("the principal is disabled"),
+        "the refusal names the identity state: {body}"
+    );
+
+    // The api-key path too: the flag cuts every credential path.
+    let response = api
+        .client(&admin)
+        .post(format!("{}/v0/principals", api.base))
+        .json(&json!({ "kind": "machine", "name": "hal", "scopes": ["events.run"] }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 201, "the machine must be created");
+    let hal: Value = response.json().await?;
+    let hal_id: Uuid = hal["id"].as_str().expect("the id").parse()?;
+    let hal_key = create_api_key(&api, &admin, hal_id, "hal-key").await?;
+    let (status, _) = exchange_key(&api, &hal_key, None).await?;
+    assert_eq!(status, 200, "the machine's key exchanges");
+    let (status, body) = lifecycle(&api, &api.client(&admin), hal_id, "disable").await?;
+    assert_eq!(status, 200, "the machine is disabled: {body}");
+    let (status, body) = exchange_key(&api, &hal_key, None).await?;
+    assert_eq!(
+        status, 403,
+        "the disabled machine's key refuses at the exchange: {body}"
+    );
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("the principal is disabled"),
+        "the refusal names the identity state: {body}"
+    );
+
+    // A still-valid token fails every guarded decision — the authorizer
+    // denies the disabled principal, audited on every attempt.
+    let response = api
+        .client(&victim)
+        .get(format!(
+            "{}/v0/principals/{}",
+            api.base, victim.principal_id
+        ))
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        403,
+        "the still-valid token's decision fails closed"
+    );
+    let body: Value = response.json().await?;
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("the principal is disabled"),
+        "the denial names the identity state: {body}"
+    );
+    let page = audit_of_kind(&api, &admin, "deny").await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["action"] == "iam.principal.read"
+                && entry["reason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("the principal is disabled")),
+        "the failed guarded decision is audited: {page}"
+    );
+
+    // Idempotent, first writer wins: the duplicate disable answers the same
+    // state.
+    let (status, body) =
+        lifecycle(&api, &api.client(&admin), victim.principal_id, "disable").await?;
+    assert_eq!(status, 200, "a duplicate disable is an idempotent success");
+    assert_eq!(body["disabled"], json!(true));
+
+    // Enable restores both doors.
+    let (status, body) =
+        lifecycle(&api, &api.client(&admin), victim.principal_id, "enable").await?;
+    assert_eq!(status, 200, "the enable restores: {body}");
+    assert_eq!(body["disabled"], json!(false));
+    let response = api
+        .anon()
+        .post(format!("{}/v0/tokens/exchange", api.base))
+        .json(&json!({ "username": "victim", "password": "pw-victim" }))
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        200,
+        "the exchange admits the principal again"
+    );
+    let response = api
+        .client(&victim)
+        .get(format!(
+            "{}/v0/principals/{}",
+            api.base, victim.principal_id
+        ))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200, "the guarded decision passes again");
+
+    // The enable replay is idempotent too.
+    let (status, body) =
+        lifecycle(&api, &api.client(&admin), victim.principal_id, "enable").await?;
+    assert_eq!(status, 200, "a duplicate enable is an idempotent success");
+    assert_eq!(body["disabled"], json!(false));
+
+    // Unknown principals answer 404.
+    let (status, _) = lifecycle(&api, &api.client(&admin), Uuid::now_v7(), "disable").await?;
+    assert_eq!(status, 404, "an unknown principal answers 404");
+    let (status, _) = lifecycle(&api, &api.client(&admin), Uuid::now_v7(), "enable").await?;
+    assert_eq!(status, 404, "an unknown principal answers 404");
+    Ok(())
+}
+
+#[tokio::test]
+async fn self_disable_is_refused_and_the_last_org_admin_never_falls() -> TestResult {
+    let (api, admin) = start_api().await?;
+
+    // The bootstrap admin is alone: disabling itself is the last-admin
+    // scenario in person — refused as the self-disable it is (a lockout).
+    let (status, body) =
+        lifecycle(&api, &api.client(&admin), admin.principal_id, "disable").await?;
+    assert_eq!(status, 409, "a self-disable is refused: {body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("self-disable"),
+        "the refusal names the rule: {body}"
+    );
+    let page = audit_of_kind(&api, &admin, "deny").await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["action"] == "iam.principal.disable"
+                && entry["reason"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("self-disable")),
+        "the refused self-disable is audited: {page}"
+    );
+
+    // A second org admin joins; the second-to-last cut is a normal one.
+    let deputy = create_user(&api, &admin, "deputy", "pw-deputy", &["org-admin"], &[]).await?;
+    let (status, body) =
+        lifecycle(&api, &api.client(&admin), deputy.principal_id, "disable").await?;
+    assert_eq!(status, 200, "the second-to-last admin falls: {body}");
+
+    // The last-admin state is real: the store's count — the exact key the
+    // handler's defense-in-depth guard reads — is zero beside the bootstrap
+    // admin. Through the baseline policy no caller can reach the count
+    // refusal (an enabled org admin distinct from the target always stands
+    // — the caller itself), so the self rule is what protects the last
+    // admin; the count guards a widened manual policy.
+    let store = store_of(&api).await?;
+    assert_eq!(
+        store.enabled_org_admins_beside(admin.principal_id).await?,
+        0,
+        "no enabled org-admin stands beside the last one"
+    );
+    let (status, body) =
+        lifecycle(&api, &api.client(&admin), admin.principal_id, "disable").await?;
+    assert_eq!(status, 409, "the last admin cannot disable itself: {body}");
+
+    // Restoration, and the full circle: with the deputy standing again, the
+    // bootstrap admin falls — the count stands at the deputy.
+    let (status, body) =
+        lifecycle(&api, &api.client(&admin), deputy.principal_id, "enable").await?;
+    assert_eq!(status, 200, "the deputy is restored: {body}");
+    let (status, body) =
+        lifecycle(&api, &api.client(&deputy), admin.principal_id, "disable").await?;
+    assert_eq!(
+        status, 200,
+        "a fellow admin standing, the org-admin target falls: {body}"
+    );
+    // The disabled admin's still-valid token now fails its next decision.
+    let response = api
+        .client(&admin)
+        .get(format!("{}/v0/principals", api.base))
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        403,
+        "the disabled admin's token fails closed"
+    );
+    // The deputy is the last enabled admin: its own disable is refused.
+    assert_eq!(
+        store.enabled_org_admins_beside(deputy.principal_id).await?,
+        0,
+        "no enabled org-admin stands beside the deputy"
+    );
+    let (status, body) =
+        lifecycle(&api, &api.client(&deputy), deputy.principal_id, "disable").await?;
+    assert_eq!(status, 409, "the last admin never falls: {body}");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // The chained exchange (ADR-0019 decision 5): the agent names its delegation.
 // ---------------------------------------------------------------------------
 

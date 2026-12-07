@@ -40,8 +40,8 @@ pub enum AuditKind {
     /// A delegation was minted: an agent acting on behalf of a principal with
     /// a strictly smaller scope subset.
     Delegated,
-    /// Authority was revoked: roles pulled from a principal, a key or
-    /// delegation disabled.
+    /// Authority was revoked: roles pulled from a principal, a key or a
+    /// delegation disabled, or a principal disabled mid-life.
     Revoked,
 }
 

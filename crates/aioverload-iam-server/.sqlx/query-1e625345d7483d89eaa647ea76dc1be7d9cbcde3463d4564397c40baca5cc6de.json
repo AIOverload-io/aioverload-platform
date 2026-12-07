@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Revoke one API key, first writer wins: an already-revoked key keeps its\n-- original revocation time, so a duplicate call is an idempotent no-op\n-- (no row returned) and the recorded revocation never moves.\nUPDATE api_keys\nSET revoked_at = now()\nWHERE id = $1\n  AND revoked_at IS NULL\nRETURNING revoked_at\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "revoked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "api_keys",
+            "name": "revoked_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      true
+    ]
+  },
+  "hash": "1e625345d7483d89eaa647ea76dc1be7d9cbcde3463d4564397c40baca5cc6de"
+}

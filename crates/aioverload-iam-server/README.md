@@ -24,7 +24,10 @@ generator fed by route contracts.
 | `POST /v0/principals` | signed-in | org admins |
 | `GET /v0/principals/{id}` | signed-in | org admins, or the principal itself |
 | `POST /v0/principals/{id}/roles` | signed-in | org admins |
+| `POST /v0/principals/{id}/disable` | signed-in | org admins — the mid-life identity cut, idempotent; the exchange refuses the principal and every guarded decision of a still-valid token fails from the next read; a self-disable and the last enabled org-admin are refused `409`, audited |
+| `POST /v0/principals/{id}/enable` | signed-in | org admins — the restoration, idempotent |
 | `POST /v0/api-keys` | signed-in | org admins — the key is printed once, only an argon2id hash is stored |
+| `POST /v0/api-keys/{id}/revoke` | signed-in | the key's principal or org admins — idempotent, first writer wins; the exchange denies the key from its next attempt |
 | `GET /v0/audit` | signed-in | org admins — the queryable trail |
 
 Plus `GET /openapi.json` (the contract document itself). Every route runs
@@ -132,7 +135,9 @@ router over HTTP against real Postgres and NATS (testcontainers) —
 sign-in and rate limiting, the guard's denials (including undeclared
 routes), delegation scopes and revocation biting at the next decision,
 the chained exchange, scoped NATS credentials, command proofs bound to
-their caller, subject and payload, the audit loop over the bus — and
+their caller, subject and payload, the audit loop over the bus, the
+api-key revocation and the principal disable/enable lifecycle (the
+domain-boundaries follow-ups F1/F2), and
 [`tests/deployment_credentials.rs`](tests/deployment_credentials.rs)
 covers the ADR-0021 provision/renew/revoke paths. CI runs the tests with
 `SQLX_OFFLINE=true` against the committed cache.

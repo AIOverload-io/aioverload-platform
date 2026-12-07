@@ -385,6 +385,59 @@ impl Store {
         Ok(created.created_at)
     }
 
+    /// Disables one principal, first writer wins: the principal id when this
+    /// call disabled it, `None` when it was already disabled — the recorded
+    /// state never moves, so a duplicate call is an idempotent no-op. The id
+    /// is the first-writer-wins signal; the fresh state for the answer is
+    /// re-read after the write by the caller. The last-admin lockout guard
+    /// is the caller's too (a fresh count beside the target through
+    /// [`Store::enabled_org_admins_beside`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn disable_principal(&self, id: Uuid) -> SharedResult<Option<Uuid>> {
+        let disabled = sqlx::query_file!("queries/principal_disable.sql", id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to disable the principal `{id}`: {e}"))?;
+        Ok(disabled.map(|row| row.id))
+    }
+
+    /// Enables one principal, first writer wins: the principal id when this
+    /// call enabled it, `None` when it was already enabled — a duplicate
+    /// call is an idempotent no-op. The id is the first-writer-wins signal;
+    /// the fresh state for the answer is re-read after the write by the
+    /// caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn enable_principal(&self, id: Uuid) -> SharedResult<Option<Uuid>> {
+        let enabled = sqlx::query_file!("queries/principal_enable.sql", id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to enable the principal `{id}`: {e}"))?;
+        Ok(enabled.map(|row| row.id))
+    }
+
+    /// The enabled org-admins beside one principal — the last-admin lockout
+    /// guard: a disable that would leave this count at zero locks the
+    /// organization out (no bootstrap runs while an org-admin exists,
+    /// enabled or not).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn enabled_org_admins_beside(&self, id: Uuid) -> SharedResult<i64> {
+        let row = sqlx::query_file!("queries/org_admins_enabled_beside.sql", id)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| format!("failed to count the enabled org-admins beside `{id}`: {e}"))?;
+        // count(*) is never NULL over this join; zero is the refused state.
+        Ok(row.enabled_beside.unwrap_or(0))
+    }
+
     /// Grants roles to a principal.
     ///
     /// # Errors
@@ -488,6 +541,24 @@ impl Store {
             .await
             .map_err(|e| format!("failed to touch the api key `{id}`: {e}"))?;
         Ok(())
+    }
+
+    /// Revokes one API key, first writer wins: the revocation time when this
+    /// call revoked it, `None` when it was already revoked — the original
+    /// revocation is never moved, so a duplicate call is an idempotent
+    /// no-op. The exchange honors the flag from its next attempt.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn revoke_api_key(&self, id: Uuid) -> SharedResult<Option<DateTime<Utc>>> {
+        let revoked = sqlx::query_file!("queries/api_key_revoke.sql", id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to revoke the api key `{id}`: {e}"))?;
+        // A returned row always carries the fresh timestamp (the column was
+        // just set); no row means the key was already revoked.
+        Ok(revoked.and_then(|row| row.revoked_at))
     }
 
     /// Records a delegation.
@@ -951,6 +1022,21 @@ impl aioverload_iam::resource::AttributeResolver for Store {
                     };
                     Ok(Some(aioverload_iam::ResourceAttributes::owned_by([
                         row.owner_id
+                    ])))
+                }
+                // An API key's owner is the principal it belongs to — the
+                // intrinsic self-service cut of F1 (the lifecycle hardening
+                // round), resolved fresh from the store, never from client
+                // input.
+                "ApiKey" => {
+                    let id: Uuid = id
+                        .parse()
+                        .map_err(|_| format!("the resource id `{id}` is not a uuid"))?;
+                    let Some(row) = self.api_key(id).await? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(aioverload_iam::ResourceAttributes::owned_by([
+                        row.principal_id
                     ])))
                 }
                 other => {

@@ -142,6 +142,56 @@ pub struct ApiKeyResponse {
     pub plaintext: String,
 }
 
+/// The state of an API key as the revoke route surfaces it: metadata and
+/// the revocation state — never the stored hash, never a plaintext (the
+/// plaintext exists exactly once, at creation).
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ApiKeyState {
+    /// The key id.
+    pub id: Uuid,
+    /// The principal the key belongs to.
+    pub principal_id: Uuid,
+    /// The key name.
+    pub name: String,
+    /// When the key was created.
+    pub created_at: DateTime<Utc>,
+    /// When the key was last used successfully.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<DateTime<Utc>>,
+    /// Whether the key was revoked — the exchange denies a revoked key.
+    pub revoked: bool,
+    /// When the key was revoked, when it was.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<DateTime<Utc>>,
+}
+
+/// The lifecycle state of a principal, as the disable/enable routes answer
+/// it: the identity and its disabled flag — the one bit every freshness
+/// path (the exchange, the guard, every service's principal self-read)
+/// reads per request.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct PrincipalLifecycleResponse {
+    /// The principal id.
+    pub id: Uuid,
+    /// The kind: `human`, `machine` or `agent`.
+    pub kind: String,
+    /// The unique name.
+    pub name: String,
+    /// Whether disabled: disabled principals are denied everywhere.
+    pub disabled: bool,
+}
+
+impl From<crate::db::PrincipalRow> for PrincipalLifecycleResponse {
+    fn from(row: crate::db::PrincipalRow) -> Self {
+        PrincipalLifecycleResponse {
+            id: row.id,
+            kind: row.kind,
+            name: row.name,
+            disabled: row.disabled,
+        }
+    }
+}
+
 /// The audit query parameters.
 #[derive(Debug, Clone, Deserialize, utoipa::IntoParams)]
 pub struct AuditQuery {
@@ -460,6 +510,233 @@ pub async fn assign_roles(
         .into_response()
 }
 
+/// Disables one principal mid-life — the F2 lifecycle cut. Every freshness
+/// path honors the flag from its next read: the exchange refuses the
+/// principal outright, the guard denies every decision of a still-valid
+/// token, and every service that reads principal state through the
+/// self-read fails closed. Idempotent, first writer wins: disabling an
+/// already-disabled principal answers the same state without moving
+/// anything.
+///
+/// The who-contract is the org-admin role arm alone (the self arm stays
+/// off: a self-disable is a lockout, refused below), so Cedar would allow
+/// an org admin to disable itself — the handler narrows that out, the
+/// same narrowing the delegation revocation applies to the agent. Two
+/// refusals, both `409` and audited as denies: the caller's own principal
+/// (its token would die at the next decision), and the last enabled
+/// org-admin (the organization could never administer itself again — the
+/// bootstrap runs only while no org-admin exists at all). The second is
+/// defense in depth: with the baseline policy an org-admin-only,
+/// no-self-disable route can never reach it, but the policy store is
+/// hot-reloadable data, and a widened manual policy must still not be
+/// able to lock the organization out.
+#[utoipa::path(
+    post,
+    path = "/v0/principals/{id}/disable",
+    operation_id = "disable_principal",
+    tag = "admin",
+    params(("id" = Uuid, Path, description = "The principal id")),
+    responses(
+        (status = 200, description = "The principal, disabled — idempotent: an already-disabled principal answers the same state", body = PrincipalLifecycleResponse),
+        (status = 401, description = "No or invalid bearer token"),
+        (status = 403, description = "Not an org admin"),
+        (status = 404, description = "Unknown principal"),
+        (status = 409, description = "Refused: the caller's own principal, or the last enabled org-admin"),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "iam.principal.disable",
+            "access": "signed_in",
+            "resource": {"kind": "Principal", "selector": {"from": "path_param", "name": "id"}},
+            "who": {"roles": ["org-admin"], "self_resource": false}
+        }))
+    )
+)]
+pub async fn disable_principal(
+    State(state): State<Arc<AppState>>,
+    Authenticated(caller): Authenticated,
+    Path(id): Path<Uuid>,
+) -> Response {
+    let target = match state.store.principal(id).await {
+        Ok(Some(target)) => target,
+        Ok(None) => return error_json(StatusCode::NOT_FOUND, "unknown principal"),
+        Err(error) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    // Safety rule 1 — no self-disable: the caller's own token would die at
+    // its next decision; a lockout dressed as an audit event.
+    if caller.id == id {
+        let reason = "refusing to disable the caller's own principal: a self-disable is a lockout";
+        audit_deny(
+            &state,
+            aioverload_iam::AuditEvent::new(AuditKind::Deny, SERVICE_NAME)
+                .for_principal(caller.id)
+                .with_action("iam.principal.disable")
+                .with_resource(format!("Principal::{id}"))
+                .with_reason(reason),
+        )
+        .await;
+        return error_json(StatusCode::CONFLICT, reason);
+    }
+    // Safety rule 2 — the last-admin guard, defense in depth: an enabled
+    // org-admin target falls only when another enabled org-admin stands.
+    // With the baseline policy the caller itself always stands, so this
+    // can only fire under a widened manual policy — exactly what it
+    // protects the organization from.
+    if !target.disabled
+        && target
+            .roles
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .any(|role| role == "org-admin")
+    {
+        match state.store.enabled_org_admins_beside(id).await {
+            Ok(0) => {
+                let reason = "refusing to disable the last enabled org-admin: the organization would be locked out";
+                audit_deny(
+                    &state,
+                    aioverload_iam::AuditEvent::new(AuditKind::Deny, SERVICE_NAME)
+                        .for_principal(caller.id)
+                        .with_action("iam.principal.disable")
+                        .with_resource(format!("Principal::{id}"))
+                        .with_reason(reason),
+                )
+                .await;
+                return error_json(StatusCode::CONFLICT, reason);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                // Fail closed: a count that cannot be read does not become
+                // a disable.
+                return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+            }
+        }
+    }
+    let disabled = match state.store.disable_principal(id).await {
+        Ok(disabled) => disabled,
+        Err(error) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    // Every call is audited: the effective cut as `revoked` — the audit
+    // kind for authority pulled from a principal — and the idempotent
+    // replay as the allow it is.
+    let event = if disabled.is_some() {
+        aioverload_iam::AuditEvent::new(AuditKind::Revoked, SERVICE_NAME)
+            .for_principal(id)
+            .with_action("iam.principal.disable")
+            .with_resource(format!("Principal::{id}"))
+            .with_reason("the principal was disabled")
+    } else {
+        aioverload_iam::AuditEvent::new(AuditKind::Allow, SERVICE_NAME)
+            .for_principal(id)
+            .with_action("iam.principal.disable")
+            .with_resource(format!("Principal::{id}"))
+            .with_reason("the principal was already disabled")
+    }
+    .with_context("actor_id", caller.id.to_string());
+    if let Err(error) = state.audit.audit(&event).await {
+        tracing::error!(error = %error, "the principal disable could not be audited");
+        return error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the principal disable could not be recorded",
+        );
+    }
+    // The response is the fresh state, re-read after the write — the
+    // revoke pattern — so a concurrent flip during the write or an
+    // idempotent replay never answers stale state.
+    match state.store.principal(id).await {
+        Ok(Some(fresh)) => (
+            StatusCode::OK,
+            Json(PrincipalLifecycleResponse::from(fresh)),
+        )
+            .into_response(),
+        Ok(None) => error_json(StatusCode::NOT_FOUND, "unknown principal"),
+        Err(error) => error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
+/// Enables one principal: the restoration beside the F2 cut, same posture
+/// — every freshness path reads the flag per request, so the principal is
+/// admitted again from its next decision. Idempotent, first writer wins:
+/// enabling an already-enabled principal answers the same state. No
+/// self rule is needed: a disabled principal's every guarded decision
+/// already fails, so only an enabled org admin can reach here — and an
+/// enabled caller enabling itself changes nothing.
+#[utoipa::path(
+    post,
+    path = "/v0/principals/{id}/enable",
+    operation_id = "enable_principal",
+    tag = "admin",
+    params(("id" = Uuid, Path, description = "The principal id")),
+    responses(
+        (status = 200, description = "The principal, enabled — idempotent: an already-enabled principal answers the same state", body = PrincipalLifecycleResponse),
+        (status = 401, description = "No or invalid bearer token"),
+        (status = 403, description = "Not an org admin"),
+        (status = 404, description = "Unknown principal"),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "iam.principal.enable",
+            "access": "signed_in",
+            "resource": {"kind": "Principal", "selector": {"from": "path_param", "name": "id"}},
+            "who": {"roles": ["org-admin"], "self_resource": false}
+        }))
+    )
+)]
+pub async fn enable_principal(
+    State(state): State<Arc<AppState>>,
+    Authenticated(caller): Authenticated,
+    Path(id): Path<Uuid>,
+) -> Response {
+    // The target must exist: enabling an unknown principal is a 404, never
+    // an idempotent 200 — and never an audited one.
+    let exists = match state.store.principal(id).await {
+        Ok(target) => target.is_some(),
+        Err(error) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    if !exists {
+        return error_json(StatusCode::NOT_FOUND, "unknown principal");
+    }
+    let enabled = match state.store.enable_principal(id).await {
+        Ok(enabled) => enabled,
+        Err(error) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    // Both the effective enable and the idempotent replay are allows — the
+    // principal stands enabled either way.
+    let event = if enabled.is_some() {
+        aioverload_iam::AuditEvent::new(AuditKind::Allow, SERVICE_NAME)
+            .for_principal(id)
+            .with_action("iam.principal.enable")
+            .with_resource(format!("Principal::{id}"))
+            .with_reason("the principal was enabled")
+    } else {
+        aioverload_iam::AuditEvent::new(AuditKind::Allow, SERVICE_NAME)
+            .for_principal(id)
+            .with_action("iam.principal.enable")
+            .with_resource(format!("Principal::{id}"))
+            .with_reason("the principal was already enabled")
+    }
+    .with_context("actor_id", caller.id.to_string());
+    if let Err(error) = state.audit.audit(&event).await {
+        tracing::error!(error = %error, "the principal enable could not be audited");
+        return error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the principal enable could not be recorded",
+        );
+    }
+    // The response is the fresh state, re-read after the write — the
+    // revoke pattern — so a concurrent flip during the write or an
+    // idempotent replay never answers stale state.
+    match state.store.principal(id).await {
+        Ok(Some(fresh)) => (
+            StatusCode::OK,
+            Json(PrincipalLifecycleResponse::from(fresh)),
+        )
+            .into_response(),
+        Ok(None) => error_json(StatusCode::NOT_FOUND, "unknown principal"),
+        Err(error) => error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
 /// Creates a machine API key and returns it once; only the argon2id hash is
 /// stored.
 #[utoipa::path(
@@ -554,6 +831,105 @@ pub async fn create_api_key(
         .into_response()
 }
 
+/// Revokes one API key — the F1 lifecycle cut, the write path the schema
+/// always had. The exchange denies the key from its next attempt: the
+/// freshness posture of every cut in this service, no token is
+/// invalidated mid-flight, every next decision reads the flag. Idempotent,
+/// first writer wins: revoking an already-revoked key succeeds again
+/// without moving the recorded revocation time.
+///
+/// The who-contract is the owner gate — the key's principal (the natural
+/// first responder to its own leaked key) or an org admin — with the owner
+/// resolved from this service's own store, never from client input. No
+/// narrowing is needed beyond the gate: the owner set of a key is exactly
+/// the principal it belongs to, and an agent acting through a delegation
+/// can only ever reach its *own* keys through the owner arm, never its
+/// delegator's.
+#[utoipa::path(
+    post,
+    path = "/v0/api-keys/{id}/revoke",
+    operation_id = "revoke_api_key",
+    tag = "admin",
+    params(("id" = Uuid, Path, description = "The api key id")),
+    responses(
+        (status = 200, description = "The key, revoked — idempotent: an already-revoked key answers the same state", body = ApiKeyState),
+        (status = 401, description = "No or invalid bearer token"),
+        (status = 403, description = "Not the key's principal or an org admin"),
+        (status = 404, description = "No such api key"),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "iam.apikey.revoke",
+            "access": "signed_in",
+            "resource": {"kind": "ApiKey", "selector": {"from": "path_param", "name": "id"}},
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+        }))
+    )
+)]
+pub async fn revoke_api_key(
+    State(state): State<Arc<AppState>>,
+    Authenticated(caller): Authenticated,
+    Path(id): Path<Uuid>,
+) -> Response {
+    // The guard's owner gate already proved the key exists and the caller
+    // is its principal or an org admin; the row is loaded for the audit.
+    let key = match state.store.api_key(id).await {
+        Ok(Some(key)) => key,
+        Ok(None) => return error_json(StatusCode::NOT_FOUND, "unknown api key"),
+        Err(error) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    let revoked_at = match state.store.revoke_api_key(id).await {
+        Ok(revoked_at) => revoked_at,
+        Err(error) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    // Every call is audited: the effective revocation as `revoked`, the
+    // idempotent replay as the allow it is — neither carries the secret,
+    // only the parties and the recorded time.
+    let mut event = match &revoked_at {
+        Some(_) => aioverload_iam::AuditEvent::new(AuditKind::Revoked, SERVICE_NAME)
+            .for_principal(key.principal_id)
+            .with_action("iam.apikey.revoke")
+            .with_resource(format!("ApiKey::{id}"))
+            .with_reason("the api key was revoked"),
+        None => aioverload_iam::AuditEvent::new(AuditKind::Allow, SERVICE_NAME)
+            .for_principal(key.principal_id)
+            .with_action("iam.apikey.revoke")
+            .with_resource(format!("ApiKey::{id}"))
+            .with_reason("the api key was already revoked"),
+    }
+    .with_context("principal_id", key.principal_id.to_string())
+    .with_context("actor_id", caller.id.to_string());
+    if let Some(revoked_at) = &revoked_at {
+        event = event.with_context("revoked_at", revoked_at.to_rfc3339());
+    }
+    if let Err(error) = state.audit.audit(&event).await {
+        tracing::error!(error = %error, "the api key revocation could not be audited");
+        return error_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the api key revocation could not be recorded",
+        );
+    }
+    // The response is the fresh state, re-read so the idempotent replay
+    // surfaces the original revocation time, not this call's.
+    match state.store.api_key(id).await {
+        Ok(Some(key)) => (
+            StatusCode::OK,
+            Json(ApiKeyState {
+                id: key.id,
+                principal_id: key.principal_id,
+                name: key.name,
+                created_at: key.created_at,
+                last_used_at: key.last_used_at,
+                revoked: key.revoked_at.is_some(),
+                revoked_at: key.revoked_at,
+            }),
+        )
+            .into_response(),
+        Ok(None) => error_json(StatusCode::NOT_FOUND, "unknown api key"),
+        Err(error) => error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    }
+}
+
 /// Searches the audit events every service published.
 #[utoipa::path(
     get,
@@ -636,6 +1012,19 @@ async fn principal_detail(state: &AppState, id: Uuid) -> SharedResult<Option<Pri
         scopes: row.scopes.unwrap_or_default(),
         delegations,
     }))
+}
+
+/// Audits a handler-level denial. Best effort: the response is already a
+/// deny, so an audit failure is warned about, never swallowed silently.
+async fn audit_deny(state: &AppState, event: aioverload_iam::AuditEvent) {
+    if let Err(error) = state.audit.audit(&event).await {
+        tracing::warn!(
+            error = %error,
+            kind = ?event.kind,
+            action = %event.action,
+            "a handler deny could not be audited"
+        );
+    }
 }
 
 /// Converts a delegation row into its response shape.

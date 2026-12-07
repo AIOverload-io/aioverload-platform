@@ -67,6 +67,67 @@
         }
       }
     },
+    "/v0/api-keys/{id}/revoke": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Revokes one API key — the F1 lifecycle cut, the write path the schema\nalways had. The exchange denies the key from its next attempt: the\nfreshness posture of every cut in this service, no token is\ninvalidated mid-flight, every next decision reads the flag. Idempotent,\nfirst writer wins: revoking an already-revoked key succeeds again\nwithout moving the recorded revocation time.",
+        "description": "The who-contract is the owner gate — the key's principal (the natural\nfirst responder to its own leaked key) or an org admin — with the owner\nresolved from this service's own store, never from client input. No\nnarrowing is needed beyond the gate: the owner set of a key is exactly\nthe principal it belongs to, and an agent acting through a delegation\ncan only ever reach its *own* keys through the owner arm, never its\ndelegator's.",
+        "operationId": "revoke_api_key",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The api key id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The key, revoked — idempotent: an already-revoked key answers the same state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiKeyState"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid bearer token"
+          },
+          "403": {
+            "description": "Not the key's principal or an org admin"
+          },
+          "404": {
+            "description": "No such api key"
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.apikey.revoke",
+          "access": "signed_in",
+          "resource": {
+            "kind": "ApiKey",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false,
+            "owner": true
+          }
+        }
+      }
+    },
     "/v0/audit": {
       "get": {
         "tags": [
@@ -798,6 +859,128 @@
         }
       }
     },
+    "/v0/principals/{id}/disable": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Disables one principal mid-life — the F2 lifecycle cut. Every freshness\npath honors the flag from its next read: the exchange refuses the\nprincipal outright, the guard denies every decision of a still-valid\ntoken, and every service that reads principal state through the\nself-read fails closed. Idempotent, first writer wins: disabling an\nalready-disabled principal answers the same state without moving\nanything.",
+        "description": "The who-contract is the org-admin role arm alone (the self arm stays\noff: a self-disable is a lockout, refused below), so Cedar would allow\nan org admin to disable itself — the handler narrows that out, the\nsame narrowing the delegation revocation applies to the agent. Two\nrefusals, both `409` and audited as denies: the caller's own principal\n(its token would die at the next decision), and the last enabled\norg-admin (the organization could never administer itself again — the\nbootstrap runs only while no org-admin exists at all). The second is\ndefense in depth: with the baseline policy an org-admin-only,\nno-self-disable route can never reach it, but the policy store is\nhot-reloadable data, and a widened manual policy must still not be\nable to lock the organization out.",
+        "operationId": "disable_principal",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The principal id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The principal, disabled — idempotent: an already-disabled principal answers the same state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrincipalLifecycleResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid bearer token"
+          },
+          "403": {
+            "description": "Not an org admin"
+          },
+          "404": {
+            "description": "Unknown principal"
+          },
+          "409": {
+            "description": "Refused: the caller's own principal, or the last enabled org-admin"
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.principal.disable",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Principal",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/principals/{id}/enable": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Enables one principal: the restoration beside the F2 cut, same posture\n— every freshness path reads the flag per request, so the principal is\nadmitted again from its next decision. Idempotent, first writer wins:\nenabling an already-enabled principal answers the same state. No\nself rule is needed: a disabled principal's every guarded decision\nalready fails, so only an enabled org admin can reach here — and an\nenabled caller enabling itself changes nothing.",
+        "operationId": "enable_principal",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The principal id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The principal, enabled — idempotent: an already-enabled principal answers the same state",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PrincipalLifecycleResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No or invalid bearer token"
+          },
+          "403": {
+            "description": "Not an org admin"
+          },
+          "404": {
+            "description": "Unknown principal"
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.principal.enable",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Principal",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      }
+    },
     "/v0/principals/{id}/roles": {
       "post": {
         "tags": [
@@ -953,6 +1136,58 @@
             "type": "string",
             "format": "uuid",
             "description": "The principal the key belongs to."
+          }
+        }
+      },
+      "ApiKeyState": {
+        "type": "object",
+        "description": "The state of an API key as the revoke route surfaces it: metadata and\nthe revocation state — never the stored hash, never a plaintext (the\nplaintext exists exactly once, at creation).",
+        "required": [
+          "id",
+          "principal_id",
+          "name",
+          "created_at",
+          "revoked"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the key was created."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The key id."
+          },
+          "last_used_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the key was last used successfully."
+          },
+          "name": {
+            "type": "string",
+            "description": "The key name."
+          },
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The principal the key belongs to."
+          },
+          "revoked": {
+            "type": "boolean",
+            "description": "Whether the key was revoked — the exchange denies a revoked key."
+          },
+          "revoked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "When the key was revoked, when it was."
           }
         }
       },
@@ -1462,6 +1697,35 @@
               "type": "string"
             },
             "description": "The scopes held (agents: their active delegation's scopes)."
+          }
+        }
+      },
+      "PrincipalLifecycleResponse": {
+        "type": "object",
+        "description": "The lifecycle state of a principal, as the disable/enable routes answer\nit: the identity and its disabled flag — the one bit every freshness\npath (the exchange, the guard, every service's principal self-read)\nreads per request.",
+        "required": [
+          "id",
+          "kind",
+          "name",
+          "disabled"
+        ],
+        "properties": {
+          "disabled": {
+            "type": "boolean",
+            "description": "Whether disabled: disabled principals are denied everywhere."
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The principal id."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The kind: `human`, `machine` or `agent`."
+          },
+          "name": {
+            "type": "string",
+            "description": "The unique name."
           }
         }
       },

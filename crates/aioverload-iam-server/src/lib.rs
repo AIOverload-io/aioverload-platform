@@ -81,7 +81,7 @@ pub fn build_guard(state: &AppState) -> SharedResult<Arc<Guard>> {
     ))
 }
 
-/// The whole API behind the guard: the fifteen planned routes plus the public
+/// The whole API behind the guard: the eighteen planned routes plus the public
 /// OpenAPI document. A route mounted here without a declared contract is
 /// denied by the guard before any handler logic runs.
 ///
@@ -145,7 +145,19 @@ pub fn router_with_extra(
             "/v0/principals/{id}/roles",
             axum::routing::post(admin::assign_roles),
         )
+        .route(
+            "/v0/principals/{id}/disable",
+            axum::routing::post(admin::disable_principal),
+        )
+        .route(
+            "/v0/principals/{id}/enable",
+            axum::routing::post(admin::enable_principal),
+        )
         .route("/v0/api-keys", axum::routing::post(admin::create_api_key))
+        .route(
+            "/v0/api-keys/{id}/revoke",
+            axum::routing::post(admin::revoke_api_key),
+        )
         .route("/v0/audit", get(admin::query_audit))
         .route("/openapi.json", get(serve_openapi))
         .merge(extra)

@@ -79,17 +79,17 @@ mod tests {
     }
 
     #[test]
-    fn the_document_generates_a_schema_and_fifteen_actions() -> SharedResult<()> {
+    fn the_document_generates_a_schema_and_eighteen_actions() -> SharedResult<()> {
         let contracts = crate::openapi::contracts()?;
         let generated = generate(&contracts)?;
         // one action per contract, one policy per signed-in contract
         let actions = generated.schema[NAMESPACE]["actions"]
             .as_object()
             .expect("the actions section is an object");
-        assert_eq!(actions.len(), 15);
+        assert_eq!(actions.len(), 18);
         assert_eq!(
             generated.policies.len(),
-            13,
+            16,
             "the exchange and the renewal are public"
         );
 
@@ -163,6 +163,50 @@ mod tests {
                 .all(|policy| policy.id != "iam.deployment_credential.renew"),
             "the possession-proved renewal has no Cedar policy"
         );
+
+        // The api key revocation (F1) is owner-gated beside the admin arm:
+        // the key's principal — resolved from this service's own store — or
+        // an org admin cuts the credential.
+        let api_key = generated.schema[NAMESPACE]["entityTypes"]["ApiKey"]
+            .as_object()
+            .expect("the ApiKey entity type");
+        assert!(
+            api_key["shape"]["attributes"]
+                .as_object()
+                .expect("the ApiKey shape")
+                .contains_key("owner"),
+            "owner-gated kinds declare the owner attribute: {api_key:?}"
+        );
+        let revoke = generated
+            .policies
+            .iter()
+            .find(|policy| policy.id == "iam.apikey.revoke")
+            .expect("the api key revoke policy");
+        assert!(
+            revoke.cedar.contains(
+                "principal.roles.contains(\"org-admin\") || resource.owner.contains(principal.id)"
+            ),
+            "the api key revoke policy joins the admin and owner arms: {revoke:?}"
+        );
+
+        // The principal lifecycle routes (F2) are the org-admin arm alone:
+        // the self arm stays off the contract — the disable's no-self rule
+        // and the last-admin guard live in the handler, where the refusal
+        // can be answered `409` and audited.
+        for action in ["iam.principal.disable", "iam.principal.enable"] {
+            let policy = generated
+                .policies
+                .iter()
+                .find(|policy| policy.id == action)
+                .unwrap_or_else(|| panic!("the {action} policy"));
+            assert_eq!(
+                policy.cedar,
+                format!(
+                    "permit(principal,\n    action == AiOverload::Action::\"{action}\",\n    resource is AiOverload::Principal)\nwhen {{ principal.roles.contains(\"org-admin\") }};"
+                ),
+                "the lifecycle policy is the org-admin arm alone"
+            );
+        }
         Ok(())
     }
 
@@ -196,7 +240,7 @@ mod tests {
         let generated = generate(&contracts)?;
         let store = aioverload_iam::policy::PolicyStore::new();
         store.reload(&generated.schema, &generated.policies)?;
-        assert_eq!(store.snapshot().policy_count(), 13);
+        assert_eq!(store.snapshot().policy_count(), 16);
         Ok(())
     }
 
