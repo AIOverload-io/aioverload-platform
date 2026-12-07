@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Create a project (ADR-0029 §2): the id is caller-supplied or\n-- `Uuid::now_v7()` at the ops layer (the item pattern — the DB never\n-- generates ids); the status starts `active` (the DB default).\nINSERT INTO projects (id, name, description, owner_id) VALUES ($1, $2, $3, $4)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "12e7d7ff43e523a27bf6df69ec64f4b6ea4f128eb2a69d3ef624bece47345a90"
+}

@@ -98,6 +98,26 @@ pub fn human_decision_allowed(is_human: bool, on_behalf_of: bool) -> bool {
     is_human && !on_behalf_of
 }
 
+/// The repository key rule of project registration (ADR-0029 §3): a
+/// non-empty slug without `/` or whitespace — the connector catalog's
+/// own validation (`aioverload-connectors/src/github/config.rs`),
+/// mirrored verbatim so the opaque key joins the business axis and the
+/// provider axis in ONE key space. Shared by the HTTP and NATS faces
+/// through the registration operation (M3); workitems never validates
+/// the key against the connector (that would couple the two axes).
+///
+/// # Errors
+///
+/// Returns the reason the key is not a valid catalog slug.
+pub fn validate_repository_key(key: &str) -> Result<(), String> {
+    if key.trim().is_empty() || key.contains('/') || key.contains(char::is_whitespace) {
+        return Err(format!(
+            "the repository catalog key `{key}` must be a non-empty slug without `/` or whitespace"
+        ));
+    }
+    Ok(())
+}
+
 /// How one cancel drive ended (ADR-0026 §7) — the sweep's and the inline
 /// transition's shared vocabulary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,7 +198,10 @@ impl Ops {
             request.acceptance_criteria,
             initial,
             reporter,
-            request.target_repo
+            request.target_repo,
+            // the filing column (ADR-0029 §11) rides NULL from the faces
+            // until M4 makes the project part of the create request
+            None::<Uuid>
         )
         .execute(self.store.pool())
         .await
@@ -1170,5 +1193,21 @@ mod tests {
         assert!(!human_decision_allowed(false, false));
         assert!(!human_decision_allowed(true, true));
         assert!(!human_decision_allowed(false, true));
+    }
+
+    #[test]
+    fn the_repository_key_rule_mirrors_the_connector() {
+        // a slug in the connector catalog's key space
+        assert!(validate_repository_key("platform").is_ok());
+        assert!(validate_repository_key("a-b_c.1").is_ok());
+        // the connector's own rejections (config.rs): empty or
+        // whitespace-only, slash-bearing, whitespace-bearing
+        for key in ["", " ", "\t", "platform/mono", "the key", "a\nb"] {
+            let error = validate_repository_key(key).expect_err(&format!("`{key}` passed"));
+            assert!(
+                error.contains("must be a non-empty slug without `/` or whitespace"),
+                "the rejection of `{key}` names the rule: {error}"
+            );
+        }
     }
 }

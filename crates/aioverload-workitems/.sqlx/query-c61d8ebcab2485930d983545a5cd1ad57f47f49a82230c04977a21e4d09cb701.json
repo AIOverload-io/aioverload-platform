@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Register a project's repository reference (ADR-0029 §3); the composite\n-- primary key makes the registration idempotent — the first writer wins,\n-- a replayed registration conflicts and is a no-op whose read returns the\n-- existing row.\nINSERT INTO project_repositories (project_id, key, provider, external_ref, url, added_by)\nVALUES ($1, $2, $3, $4, $5, $6)\nON CONFLICT (project_id, key) DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c61d8ebcab2485930d983545a5cd1ad57f47f49a82230c04977a21e4d09cb701"
+}

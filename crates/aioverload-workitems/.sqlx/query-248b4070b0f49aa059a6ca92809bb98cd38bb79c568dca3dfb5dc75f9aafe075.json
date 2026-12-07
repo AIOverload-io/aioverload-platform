@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Add a project member; the composite primary key makes the add idempotent\n-- (ADR-0029 §2) — the first writer wins, a replayed add conflicts and is a\n-- no-op whose read returns the existing row.\nINSERT INTO project_members (project_id, principal_id, added_by) VALUES ($1, $2, $3)\nON CONFLICT (project_id, principal_id) DO NOTHING\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "248b4070b0f49aa059a6ca92809bb98cd38bb79c568dca3dfb5dc75f9aafe075"
+}

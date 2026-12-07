@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Remove a project member; an absent remove is a no-op (the replay shape).\nDELETE FROM project_members WHERE project_id = $1 AND principal_id = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9b1f206998b82334b64326092e838214772cf166df1d947c36b2ca089d8f82f1"
+}

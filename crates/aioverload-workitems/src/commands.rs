@@ -421,52 +421,73 @@ impl IdempotencyStore for FaceIdempotency {
     }
 }
 
-/// The production owner resolver: the item's reporter, fresh at decision
-/// time — never the payload.
-pub struct ItemOwners {
+/// The production attribute resolver (ADR-0029 §4): the owning service's
+/// one source for both faces — an item's reporter and a project's owner
+/// and members, fresh at decision time from workitems' own tables, never
+/// the payload. The kind dispatch mirrors iam-server's resolver and
+/// workflows' `WorkflowOwners` (one resolver, every kind the service
+/// owns); unknown kinds resolve `None` — the guard denies.
+///
+/// The WorkItem arm stays members-empty in v1 (ADR-0029 §4 **as amended
+/// by the M1 review**: a resolver may return members only for a kind
+/// whose generated schema declares the attribute — no WorkItem contract
+/// carries `who.members`, so an undeclared non-empty members set would
+/// be a Cedar conformance error denying the whole decision). The arm
+/// starts carrying the item's project members only if a future item
+/// contract declares the members arm.
+pub struct WorkitemsOwners {
     /// The store.
     store: Store,
 }
 
-impl ItemOwners {
+impl WorkitemsOwners {
     /// Wraps the store.
     #[must_use]
     pub fn new(store: Store) -> Self {
-        ItemOwners { store }
+        WorkitemsOwners { store }
     }
 }
 
-impl aioverload_events::command::OwnerResolver for ItemOwners {
+impl aioverload_events::command::OwnerResolver for WorkitemsOwners {
     fn resolve<'a>(
         &'a self,
         kind: &'a str,
         id: &'a str,
     ) -> BoxFuture<'a, SharedResult<Option<aioverload_events::command::OwnerAttributes>>> {
         Box::pin(async move {
-            if kind != "WorkItem" {
-                return Ok(None);
-            }
-            let owner = self
-                .store
-                .item(
-                    Uuid::parse_str(id)
-                        .map_err(|e| format!("the item id `{id}` is not a UUID: {e}"))?,
-                )
-                .await?
-                .map(|item| vec![item.reporter_id]);
-            Ok(
-                owner.map(|owner| aioverload_events::command::OwnerAttributes {
-                    owner,
-                    members: Vec::new(),
-                }),
-            )
+            let attributes = match kind {
+                // the item's owners are its reporter; members stay empty
+                // (the M1 amendment above)
+                "WorkItem" => self
+                    .store
+                    .item(
+                        Uuid::parse_str(id)
+                            .map_err(|e| format!("the item id `{id}` is not a UUID: {e}"))?,
+                    )
+                    .await?
+                    .map(|item| (vec![item.reporter_id], Vec::new())),
+                // the project's owner arm is its owner, the members arm its
+                // member rows (the owner is never duplicated among them)
+                "Project" => self
+                    .store
+                    .project_attributes(
+                        Uuid::parse_str(id)
+                            .map_err(|e| format!("the project id `{id}` is not a UUID: {e}"))?,
+                    )
+                    .await?
+                    .map(|project| (vec![project.owner_id], project.members)),
+                _ => None,
+            };
+            Ok(attributes.map(
+                |(owner, members)| aioverload_events::command::OwnerAttributes { owner, members },
+            ))
         })
     }
 }
 
 /// The same resolver for the HTTP guard (iam's port) — one ownership source,
 /// both faces.
-impl aioverload_iam::resource::AttributeResolver for ItemOwners {
+impl aioverload_iam::resource::AttributeResolver for WorkitemsOwners {
     fn resolve(
         &self,
         kind: &str,
@@ -478,23 +499,32 @@ impl aioverload_iam::resource::AttributeResolver for ItemOwners {
         let kind = kind.to_string();
         let id = id.to_string();
         Box::pin(async move {
-            if kind != "WorkItem" {
-                return Ok(None);
-            }
-            let owner = self
-                .store
-                .item(
-                    Uuid::parse_str(&id)
-                        .map_err(|e| format!("the item id `{id}` is not a UUID: {e}"))?,
-                )
-                .await?
-                .map(|item| vec![item.reporter_id]);
-            Ok(
-                owner.map(|owner| aioverload_iam::resource::ResourceAttributes {
-                    owner,
-                    ..aioverload_iam::resource::ResourceAttributes::default()
-                }),
-            )
+            let attributes = match kind.as_str() {
+                // the item's owners are its reporter; members stay empty
+                // (the M1 amendment on the struct's doc)
+                "WorkItem" => self
+                    .store
+                    .item(
+                        Uuid::parse_str(&id)
+                            .map_err(|e| format!("the item id `{id}` is not a UUID: {e}"))?,
+                    )
+                    .await?
+                    .map(|item| (vec![item.reporter_id], Vec::new())),
+                // the project's owner arm is its owner, the members arm its
+                // member rows (the owner is never duplicated among them)
+                "Project" => self
+                    .store
+                    .project_attributes(
+                        Uuid::parse_str(&id)
+                            .map_err(|e| format!("the project id `{id}` is not a UUID: {e}"))?,
+                    )
+                    .await?
+                    .map(|project| (vec![project.owner_id], project.members)),
+                _ => None,
+            };
+            Ok(attributes.map(
+                |(owner, members)| aioverload_iam::resource::ResourceAttributes { owner, members },
+            ))
         })
     }
 }
@@ -753,7 +783,7 @@ pub fn assemble_guard(
         }),
         service,
     )
-    .with_owners(Some(Arc::new(ItemOwners::new(store))))
+    .with_owners(Some(Arc::new(WorkitemsOwners::new(store))))
 }
 
 /// The command stream, ensured (WorkQueue retention).

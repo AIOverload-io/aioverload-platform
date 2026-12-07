@@ -100,7 +100,7 @@ async fn run(args: Args) -> SharedResult<()> {
         guard::IamDelegationSource::new(&config.guard.iam_url, read_timeouts.0, read_timeouts.1)?;
     let command_delegations =
         guard::IamDelegationSource::new(&config.guard.iam_url, read_timeouts.0, read_timeouts.1)?;
-    let owners = Arc::new(commands::ItemOwners::new(store.clone()));
+    let owners = Arc::new(commands::WorkitemsOwners::new(store.clone()));
     let guard_state = Arc::new(
         guard::GuardState::new(
             openapi::contracts()?,
