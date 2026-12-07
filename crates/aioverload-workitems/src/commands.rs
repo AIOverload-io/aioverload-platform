@@ -1,8 +1,29 @@
-//! The NATS command face of the workitems service (ADR-0013, ADR-0025 §9):
-//! the same operations as the HTTP face — item create/get/edit/reparent/
-//! assign/decide/transition — as guarded, journaled, durable commands on
-//! resource-scoped subjects, with correlated replies and the shared command
-//! journal. The handlers are thin adapters over [`crate::ops::Ops`].
+//! The NATS command face of the workitems service (ADR-0013, ADR-0025 §9,
+//! ADR-0029 §8): the same operations as the HTTP face — item
+//! create/get/edit/reparent/assign/decide/transition and project
+//! create/get/edit/archive/restore plus membership and repository
+//! references — as guarded, journaled, durable commands on
+//! resource-scoped subjects, with correlated replies and the shared
+//! command journal. The handlers are thin adapters over
+//! [`crate::ops::Ops`].
+//!
+//! The two kinds ride ONE stream, ONE durable consumer and ONE reply
+//! channel shape (`workitems.v0.<kind>.<id>.evt.reply`); the actions and
+//! the `who` repeat the HTTP routes' own vocabulary — one Cedar baseline,
+//! both faces. The read-only list and items operations stay HTTP-only
+//! (ADR-0013: the messaging face is for commands). One deliberate
+//! asymmetry, the proof format's own: proofs never carry roles, so the
+//! org-admin arm — declared for vocabulary parity — stays inert on this
+//! face; the owner arm (and the members arm on `get`) resolves fresh from
+//! the store. The org-admin-only ownership transfer therefore refuses
+//! here, audited — it rides the HTTP face.
+//!
+//! The stream's subject filter extends additively from the item-only
+//! `workitems.v0.item.*.cmd.>` to BOTH kinds (ADR-0029 §8, "a NATS stream
+//! update at deploy"): [`ensure_stream`] creates the stream with the two
+//! capture filters on a fresh server and UPDATES a pre-existing stream
+//! whose filter still lacks the project arm — same for the durable
+//! consumer's umbrella filter.
 
 use std::sync::Arc;
 
@@ -26,7 +47,9 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::contracts::{
-    AssignItemRequest, CreateItemRequest, DecideRequest, EditItemRequest, ReparentRequest,
+    AddProjectMemberRequest, AddProjectRepositoryRequest, AssignItemRequest, CreateItemRequest,
+    CreateProjectRequest, DecideRequest, EditItemRequest, EditProjectRequest, ProjectMember,
+    ProjectRepository, RemoveProjectMemberRequest, RemoveProjectRepositoryRequest, ReparentRequest,
     TransitionRequest,
 };
 use crate::guard::IamDelegationSource;
@@ -39,41 +62,199 @@ pub const DOMAIN: &str = "workitems";
 pub const DEFAULT_STREAM: &str = "WORKITEMS_CMD";
 /// The durable consumer name every instance shares.
 pub const DEFAULT_DURABLE: &str = "workitems-cmd";
-/// The umbrella subject filter of the command face.
-pub const COMMAND_FILTER: &str = "workitems.v0.item.*.cmd.>";
+/// The umbrella subject filter of the command face — the durable
+/// consumer's filter, covering BOTH kinds' command subjects
+/// (`workitems.v0.<kind>.<resource_id>.cmd.<verb>`, the workflows
+/// `*.*.cmd.>` pattern).
+pub const COMMAND_FILTER: &str = "workitems.v0.*.*.cmd.>";
+/// The subjects the command stream captures (ADR-0029 §8): the item arm
+/// and, since M3, the project arm — the additive extension of the M2
+/// stream's single item filter ("a NATS stream update at deploy").
+pub const COMMAND_STREAM_SUBJECTS: [&str; 2] =
+    ["workitems.v0.item.*.cmd.>", "workitems.v0.project.*.cmd.>"];
+/// The stream's duplicate window: the server minimum, far below any
+/// retry interval — the journal stays the dedup authority.
+pub const DUPLICATE_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
 /// The service name traces, events and audit carry.
 pub const SERVICE: &str = "workitems-service";
 
 /// The declared command contracts — the data the registry resolves, the
-/// policy generator consumes, and the committed document serializes.
+/// policy generator consumes, and the committed document serializes. The
+/// actions, kinds and `who` repeat the HTTP routes': one vocabulary, one
+/// baseline, both faces. The project `get` carries the members arm — the
+/// first committed `who.members = true`; the WorkItem arm stays
+/// members-empty (ADR-0029 §4 as amended).
 #[must_use]
 pub fn contracts() -> Vec<CommandContract> {
-    let contract = |verb: &str, action: &str, roles: &[&str], owner: bool| CommandContract {
-        domain: DOMAIN.to_string(),
-        version: Version::V0,
-        kind: "item".to_string(),
-        connector: None,
-        verb: verb.to_string(),
-        action: action.to_string(),
-        resource_kind: "WorkItem".to_string(),
-        who: CommandWho {
-            roles: roles.iter().map(|role| role.to_string()).collect(),
-            owner,
-            ..CommandWho::default()
-        },
+    let contract = |kind: &str,
+                    verb: &str,
+                    action: &str,
+                    resource_kind: &str,
+                    roles: &[&str],
+                    owner: bool,
+                    members: bool| {
+        CommandContract {
+            domain: DOMAIN.to_string(),
+            version: Version::V0,
+            kind: kind.to_string(),
+            connector: None,
+            verb: verb.to_string(),
+            action: action.to_string(),
+            resource_kind: resource_kind.to_string(),
+            who: CommandWho {
+                roles: roles.iter().map(|role| role.to_string()).collect(),
+                owner,
+                members,
+            },
+        }
     };
     vec![
-        contract("create", "workitems.items.create", &[], false),
-        contract("get", "workitems.items.get", &[], true),
-        contract("edit", "workitems.items.edit", &["org-admin"], true),
-        contract("reparent", "workitems.items.edit", &["org-admin"], true),
-        contract("assign", "workitems.items.assign", &["org-admin"], true),
-        contract("decide", "workitems.items.decide", &["org-admin"], true),
         contract(
-            "transition",
-            "workitems.items.transition",
+            "item",
+            "create",
+            "workitems.items.create",
+            "WorkItem",
+            &[],
+            false,
+            false,
+        ),
+        contract(
+            "item",
+            "get",
+            "workitems.items.get",
+            "WorkItem",
+            &[],
+            true,
+            false,
+        ),
+        contract(
+            "item",
+            "edit",
+            "workitems.items.edit",
+            "WorkItem",
             &["org-admin"],
             true,
+            false,
+        ),
+        contract(
+            "item",
+            "reparent",
+            "workitems.items.edit",
+            "WorkItem",
+            &["org-admin"],
+            true,
+            false,
+        ),
+        contract(
+            "item",
+            "assign",
+            "workitems.items.assign",
+            "WorkItem",
+            &["org-admin"],
+            true,
+            false,
+        ),
+        contract(
+            "item",
+            "decide",
+            "workitems.items.decide",
+            "WorkItem",
+            &["org-admin"],
+            true,
+            false,
+        ),
+        contract(
+            "item",
+            "transition",
+            "workitems.items.transition",
+            "WorkItem",
+            &["org-admin"],
+            true,
+            false,
+        ),
+        // the Project arm (ADR-0029 §8): the human-only create is the
+        // ops predicate beside the signed-in contract, never a Cedar
+        // arm; get carries owner ∨ members ∨ org-admin
+        contract(
+            "project",
+            "create",
+            "workitems.projects.create",
+            "Project",
+            &[],
+            false,
+            false,
+        ),
+        contract(
+            "project",
+            "get",
+            "workitems.projects.get",
+            "Project",
+            &["org-admin"],
+            true,
+            true,
+        ),
+        contract(
+            "project",
+            "edit",
+            "workitems.projects.edit",
+            "Project",
+            &["org-admin"],
+            true,
+            false,
+        ),
+        contract(
+            "project",
+            "archive",
+            "workitems.projects.archive",
+            "Project",
+            &["org-admin"],
+            true,
+            false,
+        ),
+        contract(
+            "project",
+            "restore",
+            "workitems.projects.restore",
+            "Project",
+            &["org-admin"],
+            true,
+            false,
+        ),
+        contract(
+            "project",
+            "add_member",
+            "workitems.projects.members_add",
+            "Project",
+            &["org-admin"],
+            true,
+            false,
+        ),
+        contract(
+            "project",
+            "remove_member",
+            "workitems.projects.members_remove",
+            "Project",
+            &["org-admin"],
+            true,
+            false,
+        ),
+        contract(
+            "project",
+            "add_repository",
+            "workitems.projects.repositories_add",
+            "Project",
+            &["org-admin"],
+            true,
+            false,
+        ),
+        contract(
+            "project",
+            "remove_repository",
+            "workitems.projects.repositories_remove",
+            "Project",
+            &["org-admin"],
+            true,
+            false,
         ),
     ]
 }
@@ -91,21 +272,53 @@ pub fn registry() -> SharedResult<CommandRegistry> {
 /// action, resource kind, `who` and payload JSON Schema.
 #[must_use]
 pub fn contract_document() -> Value {
-    let schemas: [(&str, schemars::Schema); 7] = [
-        ("create", schemars::schema_for!(CreateItemRequest)),
-        ("get", schemars::schema_for!(EmptyCommand)),
-        ("edit", schemars::schema_for!(EditItemRequest)),
-        ("reparent", schemars::schema_for!(ReparentRequest)),
-        ("assign", schemars::schema_for!(AssignItemRequest)),
-        ("decide", schemars::schema_for!(DecideRequest)),
-        ("transition", schemars::schema_for!(TransitionRequest)),
+    // the payload schemas, keyed by (kind, verb) — the two kinds share
+    // the create/get/edit verbs with DIFFERENT payloads
+    let schemas: [((&str, &str), schemars::Schema); 16] = [
+        (("item", "create"), schemars::schema_for!(CreateItemRequest)),
+        (("item", "get"), schemars::schema_for!(EmptyCommand)),
+        (("item", "edit"), schemars::schema_for!(EditItemRequest)),
+        (("item", "reparent"), schemars::schema_for!(ReparentRequest)),
+        (("item", "assign"), schemars::schema_for!(AssignItemRequest)),
+        (("item", "decide"), schemars::schema_for!(DecideRequest)),
+        (
+            ("item", "transition"),
+            schemars::schema_for!(TransitionRequest),
+        ),
+        (
+            ("project", "create"),
+            schemars::schema_for!(CreateProjectRequest),
+        ),
+        (("project", "get"), schemars::schema_for!(EmptyCommand)),
+        (
+            ("project", "edit"),
+            schemars::schema_for!(EditProjectRequest),
+        ),
+        (("project", "archive"), schemars::schema_for!(EmptyCommand)),
+        (("project", "restore"), schemars::schema_for!(EmptyCommand)),
+        (
+            ("project", "add_member"),
+            schemars::schema_for!(AddProjectMemberRequest),
+        ),
+        (
+            ("project", "remove_member"),
+            schemars::schema_for!(RemoveProjectMemberRequest),
+        ),
+        (
+            ("project", "add_repository"),
+            schemars::schema_for!(AddProjectRepositoryRequest),
+        ),
+        (
+            ("project", "remove_repository"),
+            schemars::schema_for!(RemoveProjectRepositoryRequest),
+        ),
     ];
     let commands: Vec<Value> = contracts()
         .iter()
         .map(|contract| {
             let schema = schemas
                 .iter()
-                .find(|(verb, _)| *verb == contract.verb)
+                .find(|((kind, verb), _)| *kind == contract.kind && *verb == contract.verb)
                 .map(|(_, schema)| schema.clone())
                 .unwrap_or_default();
             json!({
@@ -125,11 +338,12 @@ pub fn contract_document() -> Value {
         "stream": {
             "name": DEFAULT_STREAM,
             "retention": "workqueue",
-            "subjects": [COMMAND_FILTER],
+            "subjects": COMMAND_STREAM_SUBJECTS,
+            "duplicate_window_ms": DUPLICATE_WINDOW.as_millis(),
         },
         "reply_channel": {
-            "subject_pattern": "workitems.v0.item.<id>.evt.reply",
-            "description": "The correlated reply of every processed command, as an envelope whose correlation_id is the command id. Best-effort: the journal stays the authority.",
+            "subject_pattern": "workitems.v0.<kind>.<id>.evt.reply",
+            "description": "The correlated reply of every processed command (ok, replayed or honestly failed), as an envelope whose correlation_id is the command id — `workitems.v0.item.<id>.evt.reply` and `workitems.v0.project.<id>.evt.reply`. Best-effort: the journal stays the authority.",
         },
         "commands": commands,
     })
@@ -142,14 +356,19 @@ pub fn contract_document() -> Value {
 #[serde(deny_unknown_fields)]
 pub struct EmptyCommand {}
 
-/// The correlated reply subject of one item's commands:
-/// `workitems.v0.item.<id>.evt.reply`.
+/// The correlated reply subject of one resource's commands:
+/// `workitems.v0.<kind>.<id>.evt.reply` — `item.<id>` and `project.<id>`
+/// (ADR-0029 §8).
 ///
 /// # Errors
 ///
 /// Returns an error when the parts do not form a valid subject.
-pub fn reply_subject(resource_id: &str) -> SharedResult<Subject> {
-    Subject::new(DOMAIN, Version::V0, format!("item.{resource_id}.evt.reply"))
+pub fn reply_subject(kind: &str, resource_id: &str) -> SharedResult<Subject> {
+    Subject::new(
+        DOMAIN,
+        Version::V0,
+        format!("{kind}.{resource_id}.evt.reply"),
+    )
 }
 
 /// The publisher of the correlated reply channel. Best-effort by design: the
@@ -633,12 +852,13 @@ impl CommandHandler {
         let parts = command::parse_command_subject(&request.subject)
             .ok_or_else(|| format!("`{}` is not a command subject", request.subject))?;
         let command_id = request.command_id;
-        let reply_subject = reply_subject(&request.resource_id)?;
+        let reply_subject = reply_subject(&parts.kind, &request.resource_id)?;
         self.store
             .attach_outcome_subject(command_id, &reply_subject.to_string())
             .await?;
         let outcome = self
             .dispatch(
+                &parts.kind,
                 &parts.verb,
                 &request.resource_id,
                 request.envelope.payload,
@@ -653,8 +873,30 @@ impl CommandHandler {
         outcome.map_err(Into::into)
     }
 
-    /// The per-verb dispatch onto the operation layer.
+    /// The per-kind, per-verb dispatch onto the operation layer.
     async fn dispatch(
+        &self,
+        kind: &str,
+        verb: &str,
+        resource_id: &str,
+        payload: Value,
+        principal: EffectivePrincipal,
+    ) -> Result<Value, String> {
+        match kind {
+            "item" => {
+                self.dispatch_item(verb, resource_id, payload, principal)
+                    .await
+            }
+            "project" => {
+                self.dispatch_project(verb, resource_id, payload, principal)
+                    .await
+            }
+            _ => Err(format!("no contract declares `{kind}.{verb}`")),
+        }
+    }
+
+    /// The item arm: one dispatch per verb onto [`crate::ops::Ops`].
+    async fn dispatch_item(
         &self,
         verb: &str,
         resource_id: &str,
@@ -752,6 +994,136 @@ impl CommandHandler {
             _ => Err(format!("no contract declares `item.{verb}`")),
         }
     }
+
+    /// The project arm (ADR-0029 §8): one dispatch per verb onto
+    /// [`crate::ops::Ops`], with the same reply shapes as the HTTP face —
+    /// the detail `{project, members, repositories}` for every mutation
+    /// and the read, the bare project for the create. The org-admin-only
+    /// ownership transfer refuses here — proofs never carry roles (the
+    /// role arm is inert by proof design), so the ops layer's audited
+    /// narrowing denies it; it rides the HTTP face.
+    async fn dispatch_project(
+        &self,
+        verb: &str,
+        resource_id: &str,
+        payload: Value,
+        principal: EffectivePrincipal,
+    ) -> Result<Value, String> {
+        let malformed = |verb: &str, e: serde_json::Error| {
+            format!("the `{verb}` command payload does not match its contract: {e}")
+        };
+        let id = Uuid::parse_str(resource_id)
+            .map_err(|e| format!("the project id `{resource_id}` is not a UUID: {e}"))?;
+        let actor = principal.id;
+        let detail = |project: crate::contracts::Project,
+                      members: Vec<ProjectMember>,
+                      repositories: Vec<ProjectRepository>| {
+            json!({ "project": project, "members": members, "repositories": repositories })
+        };
+        match verb {
+            "create" => {
+                let mut command: CreateProjectRequest =
+                    serde_json::from_value(payload).map_err(|e| malformed("create", e))?;
+                command.id = Some(id);
+                // the human-only rule (ADR-0029 §4) is enforced in the ops
+                // layer, shared with the HTTP face and audited there
+                let (project, _created) = self
+                    .ops
+                    .create_project(
+                        &command,
+                        actor,
+                        principal_kind(principal.kind),
+                        principal.on_behalf_of.is_some(),
+                    )
+                    .await
+                    .map_err(op_err)?;
+                serde_json::to_value(project).map_err(|e| e.to_string())
+            }
+            "get" => {
+                let (project, members, repositories) =
+                    self.ops.get_project(id).await.map_err(op_err)?;
+                serde_json::to_value(detail(project, members, repositories))
+                    .map_err(|e| e.to_string())
+            }
+            "edit" => {
+                let command: EditProjectRequest =
+                    serde_json::from_value(payload).map_err(|e| malformed("edit", e))?;
+                // proofs never carry roles: the admin flag is honestly
+                // false here, so an ownership transfer is refused, audited
+                let (project, members, repositories) = self
+                    .ops
+                    .edit_project(
+                        id,
+                        &command,
+                        actor,
+                        principal.roles.iter().any(|role| role == "org-admin"),
+                    )
+                    .await
+                    .map_err(op_err)?;
+                serde_json::to_value(detail(project, members, repositories))
+                    .map_err(|e| e.to_string())
+            }
+            "archive" => {
+                let (project, members, repositories) =
+                    self.ops.archive_project(id).await.map_err(op_err)?;
+                serde_json::to_value(detail(project, members, repositories))
+                    .map_err(|e| e.to_string())
+            }
+            "restore" => {
+                let (project, members, repositories) =
+                    self.ops.restore_project(id).await.map_err(op_err)?;
+                serde_json::to_value(detail(project, members, repositories))
+                    .map_err(|e| e.to_string())
+            }
+            "add_member" => {
+                let command: AddProjectMemberRequest =
+                    serde_json::from_value(payload).map_err(|e| malformed("add_member", e))?;
+                let ((project, members, repositories), _created) = self
+                    .ops
+                    .add_project_member(id, &command, actor)
+                    .await
+                    .map_err(op_err)?;
+                serde_json::to_value(detail(project, members, repositories))
+                    .map_err(|e| e.to_string())
+            }
+            "remove_member" => {
+                let command: RemoveProjectMemberRequest =
+                    serde_json::from_value(payload).map_err(|e| malformed("remove_member", e))?;
+                let (project, members, repositories) = self
+                    .ops
+                    .remove_project_member(id, &command)
+                    .await
+                    .map_err(op_err)?
+                    .0;
+                serde_json::to_value(detail(project, members, repositories))
+                    .map_err(|e| e.to_string())
+            }
+            "add_repository" => {
+                let command: AddProjectRepositoryRequest =
+                    serde_json::from_value(payload).map_err(|e| malformed("add_repository", e))?;
+                let ((project, members, repositories), _created) = self
+                    .ops
+                    .add_project_repository(id, &command, actor)
+                    .await
+                    .map_err(op_err)?;
+                serde_json::to_value(detail(project, members, repositories))
+                    .map_err(|e| e.to_string())
+            }
+            "remove_repository" => {
+                let command: RemoveProjectRepositoryRequest = serde_json::from_value(payload)
+                    .map_err(|e| malformed("remove_repository", e))?;
+                let (project, members, repositories) = self
+                    .ops
+                    .remove_project_repository(id, &command)
+                    .await
+                    .map_err(op_err)?
+                    .0;
+                serde_json::to_value(detail(project, members, repositories))
+                    .map_err(|e| e.to_string())
+            }
+            _ => Err(format!("no contract declares `project.{verb}`")),
+        }
+    }
 }
 
 /// Maps an operation error onto the command's error reply.
@@ -786,24 +1158,100 @@ pub fn assemble_guard(
     .with_owners(Some(Arc::new(WorkitemsOwners::new(store))))
 }
 
-/// The command stream, ensured (WorkQueue retention).
+/// The command stream, ensured (WorkQueue retention): created with BOTH
+/// capture filters on a fresh server, and — because async-nats'
+/// `get_or_create_stream` never updates an existing stream — explicitly
+/// UPDATED when a pre-existing deployment still captures the M2 item-only
+/// filter: the additive stream subject extension ADR-0029 §8 names ("a
+/// NATS stream update at deploy"), applied at boot so a project command
+/// can never publish into an uncaptured subject.
 ///
 /// # Errors
 ///
-/// Returns an error when the stream cannot be ensured.
+/// Returns an error when the stream cannot be ensured or updated.
 pub async fn ensure_stream(bus: &EventBus) -> SharedResult<aioverload_events::stream::Stream> {
-    bus.jetstream()
+    let subjects = COMMAND_STREAM_SUBJECTS
+        .iter()
+        .map(aioverload_events::subject::SubjectFilter::new)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("the command stream subjects: {e}"))?;
+    let stream = bus
+        .jetstream()
         .get_or_create_stream(
-            &aioverload_events::stream::StreamSpec::new(
-                DEFAULT_STREAM,
-                vec![aioverload_events::subject::SubjectFilter::new(
-                    COMMAND_FILTER,
-                )?],
-            )
-            .with_retention(aioverload_events::stream::Retention::WorkQueue)
-            .with_duplicate_window(std::time::Duration::from_millis(100)),
+            &aioverload_events::stream::StreamSpec::new(DEFAULT_STREAM, subjects)
+                .with_retention(aioverload_events::stream::Retention::WorkQueue)
+                .with_duplicate_window(DUPLICATE_WINDOW),
         )
+        .await?;
+    // the deployed filter: a pre-M3 stream captures the item arm only —
+    // extend it additively, keeping every other setting exactly as the
+    // wrapper's spec builds them (the config mirror of
+    // `aioverload_events::stream::stream_config`, private there)
+    let info = stream.info().await?;
+    let mut live: Vec<String> = info.config.subjects.clone();
+    live.sort();
+    let mut desired: Vec<String> = COMMAND_STREAM_SUBJECTS
+        .iter()
+        .map(|subject| subject.to_string())
+        .collect();
+    desired.sort();
+    if live != desired {
+        let raw = async_nats::jetstream::new(bus.client().clone());
+        raw.update_stream(async_nats::jetstream::stream::Config {
+            name: DEFAULT_STREAM.to_string(),
+            subjects: desired.clone(),
+            storage: async_nats::jetstream::stream::StorageType::File,
+            retention: async_nats::jetstream::stream::RetentionPolicy::WorkQueue,
+            duplicate_window: DUPLICATE_WINDOW,
+            ..Default::default()
+        })
         .await
+        .map_err(|e| format!("failed to extend the `{DEFAULT_STREAM}` subjects: {e}"))?;
+        tracing::info!(
+            stream = DEFAULT_STREAM,
+            subjects = ?desired,
+            "the command stream subjects were extended additively (ADR-0029 §8)"
+        );
+    }
+    Ok(stream)
+}
+
+/// The durable consumer's umbrella filter, ensured: a fresh consumer is
+/// created with it, and a pre-M3 consumer — whose filter still names the
+/// item arm only — is UPDATED to it at boot, the same additive discipline
+/// as [`ensure_stream`]; without the update the shared durable would
+/// never see a project command.
+///
+/// # Errors
+///
+/// Returns an error when the consumer's filter cannot be ensured.
+async fn ensure_durable_filter(bus: &EventBus) -> SharedResult<()> {
+    let raw = async_nats::jetstream::new(bus.client().clone());
+    let stream = raw
+        .get_stream(DEFAULT_STREAM)
+        .await
+        .map_err(|e| format!("failed to read the `{DEFAULT_STREAM}` stream: {e}"))?;
+    let info = stream
+        .consumer_info(DEFAULT_DURABLE)
+        .await
+        .map_err(|e| format!("failed to read the `{DEFAULT_DURABLE}` consumer: {e}"))?;
+    if info.config.filter_subject == COMMAND_FILTER {
+        return Ok(());
+    }
+    let mut config = info.config;
+    config.filter_subject = COMMAND_FILTER.to_string();
+    config.filter_subjects.clear();
+    stream
+        .update_consumer(config)
+        .await
+        .map_err(|e| format!("failed to widen the `{DEFAULT_DURABLE}` filter: {e}"))?;
+    tracing::info!(
+        stream = DEFAULT_STREAM,
+        durable = DEFAULT_DURABLE,
+        filter = COMMAND_FILTER,
+        "the durable consumer filter was widened to both command kinds (ADR-0029 §8)"
+    );
+    Ok(())
 }
 
 /// Serves the JetStream durable pull consumer on the WorkQueue command
@@ -826,6 +1274,9 @@ pub async fn serve_durable(
             )?),
         ))
         .await?;
+    // the consumer now exists: align a pre-M3 durable's filter with the
+    // umbrella (a fresh one is born with it)
+    ensure_durable_filter(&bus).await?;
     Ok(tokio::spawn(async move {
         let handler = move |request: CommandRequest<Value>| {
             let handler = handler.clone();
@@ -844,6 +1295,16 @@ pub async fn serve_durable(
 /// Returns an error when the parts do not form a valid subject.
 pub fn item_command_subject(id: Uuid, verb: &str) -> SharedResult<Subject> {
     command_subject(DOMAIN, Version::V0, "item", id.to_string(), verb)
+}
+
+/// The command subject of one project verb (ADR-0029 §8):
+/// `workitems.v0.project.<id>.cmd.<verb>`.
+///
+/// # Errors
+///
+/// Returns an error when the parts do not form a valid subject.
+pub fn project_command_subject(id: Uuid, verb: &str) -> SharedResult<Subject> {
+    command_subject(DOMAIN, Version::V0, "project", id.to_string(), verb)
 }
 
 #[cfg(test)]

@@ -6,12 +6,14 @@
     "name": "WORKITEMS_CMD",
     "retention": "workqueue",
     "subjects": [
-      "workitems.v0.item.*.cmd.>"
-    ]
+      "workitems.v0.item.*.cmd.>",
+      "workitems.v0.project.*.cmd.>"
+    ],
+    "duplicate_window_ms": 100
   },
   "reply_channel": {
-    "subject_pattern": "workitems.v0.item.<id>.evt.reply",
-    "description": "The correlated reply of every processed command, as an envelope whose correlation_id is the command id. Best-effort: the journal stays the authority."
+    "subject_pattern": "workitems.v0.<kind>.<id>.evt.reply",
+    "description": "The correlated reply of every processed command (ok, replayed or honestly failed), as an envelope whose correlation_id is the command id — `workitems.v0.item.<id>.evt.reply` and `workitems.v0.project.<id>.evt.reply`. Best-effort: the journal stays the authority."
   },
   "commands": [
     {
@@ -261,6 +263,281 @@
         },
         "required": [
           "to"
+        ]
+      }
+    },
+    {
+      "subject_filter": "workitems.v0.project.*.cmd.create",
+      "verb": "create",
+      "action": "workitems.projects.create",
+      "resource_kind": "Project",
+      "who": {
+        "roles": [],
+        "owner": false
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "CreateProjectRequest",
+        "description": "`POST /v0/projects` — create a project. The create is human-only\n(agents never self-organize, ADR-0029 §4) — the ops-layer predicate\nwith audited denials, beside the Cedar signed-in contract.",
+        "type": "object",
+        "properties": {
+          "id": {
+            "description": "The project id, when the caller supplies one (the NATS face's\nsubject id, for idempotence); generated when absent. A create with\nan id that already exists replays the existing row.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "default": null
+          },
+          "name": {
+            "description": "The display name (display only — names are not unique).",
+            "type": "string"
+          },
+          "description": {
+            "description": "The display description.",
+            "type": "string",
+            "default": ""
+          }
+        },
+        "required": [
+          "name"
+        ]
+      }
+    },
+    {
+      "subject_filter": "workitems.v0.project.*.cmd.get",
+      "verb": "get",
+      "action": "workitems.projects.get",
+      "resource_kind": "Project",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true,
+        "members": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "EmptyCommand",
+        "description": "The empty payload of the `get` command.",
+        "type": "object",
+        "additionalProperties": false
+      }
+    },
+    {
+      "subject_filter": "workitems.v0.project.*.cmd.edit",
+      "verb": "edit",
+      "action": "workitems.projects.edit",
+      "resource_kind": "Project",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "EditProjectRequest",
+        "description": "`POST /v0/projects/{id}/edit` — edit a project's mutable metadata,\nfirst-writer-wins on the version the caller saw: only the writer\nholding the row's current `updated_at` wins; a lost race with the same\ncontent replays, with different content conflicts. The optional owner\ntransfer is org-admin only (ADR-0029 §8).",
+        "type": "object",
+        "properties": {
+          "name": {
+            "description": "The display name.",
+            "type": "string"
+          },
+          "description": {
+            "description": "The display description.",
+            "type": "string",
+            "default": ""
+          },
+          "owner_id": {
+            "description": "The new owner, when transferring ownership — an org-admin-only\nchange (audited denial otherwise); `None` leaves the owner\nuntouched.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "default": null
+          },
+          "expected_updated_at": {
+            "description": "The `updated_at` version the caller saw — the first-writer-wins\nguard.",
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "name",
+          "expected_updated_at"
+        ]
+      }
+    },
+    {
+      "subject_filter": "workitems.v0.project.*.cmd.archive",
+      "verb": "archive",
+      "action": "workitems.projects.archive",
+      "resource_kind": "Project",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "EmptyCommand",
+        "description": "The empty payload of the `get` command.",
+        "type": "object",
+        "additionalProperties": false
+      }
+    },
+    {
+      "subject_filter": "workitems.v0.project.*.cmd.restore",
+      "verb": "restore",
+      "action": "workitems.projects.restore",
+      "resource_kind": "Project",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "EmptyCommand",
+        "description": "The empty payload of the `get` command.",
+        "type": "object",
+        "additionalProperties": false
+      }
+    },
+    {
+      "subject_filter": "workitems.v0.project.*.cmd.add_member",
+      "verb": "add_member",
+      "action": "workitems.projects.members_add",
+      "resource_kind": "Project",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "AddProjectMemberRequest",
+        "description": "`POST /v0/projects/{id}/members` — add a project member. Idempotent by\nthe composite primary key: the first writer's row wins, a replayed add\nreturns the existing row unchanged.",
+        "type": "object",
+        "properties": {
+          "principal_id": {
+            "description": "The principal to add — a human or an agent principal.",
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "principal_id"
+        ]
+      }
+    },
+    {
+      "subject_filter": "workitems.v0.project.*.cmd.remove_member",
+      "verb": "remove_member",
+      "action": "workitems.projects.members_remove",
+      "resource_kind": "Project",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "RemoveProjectMemberRequest",
+        "description": "`POST /v0/projects/{id}/members/remove` — remove a project member;\nabsent-tolerant (a re-run replays).",
+        "type": "object",
+        "properties": {
+          "principal_id": {
+            "description": "The principal to remove.",
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        "required": [
+          "principal_id"
+        ]
+      }
+    },
+    {
+      "subject_filter": "workitems.v0.project.*.cmd.add_repository",
+      "verb": "add_repository",
+      "action": "workitems.projects.repositories_add",
+      "resource_kind": "Project",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "AddProjectRepositoryRequest",
+        "description": "`POST /v0/projects/{id}/repositories` — register a project's repository\nreference (the business axis, ADR-0029 §3). The key is shape-validated\n(the connector's own slug rule) but never validated against the\nconnector: drift fails closed at effect time. Idempotent by\n`(project, key)`.",
+        "type": "object",
+        "properties": {
+          "key": {
+            "description": "The opaque catalog key — the single join point with the connector's\nprovider catalog (SAME key space).",
+            "type": "string"
+          },
+          "provider": {
+            "description": "The provider tag — the connector segment on the action wire.",
+            "type": "string"
+          },
+          "external_ref": {
+            "description": "The `owner/repo` display reference — never authoritative.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          },
+          "url": {
+            "description": "The display URL.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "default": null
+          }
+        },
+        "required": [
+          "key",
+          "provider"
+        ]
+      }
+    },
+    {
+      "subject_filter": "workitems.v0.project.*.cmd.remove_repository",
+      "verb": "remove_repository",
+      "action": "workitems.projects.repositories_remove",
+      "resource_kind": "Project",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "RemoveProjectRepositoryRequest",
+        "description": "`POST /v0/projects/{id}/repositories/remove` — remove a project's\nrepository reference; absent-tolerant (a re-run replays). The reference\nrow is a business fact — removing it is the only local change there is\n(no v1 synchronization with the provider).",
+        "type": "object",
+        "properties": {
+          "key": {
+            "description": "The opaque catalog key of the reference to remove.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "key"
         ]
       }
     }

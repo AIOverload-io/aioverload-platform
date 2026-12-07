@@ -128,6 +128,30 @@
           }
         }
       },
+      "Project": {
+        "shape": {
+          "type": "Record",
+          "attributes": {
+            "id": {
+              "type": "String"
+            },
+            "owner": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              },
+              "required": false
+            },
+            "members": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              },
+              "required": false
+            }
+          }
+        }
+      },
       "WorkItem": {
         "shape": {
           "type": "Record",
@@ -241,6 +265,171 @@
           ],
           "resourceTypes": [
             "WorkItem"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workitems.projects.list": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Project"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workitems.projects.create": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Project"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workitems.projects.get": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Project"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workitems.projects.archive": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Project"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workitems.projects.edit": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Project"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workitems.projects.items": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Project"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workitems.projects.members_add": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Project"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workitems.projects.members_remove": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Project"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workitems.projects.repositories_add": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Project"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workitems.projects.repositories_remove": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Project"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
+      "workitems.projects.restore": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Project"
           ],
           "context": {
             "type": "RequestContext"

@@ -3,7 +3,11 @@
 //! the record-proposal effect, called by the HTTP handlers and the NATS
 //! command handler alike — the faces can never drift apart. Every state
 //! change and its activity row land in one transaction; transitions are
-//! atomic first-writer-wins.
+//! atomic first-writer-wins. Since ADR-0029 §8 the Project operations ride
+//! the same layer (create/get/list/items, the first-writer-wins edit with
+//! the org-admin-only owner transfer, the archive/restore machine,
+//! membership and repository references — every add idempotent, every
+//! effect evented).
 
 use std::sync::Arc;
 
@@ -11,9 +15,13 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::contracts::{
-    Activity, AssignItemRequest, CreateItemRequest, DecideRequest, EditItemRequest,
-    ImplementationAttempt, ItemAssigned, ItemStatusChanged, Proposal, ProposalRecorded,
-    RecordImplementationParams, RecordProposalParams, ReparentRequest, TransitionRequest, WorkItem,
+    Activity, AddProjectMemberRequest, AddProjectRepositoryRequest, AssignItemRequest,
+    CreateItemRequest, CreateProjectRequest, DecideRequest, EditItemRequest, EditProjectRequest,
+    ImplementationAttempt, ItemAssigned, ItemStatusChanged, Project, ProjectCreated, ProjectMember,
+    ProjectMemberAdded, ProjectMemberRemoved, ProjectRepository, ProjectRepositoryRegistered,
+    ProjectRepositoryRemoved, ProjectStatusChanged, Proposal, ProposalRecorded,
+    RecordImplementationParams, RecordProposalParams, RemoveProjectMemberRequest,
+    RemoveProjectRepositoryRequest, ReparentRequest, TransitionRequest, WorkItem,
 };
 use crate::events::Events;
 use crate::guard::IamDelegationSource;
@@ -95,6 +103,19 @@ pub struct Ops {
 /// the two faces can never drift.
 #[must_use]
 pub fn human_decision_allowed(is_human: bool, on_behalf_of: bool) -> bool {
+    is_human && !on_behalf_of
+}
+
+/// The human-only project-create rule (ADR-0029 §4: "agents never
+/// self-organize"), the same shape as the decision rule and shared by the
+/// HTTP and NATS faces the same way: the caller must be a human acting for
+/// themselves — a machine (org admin or not) and a delegated agent are both
+/// refused, and every refusal is audited. Like the decision rule this is
+/// an ops predicate beside the Cedar signed-in contract, NOT a Cedar arm
+/// (the B1 precedent: the to-be-created resource has no resolvable id, so
+/// no attribute arm could fire anyway).
+#[must_use]
+pub fn human_project_create_allowed(is_human: bool, on_behalf_of: bool) -> bool {
     is_human && !on_behalf_of
 }
 
@@ -1159,6 +1180,468 @@ impl Ops {
     }
 }
 
+/// The Project operations (ADR-0029 §8) — the operation layer both faces
+/// share, exactly like the item operations above: create/get/edit plus
+/// the archive/restore status machine, membership and repository
+/// references, every add idempotent (the replay shape returns the first
+/// writer's row), every state change publishing its lifecycle event on
+/// the real effect only. The guard has already proved the caller's
+/// authority (owner ∨ member ∨ org-admin per the route's Cedar contract);
+/// what narrows here is the org-admin-only owner transfer and the
+/// human-only create predicate — both audited, both enforced
+/// identically on the two faces.
+impl Ops {
+    /// Audits one ops-layer denial (the human-only create refusal, the
+    /// owner-transfer refusal) — the same trail the guard's own denials
+    /// land on.
+    async fn audit_project_denial(
+        &self,
+        action: &str,
+        resource: &str,
+        principal: Uuid,
+        reason: &str,
+    ) -> Result<(), OpError> {
+        let event = aioverload_iam::audit::AuditEvent::new(
+            aioverload_iam::audit::AuditKind::Deny,
+            "workitems-service",
+        )
+        .for_principal(principal)
+        .with_action(action)
+        .with_resource(resource)
+        .with_reason(reason);
+        if let Err(error) = self.audit.audit(&event).await {
+            return Err(OpError::Internal(format!(
+                "the denial could not be audited: {error}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Reads one project, `NotFound` when unknown.
+    async fn project(&self, id: Uuid) -> Result<Project, OpError> {
+        self.store
+            .project(id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| OpError::NotFound(format!("no project `{id}`")))
+    }
+
+    /// The project detail: the project, its members and its repository
+    /// references — the reply shape of every project mutation and the
+    /// read face.
+    async fn project_detail(
+        &self,
+        id: Uuid,
+    ) -> Result<(Project, Vec<ProjectMember>, Vec<ProjectRepository>), OpError> {
+        let project = self.project(id).await?;
+        let members = self.store.members(id).await.map_err(internal)?;
+        let repositories = self.store.repositories(id).await.map_err(internal)?;
+        Ok((project, members, repositories))
+    }
+
+    /// Creates a project (ADR-0029 §2/§4/§8): the caller must be a human
+    /// acting for themselves — the human-only ops predicate beside the
+    /// Cedar signed-in contract, audited on refusal (agents never
+    /// self-organize). The id is caller-supplied or `Uuid::now_v7()` (the
+    /// item pattern); a create with an id that already exists replays the
+    /// existing row — the idempotence the ADR's "same id → journal replay
+    /// 200" names. The created event fires on the real effect only.
+    ///
+    /// # Errors
+    ///
+    /// A non-human or delegated caller (denied + audited), or a store
+    /// failure.
+    pub async fn create_project(
+        &self,
+        request: &CreateProjectRequest,
+        actor: Uuid,
+        kind: aioverload_iam::principal::PrincipalKind,
+        on_behalf_of: bool,
+    ) -> Result<(Project, bool), OpError> {
+        if !human_project_create_allowed(
+            kind == aioverload_iam::principal::PrincipalKind::Human,
+            on_behalf_of,
+        ) {
+            let reason = "the project create requires a human caller acting for themselves; a machine, an agent or a delegated caller cannot create a project";
+            let id = request.id.unwrap_or_else(Uuid::now_v7);
+            self.audit_project_denial(
+                "workitems.projects.create",
+                &format!("Project::{id}"),
+                actor,
+                reason,
+            )
+            .await?;
+            return Err(OpError::Denied(reason.to_string()));
+        }
+        let id = request.id.unwrap_or_else(Uuid::now_v7);
+        if let Some(existing) = self.store.project(id).await.map_err(internal)? {
+            // the same id replays the first writer's row — no second
+            // event; a DIFFERENT content under a taken id conflicts: the
+            // id is the identity, a create never rewrites the row
+            let same_content = existing.name == request.name
+                && existing.description == request.description
+                && existing.owner_id == actor;
+            if !same_content {
+                return Err(OpError::Conflict(format!(
+                    "the project `{id}` already stands with different content; a create replays the same row, it never rewrites it"
+                )));
+            }
+            return Ok((existing, false));
+        }
+        let project = self
+            .store
+            .create_project(id, &request.name, &request.description, actor)
+            .await
+            .map_err(internal)?;
+        self.events
+            .project_created(&ProjectCreated {
+                project_id: id,
+                owner_id: project.owner_id,
+            })
+            .await;
+        Ok((project, true))
+    }
+
+    /// The project detail read: the project, its members and its
+    /// repository references.
+    ///
+    /// # Errors
+    ///
+    /// Not found or a store failure.
+    pub async fn get_project(
+        &self,
+        id: Uuid,
+    ) -> Result<(Project, Vec<ProjectMember>, Vec<ProjectRepository>), OpError> {
+        self.project_detail(id).await
+    }
+
+    /// The list face (ADR-0029 §4/§8): the caller's own and member
+    /// projects, SQL-scoped; the org-admin caller (`admin`, narrowed from
+    /// the guard-verified roles — the iam-server admin-vs-caller read
+    /// pattern) sees every row. The scoping is a row filter, never a
+    /// denial: the face answers 200 with the caller's rows.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub async fn list_projects(&self, caller: Uuid, admin: bool) -> Result<Vec<Project>, OpError> {
+        self.store
+            .projects_visible_to(caller, admin)
+            .await
+            .map_err(internal)
+    }
+
+    /// The items filed under a project (ADR-0029 §8), oldest first.
+    ///
+    /// # Errors
+    ///
+    /// Unknown project or a store failure.
+    pub async fn project_items(&self, id: Uuid) -> Result<Vec<WorkItem>, OpError> {
+        self.project(id).await?;
+        self.store.project_items(id).await.map_err(internal)
+    }
+
+    /// Edits a project's mutable metadata (ADR-0029 §8): atomic
+    /// first-writer-wins on the `updated_at` version the caller saw — the
+    /// M2 review's entry gate; a lost race with the SAME content replays
+    /// the standing row, with different content conflicts. The optional
+    /// owner transfer is org-admin only: on the HTTP face the
+    /// guard-verified roles narrow it, on the NATS face the role arm is
+    /// inert by proof design (proofs never carry roles), so an ownership
+    /// transfer over NATS is refused, audited. The reply is the project
+    /// detail — the reply shape of every project mutation.
+    ///
+    /// # Errors
+    ///
+    /// Not found, a non-admin owner transfer (denied + audited), a
+    /// first-writer-wins conflict, or a store failure.
+    pub async fn edit_project(
+        &self,
+        id: Uuid,
+        request: &EditProjectRequest,
+        actor: Uuid,
+        admin: bool,
+    ) -> Result<(Project, Vec<ProjectMember>, Vec<ProjectRepository>), OpError> {
+        let project = self.project(id).await?;
+        let transferring = request
+            .owner_id
+            .is_some_and(|owner| owner != project.owner_id);
+        if transferring && !admin {
+            let reason = "the ownership transfer is an org-admin-only change; the owner edits the metadata but cannot hand the project over";
+            self.audit_project_denial(
+                "workitems.projects.edit",
+                &format!("Project::{id}"),
+                actor,
+                reason,
+            )
+            .await?;
+            return Err(OpError::Denied(reason.to_string()));
+        }
+        let updated = self
+            .store
+            .update_project(
+                id,
+                &request.name,
+                &request.description,
+                request.expected_updated_at,
+                request.owner_id,
+            )
+            .await
+            .map_err(internal)?;
+        if !updated {
+            // the first-writer-wins race was lost: the same content is a
+            // replay (the edit already stands), different content conflicts
+            let standing = self.project(id).await?;
+            let same_content = standing.name == request.name
+                && standing.description == request.description
+                && request
+                    .owner_id
+                    .is_none_or(|owner| owner == standing.owner_id);
+            if !same_content {
+                return Err(OpError::Conflict(
+                    "the project changed concurrently; re-read and retry with the current version"
+                        .to_string(),
+                ));
+            }
+        }
+        self.project_detail(id).await
+    }
+
+    /// The archive/restore status machine (ADR-0029 §8): the atomic
+    /// first-writer-wins transition — only the expected current status
+    /// moves; a re-run of the settled change replays the standing row;
+    /// the status event fires on the real transition only. Archived
+    /// projects stay administrable (the ADR refuses item-level creates,
+    /// assignment and decide-starts, §5 — the project faces themselves
+    /// stay open, by design).
+    ///
+    /// # Errors
+    ///
+    /// Not found, an unexpected current status, or a store failure.
+    async fn set_project_status(
+        &self,
+        id: Uuid,
+        to: &str,
+        expected: &str,
+    ) -> Result<Project, OpError> {
+        let project = self.project(id).await?;
+        if project.status == to {
+            return Ok(project);
+        }
+        if project.status != expected {
+            return Err(OpError::Conflict(format!(
+                "the project is `{}`; the transition expects `{expected}`",
+                project.status
+            )));
+        }
+        let updated = self
+            .store
+            .set_project_status(id, to, expected)
+            .await
+            .map_err(internal)?;
+        if !updated {
+            // the race was lost: the settled state replays, anything else
+            // conflicts
+            let standing = self.project(id).await?;
+            if standing.status != to {
+                return Err(OpError::Conflict(
+                    "the project changed concurrently; retry".to_string(),
+                ));
+            }
+            return Ok(standing);
+        }
+        self.events
+            .project_status_changed(&ProjectStatusChanged {
+                project_id: id,
+                from: expected.to_string(),
+                to: to.to_string(),
+            })
+            .await;
+        self.project(id).await
+    }
+
+    /// Archives a project (ADR-0029 §8) — reversible by
+    /// [`Ops::restore_project`]. The reply is the project detail.
+    ///
+    /// # Errors
+    ///
+    /// Not found, the project changed concurrently, or a store failure.
+    pub async fn archive_project(
+        &self,
+        id: Uuid,
+    ) -> Result<(Project, Vec<ProjectMember>, Vec<ProjectRepository>), OpError> {
+        self.set_project_status(id, "archived", "active").await?;
+        self.project_detail(id).await
+    }
+
+    /// Restores an archived project (ADR-0029 §8). The reply is the
+    /// project detail.
+    ///
+    /// # Errors
+    ///
+    /// Not found, the project changed concurrently, or a store failure.
+    pub async fn restore_project(
+        &self,
+        id: Uuid,
+    ) -> Result<(Project, Vec<ProjectMember>, Vec<ProjectRepository>), OpError> {
+        self.set_project_status(id, "active", "archived").await?;
+        self.project_detail(id).await
+    }
+
+    /// Adds a project member (ADR-0029 §2/§8): idempotent by the composite
+    /// primary key — the first writer's row wins and a replayed add
+    /// returns the standing detail unchanged; the member event fires on
+    /// the real effect only. Membership never substitutes for a
+    /// delegation (agents act through Core's chain, unchanged).
+    ///
+    /// # Errors
+    ///
+    /// Unknown project or a store failure.
+    pub async fn add_project_member(
+        &self,
+        id: Uuid,
+        request: &AddProjectMemberRequest,
+        actor: Uuid,
+    ) -> Result<((Project, Vec<ProjectMember>, Vec<ProjectRepository>), bool), OpError> {
+        self.project(id).await?;
+        if self
+            .store
+            .project_member(id, request.principal_id)
+            .await
+            .map_err(internal)?
+            .is_some()
+        {
+            return Ok((self.project_detail(id).await?, false));
+        }
+        self.store
+            .add_project_member(id, request.principal_id, actor)
+            .await
+            .map_err(internal)?;
+        self.events
+            .project_member_added(&ProjectMemberAdded {
+                project_id: id,
+                principal_id: request.principal_id,
+            })
+            .await;
+        Ok((self.project_detail(id).await?, true))
+    }
+
+    /// Removes a project member (ADR-0029 §8): absent-tolerant — a re-run
+    /// replays the standing detail; the removal event fires on the real
+    /// effect only. Removal never revokes delegations (Core owns
+    /// revocation; in-flight executions continue, by design).
+    ///
+    /// # Errors
+    ///
+    /// Unknown project or a store failure.
+    pub async fn remove_project_member(
+        &self,
+        id: Uuid,
+        request: &RemoveProjectMemberRequest,
+    ) -> Result<((Project, Vec<ProjectMember>, Vec<ProjectRepository>), bool), OpError> {
+        self.project(id).await?;
+        let removed = self
+            .store
+            .remove_project_member(id, request.principal_id)
+            .await
+            .map_err(internal)?;
+        if removed {
+            self.events
+                .project_member_removed(&ProjectMemberRemoved {
+                    project_id: id,
+                    principal_id: request.principal_id,
+                })
+                .await;
+        }
+        Ok((self.project_detail(id).await?, removed))
+    }
+
+    /// Registers a project's repository reference (ADR-0029 §3/§8): the
+    /// key is shape-validated (the connector's own slug rule, mirrored) —
+    /// never validated against the connector; drift fails closed at
+    /// effect time. Idempotent by `(project, key)`: the first writer's
+    /// row wins and a replayed registration returns the standing detail
+    /// unchanged; the registered event fires on the real effect only.
+    ///
+    /// # Errors
+    ///
+    /// An invalid key or provider, unknown project, or a store failure.
+    pub async fn add_project_repository(
+        &self,
+        id: Uuid,
+        request: &AddProjectRepositoryRequest,
+        actor: Uuid,
+    ) -> Result<((Project, Vec<ProjectMember>, Vec<ProjectRepository>), bool), OpError> {
+        self.project(id).await?;
+        validate_repository_key(&request.key).map_err(OpError::BadRequest)?;
+        if request.provider.trim().is_empty() {
+            return Err(OpError::BadRequest(
+                "the repository reference needs a non-empty provider tag (the connector segment on the action wire)"
+                    .to_string(),
+            ));
+        }
+        if self
+            .store
+            .project_repository(id, &request.key)
+            .await
+            .map_err(internal)?
+            .is_some()
+        {
+            return Ok((self.project_detail(id).await?, false));
+        }
+        self.store
+            .add_project_repository(
+                id,
+                &request.key,
+                &request.provider,
+                request.external_ref.as_deref(),
+                request.url.as_deref(),
+                actor,
+            )
+            .await
+            .map_err(internal)?;
+        self.events
+            .project_repository_registered(&ProjectRepositoryRegistered {
+                project_id: id,
+                key: request.key.clone(),
+                provider: request.provider.clone(),
+            })
+            .await;
+        Ok((self.project_detail(id).await?, true))
+    }
+
+    /// Removes a project's repository reference (ADR-0029 §8):
+    /// absent-tolerant — a re-run replays the standing detail; the
+    /// removal event fires on the real effect only. The reference row is
+    /// a business fact: removing it is the only local change there is (no
+    /// v1 provider synchronization).
+    ///
+    /// # Errors
+    ///
+    /// Unknown project or a store failure.
+    pub async fn remove_project_repository(
+        &self,
+        id: Uuid,
+        request: &RemoveProjectRepositoryRequest,
+    ) -> Result<((Project, Vec<ProjectMember>, Vec<ProjectRepository>), bool), OpError> {
+        self.project(id).await?;
+        let removed = self
+            .store
+            .remove_project_repository(id, &request.key)
+            .await
+            .map_err(internal)?;
+        if removed {
+            self.events
+                .project_repository_removed(&ProjectRepositoryRemoved {
+                    project_id: id,
+                    key: request.key.clone(),
+                })
+                .await;
+        }
+        Ok((self.project_detail(id).await?, removed))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1193,6 +1676,18 @@ mod tests {
         assert!(!human_decision_allowed(false, false));
         assert!(!human_decision_allowed(true, true));
         assert!(!human_decision_allowed(false, true));
+    }
+
+    /// The project-create predicate mirrors the decision rule exactly:
+    /// only a human acting for themselves — a machine, an agent and a
+    /// delegated caller are all refused (ADR-0029 §4: agents never
+    /// self-organize).
+    #[test]
+    fn the_human_only_project_create_rule() {
+        assert!(human_project_create_allowed(true, false));
+        assert!(!human_project_create_allowed(false, false));
+        assert!(!human_project_create_allowed(true, true));
+        assert!(!human_project_create_allowed(false, true));
     }
 
     #[test]

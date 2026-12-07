@@ -1,6 +1,8 @@
 //! The public contracts of the workitems service (ADR-0025 §9): the DTOs
-//! both faces share, the lifecycle events, and the record-proposal action
-//! payload. Provider-neutral — no vendor or internal types leak into the
+//! both faces share, the lifecycle events, the record-proposal action
+//! payload — and, since ADR-0029 §8, the Project concept's DTOs (the
+//! aggregate, membership, repository references) and its six lifecycle
+//! events. Provider-neutral — no vendor or internal types leak into the
 //! committed contracts.
 
 use chrono::{DateTime, Utc};
@@ -241,6 +243,167 @@ pub struct TransitionRequest {
     pub to: String,
 }
 
+// ---------------------------------------------------------------------------
+// The Project concept (ADR-0029 §2/§8) — the aggregate root, its membership
+// and its repository references, as both faces' shared DTOs.
+// ---------------------------------------------------------------------------
+
+/// One project (ADR-0029 §2): the aggregate root — display metadata, the
+/// owner and the status machine. The stable identity is the id; names are
+/// NOT unique (display only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct Project {
+    /// The project id — caller-supplied or `Uuid::now_v7()` at the ops
+    /// layer (the item pattern); the DB never generates ids.
+    pub id: Uuid,
+    /// The display name.
+    pub name: String,
+    /// The display description.
+    pub description: String,
+    /// The owner (an iam principal, no FK — cross-service, like
+    /// `reporter_id`). Rides the `owner` attribute arm; never duplicated
+    /// into the member rows.
+    pub owner_id: Uuid,
+    /// The status: `active` or `archived` — archive is reversible,
+    /// deletion does not exist in v1.
+    pub status: String,
+    /// When the project was created.
+    pub created_at: DateTime<Utc>,
+    /// When the project was last updated — the edit face's
+    /// first-writer-wins version.
+    pub updated_at: DateTime<Utc>,
+}
+
+/// One project membership row (ADR-0029 §2): idempotent by
+/// `(project_id, principal_id)`, no role column in v1. A member may be a
+/// human or an agent principal (attribution/visibility only — membership
+/// never substitutes for a delegation).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct ProjectMember {
+    /// The project.
+    pub project_id: Uuid,
+    /// The member principal.
+    pub principal_id: Uuid,
+    /// Who added the member — the first writer; a replayed add never
+    /// moves it.
+    pub added_by: Uuid,
+    /// When the membership was created.
+    pub created_at: DateTime<Utc>,
+}
+
+/// One project repository reference (ADR-0029 §3): the business axis —
+/// which repositories belong to which project. The opaque key is the
+/// single join point with the connector's provider catalog; the reference
+/// fields are display only, never authoritative, never used for calls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct ProjectRepository {
+    /// The project.
+    pub project_id: Uuid,
+    /// The opaque catalog key — project-scoped, the SAME key space as the
+    /// connector catalog, shape-validated at registration (a non-empty
+    /// slug without `/` or whitespace).
+    pub key: String,
+    /// The provider tag — the connector segment on the action wire
+    /// (the v1 provider axis; provider-neutral, like every committed
+    /// contract).
+    pub provider: String,
+    /// The `owner/repo` display reference.
+    pub external_ref: Option<String>,
+    /// The display URL.
+    pub url: Option<String>,
+    /// Who registered the reference — the first writer; a replayed
+    /// registration never moves it.
+    pub added_by: Uuid,
+    /// When the reference was registered.
+    pub created_at: DateTime<Utc>,
+}
+
+/// `POST /v0/projects` — create a project. The create is human-only
+/// (agents never self-organize, ADR-0029 §4) — the ops-layer predicate
+/// with audited denials, beside the Cedar signed-in contract.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct CreateProjectRequest {
+    /// The project id, when the caller supplies one (the NATS face's
+    /// subject id, for idempotence); generated when absent. A create with
+    /// an id that already exists replays the existing row.
+    #[serde(default)]
+    pub id: Option<Uuid>,
+    /// The display name (display only — names are not unique).
+    pub name: String,
+    /// The display description.
+    #[serde(default)]
+    pub description: String,
+}
+
+/// `POST /v0/projects/{id}/edit` — edit a project's mutable metadata,
+/// first-writer-wins on the version the caller saw: only the writer
+/// holding the row's current `updated_at` wins; a lost race with the same
+/// content replays, with different content conflicts. The optional owner
+/// transfer is org-admin only (ADR-0029 §8).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct EditProjectRequest {
+    /// The display name.
+    pub name: String,
+    /// The display description.
+    #[serde(default)]
+    pub description: String,
+    /// The new owner, when transferring ownership — an org-admin-only
+    /// change (audited denial otherwise); `None` leaves the owner
+    /// untouched.
+    #[serde(default)]
+    pub owner_id: Option<Uuid>,
+    /// The `updated_at` version the caller saw — the first-writer-wins
+    /// guard.
+    pub expected_updated_at: DateTime<Utc>,
+}
+
+/// `POST /v0/projects/{id}/members` — add a project member. Idempotent by
+/// the composite primary key: the first writer's row wins, a replayed add
+/// returns the existing row unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct AddProjectMemberRequest {
+    /// The principal to add — a human or an agent principal.
+    pub principal_id: Uuid,
+}
+
+/// `POST /v0/projects/{id}/members/remove` — remove a project member;
+/// absent-tolerant (a re-run replays).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct RemoveProjectMemberRequest {
+    /// The principal to remove.
+    pub principal_id: Uuid,
+}
+
+/// `POST /v0/projects/{id}/repositories` — register a project's repository
+/// reference (the business axis, ADR-0029 §3). The key is shape-validated
+/// (the connector's own slug rule) but never validated against the
+/// connector: drift fails closed at effect time. Idempotent by
+/// `(project, key)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct AddProjectRepositoryRequest {
+    /// The opaque catalog key — the single join point with the connector's
+    /// provider catalog (SAME key space).
+    pub key: String,
+    /// The provider tag — the connector segment on the action wire.
+    pub provider: String,
+    /// The `owner/repo` display reference — never authoritative.
+    #[serde(default)]
+    pub external_ref: Option<String>,
+    /// The display URL.
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+/// `POST /v0/projects/{id}/repositories/remove` — remove a project's
+/// repository reference; absent-tolerant (a re-run replays). The reference
+/// row is a business fact — removing it is the only local change there is
+/// (no v1 synchronization with the provider).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct RemoveProjectRepositoryRequest {
+    /// The opaque catalog key of the reference to remove.
+    pub key: String,
+}
+
 /// The payload of the terminal `record-proposal` action step — the params
 /// the refinement workflow templates (`${input.work_item_id}`,
 /// `${steps.analyze.output.run_id}`, `${steps.analyze.output.text}`).
@@ -365,4 +528,69 @@ pub struct ProposalRecorded {
     pub proposal_id: Uuid,
     /// The effect id (the dedup key).
     pub effect_id: Uuid,
+}
+
+/// `workitems.v0.project.created` — a project was created (ADR-0029 §9).
+/// Best-effort like every lifecycle event; the DB stays the truth.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct ProjectCreated {
+    /// The project id (the correlation root).
+    pub project_id: Uuid,
+    /// The owner.
+    pub owner_id: Uuid,
+}
+
+/// `workitems.v0.project.status_changed` — a project was archived or
+/// restored (ADR-0029 §9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct ProjectStatusChanged {
+    /// The project id (the correlation root).
+    pub project_id: Uuid,
+    /// The previous status.
+    pub from: String,
+    /// The new status.
+    pub to: String,
+}
+
+/// `workitems.v0.project_member.added` — a principal joined a project
+/// (ADR-0029 §9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct ProjectMemberAdded {
+    /// The project id (the correlation root).
+    pub project_id: Uuid,
+    /// The member principal.
+    pub principal_id: Uuid,
+}
+
+/// `workitems.v0.project_member.removed` — a principal left a project
+/// (ADR-0029 §9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct ProjectMemberRemoved {
+    /// The project id (the correlation root).
+    pub project_id: Uuid,
+    /// The member principal.
+    pub principal_id: Uuid,
+}
+
+/// `workitems.v0.project_repository.registered` — a repository reference
+/// was registered on a project (ADR-0029 §9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct ProjectRepositoryRegistered {
+    /// The project id (the correlation root).
+    pub project_id: Uuid,
+    /// The opaque catalog key — the single join point with the connector's
+    /// provider catalog.
+    pub key: String,
+    /// The provider tag.
+    pub provider: String,
+}
+
+/// `workitems.v0.project_repository.removed` — a repository reference was
+/// removed from a project (ADR-0029 §9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+pub struct ProjectRepositoryRemoved {
+    /// The project id (the correlation root).
+    pub project_id: Uuid,
+    /// The opaque catalog key the reference carried.
+    pub key: String,
 }

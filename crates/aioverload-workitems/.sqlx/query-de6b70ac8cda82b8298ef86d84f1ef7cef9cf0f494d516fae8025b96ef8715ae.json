@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Edit a project's mutable metadata (name, description), first-writer-wins\n-- on the version the caller saw (ADR-0029 §8): only the writer holding the\n-- row's current `updated_at` wins; the loser re-reads and replays (same\n-- content) or conflicts. The optional owner transfer ($5, org-admin only\n-- at the ops layer) rides the SAME atomic write so a metadata edit and an\n-- ownership change can never tear — NULL leaves the owner untouched.\nUPDATE projects SET name = $2, description = $3, updated_at = now(),\n       owner_id = COALESCE($5, owner_id)\nWHERE id = $1 AND updated_at = $4\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "de6b70ac8cda82b8298ef86d84f1ef7cef9cf0f494d516fae8025b96ef8715ae"
+}

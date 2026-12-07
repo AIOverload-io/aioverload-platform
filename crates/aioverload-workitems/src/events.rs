@@ -1,9 +1,16 @@
 //! The lifecycle events of the workitems service (ADR-0025 §9, ADR-0026
-//! §6): versioned facts on the backbone — `workitems.v0.item.created`,
-//! `workitems.v0.item.assigned`, `workitems.v0.item.status_changed`,
-//! `workitems.v0.proposal.recorded` and
-//! `workitems.v0.implementation.recorded`. Best effort: the workitems DB is
-//! the truth, the events its broadcast — never authoritative.
+//! §6, ADR-0029 §9): versioned facts on the backbone — the item events
+//! (`workitems.v0.item.created`, `workitems.v0.item.assigned`,
+//! `workitems.v0.item.status_changed`, `workitems.v0.proposal.recorded`,
+//! `workitems.v0.implementation.recorded`) and the six Project events
+//! (`workitems.v0.project.created`,
+//! `workitems.v0.project.status_changed`,
+//! `workitems.v0.project_member.added`,
+//! `workitems.v0.project_member.removed`,
+//! `workitems.v0.project_repository.registered`,
+//! `workitems.v0.project_repository.removed`), every envelope correlated
+//! by its project's id. Best effort: the workitems DB is the truth, the
+//! events its broadcast — never authoritative.
 
 use aioverload_events::bus::EventBus;
 use aioverload_events::events::EventEnvelope;
@@ -11,7 +18,9 @@ use aioverload_events::subject::{Subject, Version};
 use serde::Serialize;
 
 use crate::contracts::{
-    ImplementationRecorded, ItemAssigned, ItemCreated, ItemStatusChanged, ProposalRecorded,
+    ImplementationRecorded, ItemAssigned, ItemCreated, ItemStatusChanged, ProjectCreated,
+    ProjectMemberAdded, ProjectMemberRemoved, ProjectRepositoryRegistered,
+    ProjectRepositoryRemoved, ProjectStatusChanged, ProposalRecorded,
 };
 
 /// The lifecycle publisher.
@@ -60,6 +69,44 @@ impl Events {
     /// Publishes `workitems.v0.implementation.recorded`.
     pub async fn implementation_recorded(&self, payload: &ImplementationRecorded) {
         self.publish("implementation.recorded", payload, payload.work_item_id)
+            .await;
+    }
+
+    /// Publishes `workitems.v0.project.created` (ADR-0029 §9).
+    pub async fn project_created(&self, payload: &ProjectCreated) {
+        self.publish("project.created", payload, payload.project_id)
+            .await;
+    }
+
+    /// Publishes `workitems.v0.project.status_changed` (ADR-0029 §9) —
+    /// the archive/restore facts.
+    pub async fn project_status_changed(&self, payload: &ProjectStatusChanged) {
+        self.publish("project.status_changed", payload, payload.project_id)
+            .await;
+    }
+
+    /// Publishes `workitems.v0.project_member.added` (ADR-0029 §9).
+    pub async fn project_member_added(&self, payload: &ProjectMemberAdded) {
+        self.publish("project_member.added", payload, payload.project_id)
+            .await;
+    }
+
+    /// Publishes `workitems.v0.project_member.removed` (ADR-0029 §9).
+    pub async fn project_member_removed(&self, payload: &ProjectMemberRemoved) {
+        self.publish("project_member.removed", payload, payload.project_id)
+            .await;
+    }
+
+    /// Publishes `workitems.v0.project_repository.registered`
+    /// (ADR-0029 §9).
+    pub async fn project_repository_registered(&self, payload: &ProjectRepositoryRegistered) {
+        self.publish("project_repository.registered", payload, payload.project_id)
+            .await;
+    }
+
+    /// Publishes `workitems.v0.project_repository.removed` (ADR-0029 §9).
+    pub async fn project_repository_removed(&self, payload: &ProjectRepositoryRemoved) {
+        self.publish("project_repository.removed", payload, payload.project_id)
             .await;
     }
 
