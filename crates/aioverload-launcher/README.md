@@ -92,7 +92,21 @@ The OpenAPI document is served at `GET /openapi.json` and committed as the drift
 
 ## Configuration
 
-[`config.example.toml`](config.example.toml) documents the whole surface: the API bind, the Postgres store (SQL-first: the queries live in [`queries/`](queries) with the offline cache committed under `.sqlx/`, the migrations in [`migrations/`](migrations) — immutable once committed), the NATS bus, the iam/sandbox/harness-api URLs, the catalog and the launch profiles, the object store for artifacts, the retention policies, and the platform token public key the guard verifies with. Every field also arrives from the environment with the `LAUNCHER_` prefix; secrets never live in committed files.
+[`config.example.toml`](config.example.toml) documents the whole surface: the API bind, the Postgres store (SQL-first: the queries live in [`queries/`](queries) with the offline cache committed under `.sqlx/`, the migrations in [`migrations/`](migrations) — immutable once committed), the NATS bus, the iam/sandbox/harness-api URLs, the catalog and the launch profiles, the object store for artifacts, the run-event quotas, the retention policies, and the platform token public key the guard verifies with. Every field also arrives from the environment with the `LAUNCHER_` prefix; secrets never live in committed files.
+
+## Run-event quotas (ADR-0027 §6)
+
+The run's streamed events are bounded per run, whatever a harness emits:
+the append rides the run row's counters (`[events_quota]` —
+`max_events_per_stream` default 50,000 events, `max_event_payload_bytes`
+default 256 KiB per event, `max_stream_bytes` default 256 MiB of payload
+per run; an entirely absent section is the shipped defaults, and a
+non-positive limit is refused at config time). A refusal is explicit and
+terminal — the stream aborts and the run fails naming the limit — never a
+silent drop: an event over the per-payload cap is refused in code before
+the statement, and a refused append is classified by one diagnostic read
+(a terminal run refuses too — a closed run records no more content). The
+retention purge below never selects the counters: they stay historical.
 
 ## Retention (ADR-0027 §4/§6)
 

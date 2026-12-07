@@ -14,7 +14,7 @@ launcher; a comment is published back by the GitHub App bot.
 
 ## Layout
 
-One crate, no workspace, no plugin machinery:
+One crate, no plugin machinery:
 
 - `src/ingress.rs` — the public webhook boundary's neutral half: raw-body
   HMAC-SHA256, constant-time, 1 MiB, and the response vocabulary.
@@ -291,9 +291,10 @@ cargo sqlx prepare --check                # against a migrated Postgres
 ```
 
 The acceptance composes the workflows service in process from its published
-library; the A12 real-launcher acceptance is blocked on the launcher,
-sandbox and harness adapting to the events lane's `CommandContract.connector`
-field (a cross-repo publication dependency, documented in the test file).
+library; the A12 suite composes the REAL launcher, sandbox and harness in
+process too (`tests/support/integrated.rs`, ported from the launcher's own
+integrated composition) — the fake model and the GitHub simulator are the
+only doubled external services.
 
 ## License
 

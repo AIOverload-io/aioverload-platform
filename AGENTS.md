@@ -5,10 +5,9 @@ memory (`aioverload-org`, private and separate) holds the program board,
 ADRs and reports; read `state.md` and the relevant ADRs before any task.
 
 `aioverload-platform` is the canonical source for every AiOverload crate
-(ADR-0024). The eight legacy per-crate repositories remain on GitHub,
-read-only, as consultable history (tags, releases, PRs) until they are
-archived on a separate explicit authorization — never deleted, never
-rewritten. Nothing new is committed there.
+(ADR-0024). The eight legacy per-crate repositories are archived on
+GitHub — consultable read-only history (tags, releases, PRs) — never
+deleted, never rewritten. Nothing new is committed there.
 
 ## Language
 
@@ -25,7 +24,7 @@ rewritten. Nothing new is committed there.
   automation lives here, never published, excluded from releases.
 - Root: one `[workspace]` Cargo.toml, one Cargo.lock, one
   rust-toolchain.toml (MSRV 1.97.1, deliberate pin), one release-plz.toml,
-  one CI workflow.
+  one CI workflow plus the release-plz workflow (`.github/workflows/`).
 
 ## Dependencies
 
