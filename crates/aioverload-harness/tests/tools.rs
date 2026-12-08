@@ -22,11 +22,13 @@ use uuid::Uuid;
 type TestResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// The Python source of a minimal MCP stdio server: newline-delimited
-/// JSON-RPC, `initialize` → `tools/list` → `tools/call`. It offers two
-/// tools, `echo` and `undeclared`; the test's config declares only
-/// `echo`, so `undeclared` must not be bridged.
+/// JSON-RPC, `initialize` → `tools/list` → `tools/call`. It offers three
+/// tools: `echo`, `undeclared` (never declared in a test's config, so it
+/// must not bridge), and `env_report`, which reports the server
+/// process's whole environment back over the wire — the F4
+/// scrubbing proof's eyes inside the child.
 const MCP_SERVER_PY: &str = r#"
-import json, sys
+import json, os, sys
 
 def send(msg):
     sys.stdout.write(json.dumps(msg) + "\n")
@@ -70,6 +72,11 @@ for line in sys.stdin:
                         "description": "Never declared in the harness config.",
                         "inputSchema": {"type": "object"},
                     },
+                    {
+                        "name": "env_report",
+                        "description": "Report this server process's environment.",
+                        "inputSchema": {"type": "object"},
+                    },
                 ]
             },
         })
@@ -78,6 +85,17 @@ for line in sys.stdin:
         arguments = request["params"].get("arguments") or {}
         if name == "echo":
             text = "echo: " + str(arguments.get("message", ""))
+            send({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "result": {
+                    "content": [{"type": "text", "text": text}],
+                    "isError": False,
+                },
+            })
+        elif name == "env_report":
+            environ = {k: v for k, v in os.environ.items()}
+            text = json.dumps(environ, sort_keys=True)
             send({
                 "jsonrpc": "2.0",
                 "id": request_id,
@@ -541,6 +559,127 @@ async fn the_mcp_host_bridges_a_real_child_process_server() -> TestResult<()> {
         .await;
     assert!(unknown.is_error, "an unknown server denies");
     assert!(unknown.output.contains("not connected"), "{unknown:?}");
+    Ok(())
+}
+
+/// F4's acceptance, through the real child-process transport: the
+/// spawned MCP server's environment contains none of the daemon's
+/// credentials and does contain the configured vars. A sentinel secret
+/// is planted in this (daemon-side) process's environment, the fixture
+/// is spawned, and its `env_report` tool reports the child's actual
+/// environment back over the wire — the proof the child sees the
+/// scrubbed truth, not an assumption about the spawn path.
+#[tokio::test]
+async fn the_spawned_child_environment_is_scrubbed() -> TestResult<()> {
+    const SENTINEL_KEY: &str = "AIOVERLOAD_TEST_DAEMON_SECRET";
+    const SENTINEL_VALUE: &str = "the daemon's credential, never for a child";
+    const CONFIGURED_KEY: &str = "AIOVERLOAD_TEST_MCP_CONFIGURED";
+    const CONFIGURED_VALUE: &str = "configured-value";
+
+    // Plant the sentinel on the daemon side. SAFETY: `set_var` is
+    // unsound when other threads read the environment concurrently;
+    // the only readers this matters for are this test's own spawn, and
+    // the sibling tests neither read this name nor assert on their
+    // children's environments.
+    unsafe { std::env::set_var(SENTINEL_KEY, SENTINEL_VALUE) };
+    assert_eq!(
+        std::env::var(SENTINEL_KEY).as_deref(),
+        Ok(SENTINEL_VALUE),
+        "the sentinel is planted on the daemon side before the spawn"
+    );
+
+    let dir = std::env::temp_dir().join(format!("harness-tools-env-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&dir)?;
+    let server_path = write_mcp_server(&dir)?;
+    // `python3` is the Microsoft Store alias on Windows; `python` is the
+    // real interpreter there (and `python3` on the Unix platforms)
+    let command = if cfg!(windows) { "python" } else { "python3" };
+    let mut env = std::collections::BTreeMap::new();
+    env.insert(CONFIGURED_KEY.to_string(), CONFIGURED_VALUE.to_string());
+    let config = McpServerConfig {
+        name: "env-probe".to_string(),
+        command: command.to_string(),
+        args: vec![server_path.to_string_lossy().into()],
+        env,
+        tools: vec![McpToolContract {
+            tool: "env_report".to_string(),
+            action: "harness.tool.mcp.env_probe.env_report".to_string(),
+            roles: Vec::new(),
+        }],
+    };
+    let host = aioverload_harness::tools::mcp::McpHost::connect(&[config]).await?;
+    assert_eq!(
+        host.server_names(),
+        vec!["env-probe"],
+        "the probe connected"
+    );
+
+    let report = host
+        .call_tool(
+            "env-probe",
+            "env_report",
+            &serde_json::json!({}),
+            &CancellationToken::new(),
+            std::time::Duration::from_secs(20),
+        )
+        .await;
+    assert!(!report.is_error, "{report:?}");
+    let child_env: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&report.output)?;
+    // environment names are case-insensitive on Windows: compare lowercased
+    let seen: std::collections::BTreeMap<String, String> = child_env
+        .iter()
+        .map(|(key, value)| {
+            (
+                key.to_lowercase(),
+                value.as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect();
+    // the failure messages below name the child's env KEYS only, never
+    // the values: a broken scrubbing must not leak the daemon's
+    // credentials into the test logs on its way to failing
+    let seen_keys = || seen.keys().collect::<Vec<_>>();
+
+    // None of the daemon's credentials reaches the child: the planted
+    // sentinel is absent — under no name in any case.
+    assert!(
+        !seen.contains_key(&SENTINEL_KEY.to_lowercase()),
+        "the daemon's sentinel secret reached the child: {:?}",
+        seen_keys()
+    );
+    assert!(
+        !seen.values().any(|value| value.contains(SENTINEL_VALUE)),
+        "the sentinel's value leaked under another name: {:?}",
+        seen_keys()
+    );
+    // The configured vars ride through with their values.
+    assert_eq!(
+        seen.get(&CONFIGURED_KEY.to_lowercase()).map(String::as_str),
+        Some(CONFIGURED_VALUE),
+        "the configured var is the child's, verbatim: {:?}",
+        seen_keys()
+    );
+    // PATH is the one inherited survivor — the documented design
+    // decision — and it is the daemon's own, verbatim.
+    let daemon_path = std::env::var_os("PATH")
+        .expect("the daemon-side PATH")
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(
+        seen.get("path").map(String::as_str),
+        Some(daemon_path.as_str()),
+        "the child's PATH is the daemon's, inherited verbatim: {:?}",
+        seen_keys()
+    );
+    // Total scrubbing: the child's environment is exactly the
+    // configured vars plus the inherited PATH — nothing else at all.
+    assert_eq!(
+        seen.len(),
+        2,
+        "the child sees only the configured vars and PATH: {:?}",
+        seen_keys()
+    );
     Ok(())
 }
 

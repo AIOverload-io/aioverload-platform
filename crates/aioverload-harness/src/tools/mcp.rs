@@ -32,22 +32,75 @@ use crate::tools::{TOOL_RESOURCE_KIND, ToolContract, ToolSpec};
 pub struct McpServerConfig {
     /// The server's name — the bridge prefix of its tools.
     pub name: String,
-    /// The command to spawn (stdio transport).
+    /// The command to spawn (stdio transport). It may be bare (`npx`):
+    /// it resolves through the child's `PATH` — the inherited daemon
+    /// one or the configured override (see [`Self::env`]).
     pub command: String,
     /// The command's arguments.
     #[serde(default)]
     pub args: Vec<String>,
-    /// The child's environment variables, added to the daemon's own: the
-    /// spawned server is a child of the daemon and inherits its full
-    /// environment — every variable and credential the daemon holds —
-    /// with these entries added or overriding. Scrubbing or sandboxing
-    /// that inheritance is the documented fast-follow.
+    /// The child's environment variables. The spawned server is a child
+    /// of the daemon, but not an heir: the child's environment is
+    /// cleared at spawn and rebuilt from exactly two sources, so no
+    /// daemon credential — a bearer token, a database URL, a provider
+    /// key — can reach the child by construction. The two sources:
+    /// these configured entries (applied last, so a configured `PATH`
+    /// overrides the inherited one), and the daemon's `PATH` — the one
+    /// inherited survivor, because a bare command like `npx` resolves
+    /// through it at spawn, the server's own subprocesses resolve
+    /// through it after, and a directory search path is a list of
+    /// directories, not a credential. The surviving name is hardcoded,
+    /// never a pattern, so a configured server cannot smuggle another
+    /// inheritance. A server that needs anything else (a `HOME`, a
+    /// `SystemRoot`, a token of its own) names it here explicitly —
+    /// the configuration is trusted, and everything it does not name
+    /// is scrubbed. Malformed entries (an empty or `=`-bearing key, a
+    /// NUL) refuse at assembly through [`Self::validate`], before any
+    /// child is spawned.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     /// The tools this server contributes: only a declared entry becomes
     /// callable, through its declared Cedar action.
     #[serde(default)]
     pub tools: Vec<McpToolContract>,
+}
+
+impl McpServerConfig {
+    /// Validates one server's entry at assembly — the loud boot-time
+    /// check, before any child is spawned: since the child's
+    /// environment is total (cleared and rebuilt, see [`Self::env`]),
+    /// a mistake in the entries is refused here rather than discovered
+    /// as a spawn failure or, worse, a silently broken child. A name
+    /// the registry could not address, an `env` key that cannot exist
+    /// in an environment block (empty, `=`, NUL), or a NUL-bearing
+    /// value, is a configuration mistake.
+    ///
+    /// # Errors
+    ///
+    /// Returns one clear error naming the server and the malformed
+    /// piece.
+    pub fn validate(&self) -> SharedResult<()> {
+        if self.name.trim().is_empty() {
+            return Err("a configured MCP server carries an empty name".into());
+        }
+        for (key, value) in &self.env {
+            if key.is_empty() || key.contains('=') || key.contains('\0') {
+                return Err(format!(
+                    "the MCP server `{}` configures an env key that cannot exist in an environment block: {key:?}",
+                    self.name
+                )
+                .into());
+            }
+            if value.contains('\0') {
+                return Err(format!(
+                    "the MCP server `{}` configures a NUL-bearing value for the env key {key:?}",
+                    self.name
+                )
+                .into());
+            }
+        }
+        Ok(())
+    }
 }
 
 /// One declared tool of a configured MCP server: its name at the server,
@@ -113,21 +166,25 @@ impl McpHost {
     }
 
     /// Connects every configured server over stdio, lists its tools, and
-    /// bridges the declared ones. A server that fails to spawn or
-    /// handshake is skipped with a warning; its calls deny — fail closed,
-    /// never fatal to the daemon.
+    /// bridges the declared ones. The entries validate first — every
+    /// server, before any child is spawned — so a configuration
+    /// mistake is a boot-time refusal, never a spawn-time surprise. A
+    /// server that fails to spawn or handshake is skipped with a
+    /// warning; its calls deny — fail closed, never fatal to the
+    /// daemon.
     ///
     /// # Errors
     ///
-    /// Returns an error when a configured server's name is empty — a
-    /// configuration mistake caught at assembly, before any session can
-    /// lean on it.
+    /// Returns an error when a configured server's entry is malformed
+    /// (an empty name, an unrepresentable `env` entry) — a
+    /// configuration mistake caught at assembly, before any session
+    /// can lean on it and before any child exists.
     pub async fn connect(configs: &[McpServerConfig]) -> SharedResult<Self> {
+        for config in configs {
+            config.validate()?;
+        }
         let mut servers = Vec::new();
         for config in configs {
-            if config.name.trim().is_empty() {
-                return Err("a configured MCP server carries an empty name".into());
-            }
             match Self::connect_one(config).await {
                 Ok((peer, service, listed)) => {
                     let specs = bridge_specs(config, &listed);
@@ -156,12 +213,28 @@ impl McpHost {
         Ok(McpHost { servers })
     }
 
-    /// Connects one server: spawn, handshake, list tools.
+    /// Connects one server: spawn, handshake, list tools. The child's
+    /// environment is scrubbed — cleared, then rebuilt from the
+    /// daemon's `PATH` plus the configured entries (see
+    /// [`McpServerConfig::env`]) — so nothing the daemon holds
+    /// reaches the child beyond the two documented sources.
     async fn connect_one(
         config: &McpServerConfig,
     ) -> SharedResult<(rmcp::service::Peer<RoleClient>, RunningClient, Vec<Tool>)> {
         let mut command = Command::new(&config.command);
         command.args(&config.args);
+        // F4: the child inherits nothing by default. The environment is
+        // cleared, then rebuilt from exactly the manifest's `env` plus
+        // the daemon's PATH — the one survivor, applied first so a
+        // configured PATH overrides it. PATH survives because a bare
+        // command and the server's own subprocesses resolve through it,
+        // and a directory search path is not a credential; every other
+        // daemon variable — every credential it holds — is gone by
+        // construction.
+        command.env_clear();
+        if let Some(path) = std::env::var_os("PATH") {
+            command.env("PATH", path);
+        }
         for (key, value) in &config.env {
             command.env(key, value);
         }
@@ -625,6 +698,59 @@ mod tests {
             tools: Vec::new(),
         };
         assert!(McpHost::connect(&[bad]).await.is_err());
+    }
+
+    /// A well-formed entry validates; an `env` entry that cannot exist
+    /// in an environment block — an empty or `=`-bearing key, a NUL in
+    /// the key or the value — refuses at assembly, before any child is
+    /// spawned: the loud boot-time check for the total environment
+    /// semantics, not a spawn-time surprise.
+    #[test]
+    fn malformed_env_entries_refuse_at_assembly() {
+        let mut config = McpServerConfig {
+            name: "well-formed".into(),
+            command: "npx".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            tools: Vec::new(),
+        };
+        assert!(config.validate().is_ok(), "the well-formed entry passes");
+        config
+            .env
+            .insert("A_TOKEN_OF_ITS_OWN".into(), "value".into());
+        assert!(
+            config.validate().is_ok(),
+            "a configured entry the server needs is legitimate"
+        );
+
+        config.env.insert(String::new(), "orphan-value".into());
+        let err = config.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("cannot exist in an environment block"),
+            "{err}"
+        );
+        assert!(
+            err.contains("well-formed"),
+            "the error names the server: {err}"
+        );
+        config.env.remove("");
+
+        config.env.insert("HAS=EQUALS".into(), "value".into());
+        assert!(config.validate().is_err(), "a key with `=` refuses");
+        config.env.remove("HAS=EQUALS");
+
+        config.env.insert("NUL\0KEY".into(), "value".into());
+        assert!(config.validate().is_err(), "a NUL-bearing key refuses");
+        config.env.remove("NUL\0KEY");
+
+        config.env.insert("GOOD_KEY".into(), "NUL\0VALUE".into());
+        assert!(config.validate().is_err(), "a NUL-bearing value refuses");
+        config.env.remove("GOOD_KEY");
+
+        assert!(
+            config.validate().is_ok(),
+            "the entry is clean again after the mistakes are removed"
+        );
     }
 
     /// The empty host denies everything: no servers means no tools.
