@@ -109,3 +109,10 @@ permit(principal,
     action == AiOverload::Action::"iam.role.assign",
     resource is AiOverload::Principal)
 when { principal.roles.contains("org-admin") };
+
+// iam.scope.assign
+@id("iam.scope.assign")
+permit(principal,
+    action == AiOverload::Action::"iam.scope.assign",
+    resource is AiOverload::Principal)
+when { principal.roles.contains("org-admin") };

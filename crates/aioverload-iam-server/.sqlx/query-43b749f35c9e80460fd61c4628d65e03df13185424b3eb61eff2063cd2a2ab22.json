@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The scopes of a principal, granted rows only — the fresh answer of the\n-- grant/revoke route. For an agent this lists what was granted to the agent\n-- principal itself; the scopes an agent ACTS with are its active\n-- delegation's effective scopes (see principal_get.sql).\nSELECT scope\nFROM principal_scopes\nWHERE principal_id = $1\nORDER BY scope\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "scope",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "principal_scopes",
+            "name": "scope"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "43b749f35c9e80460fd61c4628d65e03df13185424b3eb61eff2063cd2a2ab22"
+}

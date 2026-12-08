@@ -1,9 +1,12 @@
-//! Principal, role and API-key management for org admins, and the audit
-//! query — every route through the IAM guard, every change audited.
+//! Principal, role, scope and API-key management for org admins, and the
+//! audit query — every route through the IAM guard, every change audited.
 //!
-//! Role grants and revocations are data: the generated policies read
-//! `principal.roles` fresh from the store on every request, so a revocation
-//! takes effect at the very next decision.
+//! Role and scope grants and revocations are data: the generated policies
+//! read `principal.roles` fresh from the store on every request, and every
+//! freshness path reads scopes per request — so a revocation takes effect
+//! at the very next decision. A scope revocation additionally narrows every
+//! delegation the principal minted: a delegation's effective scopes are
+//! its grants intersected with the delegator's current scopes (F3).
 
 use std::sync::Arc;
 
@@ -117,6 +120,27 @@ pub struct RolesResponse {
     pub principal_id: Uuid,
     /// The roles held now.
     pub roles: Vec<String>,
+}
+
+/// A scope grant/revoke request.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SetScopesRequest {
+    /// Scopes to grant; unknown scopes are rejected.
+    #[serde(default)]
+    pub grant: Vec<String>,
+    /// Scopes to revoke; revoking a scope the principal does not hold is a
+    /// replay no-op.
+    #[serde(default)]
+    pub revoke: Vec<String>,
+}
+
+/// The scopes a principal holds after a change.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ScopesResponse {
+    /// The principal.
+    pub principal_id: Uuid,
+    /// The scopes held now.
+    pub scopes: Vec<String>,
 }
 
 /// An API key creation request.
@@ -510,6 +534,127 @@ pub async fn assign_roles(
         .into_response()
 }
 
+/// Grants or revokes scopes for a principal — the F3 governance cut. Scopes
+/// are NATS subject permissions, data like roles: the generated policies
+/// read them fresh from the store on every decision, so a change takes
+/// effect at the very next one. Idempotent: re-granting a held scope inserts
+/// nothing (no-op), revoking an absent scope deletes nothing (no-op) —
+/// neither is an error, and the answer is the fresh post-write state.
+///
+/// A revocation narrows every delegation the principal minted: a
+/// delegation's effective scopes are its grants intersected with the
+/// delegator's *current* scopes, so the revocation strips the scope from
+/// each of those delegations at their next read — the introspection route,
+/// the guard's chain check and the NATS credential mint all see the
+/// narrowed set.
+///
+/// No self rule is needed, deliberately. Unlike the F2 self-disable (a
+/// lockout: the token dies at its next decision with no way back), a
+/// self-scope-revoke cannot lock the acting admin out of anything but the
+/// revoked subject itself: this route arms on the org-admin *role*, not on
+/// scopes, so the caller keeps every administrative ability — including
+/// re-granting the scope through this very route. And a machine may
+/// legitimately cut its own compromised scopes (the F1 adjudication on
+/// self-revoke, symmetric here).
+#[utoipa::path(
+    post,
+    path = "/v0/principals/{id}/scopes",
+    operation_id = "assign_scopes",
+    tag = "admin",
+    params(("id" = Uuid, Path, description = "The principal id")),
+    request_body = SetScopesRequest,
+    responses(
+        (status = 200, description = "The scopes held after the change", body = ScopesResponse),
+        (status = 400, description = "Unknown scope"),
+        (status = 404, description = "Unknown principal"),
+    ),
+    extensions(
+        ("x-aioverload-contract" = json!({
+            "action": "iam.scope.assign",
+            "access": "signed_in",
+            "resource": {"kind": "Principal", "selector": {"from": "path_param", "name": "id"}},
+            "who": {"roles": ["org-admin"], "self_resource": false}
+        }))
+    )
+)]
+pub async fn assign_scopes(
+    State(state): State<Arc<AppState>>,
+    Authenticated(actor): Authenticated,
+    Path(id): Path<Uuid>,
+    Json(request): Json<SetScopesRequest>,
+) -> Response {
+    if state.store.principal(id).await.ok().flatten().is_none() {
+        return error_json(StatusCode::NOT_FOUND, "unknown principal");
+    }
+    if !request.grant.is_empty() {
+        if let Err(error) = state.store.grant_scopes(id, &request.grant).await {
+            return error_json(StatusCode::BAD_REQUEST, error.to_string());
+        }
+        // The grant is an issuance: the audit event records the granted
+        // scopes — who received which scopes from whom.
+        let audit = state
+            .audit
+            .audit(
+                &aioverload_iam::AuditEvent::new(AuditKind::Allow, SERVICE_NAME)
+                    .for_principal(id)
+                    .with_action("iam.scope.assign")
+                    .with_resource(format!("Principal::{id}"))
+                    .with_reason(format!("scopes granted: [{}]", request.grant.join(", ")))
+                    .with_context("scopes", request.grant.join(", "))
+                    .with_context("actor_id", actor.id.to_string()),
+            )
+            .await;
+        if let Err(error) = audit {
+            tracing::error!(error = %error, "the scope grant could not be audited");
+            return error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the scope grant could not be recorded",
+            );
+        }
+    }
+    if !request.revoke.is_empty() {
+        if let Err(error) = state.store.revoke_scopes(id, &request.revoke).await {
+            return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+        }
+        // The revocation is the cut the trail must name: what was pulled,
+        // from whom, by whom.
+        let audit = state
+            .audit
+            .audit(
+                &aioverload_iam::AuditEvent::new(AuditKind::Revoked, SERVICE_NAME)
+                    .for_principal(id)
+                    .with_action("iam.scope.assign")
+                    .with_resource(format!("Principal::{id}"))
+                    .with_reason(format!("scopes revoked: [{}]", request.revoke.join(", ")))
+                    .with_context("scopes", request.revoke.join(", "))
+                    .with_context("actor_id", actor.id.to_string()),
+            )
+            .await;
+        if let Err(error) = audit {
+            tracing::error!(error = %error, "the scope revocation could not be audited");
+            return error_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the scope revocation could not be recorded",
+            );
+        }
+    }
+
+    // The answer is the fresh state, re-read after the writes — the roles
+    // pattern — so a replay never answers stale data.
+    let scopes = match state.store.scopes(id).await {
+        Ok(scopes) => scopes,
+        Err(error) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+    };
+    (
+        StatusCode::OK,
+        Json(ScopesResponse {
+            principal_id: id,
+            scopes,
+        }),
+    )
+        .into_response()
+}
+
 /// Disables one principal mid-life — the F2 lifecycle cut. Every freshness
 /// path honors the flag from its next read: the exchange refuses the
 /// principal outright, the guard denies every decision of a still-valid
@@ -529,7 +674,11 @@ pub async fn assign_roles(
 /// defense in depth: with the baseline policy an org-admin-only,
 /// no-self-disable route can never reach it, but the policy store is
 /// hot-reloadable data, and a widened manual policy must still not be
-/// able to lock the organization out.
+/// able to lock the organization out. The count and the update run inside
+/// the store's advisory-lock critical section (F3, closing the F1+F2
+/// residual simultaneous two-last-admins window): one serialized
+/// transaction per disable, so two concurrent cuts can never both pass the
+/// count.
 #[utoipa::path(
     post,
     path = "/v0/principals/{id}/disable",
@@ -557,11 +706,17 @@ pub async fn disable_principal(
     Authenticated(caller): Authenticated,
     Path(id): Path<Uuid>,
 ) -> Response {
-    let target = match state.store.principal(id).await {
-        Ok(Some(target)) => target,
-        Ok(None) => return error_json(StatusCode::NOT_FOUND, "unknown principal"),
+    // The target must exist: disabling an unknown principal is a 404, never
+    // an audited one — the same existence check the enable path runs. The
+    // last-admin decision itself reads the target's FRESH state inside the
+    // guarded transaction below.
+    let exists = match state.store.principal(id).await {
+        Ok(target) => target.is_some(),
         Err(error) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };
+    if !exists {
+        return error_json(StatusCode::NOT_FOUND, "unknown principal");
+    }
     // Safety rule 1 — no self-disable: the caller's own token would die at
     // its next decision; a lockout dressed as an audit event.
     if caller.id == id {
@@ -577,60 +732,52 @@ pub async fn disable_principal(
         .await;
         return error_json(StatusCode::CONFLICT, reason);
     }
-    // Safety rule 2 — the last-admin guard, defense in depth: an enabled
-    // org-admin target falls only when another enabled org-admin stands.
-    // With the baseline policy the caller itself always stands, so this
-    // can only fire under a widened manual policy — exactly what it
-    // protects the organization from.
-    if !target.disabled
-        && target
-            .roles
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .any(|role| role == "org-admin")
-    {
-        match state.store.enabled_org_admins_beside(id).await {
-            Ok(0) => {
-                let reason = "refusing to disable the last enabled org-admin: the organization would be locked out";
-                audit_deny(
-                    &state,
-                    aioverload_iam::AuditEvent::new(AuditKind::Deny, SERVICE_NAME)
-                        .for_principal(caller.id)
-                        .with_action("iam.principal.disable")
-                        .with_resource(format!("Principal::{id}"))
-                        .with_reason(reason),
-                )
-                .await;
-                return error_json(StatusCode::CONFLICT, reason);
-            }
-            Ok(_) => {}
-            Err(error) => {
-                // Fail closed: a count that cannot be read does not become
-                // a disable.
-                return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
-            }
-        }
-    }
-    let disabled = match state.store.disable_principal(id).await {
-        Ok(disabled) => disabled,
+    // Safety rule 2 + the write, one serialized transaction: the last-admin
+    // count is decided on the target's fresh state under the advisory lock,
+    // in the same transaction as the update — two concurrent disables can
+    // never both pass the count (the F1+F2 residual window, closed in F3).
+    // With the baseline policy the caller itself always stands beside the
+    // target, so the refusal can only fire under a widened manual policy —
+    // exactly what it protects the organization from.
+    let guarded = match state.store.disable_principal_guarded(id).await {
+        Ok(guarded) => guarded,
         Err(error) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
     };
+    match guarded {
+        crate::db::GuardedDisable::RefusedLastAdmin => {
+            let reason = "refusing to disable the last enabled org-admin: the organization would be locked out";
+            audit_deny(
+                &state,
+                aioverload_iam::AuditEvent::new(AuditKind::Deny, SERVICE_NAME)
+                    .for_principal(caller.id)
+                    .with_action("iam.principal.disable")
+                    .with_resource(format!("Principal::{id}"))
+                    .with_reason(reason),
+            )
+            .await;
+            return error_json(StatusCode::CONFLICT, reason);
+        }
+        crate::db::GuardedDisable::Unknown => {
+            return error_json(StatusCode::NOT_FOUND, "unknown principal");
+        }
+        crate::db::GuardedDisable::Disabled | crate::db::GuardedDisable::AlreadyDisabled => {}
+    }
     // Every call is audited: the effective cut as `revoked` — the audit
     // kind for authority pulled from a principal — and the idempotent
     // replay as the allow it is.
-    let event = if disabled.is_some() {
-        aioverload_iam::AuditEvent::new(AuditKind::Revoked, SERVICE_NAME)
+    let event = match guarded {
+        crate::db::GuardedDisable::Disabled => {
+            aioverload_iam::AuditEvent::new(AuditKind::Revoked, SERVICE_NAME)
+                .for_principal(id)
+                .with_action("iam.principal.disable")
+                .with_resource(format!("Principal::{id}"))
+                .with_reason("the principal was disabled")
+        }
+        _ => aioverload_iam::AuditEvent::new(AuditKind::Allow, SERVICE_NAME)
             .for_principal(id)
             .with_action("iam.principal.disable")
             .with_resource(format!("Principal::{id}"))
-            .with_reason("the principal was disabled")
-    } else {
-        aioverload_iam::AuditEvent::new(AuditKind::Allow, SERVICE_NAME)
-            .for_principal(id)
-            .with_action("iam.principal.disable")
-            .with_resource(format!("Principal::{id}"))
-            .with_reason("the principal was already disabled")
+            .with_reason("the principal was already disabled"),
     }
     .with_context("actor_id", caller.id.to_string());
     if let Err(error) = state.audit.audit(&event).await {

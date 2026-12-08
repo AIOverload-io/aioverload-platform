@@ -1,8 +1,8 @@
 //! The deployable IAM API: token exchange, delegations, NATS credentials,
 //! command proofs, per-deployment credentials (provision, possession renewal,
-//! revocation — ADR-0021), principal, role and API-key administration, the
-//! audit query — all behind the guard, deny by default — plus the committed
-//! OpenAPI contract and the Cedar policy generator that turns route
+//! revocation — ADR-0021), principal, role, scope and API-key administration,
+//! the audit query — all behind the guard, deny by default — plus the
+//! committed OpenAPI contract and the Cedar policy generator that turns route
 //! contracts into the authorization data.
 //!
 //! The binary is a thin shell around this library: it loads the layered
@@ -81,7 +81,7 @@ pub fn build_guard(state: &AppState) -> SharedResult<Arc<Guard>> {
     ))
 }
 
-/// The whole API behind the guard: the eighteen planned routes plus the public
+/// The whole API behind the guard: the nineteen planned routes plus the public
 /// OpenAPI document. A route mounted here without a declared contract is
 /// denied by the guard before any handler logic runs.
 ///
@@ -144,6 +144,10 @@ pub fn router_with_extra(
         .route(
             "/v0/principals/{id}/roles",
             axum::routing::post(admin::assign_roles),
+        )
+        .route(
+            "/v0/principals/{id}/scopes",
+            axum::routing::post(admin::assign_scopes),
         )
         .route(
             "/v0/principals/{id}/disable",

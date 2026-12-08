@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Disable one principal, first writer wins: no row returned means the\n-- principal was already disabled, so a duplicate call is an idempotent\n-- no-op and the recorded state never moves. The row id is the\n-- first-writer-wins signal; the fresh state for the answer is re-read\n-- after the write. This write runs inside the store's advisory-lock\n-- critical section (Store::disable_principal_guarded): the fresh target\n-- state and the last-admin lockout guard are decided under the same lock,\n-- in the same transaction, before this update runs.\nUPDATE principals\nSET disabled = true,\n    updated_at = now()\nWHERE id = $1\n  AND NOT disabled\nRETURNING id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "principals",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "29a7646e030c333554ad57e8ed320f12cb1df41b12f407cd0cee1a856ae0cee8"
+}

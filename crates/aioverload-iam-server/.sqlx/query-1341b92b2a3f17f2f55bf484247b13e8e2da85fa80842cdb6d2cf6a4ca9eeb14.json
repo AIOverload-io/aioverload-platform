@@ -1,0 +1,95 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- One delegation with every field the introspection route surfaces: the\n-- parties, the scopes, the whole lifetime. Serves both the read handler and\n-- the guard's resource attribute resolver behind the same truth.\n--\n-- The scopes are the EFFECTIVE scopes (F3): the delegation's grants narrowed\n-- to the delegator's CURRENT scopes — every consumer of this route (the\n-- consumer-side guard chain checks, the events command guard's delegation\n-- source, the workitems assignment validation) sees the narrowed set, so\n-- when a delegator loses a scope, every delegation they minted stops\n-- granting it at the next read. The delegator's current scopes are the\n-- granted principal_scopes rows: a v0 delegator is a human or a machine,\n-- never an agent (ADR-0030 — a delegation has exactly one level), so a\n-- legacy row whose delegator is an agent narrows to the EMPTY scope set,\n-- fail closed, never to the agent's raw delegation scopes. Fail closed: the\n-- join is inner, so a delegation whose delegator is gone answers no row (the\n-- consumer denies the chain), and any read failure is an error the consumer\n-- fails closed on.\nSELECT\n    d.id,\n    d.agent_id,\n    d.delegator_id,\n    ARRAY(\n        SELECT s\n        FROM unnest(d.scopes) AS s\n        WHERE s = ANY(\n            CASE\n                WHEN dp.kind = 'agent' THEN '{}'\n                ELSE COALESCE((\n                    SELECT array_agg(ps.scope)\n                    FROM principal_scopes ps\n                    WHERE ps.principal_id = dp.id\n                ), '{}')\n            END\n        )\n    ) AS scopes,\n    d.issued_at,\n    d.expires_at,\n    d.revoked_at\nFROM delegations d\nJOIN principals dp ON dp.id = d.delegator_id\nWHERE d.id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "delegations",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "agent_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "delegations",
+            "name": "agent_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "delegator_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "delegations",
+            "name": "delegator_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "scopes",
+        "type_info": "TextArray",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "issued_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "delegations",
+            "name": "issued_at"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "expires_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "delegations",
+            "name": "expires_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "revoked_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "delegations",
+            "name": "revoked_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      null,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "1341b92b2a3f17f2f55bf484247b13e8e2da85fa80842cdb6d2cf6a4ca9eeb14"
+}

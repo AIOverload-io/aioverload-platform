@@ -79,18 +79,31 @@ mod tests {
     }
 
     #[test]
-    fn the_document_generates_a_schema_and_eighteen_actions() -> SharedResult<()> {
+    fn the_document_generates_a_schema_and_nineteen_actions() -> SharedResult<()> {
         let contracts = crate::openapi::contracts()?;
         let generated = generate(&contracts)?;
         // one action per contract, one policy per signed-in contract
         let actions = generated.schema[NAMESPACE]["actions"]
             .as_object()
             .expect("the actions section is an object");
-        assert_eq!(actions.len(), 18);
+        assert_eq!(actions.len(), 19);
         assert_eq!(
             generated.policies.len(),
-            16,
+            17,
             "the exchange and the renewal are public"
+        );
+
+        // The scope assignment (F3) is the org-admin arm alone, exactly the
+        // roles pattern it follows: scopes are data, never a self arm.
+        let assign = generated
+            .policies
+            .iter()
+            .find(|policy| policy.id == "iam.scope.assign")
+            .expect("the scope assign policy");
+        assert_eq!(
+            assign.cedar,
+            "permit(principal,\n    action == AiOverload::Action::\"iam.scope.assign\",\n    resource is AiOverload::Principal)\nwhen { principal.roles.contains(\"org-admin\") };",
+            "the scope assignment policy is the org-admin arm alone"
         );
 
         // The delegation read is owner-gated: its kind declares the owner
@@ -240,7 +253,7 @@ mod tests {
         let generated = generate(&contracts)?;
         let store = aioverload_iam::policy::PolicyStore::new();
         store.reload(&generated.schema, &generated.policies)?;
-        assert_eq!(store.snapshot().policy_count(), 16);
+        assert_eq!(store.snapshot().policy_count(), 17);
         Ok(())
     }
 

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- One delegation with its delegator's kind, for the guard's chain check.\nSELECT\n    d.id,\n    d.agent_id,\n    d.delegator_id,\n    dp.kind AS delegator_kind,\n    d.scopes,\n    d.expires_at,\n    d.revoked_at\nFROM delegations d\nJOIN principals dp ON dp.id = d.delegator_id\nWHERE d.id = $1\n",
+  "query": "-- One delegation with its delegator's kind, for the guard's chain check.\n-- The scopes are the EFFECTIVE scopes (F3): the delegation's grants narrowed\n-- to the delegator's CURRENT scopes — when a delegator loses a scope, every\n-- delegation they minted stops granting it at the next read. The delegator's\n-- current scopes are the granted principal_scopes rows: a v0 delegator is a\n-- human or a machine, never an agent (ADR-0030 — a delegation has exactly\n-- one level), so a legacy row whose delegator is an agent narrows to the\n-- EMPTY scope set, fail closed, never to the agent's raw delegation scopes.\n-- Fail closed: the join is inner, so a delegation whose delegator is gone\n-- answers no row (the guard denies), and any read failure is an error the\n-- guard fails closed on.\nSELECT\n    d.id,\n    d.agent_id,\n    d.delegator_id,\n    dp.kind AS delegator_kind,\n    ARRAY(\n        SELECT s\n        FROM unnest(d.scopes) AS s\n        WHERE s = ANY(\n            CASE\n                WHEN dp.kind = 'agent' THEN '{}'\n                ELSE COALESCE((\n                    SELECT array_agg(ps.scope)\n                    FROM principal_scopes ps\n                    WHERE ps.principal_id = dp.id\n                ), '{}')\n            END\n        )\n    ) AS scopes,\n    d.expires_at,\n    d.revoked_at\nFROM delegations d\nJOIN principals dp ON dp.id = d.delegator_id\nWHERE d.id = $1\n",
   "describe": {
     "columns": [
       {
@@ -51,12 +51,7 @@
         "ordinal": 4,
         "name": "scopes",
         "type_info": "TextArray",
-        "origin": {
-          "Table": {
-            "table": "delegations",
-            "name": "scopes"
-          }
-        }
+        "origin": "Expression"
       },
       {
         "ordinal": 5,
@@ -91,10 +86,10 @@
       false,
       false,
       false,
-      false,
+      null,
       false,
       true
     ]
   },
-  "hash": "9058b66990e4cccaabed6a5afbd41a163c5dc343675eeea7cf970da53db21799"
+  "hash": "60550f06cc38aca7e02b085311e6bdb2e764dcd045a0f3d4e89a7e0ca7743772"
 }

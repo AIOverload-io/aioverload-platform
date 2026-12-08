@@ -486,6 +486,21 @@
           }
         }
       },
+      "iam.scope.assign": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "Principal"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
+      },
       "iam.token.exchange": {
         "appliesTo": {
           "principalTypes": [

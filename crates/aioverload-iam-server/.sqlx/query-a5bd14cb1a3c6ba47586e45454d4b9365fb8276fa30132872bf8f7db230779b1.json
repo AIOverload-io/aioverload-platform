@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Revoke scopes from a principal. Revoking a scope the principal does not\n-- hold deletes nothing — a replay no-op, never an error. The revocation\n-- takes effect at the very next decision: every freshness path reads scopes\n-- per request, and the delegation-scope intersection narrows every\n-- delegation the principal minted.\nDELETE FROM principal_scopes\nWHERE principal_id = $1\n  AND scope = ANY($2::text[])\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a5bd14cb1a3c6ba47586e45454d4b9365fb8276fa30132872bf8f7db230779b1"
+}
