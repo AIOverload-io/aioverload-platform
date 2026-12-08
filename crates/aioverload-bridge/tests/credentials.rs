@@ -1198,12 +1198,37 @@ async fn the_bus_recovers_from_an_expired_disconnect_through_a_renewal() -> Test
     )
     .await?;
     // the renewal with the expired JWT lands; the same bus recovers
-    wait_for(
-        "the bus to recover through the renewed credential",
-        Duration::from_secs(30),
-        || bus.connection_state() == async_nats::connection::State::Connected,
-    )
-    .await?;
+    // through the renewed credential. The Connected watch alone is not
+    // the barrier: async-nats publishes the state from inside the
+    // connector (before `connect()` returns), while `handle_reconnect`
+    // re-enqueues the restored subscriptions only afterwards — and a
+    // connection the server cuts right after the handshake still shows
+    // Connected for a moment. The flush below is a client-side write
+    // barrier: the single-task connection loop handles it after
+    // `handle_reconnect` returns, so the restored SUBs are drained onto
+    // the socket before any later publish, and TCP ordering makes the
+    // server process them before that publish. Wait for Connected, gate
+    // the publish on the flush, and retry within the same 30 s budget if
+    // the connection fell in between.
+    let recovered_by = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let remaining = recovered_by.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("the bus never proved a live recovered connection within 30s".into());
+        }
+        wait_for(
+            "the bus to recover through the renewed credential",
+            remaining,
+            || bus.connection_state() == async_nats::connection::State::Connected,
+        )
+        .await?;
+        if tokio::time::timeout_at(recovered_by, bus.client().flush())
+            .await
+            .is_ok_and(|flushed| flushed.is_ok())
+        {
+            break;
+        }
+    }
     bus.publish(
         &subject,
         &aioverload_events::EventEnvelope::new("test", serde_json::json!({ "n": 2 })),
