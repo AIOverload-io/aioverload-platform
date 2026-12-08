@@ -1198,20 +1198,30 @@ async fn the_bus_recovers_from_an_expired_disconnect_through_a_renewal() -> Test
     )
     .await?;
     // the renewal with the expired JWT lands; the same bus recovers
-    // through the renewed credential. The Connected watch alone is not
-    // the barrier: async-nats publishes the state from inside the
-    // connector (before `connect()` returns), while `handle_reconnect`
-    // re-enqueues the restored subscriptions only afterwards — and a
-    // connection the server cuts right after the handshake still shows
-    // Connected for a moment. The flush below is a client-side write
-    // barrier: the single-task connection loop handles it after
-    // `handle_reconnect` returns, so the restored SUBs are drained onto
-    // the socket before any later publish, and TCP ordering makes the
-    // server process them before that publish. Wait for Connected, gate
-    // the publish on the flush, and retry within the same 30 s budget if
-    // the connection fell in between.
+    // through the renewed credential. The delivery proof must close two
+    // gaps the single flush left open. One: `publish` is fire-and-forget
+    // — the op is enqueued into the CURRENT connection's write buffer and
+    // dies with it when the connection drops before the write (the
+    // reconnect replaces the connection, buffer included). Two: a flush
+    // is a client-side write barrier only — it completes when the write
+    // buffer has been drained to the socket, so a flush can complete on a
+    // replacement connection the publish never reached. The watertight
+    // sequence, in the same 30 s budget: wait for Connected; flush — the
+    // restored SUBs, enqueued by `handle_reconnect` before the loop reads
+    // any later command, are placed on the socket; note the
+    // server-assigned client id, which changes on every reconnect;
+    // publish; flush again — the PUB is placed on the socket too; then
+    // confirm the client id did not change: one unchanged id across both
+    // barriers proves a SINGLE connection generation carried both writes,
+    // and TCP ordering then makes the server read the SUB before the PUB.
+    // The delivery itself is proven by the existing 10 s receive below. A
+    // dropped connection, a changed id or a failed flush means the
+    // publish may have died with its connection: recover and republish
+    // inside the same budget. Once both barriers hold on one generation
+    // the write order is proven — a miss after that is a real defect and
+    // is not retried.
     let recovered_by = tokio::time::Instant::now() + Duration::from_secs(30);
-    loop {
+    let received = loop {
         let remaining = recovered_by.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             return Err("the bus never proved a live recovered connection within 30s".into());
@@ -1222,22 +1232,32 @@ async fn the_bus_recovers_from_an_expired_disconnect_through_a_renewal() -> Test
             || bus.connection_state() == async_nats::connection::State::Connected,
         )
         .await?;
-        if tokio::time::timeout_at(recovered_by, bus.client().flush())
+        if !tokio::time::timeout_at(recovered_by, bus.client().flush())
             .await
             .is_ok_and(|flushed| flushed.is_ok())
         {
-            break;
+            continue;
         }
-    }
-    bus.publish(
-        &subject,
-        &aioverload_events::EventEnvelope::new("test", serde_json::json!({ "n": 2 })),
-    )
-    .await?;
-    let received = tokio::time::timeout(Duration::from_secs(10), events.next())
-        .await
-        .expect("the post-recovery publish arrives")
-        .expect("the stream survives the reconnect")?;
+        let generation = bus.client().try_server_info().map(|info| info.client_id);
+        bus.publish(
+            &subject,
+            &aioverload_events::EventEnvelope::new("test", serde_json::json!({ "n": 2 })),
+        )
+        .await?;
+        if !tokio::time::timeout_at(recovered_by, bus.client().flush())
+            .await
+            .is_ok_and(|flushed| flushed.is_ok())
+        {
+            continue;
+        }
+        if bus.client().try_server_info().map(|info| info.client_id) != generation {
+            continue;
+        }
+        break tokio::time::timeout(Duration::from_secs(10), events.next())
+            .await
+            .expect("the post-recovery publish arrives")
+            .expect("the stream survives the reconnect")?;
+    };
     assert_eq!(received.envelope.payload["n"], 2);
 
     let seen = fake.renewals();
