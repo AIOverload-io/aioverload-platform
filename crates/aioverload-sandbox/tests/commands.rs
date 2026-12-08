@@ -61,54 +61,66 @@ async fn start_container(
     env: Vec<String>,
     cmd: Vec<String>,
 ) -> TestResult<Container> {
-    let mut pull = docker.create_image(
-        Some(
-            bollard::query_parameters::CreateImageOptionsBuilder::default()
-                .from_image(image)
-                .build(),
+    let options = bollard::query_parameters::CreateContainerOptionsBuilder::default()
+        .name(name)
+        .build();
+    let config = bollard::models::ContainerCreateBody {
+        image: Some(image.into()),
+        env: Some(env),
+        cmd: (!cmd.is_empty()).then_some(cmd),
+        labels: Some(
+            [(
+                aioverload_sandbox::isolation::LABEL_MANAGED.to_string(),
+                "false".to_string(),
+            )]
+            .into(),
         ),
-        None,
-        None,
-    );
-    while let Some(progress) = pull.next().await {
-        progress.map_err(|e| format!("pulling {image} failed: {e}"))?;
-    }
-    docker
-        .create_container(
-            Some(
-                bollard::query_parameters::CreateContainerOptionsBuilder::default()
-                    .name(name)
-                    .build(),
+        host_config: Some(bollard::models::HostConfig {
+            port_bindings: Some(
+                std::iter::once((
+                    container_port.to_string(),
+                    Some(vec![bollard::models::PortBinding {
+                        host_ip: Some("127.0.0.1".into()),
+                        host_port: None,
+                    }]),
+                ))
+                .collect(),
             ),
-            bollard::models::ContainerCreateBody {
-                image: Some(image.into()),
-                env: Some(env),
-                cmd: (!cmd.is_empty()).then_some(cmd),
-                labels: Some(
-                    [(
-                        aioverload_sandbox::isolation::LABEL_MANAGED.to_string(),
-                        "false".to_string(),
-                    )]
-                    .into(),
-                ),
-                host_config: Some(bollard::models::HostConfig {
-                    port_bindings: Some(
-                        std::iter::once((
-                            container_port.to_string(),
-                            Some(vec![bollard::models::PortBinding {
-                                host_ip: Some("127.0.0.1".into()),
-                                host_port: None,
-                            }]),
-                        ))
-                        .collect(),
-                    ),
-                    ..bollard::models::HostConfig::default()
-                }),
-                ..bollard::models::ContainerCreateBody::default()
-            },
-        )
+            ..bollard::models::HostConfig::default()
+        }),
+        ..bollard::models::ContainerCreateBody::default()
+    };
+    // Create first; the pull runs only when Docker reports the image missing
+    // (404), then the create is retried once — the testcontainers pattern.
+    match docker
+        .create_container(Some(options.clone()), config.clone())
         .await
-        .map_err(|e| format!("creating the {image} container failed: {e}"))?;
+    {
+        Ok(_) => {}
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => {
+            let mut pull = docker.create_image(
+                Some(
+                    bollard::query_parameters::CreateImageOptionsBuilder::default()
+                        .from_image(image)
+                        .build(),
+                ),
+                None,
+                None,
+            );
+            while let Some(progress) = pull.next().await {
+                progress.map_err(|e| format!("pulling {image} failed: {e}"))?;
+            }
+            docker
+                .create_container(Some(options), config)
+                .await
+                .map_err(|e| format!("creating the {image} container failed: {e}"))?;
+        }
+        Err(error) => {
+            return Err(format!("creating the {image} container failed: {error}").into());
+        }
+    }
     docker.start_container(name, None).await?;
     let inspect = docker.inspect_container(name, None).await?;
     let port = inspect
