@@ -56,7 +56,7 @@ The tool registry is the committed catalog (`catalogs/tools.json`) plus config e
 - `echo` — the deterministic echo (`harness.tool.echo`)
 - `exec` — runs a command in the session's sandbox environment through the sandbox daemon's collected exec API, with the caller's own bearer token; the combined output and the exit code are reported honestly (`harness.tool.exec`)
 - `read_file` / `write_file` — text files inside the session's sandbox environment workspace, over the daemon's file-copy API with the caller's own token; path confinement is the daemon's boundary (`harness.tool.read_file`, `harness.tool.write_file`)
-- `<server>.<tool>` — any tool of a configured MCP server (rmcp 3.12.0, stdio transport), through its declared action (`harness.tool.mcp.<server>.<tool>`); a server's undeclared tools are never bridged. The server is a daemon child and inherits its full environment plus its configured `env` entries; a call is bounded both ways — a stop request cancels it and `tools.mcp_timeout_secs` abandons a mute server (the in-flight request is dropped; the external server is not killed)
+- `<server>.<tool>` — any tool of a configured MCP server (rmcp 3.12.0, stdio transport), through its declared action (`harness.tool.mcp.<server>.<tool>`); a server's undeclared tools are never bridged. The server is a daemon child with a scrubbed environment: the child's environment is cleared at spawn and rebuilt from its configured `env` entries plus the daemon's `PATH` alone (a bare command like `npx` resolves through it, and a configured `PATH` overrides) — no daemon credential reaches the child, by construction. A call is bounded both ways — a stop request cancels it and `tools.mcp_timeout_secs` abandons a mute server (the in-flight request is dropped; the external server is not killed)
 
 The sandbox tools need three things per call and refuse honestly when one is missing: `tools.sandbox_url` configured, the session bound to an environment (`env_id` at creation), and the caller's verified token — which the guard passes through the turn in memory only, never persisted or logged. At the sandbox daemon that token decides for itself, so a delegated agent's command runs as its delegator owns (ADR-0012). The tools stay catalog entries: a deployment without these three (or with a trimmed catalog, e.g. `echo` only) serves fine without any sandbox.
 
@@ -69,6 +69,11 @@ mcp_timeout_secs = 60
 name = "git"
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-git"]
+# the child's environment is the daemon's PATH plus exactly these
+# entries (a configured PATH overrides the inherited one). npx/npm
+# need a HOME for their cache and config — undeclared, the child has
+# none (and under Windows it needs SystemRoot as well):
+# env = { HOME = "/var/lib/aioverload", GIT_AUTHOR_NAME = "aioverload" }
 
 [[tools.mcp_servers.tools]]
 tool = "status"
