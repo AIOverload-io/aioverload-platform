@@ -67,47 +67,57 @@ pub async fn start_container(
 ) -> TestResult<Container> {
     use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
     use futures::StreamExt;
-    let mut pull = docker.create_image(
-        Some(
-            bollard::query_parameters::CreateImageOptionsBuilder::default()
-                .from_image(image)
-                .build(),
-        ),
-        None,
-        None,
-    );
-    while let Some(progress) = pull.next().await {
-        progress.map_err(|e| format!("pulling {image} failed: {e}"))?;
-    }
-    docker
-        .create_container(
-            Some(
-                bollard::query_parameters::CreateContainerOptionsBuilder::default()
-                    .name(name)
-                    .build(),
+    let options = bollard::query_parameters::CreateContainerOptionsBuilder::default()
+        .name(name)
+        .build();
+    let config = ContainerCreateBody {
+        image: Some(image.into()),
+        env: Some(env),
+        cmd: (!cmd.is_empty()).then_some(cmd),
+        host_config: Some(HostConfig {
+            port_bindings: Some(
+                std::iter::once((
+                    container_port.to_string(),
+                    Some(vec![PortBinding {
+                        host_ip: Some("127.0.0.1".into()),
+                        host_port: None,
+                    }]),
+                ))
+                .collect(),
             ),
-            ContainerCreateBody {
-                image: Some(image.into()),
-                env: Some(env),
-                cmd: (!cmd.is_empty()).then_some(cmd),
-                host_config: Some(HostConfig {
-                    port_bindings: Some(
-                        std::iter::once((
-                            container_port.to_string(),
-                            Some(vec![PortBinding {
-                                host_ip: Some("127.0.0.1".into()),
-                                host_port: None,
-                            }]),
-                        ))
-                        .collect(),
-                    ),
-                    ..HostConfig::default()
-                }),
-                ..ContainerCreateBody::default()
-            },
-        )
+            ..HostConfig::default()
+        }),
+        ..ContainerCreateBody::default()
+    };
+    // Create first; the pull runs only when Docker reports the image missing
+    // (404), then the create is retried once — the testcontainers pattern.
+    match docker
+        .create_container(Some(options.clone()), config.clone())
         .await
-        .map_err(|e| format!("creating {name} failed: {e}"))?;
+    {
+        Ok(_) => {}
+        Err(bollard::errors::Error::DockerResponseServerError {
+            status_code: 404, ..
+        }) => {
+            let mut pull = docker.create_image(
+                Some(
+                    bollard::query_parameters::CreateImageOptionsBuilder::default()
+                        .from_image(image)
+                        .build(),
+                ),
+                None,
+                None,
+            );
+            while let Some(progress) = pull.next().await {
+                progress.map_err(|e| format!("pulling {image} failed: {e}"))?;
+            }
+            docker
+                .create_container(Some(options), config)
+                .await
+                .map_err(|e| format!("creating {name} failed: {e}"))?;
+        }
+        Err(error) => return Err(format!("creating {name} failed: {error}").into()),
+    }
     docker
         .start_container(name, None)
         .await
