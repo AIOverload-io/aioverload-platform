@@ -3669,3 +3669,930 @@ fn the_audit_retention_floor_is_one_year() {
     let error = config.validate().unwrap_err().to_string();
     assert!(error.contains("batch_size"), "{error}");
 }
+
+// ---------------------------------------------------------------------------
+// F3: post-creation scope grant/revoke, the delegation-scope intersection,
+// and the disable critical section.
+// ---------------------------------------------------------------------------
+
+/// Calls the scope assignment route as the given caller; the status and body.
+async fn assign_scopes(
+    api: &Api,
+    caller: &reqwest::Client,
+    principal_id: Uuid,
+    grant: &[&str],
+    revoke: &[&str],
+) -> TestResult<(u16, Value)> {
+    let response = caller
+        .post(format!("{}/v0/principals/{principal_id}/scopes", api.base))
+        .json(&json!({
+            "grant": grant,
+            "revoke": revoke,
+        }))
+        .send()
+        .await?;
+    Ok((response.status().as_u16(), response.json().await?))
+}
+
+/// The F3 grant/revoke matrix: org-admin only (the Cedar role arm denies
+/// and audits a non-admin), the fresh post-write answer, audited grants and
+/// revocations, idempotent replays (a held scope re-granted, an absent scope
+/// revoked), the unknown-scope rejection and the unknown-principal 404.
+#[tokio::test]
+async fn scopes_grant_and_revoke_mid_life_with_idempotent_replays() -> TestResult {
+    let (api, admin) = start_api().await?;
+    let ada = create_user(
+        &api,
+        &admin,
+        "ada-scope",
+        "pw-ada-scope",
+        &["operator"],
+        &["events.sandbox"],
+    )
+    .await?;
+
+    // A non-admin — even on its own principal — is outside the org-admin
+    // arm: denied by Cedar, and the denial audited.
+    let (status, body) = assign_scopes(
+        &api,
+        &api.client(&ada),
+        ada.principal_id,
+        &["events.run"],
+        &[],
+    )
+    .await?;
+    assert_eq!(status, 403, "a non-admin cannot assign scopes: {body}");
+    let page = audit_of_kind(&api, &admin, "deny").await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["action"] == "iam.scope.assign"
+                && entry["principal_id"].as_str() == Some(ada.principal_id.to_string().as_str())),
+        "the non-admin scope attempt is audited: {page}"
+    );
+
+    // The admin grants a second scope; the answer is the fresh state and
+    // the grant is audited with what was granted.
+    let (status, body) = assign_scopes(
+        &api,
+        &api.client(&admin),
+        ada.principal_id,
+        &["events.run"],
+        &[],
+    )
+    .await?;
+    assert_eq!(status, 200, "the grant succeeds: {body}");
+    assert_eq!(
+        body["scopes"],
+        json!(["events.run", "events.sandbox"]),
+        "the answer is the fresh post-write state: {body}"
+    );
+    let page = audit_of_kind(&api, &admin, "allow").await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["action"] == "iam.scope.assign"
+                && entry["reason"].as_str().is_some_and(
+                    |reason| reason.contains("events.run") && reason.contains("granted")
+                )),
+        "the scope grant records what was granted: {page}"
+    );
+
+    // Re-granting a held scope: a replay no-op, never an error, the same
+    // fresh state.
+    let (status, body) = assign_scopes(
+        &api,
+        &api.client(&admin),
+        ada.principal_id,
+        &["events.run"],
+        &[],
+    )
+    .await?;
+    assert_eq!(status, 200, "a held scope re-grants as a no-op: {body}");
+    assert_eq!(body["scopes"], json!(["events.run", "events.sandbox"]));
+
+    // The admin revokes the first scope; the very next read sees it.
+    let (status, body) = assign_scopes(
+        &api,
+        &api.client(&admin),
+        ada.principal_id,
+        &[],
+        &["events.sandbox"],
+    )
+    .await?;
+    assert_eq!(status, 200, "the revocation succeeds: {body}");
+    assert_eq!(
+        body["scopes"],
+        json!(["events.run"]),
+        "the revocation takes effect at the very next decision: {body}"
+    );
+    let page = audit_of_kind(&api, &admin, "revoked").await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["action"] == "iam.scope.assign"
+                && entry["reason"].as_str().is_some_and(|reason| reason
+                    .contains("events.sandbox")
+                    && reason.contains("revoked"))),
+        "the scope revocation records what was pulled: {page}"
+    );
+
+    // Revoking an absent scope: a replay no-op, never an error.
+    let (status, body) = assign_scopes(
+        &api,
+        &api.client(&admin),
+        ada.principal_id,
+        &[],
+        &["events.sandbox"],
+    )
+    .await?;
+    assert_eq!(status, 200, "an absent scope revokes as a no-op: {body}");
+    assert_eq!(body["scopes"], json!(["events.run"]));
+
+    // The store agrees with the route's answer — the self-read's fresh
+    // scopes are the granted rows after the change.
+    let response = api
+        .client(&ada)
+        .get(format!("{}/v0/principals/{}", api.base, ada.principal_id))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let detail: Value = response.json().await?;
+    assert_eq!(detail["scopes"], json!(["events.run"]));
+
+    // An unknown scope is rejected by the foreign key; nothing moves.
+    let (status, body) = assign_scopes(
+        &api,
+        &api.client(&admin),
+        ada.principal_id,
+        &["events.nope"],
+        &[],
+    )
+    .await?;
+    assert_eq!(status, 400, "an unknown scope is refused: {body}");
+    let (status, body) =
+        assign_scopes(&api, &api.client(&admin), ada.principal_id, &[], &[]).await?;
+    assert_eq!(status, 200, "the state did not move: {body}");
+    assert_eq!(body["scopes"], json!(["events.run"]));
+
+    // An unknown principal is a 404, never an audited change.
+    let (status, body) = assign_scopes(
+        &api,
+        &api.client(&admin),
+        Uuid::now_v7(),
+        &["events.run"],
+        &[],
+    )
+    .await?;
+    assert_eq!(status, 404, "an unknown principal is refused: {body}");
+    Ok(())
+}
+
+/// The heart of F3: when a delegator loses a scope, every delegation they
+/// minted stops granting it — the introspection narrows (the workitems
+/// assignment validation and every consumer guard ride it), the chained
+/// exchange renews with the narrowed set, the agent's own principal read
+/// narrows, and the NATS credential mint derives subjects from the narrowed
+/// set only. Never the widening direction: the untouched scope keeps
+/// working everywhere, and a re-grant widens the delegation back.
+#[tokio::test]
+async fn a_delegator_losing_a_scope_narrows_the_delegation_on_every_face() -> TestResult {
+    let (api, admin) = start_api().await?;
+    // Ada holds three scopes; the delegation grants two — a strictly
+    // smaller subset.
+    let ada = create_user(
+        &api,
+        &admin,
+        "ada-narrow",
+        "pw-ada-narrow",
+        &[],
+        &["events.sandbox", "events.audit", "events.run"],
+    )
+    .await?;
+    let (token, delegation_id, agent_id) = mint_delegation_full(
+        &api,
+        &ada,
+        "ada-narrow-agent",
+        &["events.sandbox", "events.audit"],
+    )
+    .await?;
+    let client = agent_client(&token)?;
+    let introspection_url = format!("{}/v0/delegations/{delegation_id}", api.base);
+
+    // Baseline: the introspection surfaces both granted scopes.
+    let response = api.client(&ada).get(&introspection_url).send().await?;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await?;
+    let scopes: BTreeSet<String> = body["scopes"]
+        .as_array()
+        .expect("scopes")
+        .iter()
+        .map(|scope| scope.as_str().expect("a scope").to_string())
+        .collect();
+    assert_eq!(
+        scopes,
+        BTreeSet::from(["events.audit".to_string(), "events.sandbox".to_string()]),
+        "the live delegation carries both granted scopes: {body}"
+    );
+
+    // Baseline: the agent's NATS mint derives BOTH scopes' subjects.
+    let response = client
+        .post(format!("{}/v0/nats-credentials", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200, "the agent mints");
+    let creds: Value = response.json().await?;
+    let claims = aioverload_iam::nats_creds::decode_jwt_claims(
+        creds["account_jwt"].as_str().expect("the jwt"),
+    )?;
+    let subjects: BTreeSet<String> = claims["nats"]["pub"]["allow"]
+        .as_array()
+        .expect("pub allow")
+        .iter()
+        .map(|subject| subject.as_str().expect("a subject").to_string())
+        .collect();
+    assert!(
+        subjects.contains("sandbox.v0.>") && subjects.contains("iam.v0.audit.>"),
+        "both scopes grant their subjects: {subjects:?}"
+    );
+
+    // The cut: the admin revokes events.audit from the delegator through
+    // the new route.
+    let (status, body) = assign_scopes(
+        &api,
+        &api.client(&admin),
+        ada.principal_id,
+        &[],
+        &["events.audit"],
+    )
+    .await?;
+    assert_eq!(status, 200, "the delegator loses the scope: {body}");
+
+    // The introspection narrows: the delegation now grants only what the
+    // delegator still holds.
+    let response = api.client(&ada).get(&introspection_url).send().await?;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await?;
+    assert_eq!(
+        body["scopes"],
+        json!(["events.sandbox"]),
+        "the effective scopes are the delegation's grants narrowed to the delegator's current scopes: {body}"
+    );
+
+    // The chained exchange renews with the narrowed set — a fresh token
+    // never carries the lost scope.
+    let key = create_api_key(&api, &admin, agent_id, "narrow-agent-root").await?;
+    let (status, body) = exchange_key(&api, &key, Some(delegation_id)).await?;
+    assert_eq!(status, 200, "the chained exchange renews: {body}");
+    assert_eq!(
+        body["scopes"],
+        json!(["events.sandbox"]),
+        "the chained token carries the narrowed set: {body}"
+    );
+
+    // The agent's own principal read narrows — the fresh record every
+    // guard loads.
+    let response = client
+        .get(format!("{}/v0/principals/{agent_id}", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let detail: Value = response.json().await?;
+    assert_eq!(
+        detail["scopes"],
+        json!(["events.sandbox"]),
+        "the agent's scopes are the delegation's effective scopes: {detail}"
+    );
+
+    // The NATS mint face narrows: no credential ever carries the lost
+    // scope's subjects again.
+    let response = client
+        .post(format!("{}/v0/nats-credentials", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let creds: Value = response.json().await?;
+    let claims = aioverload_iam::nats_creds::decode_jwt_claims(
+        creds["account_jwt"].as_str().expect("the jwt"),
+    )?;
+    let subjects: BTreeSet<String> = claims["nats"]["pub"]["allow"]
+        .as_array()
+        .expect("pub allow")
+        .iter()
+        .map(|subject| subject.as_str().expect("a subject").to_string())
+        .collect();
+    assert!(
+        subjects.contains("sandbox.v0.>") && !subjects.contains("iam.v0.audit.>"),
+        "the mint derives subjects from the narrowed set only: {subjects:?}"
+    );
+
+    // The narrowing is honest, not a revocation: re-granting the scope to
+    // the delegator restores the delegation's full grant at the next read.
+    let (status, body) = assign_scopes(
+        &api,
+        &api.client(&admin),
+        ada.principal_id,
+        &["events.audit"],
+        &[],
+    )
+    .await?;
+    assert_eq!(status, 200, "the scope returns: {body}");
+    let response = api.client(&ada).get(&introspection_url).send().await?;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await?;
+    assert_eq!(
+        body["scopes"],
+        json!(["events.sandbox", "events.audit"]),
+        "the re-grant widens the delegation back — the intersection is a live computation: {body}"
+    );
+    Ok(())
+}
+
+/// The events command guard rides iam's introspection route through its
+/// delegation source: when the delegator loses a scope, a proof minted
+/// while the delegation still granted it fails the guard's chain check —
+/// the proof's scopes exceed the delegation — while a fresh proof carrying
+/// the narrowed set still executes. Fail closed on the narrowed set, never
+/// a silent widening, and never an over-revocation of the live chain.
+#[tokio::test]
+async fn a_delegators_lost_scope_fails_the_command_guards_chain_closed() -> TestResult {
+    let (api, admin) = start_api_with(|_| (), true, axum::Router::new()).await?;
+    // Ada holds three scopes; the delegation grants two.
+    let ada = create_user(
+        &api,
+        &admin,
+        "ada-cmd-narrow",
+        "pw-ada-cmd-narrow",
+        &[],
+        &["events.sandbox", "events.audit", "events.run"],
+    )
+    .await?;
+    let (agent_token, _delegation_id, _agent_id) = mint_delegation_full(
+        &api,
+        &ada,
+        "ada-cmd-narrow-agent",
+        &["events.sandbox", "events.audit"],
+    )
+    .await?;
+
+    // The consumer-side guard — the events command guard every NATS command
+    // face runs — over the real iam ports and a real NATS.
+    let nats_port = api
+        ._nats
+        .as_ref()
+        .expect("the nats container")
+        .get_host_port_ipv4(4222)
+        .await?;
+    let bus = EventBus::connect(format!("nats://127.0.0.1:{nats_port}").as_str()).await?;
+
+    // A session owned by ada: the owner arm lets her (and her chain) act.
+    let session = Uuid::now_v7();
+    let owners = Arc::new(MapOwners {
+        map: Mutex::new(HashMap::new()),
+    });
+    owners.set(session, vec![ada.principal_id]);
+
+    let contract = session_message_contract();
+    let route_contract = aioverload_iam::guard::RouteContract {
+        method: "NATS".to_string(),
+        path: contract.filter()?.to_string(),
+        operation_id: contract.action.clone(),
+        action: contract.action.clone(),
+        resource: aioverload_iam::guard::ResourceSpec {
+            kind: contract.resource_kind.clone(),
+            selector: aioverload_iam::guard::ResourceSelector::Literal {
+                id: "subject".to_string(),
+            },
+        },
+        access: aioverload_iam::guard::Access::SignedIn,
+        who: aioverload_iam::guard::Who {
+            roles: contract.who.roles.clone(),
+            self_resource: false,
+            owner: contract.who.owner,
+            members: contract.who.members,
+        },
+    };
+    let generated = aioverload_iam::policy_gen::generate(&[route_contract])?;
+    let policies = Arc::new(PolicyStore::new());
+    policies.reload(&generated.schema, &generated.policies)?;
+
+    let audit = Arc::new(RecordingAudit::default());
+    let guard = Arc::new(
+        CommandGuard::new(
+            CommandRegistry::new(vec![contract])?,
+            Arc::new(ApiProofVerifier {
+                verifier: api.verifier.clone(),
+            }),
+            Arc::new(HttpDelegationSource {
+                base: api.base.clone(),
+                token: admin.token.clone(),
+            }),
+            Arc::new(CedarCommandAuthorizer {
+                inner: aioverload_iam::authorizer::Authorizer::new(policies),
+            }),
+            audit.clone(),
+            Arc::new(InMemoryStore::default()),
+            "harness-test",
+        )
+        .with_owners(Some(owners)),
+    );
+    let filter = SubjectFilter::new("harness.v0.session.*.cmd.>")?;
+    let serving = guard.clone();
+    let serving_bus = bus.clone();
+    let serve_task = tokio::spawn(async move {
+        serving
+            .serve(
+                &serving_bus,
+                &filter,
+                "harness-scope-narrowing",
+                |request: CommandRequest<MessageCommand>| async move {
+                    Ok(MessageResponse {
+                        executed_by: request.principal.id,
+                    })
+                },
+            )
+            .await
+    });
+    let envelope = || {
+        EventEnvelope::new(
+            "bridge-test",
+            MessageCommand {
+                content: "hello".to_string(),
+            },
+        )
+    };
+    let subject = command_subject(
+        "harness",
+        Version::V0,
+        "session",
+        session.to_string(),
+        "message",
+    )?;
+
+    // Baseline: the chained agent's fresh proof executes — the handler
+    // sees the delegator.
+    let chained_minter = ApiProofMinter {
+        base: api.base.clone(),
+        token: agent_token.clone(),
+    };
+    let response: MessageResponse =
+        request_command_retry(&bus, &subject, &envelope(), &chained_minter).await?;
+    assert_eq!(
+        response.executed_by, ada.principal_id,
+        "the chain executes on behalf of the delegator"
+    );
+
+    // A proof minted while the delegation still granted both scopes, for
+    // one exact envelope — the credential of an in-flight publisher.
+    let inflight = envelope();
+    let inflight_hash = sha256_hex(&serde_json::to_vec(&inflight)?);
+    let (status, body) = mint_proof(
+        &api,
+        &agent_client(&agent_token)?,
+        &json!({
+            "subject": subject.to_string(),
+            "payload_hash": inflight_hash,
+        }),
+    )
+    .await?;
+    assert_eq!(status, 200, "the over-scoped delegation mints: {body}");
+    let proof = body["proof"].as_str().expect("the proof").to_string();
+    let claims = api.verifier.verify(&proof)?;
+    assert_eq!(
+        claims.scopes.iter().cloned().collect::<BTreeSet<_>>(),
+        BTreeSet::from(["events.sandbox".to_string(), "events.audit".to_string()]),
+        "the in-flight proof carries both scopes"
+    );
+    let inflight_minter = StaticMinter { proof };
+
+    // The cut: the delegator loses events.audit through the new route.
+    let (status, body) = assign_scopes(
+        &api,
+        &api.client(&admin),
+        ada.principal_id,
+        &[],
+        &["events.audit"],
+    )
+    .await?;
+    assert_eq!(status, 200, "the delegator loses the scope: {body}");
+
+    // The in-flight, over-scoped proof fails the guard's chain check on
+    // the narrowed introspection — the delegation is still live, but the
+    // proof asks for a scope the delegation no longer grants.
+    let denied =
+        request_command_retry::<_, MessageResponse, _>(&bus, &subject, &inflight, &inflight_minter)
+            .await;
+    let reason = denied
+        .expect_err("an over-scoped proof is refused on the narrowed set")
+        .to_string();
+    assert!(
+        reason.contains("the proof's scopes exceed its delegation"),
+        "the denial names the narrowed chain: {reason}"
+    );
+
+    // A fresh proof — carrying the narrowed set — still executes: the cut
+    // narrowed the delegation, it did not revoke it.
+    let response: MessageResponse =
+        request_command_retry(&bus, &subject, &envelope(), &chained_minter).await?;
+    assert_eq!(
+        response.executed_by, ada.principal_id,
+        "the narrowed chain still executes within its granted scopes"
+    );
+
+    // The denial is on the command guard's own trail, with its reason.
+    let events = audit.events();
+    assert!(
+        events.iter().any(|event| {
+            event.kind == CommandAuditKind::Deny
+                && event
+                    .reason
+                    .contains("the proof's scopes exceed its delegation")
+        }),
+        "the narrowed-chain denial is audited: {events:?}"
+    );
+
+    serve_task.abort();
+    Ok(())
+}
+
+/// The disable critical section (F3, closing the F1+F2 residual window):
+/// two org-admins concurrently cutting each other — the last two — can no
+/// longer both pass the count. One falls, the other is refused as the last
+/// admin standing, the refusal is audited, and exactly one enabled
+/// org-admin remains.
+#[tokio::test]
+async fn concurrent_last_admin_cuts_serialize_one_falls_one_refuses() -> TestResult {
+    let (api, admin) = start_api().await?;
+    let deputy = create_user(
+        &api,
+        &admin,
+        "deputy-lock",
+        "pw-deputy-lock",
+        &["org-admin"],
+        &[],
+    )
+    .await?;
+
+    // The two cuts, fired concurrently: each admin disables the other.
+    let admin_cuts_deputy = api
+        .client(&admin)
+        .post(format!(
+            "{}/v0/principals/{}/disable",
+            api.base, deputy.principal_id
+        ))
+        .send();
+    let deputy_cuts_admin = api
+        .client(&deputy)
+        .post(format!(
+            "{}/v0/principals/{}/disable",
+            api.base, admin.principal_id
+        ))
+        .send();
+    let (res_a, res_b) = tokio::join!(admin_cuts_deputy, deputy_cuts_admin);
+    let (res_a, res_b) = (res_a?, res_b?);
+    let statuses = [res_a.status().as_u16(), res_b.status().as_u16()];
+    let admin_cut_refused = statuses[0] == 409;
+    let body_a: Value = res_a.json().await?;
+    let body_b: Value = res_b.json().await?;
+    let mut sorted = statuses;
+    sorted.sort();
+    assert_eq!(
+        sorted,
+        [200, 409],
+        "one cut lands, the last-admin refusal answers the other: {body_a} {body_b}"
+    );
+    let refused = if admin_cut_refused { &body_a } else { &body_b };
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("last enabled org-admin"),
+        "the refusal names the rule: {refused}"
+    );
+
+    // Whichever way the race went: exactly one enabled org-admin stands.
+    let store = store_of(&api).await?;
+    let admin_row = store
+        .principal(admin.principal_id)
+        .await?
+        .expect("the admin exists");
+    let deputy_row = store
+        .principal(deputy.principal_id)
+        .await?
+        .expect("the deputy exists");
+    assert_eq!(
+        admin_row.disabled as u8 + deputy_row.disabled as u8,
+        1,
+        "exactly one of the last two admins fell"
+    );
+
+    // The refusal is audited as a deny naming the last-admin rule — read
+    // through the SURVIVOR's token: whichever way the race went, the
+    // fallen admin's token dies at its next decision (the disable
+    // freshness path), so only the one who still stands can read the
+    // trail. Deterministic in either lock order.
+    let survivor = if admin_row.disabled { &deputy } else { &admin };
+    let page = audit_of_kind(&api, survivor, "deny").await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["action"] == "iam.principal.disable"
+                && entry["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("last enabled org-admin"))),
+        "the last-admin refusal is on the trail: {page}"
+    );
+    Ok(())
+}
+
+/// The mechanism proof of the critical section, deterministic: while the
+/// advisory lock is held by another transaction, a guarded disable cannot
+/// proceed; the moment the holder releases (rollback), the disable
+/// completes. The serialization the last-admin guard depends on, shown at
+/// the store level where it lives.
+#[tokio::test]
+async fn the_disable_critical_section_holds_until_the_lock_releases() -> TestResult {
+    let (api, admin) = start_api().await?;
+    let victim = create_user(&api, &admin, "victim-lock", "pw-victim-lock", &[], &[]).await?;
+    let store = store_of(&api).await?;
+
+    // Hold the critical section from a second connection: the transaction
+    // stays open, so the transaction-scoped lock stays held.
+    let holder_pool = sqlx::postgres::PgPool::connect(&api.db_url).await?;
+    let mut holder = holder_pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(aioverload_iam_server::db::DISABLE_LOCK_KEY)
+        .execute(&mut *holder)
+        .await?;
+
+    // The guarded disable blocks on the section, it cannot complete.
+    let disable = tokio::spawn({
+        let store = store.clone();
+        async move { store.disable_principal_guarded(victim.principal_id).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !disable.is_finished(),
+        "the disable waits for the critical section"
+    );
+
+    // Release (the rollback drops the transaction-scoped lock): the
+    // disable completes and the victim falls.
+    drop(holder);
+    let outcome = tokio::time::timeout(Duration::from_secs(5), disable).await??;
+    assert_eq!(
+        outcome?,
+        aioverload_iam_server::db::GuardedDisable::Disabled,
+        "the disable completes once the section releases"
+    );
+    let row = store
+        .principal(victim.principal_id)
+        .await?
+        .expect("the victim exists");
+    assert!(row.disabled, "the victim fell");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// ADR-0030 — a v0 delegation has exactly one level: an agent never delegates.
+// ---------------------------------------------------------------------------
+
+/// A real agent — minted through a real delegation — is refused at
+/// `POST /v0/delegations` with an audited 400 naming the single-level rule,
+/// and no row is created (neither the delegation nor the nested agent
+/// principal). Human and machine delegators are unchanged: their delegations
+/// keep exactly their granted scopes.
+#[tokio::test]
+async fn an_agent_cannot_be_a_delegator_the_single_level_rule() -> TestResult {
+    let (api, admin) = start_api().await?;
+    let ada = create_user(
+        &api,
+        &admin,
+        "ada-single-level",
+        "pw-ada-single-level",
+        &[],
+        &["events.sandbox", "events.audit"],
+    )
+    .await?;
+    let (agent_token, delegation_id, agent_id) =
+        mint_delegation_full(&api, &ada, "ada-single-level-agent", &["events.sandbox"]).await?;
+
+    // The agent tries to mint a delegation of its own.
+    let client = agent_client(&agent_token)?;
+    let response = client
+        .post(format!("{}/v0/delegations", api.base))
+        .json(&json!({
+            "agent_name": "nested-agent",
+            "scopes": [],
+            "ttl_seconds": 600,
+        }))
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        400,
+        "an agent is never a delegator in v0"
+    );
+    let body: Value = response.json().await?;
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("exactly one level"),
+        "the refusal names the single-level rule: {body}"
+    );
+
+    // The refusal is audited as a deny by the agent, naming the rule.
+    let page = audit_of_kind(&api, &admin, "deny").await?;
+    assert!(
+        page["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .any(|entry| entry["action"] == "iam.delegation.create"
+                && entry["principal_id"].as_str() == Some(agent_id.to_string().as_str())
+                && entry["reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("exactly one level"))),
+        "the refusal is audited, naming the rule: {page}"
+    );
+
+    // No row was created: neither the delegation nor the nested principal.
+    let pool = sqlx::postgres::PgPool::connect(&api.db_url).await?;
+    let (delegations,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM delegations WHERE delegator_id = $1")
+            .bind(agent_id)
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(delegations, 0, "no delegation row was created");
+    let (principals,): (i64,) =
+        sqlx::query_as("SELECT count(*) FROM principals WHERE name = 'nested-agent'")
+            .fetch_one(&pool)
+            .await?;
+    assert_eq!(principals, 0, "no nested agent principal was created");
+
+    // A human delegator is unchanged: the live delegation keeps exactly its
+    // granted scopes.
+    let response = api
+        .client(&ada)
+        .get(format!("{}/v0/delegations/{delegation_id}", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await?;
+    assert_eq!(
+        body["scopes"],
+        json!(["events.sandbox"]),
+        "the human delegation keeps exactly its granted scopes: {body}"
+    );
+
+    // A machine delegator is unchanged too: the mint succeeds and the
+    // introspection carries exactly the granted subset.
+    let response = api
+        .client(&admin)
+        .post(format!("{}/v0/principals", api.base))
+        .json(&json!({
+            "kind": "machine",
+            "name": "single-level-worker",
+            "scopes": ["events.run", "events.audit"],
+        }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 201, "the machine must be created");
+    let machine_id: Uuid = response.json::<Value>().await?["id"]
+        .as_str()
+        .expect("the id")
+        .parse()?;
+    let key = create_api_key(&api, &admin, machine_id, "single-level-worker-key").await?;
+    let (status, body) = exchange_key(&api, &key, None).await?;
+    assert_eq!(status, 200, "the machine's key exchanges: {body}");
+    let machine = Token {
+        token: body["token"].as_str().expect("the token").to_string(),
+        principal_id: machine_id,
+    };
+    let (_, machine_delegation_id, _) =
+        mint_delegation_full(&api, &machine, "single-level-worker-agent", &["events.run"]).await?;
+    let response = api
+        .client(&admin)
+        .get(format!(
+            "{}/v0/delegations/{machine_delegation_id}",
+            api.base
+        ))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await?;
+    assert_eq!(
+        body["scopes"],
+        json!(["events.run"]),
+        "the machine delegation keeps exactly its granted scopes: {body}"
+    );
+    Ok(())
+}
+
+/// A legacy agent-delegator row — planted directly in SQL, since the v0
+/// surface refuses to mint one — narrows to the EMPTY scope set on every
+/// read: the introspection (`delegation_introspect.sql`), the agent's fresh
+/// principal record (`principal_get.sql`) and the chained exchange
+/// (`delegation_get.sql`, the guard's chain-check read). Fail closed, never
+/// the agent delegator's raw delegation scopes.
+#[tokio::test]
+async fn a_legacy_agent_delegator_row_narrows_to_the_empty_scope_set() -> TestResult {
+    let (api, admin) = start_api().await?;
+    let ada = create_user(
+        &api,
+        &admin,
+        "ada-legacy",
+        "pw-ada-legacy",
+        &[],
+        &["events.sandbox", "events.audit"],
+    )
+    .await?;
+    // The real chain's first level: ada -> agent B, granting one scope.
+    let (_, human_delegation_id, agent_b) =
+        mint_delegation_full(&api, &ada, "ada-legacy-agent-b", &["events.sandbox"]).await?;
+
+    // The legacy rows, planted directly: an agent principal C and a
+    // delegation B -> C granting a scope B genuinely holds — so the empty
+    // reads below prove the RULE, not an empty intersection.
+    let pool = sqlx::postgres::PgPool::connect(&api.db_url).await?;
+    let agent_c = Uuid::now_v7();
+    sqlx::query("INSERT INTO principals (id, kind, name) VALUES ($1, 'agent', 'legacy-agent-c')")
+        .bind(agent_c)
+        .execute(&pool)
+        .await?;
+    let legacy_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO delegations (id, agent_id, delegator_id, scopes, expires_at) \
+         VALUES ($1, $2, $3, $4, now() + interval '1 hour')",
+    )
+    .bind(legacy_id)
+    .bind(agent_c)
+    .bind(agent_b)
+    .bind(&["events.sandbox".to_string()])
+    .execute(&pool)
+    .await?;
+
+    // The introspection reads the empty set.
+    let response = api
+        .client(&admin)
+        .get(format!("{}/v0/delegations/{legacy_id}", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await?;
+    assert_eq!(
+        body["scopes"],
+        json!([]),
+        "a legacy agent-delegator row grants nothing: {body}"
+    );
+
+    // The legacy agent's fresh principal record too.
+    let response = api
+        .client(&admin)
+        .get(format!("{}/v0/principals/{agent_c}", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let detail: Value = response.json().await?;
+    assert_eq!(
+        detail["scopes"],
+        json!([]),
+        "the legacy agent's fresh record carries no scope: {detail}"
+    );
+
+    // The chained exchange — the guard's delegation read — mints a token
+    // carrying the empty set.
+    let key = create_api_key(&api, &admin, agent_c, "legacy-agent-c-key").await?;
+    let (status, body) = exchange_key(&api, &key, Some(legacy_id)).await?;
+    assert_eq!(status, 200, "the chained exchange still answers: {body}");
+    assert_eq!(
+        body["scopes"],
+        json!([]),
+        "the chained token carries the empty set: {body}"
+    );
+
+    // The human-delegator delegation of the same chain is untouched: it
+    // keeps exactly its granted scope.
+    let response = api
+        .client(&admin)
+        .get(format!("{}/v0/delegations/{human_delegation_id}", api.base))
+        .send()
+        .await?;
+    assert_eq!(response.status(), 200);
+    let body: Value = response.json().await?;
+    assert_eq!(
+        body["scopes"],
+        json!(["events.sandbox"]),
+        "the human-delegator delegation keeps exactly its scopes: {body}"
+    );
+    Ok(())
+}

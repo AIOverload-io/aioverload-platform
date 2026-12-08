@@ -49,6 +49,7 @@ pub const CONTRACT_EXTENSION: &str = "x-aioverload-contract";
         admin::create_principal,
         admin::read_principal,
         admin::assign_roles,
+        admin::assign_scopes,
         admin::disable_principal,
         admin::enable_principal,
         admin::create_api_key,
@@ -74,6 +75,8 @@ pub const CONTRACT_EXTENSION: &str = "x-aioverload-contract";
         admin::DelegationSummary,
         admin::SetRolesRequest,
         admin::RolesResponse,
+        admin::SetScopesRequest,
+        admin::ScopesResponse,
         admin::CreateApiKeyRequest,
         admin::ApiKeyResponse,
         admin::ApiKeyState,
@@ -197,8 +200,8 @@ mod tests {
         let contracts = contracts()?;
         assert_eq!(
             contracts.len(),
-            18,
-            "the eighteen planned endpoints carry eighteen contracts"
+            19,
+            "the nineteen planned endpoints carry nineteen contracts"
         );
         for contract in &contracts {
             assert!(!contract.action.is_empty(), "{:?}", contract.path);
@@ -235,6 +238,7 @@ mod tests {
                 "POST /v0/principals/{id}/disable",
                 "POST /v0/principals/{id}/enable",
                 "POST /v0/principals/{id}/roles",
+                "POST /v0/principals/{id}/scopes",
                 "POST /v0/tokens/exchange",
             ]
         );

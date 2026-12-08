@@ -285,6 +285,12 @@ pub trait PrincipalSource: Send + Sync {
 
     /// Loads a delegation record by id, for the on-behalf-of chain check.
     ///
+    /// The record's scopes are the delegation's **effective scopes**: its
+    /// grants narrowed to the delegator's *current* scopes (the host's
+    /// source of truth decides the narrowing, F3) — a delegator losing a
+    /// scope strips it from every delegation they minted at the next read.
+    /// A missing or failed read denies, never widens.
+    ///
     /// `Ok(None)` means the delegation id matches no record.
     ///
     /// # Errors
@@ -321,7 +327,11 @@ pub struct DelegationRecord {
     pub delegator_id: Uuid,
     /// The kind of the delegator.
     pub delegator_kind: PrincipalKind,
-    /// The granted scopes (the strictly smaller subset).
+    /// The delegation's effective scopes: its grants narrowed to the
+    /// delegator's *current* scopes (F3) — what the delegation grants now;
+    /// a scope the delegator no longer holds never appears here. A v0
+    /// delegator is a human or a machine (ADR-0030); a legacy row whose
+    /// delegator is an agent reads as the empty set, fail closed.
     pub scopes: Vec<String>,
     /// When the delegation expires.
     pub expires_at: chrono::DateTime<chrono::Utc>,

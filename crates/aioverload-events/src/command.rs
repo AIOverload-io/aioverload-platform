@@ -503,7 +503,12 @@ pub struct CommandDelegation {
     pub agent_id: Uuid,
     /// The delegator.
     pub delegator_id: Uuid,
-    /// The granted scopes (the strictly smaller subset).
+    /// The delegation's effective scopes: its grants narrowed to the
+    /// delegator's *current* scopes (F3) — what the delegation grants now;
+    /// a scope the delegator no longer holds never appears here, so the
+    /// proof-subset check fails closed on the narrowed set. A v0 delegator
+    /// is a human or a machine (ADR-0030); a legacy row whose delegator is
+    /// an agent reads as the empty set, fail closed.
     pub scopes: Vec<String>,
     /// When the delegation expires.
     pub expires_at: DateTime<Utc>,

@@ -12,7 +12,11 @@
 //! is the delegator's (or an org admin's) cut: the guard's per-request
 //! introspection denies the chain from the next call, and the chained
 //! exchange refuses to renew it. NATS credentials derive their subject
-//! permissions from the target principal's scopes. Command proofs bind the
+//! permissions from the target principal's scopes. A delegation's loaded
+//! scopes are always its EFFECTIVE scopes — its grants narrowed to the
+//! delegator's current scopes (F3): when a delegator loses a scope, every
+//! delegation they minted stops granting it at the next read, on every face
+//! (the exchange, the introspection, the guard chains, the NATS mint). Command proofs bind the
 //! caller — never another principal — to one exact command subject and one
 //! exact payload hash for at most sixty seconds.
 
@@ -113,7 +117,10 @@ pub struct DelegationIntrospection {
     pub delegator_id: Uuid,
     /// The agent holding the delegation.
     pub agent_id: Uuid,
-    /// The delegated scopes — the strictly smaller subset.
+    /// The delegation's effective scopes: its grants narrowed to the
+    /// delegator's CURRENT scopes (F3) — what the delegation grants now.
+    /// A scope the delegator no longer holds never appears here, whatever
+    /// the record was minted with.
     pub scopes: Vec<String>,
     /// When the delegation was issued.
     pub created_at: DateTime<Utc>,
@@ -513,12 +520,16 @@ async fn chained_exchange(
             kind: delegator_kind,
             delegation_id: Some(delegation.id),
         },
-        delegation.scopes,
+        // The effective scopes; a NULL (never a real row) narrows to the
+        // empty set — the chained token grants nothing.
+        delegation.scopes.unwrap_or_default(),
     )))
 }
 
 /// Mints a delegated agent token: the agent acts on behalf of the caller
-/// with a strictly smaller subset of the caller's scopes.
+/// with a strictly smaller subset of the caller's scopes. The caller is a
+/// human or a machine — never an agent (ADR-0030: a v0 delegation has
+/// exactly one level).
 #[utoipa::path(
     post,
     path = "/v0/delegations",
@@ -527,7 +538,7 @@ async fn chained_exchange(
     request_body = CreateDelegationRequest,
     responses(
         (status = 201, description = "The delegation and its agent token", body = DelegationResponse),
-        (status = 400, description = "The requested scopes are not a strictly smaller subset of the caller's"),
+        (status = 400, description = "The caller is an agent (a v0 delegation has exactly one level), or the requested scopes are not a strictly smaller subset of the caller's"),
     ),
     extensions(
         ("x-aioverload-contract" = json!({
@@ -543,6 +554,26 @@ pub async fn create_delegation(
     Authenticated(caller): Authenticated,
     Json(request): Json<CreateDelegationRequest>,
 ) -> Response {
+    // ADR-0030: one level only — an agent never mints a delegation. The
+    // refusal is audited like the over-scope refusal below; no row is
+    // created.
+    if caller.kind == aioverload_iam::principal::PrincipalKind::Agent {
+        audit_deny(
+            &state,
+            aioverload_iam::AuditEvent::new(AuditKind::Deny, SERVICE_NAME)
+                .for_principal(caller.id)
+                .with_action("iam.delegation.create")
+                .with_resource("Delegation::rejected")
+                .with_reason(
+                    "an agent cannot be a delegator: a v0 delegation has exactly one level",
+                ),
+        )
+        .await;
+        return error_json(
+            StatusCode::BAD_REQUEST,
+            "an agent cannot be a delegator: a v0 delegation has exactly one level",
+        );
+    }
     let requested: std::collections::BTreeSet<String> = request.scopes.iter().cloned().collect();
     let held: std::collections::BTreeSet<String> = caller.scopes.clone();
     if let Err(error) = validate_delegation_scopes(&held, &requested) {
@@ -680,7 +711,13 @@ pub async fn create_delegation(
 /// Reads one delegation: introspection for consumers — the delegator, the
 /// agent, the scopes, the expiry and the revoked state, so a guard can verify
 /// a delegation chain (`act.delegation_id` → here) before trusting an agent
-/// acting on behalf of a principal.
+/// acting on behalf of a principal. The scopes are the delegation's
+/// EFFECTIVE scopes: its grants narrowed to the delegator's current scopes
+/// (F3) — when a delegator loses a scope, every delegation they minted
+/// stops granting it here, at the next read, and every consumer riding this
+/// route (the consumer-side guard chain checks, the events command guard's
+/// delegation source, the workitems assignment validation) fails closed on
+/// the narrowed set.
 ///
 /// The who-contract is a two-party self-resource plus two service roles: the
 /// delegator, the delegated agent (the resource's owners, resolved from the
@@ -720,7 +757,9 @@ pub async fn read_delegation(
                 delegation_id: row.id,
                 delegator_id: row.delegator_id,
                 agent_id: row.agent_id,
-                scopes: row.scopes,
+                // The effective scopes; a NULL (never a real row) narrows
+                // to the empty set — the delegation grants nothing.
+                scopes: row.scopes.unwrap_or_default(),
                 created_at: row.issued_at,
                 expires_at: row.expires_at,
                 revoked: row.revoked_at.is_some(),
@@ -834,7 +873,9 @@ pub async fn revoke_delegation(
                 delegation_id: row.id,
                 delegator_id: row.delegator_id,
                 agent_id: row.agent_id,
-                scopes: row.scopes,
+                // The effective scopes; a NULL (never a real row) narrows
+                // to the empty set — the delegation grants nothing.
+                scopes: row.scopes.unwrap_or_default(),
                 created_at: row.issued_at,
                 expires_at: row.expires_at,
                 revoked: row.revoked_at.is_some(),

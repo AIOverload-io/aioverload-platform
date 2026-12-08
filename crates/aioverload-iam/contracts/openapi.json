@@ -301,7 +301,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Mints a delegated agent token: the agent acts on behalf of the caller\nwith a strictly smaller subset of the caller's scopes.",
+        "summary": "Mints a delegated agent token: the agent acts on behalf of the caller\nwith a strictly smaller subset of the caller's scopes. The caller is a\nhuman or a machine — never an agent (ADR-0030: a v0 delegation has\nexactly one level).",
         "operationId": "create_delegation",
         "requestBody": {
           "content": {
@@ -325,7 +325,7 @@
             }
           },
           "400": {
-            "description": "The requested scopes are not a strictly smaller subset of the caller's"
+            "description": "The caller is an agent (a v0 delegation has exactly one level), or the requested scopes are not a strictly smaller subset of the caller's"
           }
         },
         "x-aioverload-contract": {
@@ -349,7 +349,7 @@
         "tags": [
           "auth"
         ],
-        "summary": "Reads one delegation: introspection for consumers — the delegator, the\nagent, the scopes, the expiry and the revoked state, so a guard can verify\na delegation chain (`act.delegation_id` → here) before trusting an agent\nacting on behalf of a principal.",
+        "summary": "Reads one delegation: introspection for consumers — the delegator, the\nagent, the scopes, the expiry and the revoked state, so a guard can verify\na delegation chain (`act.delegation_id` → here) before trusting an agent\nacting on behalf of a principal. The scopes are the delegation's\nEFFECTIVE scopes: its grants narrowed to the delegator's current scopes\n(F3) — when a delegator loses a scope, every delegation they minted\nstops granting it here, at the next read, and every consumer riding this\nroute (the consumer-side guard chain checks, the events command guard's\ndelegation source, the workitems assignment validation) fails closed on\nthe narrowed set.",
         "description": "The who-contract is a two-party self-resource plus two service roles: the\ndelegator, the delegated agent (the resource's owners, resolved from the\nstore, never from client input), an org admin, or a `delegation-reader`\nservice (ADR-0025 amendment — least-privilege read of delegation metadata\nfor assignment validation, never a write).",
         "operationId": "read_delegation",
         "parameters": [
@@ -865,7 +865,7 @@
           "admin"
         ],
         "summary": "Disables one principal mid-life — the F2 lifecycle cut. Every freshness\npath honors the flag from its next read: the exchange refuses the\nprincipal outright, the guard denies every decision of a still-valid\ntoken, and every service that reads principal state through the\nself-read fails closed. Idempotent, first writer wins: disabling an\nalready-disabled principal answers the same state without moving\nanything.",
-        "description": "The who-contract is the org-admin role arm alone (the self arm stays\noff: a self-disable is a lockout, refused below), so Cedar would allow\nan org admin to disable itself — the handler narrows that out, the\nsame narrowing the delegation revocation applies to the agent. Two\nrefusals, both `409` and audited as denies: the caller's own principal\n(its token would die at the next decision), and the last enabled\norg-admin (the organization could never administer itself again — the\nbootstrap runs only while no org-admin exists at all). The second is\ndefense in depth: with the baseline policy an org-admin-only,\nno-self-disable route can never reach it, but the policy store is\nhot-reloadable data, and a widened manual policy must still not be\nable to lock the organization out.",
+        "description": "The who-contract is the org-admin role arm alone (the self arm stays\noff: a self-disable is a lockout, refused below), so Cedar would allow\nan org admin to disable itself — the handler narrows that out, the\nsame narrowing the delegation revocation applies to the agent. Two\nrefusals, both `409` and audited as denies: the caller's own principal\n(its token would die at the next decision), and the last enabled\norg-admin (the organization could never administer itself again — the\nbootstrap runs only while no org-admin exists at all). The second is\ndefense in depth: with the baseline policy an org-admin-only,\nno-self-disable route can never reach it, but the policy store is\nhot-reloadable data, and a widened manual policy must still not be\nable to lock the organization out. The count and the update run inside\nthe store's advisory-lock critical section (F3, closing the F1+F2\nresidual simultaneous two-last-admins window): one serialized\ntransaction per disable, so two concurrent cuts can never both pass the\ncount.",
         "operationId": "disable_principal",
         "parameters": [
           {
@@ -1030,6 +1030,73 @@
         },
         "x-aioverload-contract": {
           "action": "iam.role.assign",
+          "access": "signed_in",
+          "resource": {
+            "kind": "Principal",
+            "selector": {
+              "from": "path_param",
+              "name": "id"
+            }
+          },
+          "who": {
+            "roles": [
+              "org-admin"
+            ],
+            "self_resource": false
+          }
+        }
+      }
+    },
+    "/v0/principals/{id}/scopes": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Grants or revokes scopes for a principal — the F3 governance cut. Scopes\nare NATS subject permissions, data like roles: the generated policies\nread them fresh from the store on every decision, so a change takes\neffect at the very next one. Idempotent: re-granting a held scope inserts\nnothing (no-op), revoking an absent scope deletes nothing (no-op) —\nneither is an error, and the answer is the fresh post-write state.",
+        "description": "A revocation narrows every delegation the principal minted: a\ndelegation's effective scopes are its grants intersected with the\ndelegator's *current* scopes, so the revocation strips the scope from\neach of those delegations at their next read — the introspection route,\nthe guard's chain check and the NATS credential mint all see the\nnarrowed set.\n\nNo self rule is needed, deliberately. Unlike the F2 self-disable (a\nlockout: the token dies at its next decision with no way back), a\nself-scope-revoke cannot lock the acting admin out of anything but the\nrevoked subject itself: this route arms on the org-admin *role*, not on\nscopes, so the caller keeps every administrative ability — including\nre-granting the scope through this very route. And a machine may\nlegitimately cut its own compromised scopes (the F1 adjudication on\nself-revoke, symmetric here).",
+        "operationId": "assign_scopes",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "The principal id",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetScopesRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The scopes held after the change",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScopesResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown scope"
+          },
+          "404": {
+            "description": "Unknown principal"
+          }
+        },
+        "x-aioverload-contract": {
+          "action": "iam.scope.assign",
           "access": "signed_in",
           "resource": {
             "kind": "Principal",
@@ -1475,7 +1542,7 @@
             "items": {
               "type": "string"
             },
-            "description": "The delegated scopes — the strictly smaller subset."
+            "description": "The delegation's effective scopes: its grants narrowed to the\ndelegator's CURRENT scopes (F3) — what the delegation grants now.\nA scope the delegator no longer holds never appears here, whatever\nthe record was minted with."
           }
         }
       },
@@ -1919,6 +1986,28 @@
           }
         }
       },
+      "ScopesResponse": {
+        "type": "object",
+        "description": "The scopes a principal holds after a change.",
+        "required": [
+          "principal_id",
+          "scopes"
+        ],
+        "properties": {
+          "principal_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The principal."
+          },
+          "scopes": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The scopes held now."
+          }
+        }
+      },
       "SetRolesRequest": {
         "type": "object",
         "description": "A role grant/revoke request.",
@@ -1936,6 +2025,26 @@
               "type": "string"
             },
             "description": "Roles to revoke."
+          }
+        }
+      },
+      "SetScopesRequest": {
+        "type": "object",
+        "description": "A scope grant/revoke request.",
+        "properties": {
+          "grant": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Scopes to grant; unknown scopes are rejected."
+          },
+          "revoke": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Scopes to revoke; revoking a scope the principal does not hold is a\nreplay no-op."
           }
         }
       },

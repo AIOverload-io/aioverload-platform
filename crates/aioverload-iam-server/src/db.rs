@@ -157,8 +157,11 @@ pub struct DelegationRow {
     pub delegator_id: Uuid,
     /// The delegator's stored kind.
     pub delegator_kind: String,
-    /// The granted scopes.
-    pub scopes: Vec<String>,
+    /// The delegation's effective scopes: its grants narrowed to the
+    /// delegator's current scopes (F3) — what the delegation grants now.
+    /// Nullable only in the driver's describe (a computed expression); an
+    /// actual NULL maps to the empty set — grants nothing, fail closed.
+    pub scopes: Option<Vec<String>>,
     /// When the delegation expires.
     pub expires_at: DateTime<Utc>,
     /// When the delegation was revoked.
@@ -174,7 +177,8 @@ pub struct DelegationSummaryRow {
     pub agent_id: Uuid,
     /// The delegator.
     pub delegator_id: Uuid,
-    /// The granted scopes.
+    /// The scopes as minted — the record of the grant; the effective
+    /// scopes (what it grants now) are the introspection's truth.
     pub scopes: Vec<String>,
     /// When it was issued.
     pub issued_at: DateTime<Utc>,
@@ -297,6 +301,28 @@ pub struct ScopeSubjectRow {
     pub subject: String,
 }
 
+/// The advisory-lock key of the disable critical section: the ascii
+/// big-endian of `"iam.disb"`, one fixed constant so every disable on every
+/// connection contends on the same key (`pg_advisory_xact_lock`, released
+/// at commit or rollback).
+pub const DISABLE_LOCK_KEY: i64 = 0x69616D2E64697362;
+
+/// The outcome of a disable inside the advisory-lock critical section: what
+/// happened, so the handler answers and audits the exact truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardedDisable {
+    /// This call disabled the principal (the audit kind is `revoked`).
+    Disabled,
+    /// The principal was already disabled — an idempotent replay (the
+    /// audit kind is `allow`; nothing moved).
+    AlreadyDisabled,
+    /// Refused: the target is the last enabled org-admin, and disabling it
+    /// would lock the organization out.
+    RefusedLastAdmin,
+    /// The principal is unknown — answered `404`, never an audited change.
+    Unknown,
+}
+
 /// The IAM store over Postgres.
 #[derive(Clone)]
 pub struct Store {
@@ -385,23 +411,77 @@ impl Store {
         Ok(created.created_at)
     }
 
-    /// Disables one principal, first writer wins: the principal id when this
-    /// call disabled it, `None` when it was already disabled — the recorded
-    /// state never moves, so a duplicate call is an idempotent no-op. The id
-    /// is the first-writer-wins signal; the fresh state for the answer is
-    /// re-read after the write by the caller. The last-admin lockout guard
-    /// is the caller's too (a fresh count beside the target through
-    /// [`Store::enabled_org_admins_beside`]).
+    /// Disables one principal inside the advisory-lock critical section
+    /// (F3, closing the F1+F2 residual window): the fresh target state,
+    /// the last-admin count and the update are one serialized transaction,
+    /// so two concurrent disables can never both pass the count and clear
+    /// the last enabled org-admins. The sequence under
+    /// [`pg_advisory_xact_lock`](DISABLE_LOCK_KEY): the fresh target state
+    /// (disabled flag, org-admin role), the enabled-org-admins-beside count
+    /// when the target is an enabled org-admin, and the first-writer-wins
+    /// update — refused disables roll the transaction back, and the lock
+    /// releases with it.
     ///
     /// # Errors
     ///
-    /// Returns an error when the update fails.
-    pub async fn disable_principal(&self, id: Uuid) -> SharedResult<Option<Uuid>> {
+    /// Returns an error when the transaction fails; the caller fails
+    /// closed (no disable happened).
+    pub async fn disable_principal_guarded(&self, id: Uuid) -> SharedResult<GuardedDisable> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("failed to open the disable transaction: {e}"))?;
+        sqlx::query_file!("queries/disable_advisory_lock.sql", DISABLE_LOCK_KEY)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("failed to take the disable lock: {e}"))?;
+        let Some(state) = sqlx::query_file!("queries/principal_disable_guard.sql", id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("failed to read the disable target `{id}`: {e}"))?
+        else {
+            // Unknown principal: nothing was written; the lock releases with
+            // the rolled-back transaction.
+            tx.rollback()
+                .await
+                .map_err(|e| format!("failed to roll back the disable: {e}"))?;
+            return Ok(GuardedDisable::Unknown);
+        };
+        // The last-admin lockout guard, defense in depth: an enabled
+        // org-admin target falls only when another enabled org-admin
+        // stands — decided on the fresh state under the lock.
+        // EXISTS is never NULL; a NULL (an artifact of the driver's
+        // describe, never a real row) reads as not-an-admin — the update
+        // still runs under the lock, and the count guard is the org-admin
+        // path's own protection.
+        if !state.disabled && state.org_admin.unwrap_or(false) {
+            let row = sqlx::query_file!("queries/org_admins_enabled_beside.sql", id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| {
+                    format!("failed to count the enabled org-admins beside `{id}`: {e}")
+                })?;
+            if row.enabled_beside.unwrap_or(0) == 0 {
+                // Fail closed: a count of zero (or a NULL that could only
+                // be zero) refuses the disable; nothing was written.
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("failed to roll back the disable: {e}"))?;
+                return Ok(GuardedDisable::RefusedLastAdmin);
+            }
+        }
         let disabled = sqlx::query_file!("queries/principal_disable.sql", id)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|e| format!("failed to disable the principal `{id}`: {e}"))?;
-        Ok(disabled.map(|row| row.id))
+        tx.commit()
+            .await
+            .map_err(|e| format!("failed to commit the disable transaction: {e}"))?;
+        Ok(match disabled {
+            Some(_) => GuardedDisable::Disabled,
+            None => GuardedDisable::AlreadyDisabled,
+        })
     }
 
     /// Enables one principal, first writer wins: the principal id when this
@@ -497,6 +577,40 @@ impl Store {
             .await
             .map_err(|e| format!("failed to grant the scopes: {e}"))?;
         Ok(())
+    }
+
+    /// Revokes scopes from a principal: the granted rows are deleted, and
+    /// the deletion takes effect at the very next decision — every
+    /// freshness path reads scopes per request, and the delegation-scope
+    /// intersection narrows every delegation the principal minted. A
+    /// scope the principal does not hold deletes nothing: a replay no-op,
+    /// never an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the delete fails.
+    pub async fn revoke_scopes(&self, principal_id: Uuid, scopes: &[String]) -> SharedResult<()> {
+        if scopes.is_empty() {
+            return Ok(());
+        }
+        sqlx::query_file!("queries/principal_scopes_revoke.sql", principal_id, scopes)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| format!("failed to revoke the scopes: {e}"))?;
+        Ok(())
+    }
+
+    /// Lists the granted scopes of a principal, fresh.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the query fails.
+    pub async fn scopes(&self, principal_id: Uuid) -> SharedResult<Vec<String>> {
+        let rows = sqlx::query_file!("queries/principal_scopes_list.sql", principal_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("failed to list the scopes: {e}"))?;
+        Ok(rows.into_iter().map(|row| row.scope).collect())
     }
 
     /// Creates an API key row from its hash.
@@ -973,8 +1087,11 @@ pub struct DelegationIntrospectionRow {
     pub agent_id: Uuid,
     /// The delegator.
     pub delegator_id: Uuid,
-    /// The granted scopes — the strictly smaller subset.
-    pub scopes: Vec<String>,
+    /// The delegation's effective scopes: its grants narrowed to the
+    /// delegator's current scopes (F3) — what the delegation grants now.
+    /// Nullable only in the driver's describe (a computed expression); an
+    /// actual NULL maps to the empty set — grants nothing, fail closed.
+    pub scopes: Option<Vec<String>>,
     /// When the delegation was issued.
     pub issued_at: DateTime<Utc>,
     /// When the delegation expires.
@@ -1069,7 +1186,9 @@ impl PrincipalSource for Store {
                         agent_id: row.agent_id,
                         delegator_id: row.delegator_id,
                         delegator_kind,
-                        scopes: row.scopes,
+                        // The effective scopes; a NULL (never a real row)
+                        // narrows to the empty set — grants nothing.
+                        scopes: row.scopes.unwrap_or_default(),
                         expires_at: row.expires_at,
                         revoked: row.revoked_at.is_some(),
                     })

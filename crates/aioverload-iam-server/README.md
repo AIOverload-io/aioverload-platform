@@ -12,7 +12,7 @@ generator fed by route contracts.
 | Endpoint | Access | Who |
 |---|---|---|
 | `POST /v0/tokens/exchange` | public | the only door in: argon2id proofs, per-origin rate limiting, short-lived tokens, every attempt audited; a machine signs in with its API key, an agent may name its `delegation_id` to act through it (the chained exchange) |
-| `POST /v0/delegations` | signed-in | any principal delegating a strictly smaller subset of its own scopes |
+| `POST /v0/delegations` | signed-in | a human or machine principal delegating a strictly smaller subset of its own scopes — an agent is never a delegator (ADR-0030: a v0 delegation has exactly one level; the refusal is an audited 400) |
 | `GET /v0/delegations/{id}` | signed-in | the delegator, the delegated agent, or org admins — the introspection route consumers call to verify a chain |
 | `POST /v0/delegations/{id}/revoke` | signed-in | the delegator or org admins (never the agent) — idempotent, first writer wins |
 | `POST /v0/nats-credentials` | signed-in | org admins, or a service for its own principal — scoped credentials whose subject permissions derive from the principal's scopes |
