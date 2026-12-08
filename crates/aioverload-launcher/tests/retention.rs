@@ -71,6 +71,34 @@ fn precise_now() -> DateTime<Utc> {
     DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).expect("a valid instant")
 }
 
+/// The ns→µs flake, pinned deterministically: a raw `Utc::now()` can sit
+/// up to 999 ns past the microsecond a `timestamptz` round trip keeps
+/// (sqlx truncates on encode), so a persisted instant can read back
+/// strictly BEFORE a raw bound captured in the same microsecond — exactly
+/// how the expiry bounds flaked in CI. Bounds captured with
+/// `precise_now` compare at the storage precision: truncation is
+/// monotone, so the order is preserved exactly, with no tolerance.
+#[test]
+fn a_raw_capture_can_land_past_the_microsecond_the_store_keeps() {
+    // 999 ns into one microsecond — the worst case
+    let raw = DateTime::from_timestamp_micros(1_800_000_000_000_000).expect("a valid instant")
+        + Duration::nanoseconds(999);
+    let round_tripped =
+        DateTime::from_timestamp_micros(raw.timestamp_micros()).expect("a valid instant");
+    assert!(
+        round_tripped < raw,
+        "the store keeps microseconds: the round trip drops the 999 ns"
+    );
+    // the same instant truncated as a bound never crosses the stored value
+    let bound = DateTime::from_timestamp_micros(raw.timestamp_micros()).expect("a valid instant");
+    assert!(
+        round_tripped >= bound,
+        "truncated bounds preserve the order — no tolerance needed"
+    );
+    // and precise_now itself is microsecond-aligned
+    assert_eq!(precise_now().timestamp_subsec_nanos() % 1_000, 0);
+}
+
 /// One seeded run, directly in the store.
 async fn seed_run(stack: &Stack, owner: Uuid) -> TestResult<Uuid> {
     let run_id = Uuid::now_v7();
@@ -367,10 +395,16 @@ async fn expiry_scenario(stack: &Stack) -> TestResult<()> {
         .await?;
     assert_eq!(record_of(&key).await?.expires_at, None);
 
-    // the enabled policy: now + the class duration
+    // the enabled policy: now + the class duration. The bounds are
+    // captured at the storage precision: sqlx truncates the
+    // sub-microsecond nanoseconds when encoding a timestamptz, so a raw
+    // `Utc::now()` bound can sit up to 999 ns past the microsecond the
+    // stored expiry keeps — and the stored value then reads back BELOW
+    // the bound (the CI flake). Truncating both bounds keeps the
+    // comparison exact: truncation is monotone, no tolerance involved.
     let armed =
         Artifacts::new(stack.object_store.clone(), "test").with_retention(enabled_retention());
-    let before = Utc::now();
+    let before = precise_now();
     let key = armed
         .upload(&stack.store, run_id, OUTPUT_LOG, b"armed")
         .await?;
@@ -387,7 +421,7 @@ async fn expiry_scenario(stack: &Stack) -> TestResult<()> {
     let change_key = armed
         .upload_change_set(&stack.store, run_id, &change_set)
         .await?;
-    let after = Utc::now();
+    let after = precise_now();
     let expires = record_of(&key)
         .await?
         .expires_at
