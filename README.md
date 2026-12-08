@@ -84,8 +84,9 @@ cargo test -p aioverload-shared --locked --features http,objects
 
 - The integration suites boot real Postgres and NATS containers
   (testcontainers / bollard): **Docker must be running**. The workflows,
-  connectors and workitems suites run with `--test-threads=2` (the
-  committed `test_args` in `tools/ci-extras.json`).
+  connectors, workitems, bridge and launcher suites run with
+  `--test-threads=2` (the committed `test_args` in
+  `tools/ci-extras.json`).
 - The sqlx-owning crates carry committed offline caches under `.sqlx/`;
   regenerate from a migrated Postgres with `cargo sqlx prepare` run from
   the crate directory. The launcher and the harness compile their own and
