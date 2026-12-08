@@ -1483,6 +1483,11 @@ async fn an_m2_command_stream_is_extended_at_boot() -> TestResult {
         storage: async_nats::jetstream::stream::StorageType::File,
         retention: async_nats::jetstream::stream::RetentionPolicy::WorkQueue,
         duplicate_window: std::time::Duration::from_millis(100),
+        // an out-of-band tuned setting (the operator's own
+        // `nats stream update`) the deploy-time extension must PRESERVE —
+        // the M3 NIT pin: the boot's stream update rebuilds over the LIVE
+        // config, so only the subjects ever change
+        max_messages: 1234,
         ..Default::default()
     })
     .await?;
@@ -1507,6 +1512,10 @@ async fn an_m2_command_stream_is_extended_at_boot() -> TestResult {
             "workitems.v0.project.*.cmd.>".to_string()
         ],
         "the boot extended the stream subjects additively"
+    );
+    assert_eq!(
+        info.config.max_messages, 1234,
+        "the out-of-band tuning survived the boot's stream update (the M3 NIT)"
     );
     let consumer = stream.consumer_info("workitems-cmd").await?;
     assert_eq!(
@@ -1549,5 +1558,82 @@ async fn an_m2_command_stream_is_extended_at_boot() -> TestResult {
 
     service.kill().await;
     stack.teardown().await;
+    Ok(())
+}
+
+/// P3-10 — the create's take-race (the M3 NIT: a concurrent same-id
+/// create surfaced the primary-key violation as a 500): two CONCURRENT
+/// creates under the same caller-supplied id with different content —
+/// exactly the window between the existence read and the insert. One
+/// create commits; the other answers 409 on whichever branch it lands
+/// (the pre-read's content conflict or the primary-key take-race), so
+/// the race is retry-safe and NEVER an internal 500. Both faces share
+/// the same ops method; the NATS face's sequential conflict is pinned
+/// in P3-1.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_same_id_creates_answer_one_201_one_409_never_a_500() -> TestResult {
+    let wired = wire().await?;
+    let (human_token, _) = wired.stack.create_human("racer", "racer-password").await?;
+    let human = Api::new(&wired.service.base, &human_token);
+
+    // the race: different content, so the loser conflicts on both
+    // branches — the pre-read's content conflict when the winner
+    // committed first, the take-race's primary key when both inserts
+    // were in flight
+    let id = Uuid::now_v7();
+    let alpha = json!({ "id": id, "name": "Alpha", "description": "the racing create" });
+    let beta = json!({ "id": id, "name": "Beta", "description": "the racing create" });
+    let (first, second) = tokio::join!(
+        human.post("/v0/projects", &alpha),
+        human.post("/v0/projects", &beta),
+    );
+    let (first_status, first_body) = first?;
+    let (second_status, second_body) = second?;
+    let mut statuses = [first_status, second_status];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [reqwest::StatusCode::CREATED, reqwest::StatusCode::CONFLICT],
+        "exactly one create commits and exactly one conflicts: {first_body} / {second_body}"
+    );
+
+    // which one won is the race's own; the standing row is the winner's
+    // either way, and the loser's refusal names the rule
+    let (winner_body, refusal_body) = if first_status == reqwest::StatusCode::CREATED {
+        (first_body, second_body)
+    } else {
+        (second_body, first_body)
+    };
+    assert!(
+        refusal_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("already stands"),
+        "the losing create names the taken id: {refusal_body}"
+    );
+    let (status, standing) = human.get(&format!("/v0/projects/{id}")).await?;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(
+        standing["project"]["name"], winner_body["name"],
+        "the standing row is the winner's, never rewritten: {standing}"
+    );
+    assert_eq!(standing["project"]["owner_id"], winner_body["owner_id"]);
+
+    // and the race answered nothing else: replaying the winner's exact
+    // create still answers 200 — the idempotence the ADR promises
+    let (status, replay) = human
+        .post(
+            "/v0/projects",
+            &json!({
+                "id": id,
+                "name": winner_body["name"],
+                "description": "the racing create"
+            }),
+        )
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{replay}");
+    assert_eq!(replay["created_at"], standing["project"]["created_at"]);
+
+    wired.stack.teardown().await;
     Ok(())
 }

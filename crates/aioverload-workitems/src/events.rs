@@ -110,8 +110,8 @@ impl Events {
             .await;
     }
 
-    /// One payload on one lifecycle subject, best effort, correlated by the
-    /// item id.
+    /// One payload on one lifecycle subject, best effort, correlated by
+    /// the project or the item id.
     async fn publish<T: Serialize>(&self, event: &str, payload: &T, correlation: uuid::Uuid) {
         let Some(bus) = &self.bus else {
             return;
