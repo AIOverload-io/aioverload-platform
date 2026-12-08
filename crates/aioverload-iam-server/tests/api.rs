@@ -4223,9 +4223,10 @@ async fn a_delegators_lost_scope_fails_the_command_guards_chain_closed() -> Test
 
 /// The disable critical section (F3, closing the F1+F2 residual window):
 /// two org-admins concurrently cutting each other — the last two — can no
-/// longer both pass the count. One falls, the other is refused as the last
-/// admin standing, the refusal is audited, and exactly one enabled
-/// org-admin remains.
+/// longer both pass the count. One falls; the other is refused — by the
+/// last-admin count when it reaches the critical section, or fail-closed
+/// at the guard when its own disable committed first — the refusal is
+/// audited naming its rule, and exactly one enabled org-admin remains.
 #[tokio::test]
 async fn concurrent_last_admin_cuts_serialize_one_falls_one_refuses() -> TestResult {
     let (api, admin) = start_api().await?;
@@ -4257,24 +4258,37 @@ async fn concurrent_last_admin_cuts_serialize_one_falls_one_refuses() -> TestRes
     let (res_a, res_b) = tokio::join!(admin_cuts_deputy, deputy_cuts_admin);
     let (res_a, res_b) = (res_a?, res_b?);
     let statuses = [res_a.status().as_u16(), res_b.status().as_u16()];
-    let admin_cut_refused = statuses[0] == 409;
     let body_a: Value = res_a.json().await?;
     let body_b: Value = res_b.json().await?;
-    let mut sorted = statuses;
-    sorted.sort();
-    assert_eq!(
-        sorted,
-        [200, 409],
-        "one cut lands, the last-admin refusal answers the other: {body_a} {body_b}"
-    );
-    let refused = if admin_cut_refused { &body_a } else { &body_b };
-    assert!(
-        refused["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("last enabled org-admin"),
-        "the refusal names the rule: {refused}"
-    );
+    // Exactly one cut lands (200) — the lock serializes, so never
+    // 200+200 and never a 500. The loser meets one of the two documented
+    // refusals, depending on where the race catches it: the 409
+    // "last enabled org-admin" when it passed the guard while both
+    // admins were still enabled and entered the critical section after
+    // the winner committed, or the fail-closed 403 "the principal is
+    // disabled" when its own disable committed first and the guard
+    // denies before the last-admin count is ever evaluated.
+    let (refused_status, refused) = match (statuses[0], statuses[1]) {
+        (200, other) if other != 200 => (other, &body_b),
+        (other, 200) if other != 200 => (other, &body_a),
+        _ => {
+            return Err(format!("exactly one cut lands: {statuses:?} {body_a} {body_b}").into());
+        }
+    };
+    let reason = refused["error"].as_str().unwrap_or_default();
+    match refused_status {
+        409 => assert!(
+            reason.contains("last enabled org-admin"),
+            "the 409 names the last-admin rule: {refused}"
+        ),
+        403 => assert!(
+            reason.contains("the principal is disabled"),
+            "the 403 is the fail-closed disabled denial: {refused}"
+        ),
+        other => {
+            return Err(format!("an undocumented refusal answered: {other} {refused}").into());
+        }
+    }
 
     // Whichever way the race went: exactly one enabled org-admin stands.
     let store = store_of(&api).await?;
@@ -4292,11 +4306,17 @@ async fn concurrent_last_admin_cuts_serialize_one_falls_one_refuses() -> TestRes
         "exactly one of the last two admins fell"
     );
 
-    // The refusal is audited as a deny naming the last-admin rule — read
-    // through the SURVIVOR's token: whichever way the race went, the
-    // fallen admin's token dies at its next decision (the disable
-    // freshness path), so only the one who still stands can read the
-    // trail. Deterministic in either lock order.
+    // The refusal is audited as a deny naming ITS rule — the last-admin
+    // count or the fail-closed disabled denial — read through the
+    // SURVIVOR's token: whichever way the race went, the fallen admin's
+    // token dies at its next decision (the disable freshness path), so
+    // only the one who still stands can read the trail. Deterministic in
+    // either lock order.
+    let expected_reason = if refused_status == 409 {
+        "last enabled org-admin"
+    } else {
+        "the principal is disabled"
+    };
     let survivor = if admin_row.disabled { &deputy } else { &admin };
     let page = audit_of_kind(&api, survivor, "deny").await?;
     assert!(
@@ -4307,8 +4327,8 @@ async fn concurrent_last_admin_cuts_serialize_one_falls_one_refuses() -> TestRes
             .any(|entry| entry["action"] == "iam.principal.disable"
                 && entry["reason"]
                     .as_str()
-                    .is_some_and(|reason| reason.contains("last enabled org-admin"))),
-        "the last-admin refusal is on the trail: {page}"
+                    .is_some_and(|reason| reason.contains(expected_reason))),
+        "the refusal is on the trail naming its rule ({expected_reason}): {page}"
     );
     Ok(())
 }
