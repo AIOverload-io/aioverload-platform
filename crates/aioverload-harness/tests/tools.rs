@@ -674,11 +674,20 @@ async fn the_spawned_child_environment_is_scrubbed() -> TestResult<()> {
     );
     // Total scrubbing: the child's environment is exactly the
     // configured vars plus the inherited PATH — nothing else at all.
-    assert_eq!(
-        seen.len(),
-        2,
-        "the child sees only the configured vars and PATH: {:?}",
-        seen_keys()
+    // CPython may add LC_CTYPE after the spawn (its locale coercion on
+    // Unix); no other variable is accepted.
+    let configured_key = CONFIGURED_KEY.to_lowercase();
+    let allowed: std::collections::BTreeSet<&str> = [configured_key.as_str(), "path", "lc_ctype"]
+        .into_iter()
+        .collect();
+    let unexpected: Vec<&str> = seen
+        .keys()
+        .map(String::as_str)
+        .filter(|key| !allowed.contains(key))
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "unexpected child environment keys (only the configured var, PATH and CPython's LC_CTYPE are allowed): {unexpected:?}"
     );
     Ok(())
 }
