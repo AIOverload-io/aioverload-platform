@@ -30,7 +30,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aioverload_launcher::config::{HarnessTransport, SandboxTransport};
-use aioverload_workflows::contracts::StartExecutionRequest;
+use aioverload_workflows::contracts::{ExecutionStatus, StartExecutionRequest};
 use aioverload_workflows::definition::WorkflowDefinition;
 use aioverload_workflows::effects::EffectDeps;
 use aioverload_workflows::engine::{Engine, EngineConfig};
@@ -257,7 +257,7 @@ async fn workflow_agent_step_drives_a_real_launcher_run() -> TestResult {
         .await
         .map_err(|e| e.to_string())?;
     for _ in 0..300 {
-        if view.status == "success" {
+        if view.status == ExecutionStatus::Completed {
             break;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -267,7 +267,7 @@ async fn workflow_agent_step_drives_a_real_launcher_run() -> TestResult {
             .await
             .map_err(|e| e.to_string())?;
     }
-    if view.status != "success" {
+    if view.status != ExecutionStatus::Completed {
         let run = stack.store.run(step_execution_id).await?;
         eprintln!("DEBUG run: {:?}", run.map(|r| (r.status, r.error)));
         let dbos_error: Option<(Option<String>,)> =
@@ -280,7 +280,11 @@ async fn workflow_agent_step_drives_a_real_launcher_run() -> TestResult {
         let steps = workflows.ops.execution_detail(&execution_id).await;
         eprintln!("DEBUG detail: {:?}", steps.map(|d| d.steps));
     }
-    assert_eq!(view.status, "success", "the execution completed: {view:?}");
+    assert_eq!(
+        view.status,
+        ExecutionStatus::Completed,
+        "the execution completed: {view:?}"
+    );
     let outcome = view.outcome.expect("the execution finished");
     assert_eq!(
         outcome.status,
@@ -422,7 +426,7 @@ async fn a_completion_missed_while_down_is_reconciled() -> TestResult {
         .await
         .map_err(|e| e.to_string())?;
     for _ in 0..300 {
-        if view.status == "success" {
+        if view.status == ExecutionStatus::Completed {
             break;
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -433,7 +437,8 @@ async fn a_completion_missed_while_down_is_reconciled() -> TestResult {
             .map_err(|e| e.to_string())?;
     }
     assert_eq!(
-        view.status, "success",
+        view.status,
+        ExecutionStatus::Completed,
         "the recovered execution completed: {view:?}"
     );
     let outcome = view.outcome.expect("the execution finished");

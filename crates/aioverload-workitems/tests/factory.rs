@@ -275,21 +275,13 @@ async fn wait_item(reporter: &Api, story_id: &str, want: &str) -> TestResult<Val
     }
 }
 
-/// The effective status of an execution view: the engine status, except
-/// that a `success` engine status yields the business outcome's terminal
-/// status (`error` for a failed/rejected outcome, `timed_out` for a
-/// timed-out one) — the same reading the reconciler performs.
+/// The effective status of an execution view: the PUBLIC status word (F5) —
+/// terminal `completed`/`failed`/`rejected`/`timed_out`/`cancelled`,
+/// non-terminal `running`. The outcome-aware reading this helper used to
+/// perform moved into the workflows service's own mapping, so the view's
+/// `status` is the one word the reconciler parses.
 fn effective_status(view: &Value) -> Option<String> {
-    let engine = view["status"].as_str()?;
-    if engine != "success" {
-        return Some(engine.to_string());
-    }
-    match view["outcome"]["status"].as_str() {
-        Some("completed") => Some("success".to_string()),
-        Some("timed_out") => Some("timed_out".to_string()),
-        Some("failed") | Some("rejected") => Some("error".to_string()),
-        _ => None,
-    }
+    view["status"].as_str().map(str::to_string)
 }
 
 /// Polls the authoritative execution read until the EFFECTIVE status
@@ -1487,7 +1479,7 @@ async fn f8_an_executed_but_errd_cancel_is_redriven_with_a_fresh_envelope() -> T
     let admin = wired.workflows_admin();
     let (_, view) = admin.get(&format!("/v0/executions/{execution_id}")).await?;
     assert_eq!(
-        view["status"], "pending",
+        view["status"], "running",
         "the Err'd cancel never touched the execution"
     );
 
@@ -1737,7 +1729,7 @@ async fn f9_collect_failures_fail_the_run() -> TestResult {
         .expect("the execution id")
         .parse()?;
     let run_id = implement_run_id(execution_id);
-    wait_execution(&admin, &execution_id.to_string(), "error").await?;
+    wait_execution(&admin, &execution_id.to_string(), "failed").await?;
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -1792,7 +1784,7 @@ async fn f9_collect_failures_fail_the_run() -> TestResult {
         .as_str()
         .expect("the execution id")
         .parse()?;
-    wait_execution(&admin, &execution2.to_string(), "error").await?;
+    wait_execution(&admin, &execution2.to_string(), "failed").await?;
     let detail = wait_item(&fixture2.reporter, &story2_id, "in_review").await?;
     let activity = detail["activity"].as_array().expect("activity");
     assert!(
@@ -1876,7 +1868,7 @@ async fn f9_publish_validation_failures_fail_the_execution() -> TestResult {
     .await?;
     assert_eq!(artifacts.0, 1, "the collect recorded the artifact");
     // the publish refused: the execution errors, the story returns
-    wait_execution(&admin, &execution_id.to_string(), "error").await?;
+    wait_execution(&admin, &execution_id.to_string(), "failed").await?;
     let detail = wait_item(&fixture.reporter, &story_id, "in_review").await?;
     let activity = detail["activity"].as_array().expect("activity");
     assert!(
@@ -1906,7 +1898,7 @@ async fn f9_publish_validation_failures_fail_the_execution() -> TestResult {
         .as_str()
         .expect("the execution id")
         .parse()?;
-    wait_execution(&admin, &execution2.to_string(), "error").await?;
+    wait_execution(&admin, &execution2.to_string(), "failed").await?;
     let detail = wait_item(&fixture2.reporter, &story2_id, "in_review").await?;
     let activity = detail["activity"].as_array().expect("activity");
     assert!(
@@ -2023,7 +2015,7 @@ async fn f10_snapshot_integrity() -> TestResult {
             .await?;
     }
     wired.factory.resume_launcher_commands().await?;
-    wait_execution(&admin, &execution_id.to_string(), "error").await?;
+    wait_execution(&admin, &execution_id.to_string(), "failed").await?;
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -2094,7 +2086,7 @@ async fn f10_snapshot_integrity() -> TestResult {
         .as_str()
         .expect("the execution id")
         .parse()?;
-    wait_execution(&admin, &execution2.to_string(), "error").await?;
+    wait_execution(&admin, &execution2.to_string(), "failed").await?;
     let detail = wait_item(&fixture2.reporter, &story2_id, "in_review").await?;
     let activity = detail["activity"].as_array().expect("activity");
     assert!(
@@ -2127,7 +2119,7 @@ async fn f10_snapshot_integrity() -> TestResult {
         .as_str()
         .expect("the execution id")
         .parse()?;
-    wait_execution(&admin, &execution3.to_string(), "error").await?;
+    wait_execution(&admin, &execution3.to_string(), "failed").await?;
     let detail = wait_item(&fixture3.reporter, &story3_id, "in_review").await?;
     let activity = detail["activity"].as_array().expect("activity");
     assert!(
@@ -2165,7 +2157,7 @@ async fn f10_snapshot_integrity() -> TestResult {
         .as_str()
         .expect("the execution id")
         .parse()?;
-    wait_execution(&admin, &execution4.to_string(), "error").await?;
+    wait_execution(&admin, &execution4.to_string(), "failed").await?;
     let detail = wait_item(&fixture4.reporter, &story4_id, "in_review").await?;
     let activity = detail["activity"].as_array().expect("activity");
     assert!(

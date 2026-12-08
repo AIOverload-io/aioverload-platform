@@ -27,6 +27,17 @@ the pinned JSON definitions; every engine touch is behind it and the
 `src/engine.rs` read facade, and no engine type appears in the public
 contracts.
 
+The execution views expose a **public status vocabulary, never an engine
+token**: terminal `completed`/`failed`/`rejected`/`timed_out`/`cancelled`,
+non-terminal `running` (every live engine state — queued, claimed, waiting,
+sleeping — is the one word: the public face answers only "is it over, and
+how"; the engine's raw token stays in the technical `engine_status` field).
+A `workflows.v0.execution.completed` terminal fact is published for every
+terminal execution — naturally finished ones from the interpreter's last
+journaled step, engine-cancelled ones from the cancel handler (best-effort,
+deterministic `cancel_event_id`; the authoritative `GET /v0/executions/{id}`
+remains the truth).
+
 ## The seven step kinds (ADR-0018 §2)
 
 `agent` (a launcher Run through the launcher run face), `action` (a

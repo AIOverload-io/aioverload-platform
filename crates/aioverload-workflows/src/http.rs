@@ -232,7 +232,7 @@ async fn start_execution(
     Ok((status, Json(started)))
 }
 
-/// Lists executions (the projection, enriched with the engine status).
+/// Lists executions (the projection, enriched with the public status).
 #[utoipa::path(
     get,
     path = "/v0/executions",
@@ -258,8 +258,9 @@ async fn list_executions(
     Ok(Json(views))
 }
 
-/// Reads one execution: the projection plus the engine's authoritative
-/// status and outcome.
+/// Reads one execution: the projection plus the public status (the
+/// engine's authoritative state, mapped onto the public vocabulary) and,
+/// when finished, the outcome.
 #[utoipa::path(
     get,
     path = "/v0/executions/{id}",

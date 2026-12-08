@@ -5,12 +5,12 @@
 //! - `in_progress`: a missing analysis start is re-driven with the *same*
 //!   envelope (the workflows journal dedups it), and a terminal execution
 //!   is read back through the authoritative `GET /v0/executions/{id}`,
-//!   mapping `Failed`/`TimedOut`/`Cancelled` to `ready` + an error
-//!   activity row. `Completed` implies the proposal already landed through
-//!   the action effect, so no other mapping exists.
+//!   mapping `failed`/`rejected`/`timed_out`/`cancelled` to `ready` + an
+//!   error activity row. `completed` implies the proposal already landed
+//!   through the action effect, so no other mapping exists.
 //! - `implementing`: the same tri-state read on the implementation
-//!   execution — `error`/`cancelled` map to `in_review` + an error
-//!   activity row (the approved proposal still stands); `NotFound`
+//!   execution — `failed`/`rejected`/`cancelled` map to `in_review` + an
+//!   error activity row (the approved proposal still stands); `NotFound`
 //!   re-drives the recorded start with the attempt row's persisted input
 //!   (the same JSON value, re-read from its JSONB column — never a
 //!   reconstruction from the mutable item row); `Unreachable` waits; a
@@ -25,6 +25,13 @@
 //!   settles (`cancel_settled_at`, first-writer-wins, one `cancel_settled`
 //!   row) and leaves the sweep for good. A start is never re-driven; a
 //!   transport-unknown or Err'd drive never settles.
+//!
+//! The status words read here are the workflows service's PUBLIC
+//! vocabulary (F5): terminal `completed`/`failed`/`rejected`/`timed_out`/
+//! `cancelled`, non-terminal `running`. The outcome-aware reading this
+//! reconciler used to perform (an engine `success` yielding the business
+//! outcome's word) moved INTO that vocabulary — the view maps it, so this
+//! reader parses one public word and never an engine token.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,19 +68,18 @@ impl ExecutionReader {
         }
     }
 
-    /// Reads the execution's effective status as a tri-state: `Found` with
-    /// the status, `NotFound` when workflows answers 404 (the execution does
+    /// Reads the execution's public status as a tri-state: `Found` with the
+    /// status word, `NotFound` when workflows answers 404 (the execution does
     /// not exist), `Unreachable` when workflows cannot answer (a transport
     /// error or a non-404 failure) — the sweep must wait rather than
     /// mistake an outage for a missing execution.
     ///
-    /// The effective status accounts for the business outcome: the engine's
-    /// own status is `success` whenever the interpreter ran to its end —
-    /// including a business-FAILED execution, whose failure only the
-    /// recorded outcome carries (`outcome.status`). A `success` engine
-    /// status with a `failed`/`timed_out`/`rejected` outcome is therefore
-    /// surfaced as `error`/`timed_out` — never as a success the sweep would
-    /// leave alone.
+    /// The word is the workflows service's public status (F5): terminal
+    /// `completed`/`failed`/`rejected`/`timed_out`/`cancelled`, non-terminal
+    /// `running`. It is already outcome-aware — a business-failed execution
+    /// reads `failed`, never a success the sweep would leave alone (the
+    /// engine's raw token stays in the view's `engine_status`, a technical
+    /// field this reconciler never branches on).
     pub async fn status(&self, execution_id: Uuid) -> ExecutionRead {
         let response = self
             .http
@@ -105,22 +111,11 @@ impl ExecutionReader {
             Ok(body) => body,
             Err(_) => return ExecutionRead::Unreachable,
         };
-        let Some(engine_status) = body["status"].as_str() else {
-            return ExecutionRead::Unreachable;
-        };
-        if engine_status != "success" {
-            return ExecutionRead::Found(engine_status.to_string());
-        }
-        // the engine completed: the business outcome decides — a failed,
-        // timed-out or rejected outcome is a terminal failure, never a
-        // success the sweep would leave alone
-        match body["outcome"]["status"].as_str() {
-            Some("completed") => ExecutionRead::Found("success".to_string()),
-            Some("timed_out") => ExecutionRead::Found("timed_out".to_string()),
-            Some("failed") | Some("rejected") => ExecutionRead::Found("error".to_string()),
-            // a success engine status with an unreadable outcome is not
-            // proof of anything: wait for the next sweep
-            _ => ExecutionRead::Unreachable,
+        match body["status"].as_str() {
+            Some(status) => ExecutionRead::Found(status.to_string()),
+            // a body without a status word is not proof of anything: wait
+            // for the next sweep
+            None => ExecutionRead::Unreachable,
         }
     }
 }
@@ -129,7 +124,7 @@ impl ExecutionReader {
 /// [`ExecutionReader::status`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionRead {
-    /// The execution exists, with its engine status.
+    /// The execution exists, with its public status word (F5).
     Found(String),
     /// The execution is unknown to workflows (404).
     NotFound,
@@ -222,7 +217,10 @@ impl Reconciler {
             return Ok(());
         };
         match self.executions.status(execution_id).await {
-            ExecutionRead::Found(status) if status == "error" => {
+            ExecutionRead::Found(status) if status == "failed" || status == "rejected" => {
+                // a failed or rejected execution is a terminal failure of
+                // the analysis (F5's public words; the old reader folded
+                // both into one `error` word)
                 self.ops
                     .reconcile_terminal(id, "Failed")
                     .await
@@ -241,8 +239,8 @@ impl Reconciler {
                     .map_err(|e| e.to_string())?;
             }
             ExecutionRead::Found(_) => {
-                // success (the proposal landed through the action effect) or
-                // still running: nothing to heal
+                // completed (the proposal landed through the action effect)
+                // or still running: nothing to heal
             }
             ExecutionRead::NotFound => {
                 // the item transaction committed with these ids but the start
@@ -292,7 +290,7 @@ impl Reconciler {
             return Ok(());
         };
         match self.executions.status(execution_id).await {
-            ExecutionRead::Found(status) if status == "error" => {
+            ExecutionRead::Found(status) if status == "failed" || status == "rejected" => {
                 self.ops
                     .reconcile_implementation_terminal(id, "Failed")
                     .await
@@ -311,7 +309,7 @@ impl Reconciler {
                     .map_err(|e| e.to_string())?;
             }
             ExecutionRead::Found(_) => {
-                // success implies the record-implementation effect landed
+                // completed implies the record-implementation effect landed
                 // (the Story is already pr_review or beyond) or the
                 // execution still runs: nothing to heal
             }
@@ -369,11 +367,13 @@ impl Reconciler {
         let mut settled = true;
         for execution_id in &execution_ids {
             match self.executions.status(*execution_id).await {
+                // F5's terminal vocabulary — every public terminal word
+                // settles the chain (a `running` execution does not)
                 ExecutionRead::Found(status)
-                    if status == "success"
-                        || status == "error"
-                        || status == "timed_out"
-                        || status == "cancelled" =>
+                    if matches!(
+                        status.as_str(),
+                        "completed" | "failed" | "rejected" | "timed_out" | "cancelled"
+                    ) =>
                 {
                     // terminal: this chain is done
                 }

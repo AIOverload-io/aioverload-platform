@@ -656,20 +656,13 @@ async fn wait_item(reporter: &Api, story_id: &str, want: &str) -> TestResult<Val
     }
 }
 
-/// The effective status of an execution view: the engine status, except
-/// that a `success` engine status yields the business outcome's terminal
-/// status — the same reading the reconciler performs (factory.rs's shape).
+/// The effective status of an execution view: the PUBLIC status word (F5) —
+/// terminal `completed`/`failed`/`rejected`/`timed_out`/`cancelled`,
+/// non-terminal `running`. The outcome-aware reading this helper used to
+/// perform (factory.rs's shape) moved into the workflows service's own
+/// mapping, so the view's `status` is the one word the reconciler parses.
 fn effective_status(view: &Value) -> Option<String> {
-    let engine = view["status"].as_str()?;
-    if engine != "success" {
-        return Some(engine.to_string());
-    }
-    match view["outcome"]["status"].as_str() {
-        Some("completed") => Some("success".to_string()),
-        Some("timed_out") => Some("timed_out".to_string()),
-        Some("failed") | Some("rejected") => Some("error".to_string()),
-        _ => None,
-    }
+    view["status"].as_str().map(str::to_string)
 }
 
 /// Polls the authoritative execution read until the EFFECTIVE status
@@ -868,7 +861,7 @@ async fn a_member_removed_mid_execution_gates_only_the_future() -> TestResult {
     // the removal)
     wired.model.release();
     let workflows_admin = Api::new(&wired.workflows.base, &wired.stack.admin.token);
-    wait_execution(&workflows_admin, &analysis_execution, "success").await?;
+    wait_execution(&workflows_admin, &analysis_execution, "completed").await?;
     let in_review = wait_item(&member, &story_id, "in_review").await?;
     let activity = in_review["activity"].as_array().expect("activity");
     let kinds = activity

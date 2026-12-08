@@ -17,6 +17,9 @@ const NS_ENVELOPE: Uuid = Uuid::from_u128(0x2b3c4d5e_6f70_6b7c_9dae_bbccddeeff00
 const NS_OUTCOME: Uuid = Uuid::from_u128(0x3c4d5e6f_7081_7c8d_aebf_ccddeeff0011);
 /// Namespace for launcher run-stop command ids: v5 over the run id.
 const NS_RUN_STOP: Uuid = Uuid::from_u128(0x4d5e6f70_8192_4d9e_8fa0_b0c1d2e3f405);
+/// Namespace for the cancel path's terminal event ids: v5 over the
+/// execution id.
+const NS_CANCEL_EVENT: Uuid = Uuid::from_u128(0x5e6f7081_92a3_4e8f_90a1_b1c2d3e4f506);
 
 /// The step-execution id of `step_id` inside `execution_id` — stable across
 /// engine retries and recovery replays of the same step.
@@ -47,6 +50,15 @@ pub fn outcome_event_id(step_execution_id: Uuid) -> Uuid {
 #[must_use]
 pub fn completion_event_id(execution_id: &str) -> Uuid {
     Uuid::new_v5(&NS_OUTCOME, format!("{execution_id}/completed").as_bytes())
+}
+
+/// The cancel path's terminal event id of an execution (F6) — deterministic,
+/// so a re-driven cancel re-publishes the SAME envelope, which subscribers
+/// deduplicate by id; distinct from the natural completion's id, so the two
+/// terminal facts of one execution can never collide.
+#[must_use]
+pub fn cancel_event_id(execution_id: &str) -> Uuid {
+    Uuid::new_v5(&NS_CANCEL_EVENT, execution_id.as_bytes())
 }
 
 /// The launcher run-stop command id of one run (ADR-0026 §7) — the
@@ -80,5 +92,13 @@ mod tests {
         assert_eq!(run_stop_command_id(a), run_stop_command_id(a));
         assert_ne!(run_stop_command_id(a), envelope_id(a));
         assert_ne!(run_stop_command_id(a), a);
+        // the cancel-path terminal event id is its own derivation, stable
+        // per execution and distinct from every other id family
+        let cancel = cancel_event_id("exec-1");
+        assert_eq!(cancel, cancel_event_id("exec-1"));
+        assert_ne!(cancel, cancel_event_id("exec-2"));
+        assert_ne!(cancel, completion_event_id("exec-1"));
+        assert_ne!(cancel, step_execution_id("exec-1", "cancel"));
+        assert_ne!(cancel, envelope_id(a));
     }
 }

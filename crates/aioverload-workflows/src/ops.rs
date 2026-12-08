@@ -298,9 +298,29 @@ impl Ops {
     /// engine never reaches the launcher, stops every run the execution's
     /// agent steps derived (ADR-0026 §7).
     ///
+    /// The cancel is also a terminal fact (F6): when the engine's record
+    /// reads back `cancelled`, the handler publishes
+    /// `workflows.v0.execution.completed` with `status = cancelled` under
+    /// the deterministic `cancel_event_id`. The engine's `cancel_all` on an
+    /// execution that already reached a terminal state is a successful
+    /// no-op, so the record is re-read after the cancel and the fact goes
+    /// out only on a raw `cancelled` status: an execution that completed or
+    /// failed on its own publishes nothing here (its own outcome event is
+    /// already the truth), while a real cancel — or its re-drive — reads
+    /// back `cancelled` and (re-)publishes the SAME deterministic envelope,
+    /// which subscribers deduplicate. Best-effort, like every lifecycle
+    /// event — the interpreter's journaled `emit:outcome` step cannot run
+    /// for an interrupted body (a `dbos::step` exists only inside a live
+    /// workflow), so the handler-side publish is the only place the fact
+    /// can come from; a crash between the engine's committed cancel and the
+    /// publish loses the event, and the authoritative
+    /// `GET /v0/executions/{id}` remains the truth (the reconciler heals
+    /// on it, never on this event).
+    ///
     /// # Errors
     ///
-    /// Unknown execution or engine failures.
+    /// Unknown execution, engine failures, or a failed re-read of the
+    /// engine's record after the cancel.
     pub async fn cancel_execution(&self, execution_id: &str) -> Result<(), OpError> {
         self.require_execution(execution_id).await?;
         self.engine.cancel(execution_id).await.map_err(internal)?;
@@ -309,7 +329,57 @@ impl Ops {
         // at the launcher, and a lost one leaves the run to its natural
         // finish or to the launcher's next boot reconciler
         self.stop_agent_runs(execution_id).await;
+        // `cancel_all` on an already-terminal execution is a successful
+        // no-op, so the terminal fact is gated on the re-read record: only
+        // a raw `cancelled` status earns the publish — a real cancel or its
+        // re-drive re-publishes the SAME deterministic envelope, which
+        // subscribers deduplicate; a naturally completed or failed
+        // execution publishes nothing contradictory
+        let record = self
+            .engine
+            .execution(execution_id)
+            .await
+            .map_err(internal)?;
+        if record
+            .as_ref()
+            .is_some_and(|record| record.status == "cancelled")
+        {
+            self.publish_cancelled(execution_id).await;
+        }
         Ok(())
+    }
+
+    /// Publishes the cancel path's terminal fact (F6): best-effort, with the
+    /// correlation chain of the execution's projection row. Called only once
+    /// the engine's re-read record shows the raw `cancelled` status.
+    async fn publish_cancelled(&self, execution_id: &str) {
+        let row = match self.store.get_execution(execution_id).await {
+            Ok(Some(row)) => row,
+            Ok(None) => {
+                tracing::warn!(
+                    %execution_id,
+                    "the cancelled execution's projection row vanished; its terminal event is skipped"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    %execution_id,
+                    "the cancelled execution's projection row could not be read; its terminal event is skipped"
+                );
+                return;
+            }
+        };
+        self.events
+            .cancelled(&crate::contracts::ExecutionCompleted {
+                execution_id: execution_id.to_string(),
+                status: crate::contracts::OutcomeStatus::Cancelled,
+                error: None,
+                correlation_id: row.correlation_id,
+                causation_id: row.causation_id,
+            })
+            .await;
     }
 
     /// Publishes `launcher.v0.run.<run_id>.cmd.stop` for every agent step
@@ -442,7 +512,8 @@ impl Ops {
                 job_id: row.job_id,
                 correlation_id: child_engine.correlation_id,
                 causation_id: child_engine.causation_id,
-                status: child_engine.status.clone(),
+                status: engine::public_status(&child_engine),
+                engine_status: Some(child_engine.status.clone()),
                 outcome: child_engine.outcome.clone(),
                 created_at: child_engine.created_at,
             })
@@ -577,7 +648,7 @@ impl Ops {
         Ok(())
     }
 
-    /// Lists executions (the projection, enriched with the engine status).
+    /// Lists executions (the projection, enriched with the public status).
     ///
     /// # Errors
     ///

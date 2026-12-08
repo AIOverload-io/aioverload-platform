@@ -7,6 +7,7 @@
 
 mod support;
 
+use futures::StreamExt;
 use serde_json::{Value, json};
 use support::*;
 use uuid::Uuid;
@@ -64,7 +65,7 @@ async fn smoke_action_roundtrip() -> TestResult {
         None,
     )
     .await?;
-    let view = wait_status(&wired.admin, &execution_id, "success").await?;
+    let view = wait_status(&wired.admin, &execution_id, "completed").await?;
     assert_eq!(view["outcome"]["status"], "completed");
     let seid = aioverload_workflows::ids::step_execution_id(&execution_id, "effect");
     assert_eq!(wired.stack.connector.effect_runs(seid).await?, 1);
@@ -116,7 +117,7 @@ async fn kill_mid_step_resumes_without_reexecution() -> TestResult {
     // re-publishes the SAME envelope id, and the double's journal replays it
     let service = ServiceProc::spawn(&wired.stack, &wired.service_token).await?;
     let admin = Api::new(&service.base, &wired.stack.admin_token);
-    let view = wait_status(&admin, &execution_id, "success").await?;
+    let view = wait_status(&admin, &execution_id, "completed").await?;
     assert_eq!(view["outcome"]["status"], "completed");
     assert_eq!(
         wired.stack.connector.effect_runs(seid).await?,
@@ -166,7 +167,7 @@ async fn engine_retry_is_deduplicated_by_the_journal() -> TestResult {
     }
     tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
     wired.stack.connector.control.release();
-    let view = wait_status(&wired.admin, &execution_id, "success").await?;
+    let view = wait_status(&wired.admin, &execution_id, "completed").await?;
     assert_eq!(view["outcome"]["status"], "completed");
     assert_eq!(
         wired.stack.connector.effect_runs(seid).await?,
@@ -249,7 +250,7 @@ async fn approval_denial_kill_then_one_effective_approval() -> TestResult {
         )
         .await?;
     assert_eq!(receipt["decided_by"], alice_id.to_string());
-    let view = wait_status(&admin, &execution_id, "success").await?;
+    let view = wait_status(&admin, &execution_id, "completed").await?;
     assert_eq!(view["outcome"]["status"], "completed");
     assert_eq!(
         view["outcome"]["context"]["steps"]["gate"]["status"],
@@ -314,7 +315,7 @@ async fn kill_mid_timer_resumes_at_the_original_wake_time() -> TestResult {
     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
     let service = ServiceProc::spawn(&wired.stack, &wired.service_token).await?;
     let admin = Api::new(&service.base, &wired.stack.admin_token);
-    wait_status(&admin, &execution_id, "success").await?;
+    wait_status(&admin, &execution_id, "completed").await?;
     let elapsed = started.elapsed();
     assert_eq!(
         wired.stack.connector.effect_runs(mark_start).await?,
@@ -417,7 +418,7 @@ async fn cancellation_reaches_parallel_children() -> TestResult {
             .get(&format!("/v0/executions/{execution_id}/steps"))
             .await?;
         let children = detail["children"].as_array().cloned().unwrap_or_default();
-        if children.len() == 2 && children.iter().all(|child| child["status"] == "pending") {
+        if children.len() == 2 && children.iter().all(|child| child["status"] == "running") {
             break;
         }
         attempt += 1;
@@ -448,6 +449,164 @@ async fn cancellation_reaches_parallel_children() -> TestResult {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     println!("CANCEL OK: {execution_id}");
+    Ok(())
+}
+
+/// F6 — the cancellation terminal fact: an engine-cancelled execution
+/// publishes `workflows.v0.execution.completed` with `status=cancelled`
+/// under the deterministic `cancel_event_id` (the same subject and payload
+/// shape as a natural completion), so a subscriber sees a terminal fact for
+/// every cancelled execution.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancellation_publishes_the_terminal_fact() -> TestResult {
+    let wired = wire().await?;
+    // the subscription precedes the cancel: the fact is core NATS,
+    // fire-and-forget — exactly what a real subscriber sees
+    let filter =
+        aioverload_events::subject::SubjectFilter::new("workflows.v0.execution.completed")?;
+    let mut facts = wired
+        .stack
+        .bus
+        .subscribe::<aioverload_workflows::contracts::ExecutionCompleted>(&filter)
+        .await?;
+    publish_definition(
+        &wired.admin,
+        &def(json!({
+            "name": "fact-watch", "version": 1,
+            "steps": [
+                { "id": "wait-forever", "kind": "wait", "timeout_secs": 3600,
+                  "wait": { "type": "event", "topic": "never" } }
+            ]
+        })),
+    )
+    .await?;
+    let execution_id = Uuid::now_v7().to_string();
+    start_execution(
+        &wired.admin,
+        "fact-watch",
+        1,
+        Some(&execution_id),
+        json!({}),
+        None,
+    )
+    .await?;
+    wired
+        .admin
+        .post(&format!("/v0/executions/{execution_id}/cancel"), &json!({}))
+        .await?;
+    wait_status(&wired.admin, &execution_id, "cancelled").await?;
+
+    // the terminal fact arrives — bounded, so a lost publish fails honestly
+    let fact = tokio::time::timeout(std::time::Duration::from_secs(10), facts.next())
+        .await
+        .map_err(|_| "the cancelled execution published no terminal fact")?
+        .ok_or("the lifecycle subscription ended")?
+        .map_err(|e| format!("the terminal fact did not parse: {e}"))?;
+    assert_eq!(
+        fact.envelope.id,
+        aioverload_workflows::ids::cancel_event_id(&execution_id),
+        "the cancel's terminal fact carries its deterministic id"
+    );
+    assert_eq!(fact.envelope.payload.execution_id, execution_id);
+    assert_eq!(
+        fact.envelope.payload.status,
+        aioverload_workflows::contracts::OutcomeStatus::Cancelled,
+        "the terminal fact's status is cancelled"
+    );
+    assert_eq!(fact.envelope.payload.error, None);
+
+    // a re-driven cancel of the really-cancelled execution re-publishes the
+    // SAME deterministic envelope: the engine's record still reads
+    // `cancelled`, so the fact goes out again under the same id, which
+    // subscribers deduplicate by
+    wired
+        .admin
+        .post(&format!("/v0/executions/{execution_id}/cancel"), &json!({}))
+        .await?;
+    let refact = tokio::time::timeout(std::time::Duration::from_secs(10), facts.next())
+        .await
+        .map_err(|_| "the re-driven cancel republished no terminal fact")?
+        .ok_or("the lifecycle subscription ended")?
+        .map_err(|e| format!("the republished terminal fact did not parse: {e}"))?;
+    assert_eq!(
+        refact.envelope.id,
+        aioverload_workflows::ids::cancel_event_id(&execution_id),
+        "the re-driven cancel republishes the SAME deterministic id"
+    );
+    assert_eq!(
+        refact.envelope.payload.status,
+        aioverload_workflows::contracts::OutcomeStatus::Cancelled,
+        "the republished terminal fact's status is cancelled"
+    );
+    println!("CANCEL FACT OK: {execution_id}");
+    Ok(())
+}
+
+/// B1 — a cancel after a natural completion publishes NO contradictory
+/// terminal fact: the engine's `cancel_all` on an already-terminal
+/// execution is a successful no-op, so the handler re-reads the engine's
+/// record, sees `success` rather than `cancelled`, and publishes nothing;
+/// the authoritative GET stays `completed`.
+#[tokio::test(flavor = "multi_thread")]
+async fn cancel_after_natural_completion_publishes_no_contradictory_fact() -> TestResult {
+    let wired = wire().await?;
+    // the subscription precedes every effect: the natural completion fact —
+    // and any contradictory cancel fact — lands on this stream
+    let filter =
+        aioverload_events::subject::SubjectFilter::new("workflows.v0.execution.completed")?;
+    let mut facts = wired
+        .stack
+        .bus
+        .subscribe::<aioverload_workflows::contracts::ExecutionCompleted>(&filter)
+        .await?;
+    publish_definition(&wired.admin, &def(single_action("natural"))).await?;
+    let execution_id = Uuid::now_v7().to_string();
+    start_execution(
+        &wired.admin,
+        "natural",
+        1,
+        Some(&execution_id),
+        json!({}),
+        None,
+    )
+    .await?;
+
+    // the natural terminal fact arrives first
+    let fact = tokio::time::timeout(std::time::Duration::from_secs(30), facts.next())
+        .await
+        .map_err(|_| "the naturally completed execution published no terminal fact")?
+        .ok_or("the lifecycle subscription ended")?
+        .map_err(|e| format!("the terminal fact did not parse: {e}"))?;
+    assert_eq!(fact.envelope.payload.execution_id, execution_id);
+    assert_eq!(
+        fact.envelope.payload.status,
+        aioverload_workflows::contracts::OutcomeStatus::Completed,
+        "the natural terminal fact's status is completed"
+    );
+    wait_status(&wired.admin, &execution_id, "completed").await?;
+
+    // a cancel on the finished execution succeeds — the engine's no-op —
+    // and the handler has awaited its (skipped) publish before answering,
+    // so a bounded read after the response is a fair absence proof
+    wired
+        .admin
+        .post(&format!("/v0/executions/{execution_id}/cancel"), &json!({}))
+        .await?;
+    match tokio::time::timeout(std::time::Duration::from_secs(2), facts.next()).await {
+        Err(_elapsed) => {}
+        Ok(Some(Ok(_))) => {
+            return Err(
+                "a cancel after a natural completion published a contradictory terminal fact"
+                    .into(),
+            );
+        }
+        Ok(Some(Err(e))) => return Err(format!("the lifecycle subscription errored: {e}").into()),
+        Ok(None) => return Err("the lifecycle subscription ended".into()),
+    }
+    // the authoritative read stays completed
+    let view = wait_status(&wired.admin, &execution_id, "completed").await?;
+    assert_eq!(view["outcome"]["status"], "completed");
+    println!("CANCEL-AFTER-COMPLETION OK: {execution_id}");
     Ok(())
 }
 
@@ -516,7 +675,7 @@ async fn two_definition_versions_coexist() -> TestResult {
     let service = ServiceProc::spawn(&wired.stack, &wired.service_token).await?;
     let admin = Api::new(&service.base, &wired.stack.admin_token);
     publish_definition(&admin, &def(v2)).await?;
-    wait_status(&admin, &exec_a, "success").await?;
+    wait_status(&admin, &exec_a, "completed").await?;
     let notify_a = wired
         .stack
         .connector
@@ -553,7 +712,7 @@ async fn two_definition_versions_coexist() -> TestResult {
         None,
     )
     .await?;
-    wait_status(&admin, &exec_b, "success").await?;
+    wait_status(&admin, &exec_b, "completed").await?;
     let notify_b = wired
         .stack
         .connector
@@ -639,7 +798,7 @@ async fn parallel_subworkflow_and_the_agent_wire_contract() -> TestResult {
             &json!({ "topic": "ci-finished", "payload": { "ci": "green" } }),
         )
         .await?;
-    let view = wait_status(&wired.admin, &execution_id, "success").await?;
+    let view = wait_status(&wired.admin, &execution_id, "completed").await?;
     assert_eq!(
         view["outcome"]["status"], "completed",
         "the execution failed: {}",
@@ -714,7 +873,7 @@ async fn external_event_timeout_is_terminal() -> TestResult {
         None,
     )
     .await?;
-    let view = wait_status(&wired.admin, &execution_id, "success").await?;
+    let view = wait_status(&wired.admin, &execution_id, "timed_out").await?;
     assert_eq!(
         view["outcome"]["status"], "timed_out",
         "the wait timed out into an explicit terminal state"

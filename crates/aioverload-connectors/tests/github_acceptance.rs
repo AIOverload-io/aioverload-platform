@@ -241,7 +241,7 @@ async fn duplicate_delivery_replays() -> TestResult {
     .await?;
     assert_eq!(status, reqwest::StatusCode::ACCEPTED);
     let admin = Api::new(&wired.workflows.base, &wired.stack.admin_token);
-    wait_status(&admin, &execution_of("dup-1").to_string(), "success").await?;
+    wait_status(&admin, &execution_of("dup-1").to_string(), "completed").await?;
 
     let (status, _) = github_sim::deliver(
         &wired.connector.base,
@@ -300,7 +300,7 @@ async fn incomplete_redelivery_redrives_start() -> TestResult {
         "the redelivery re-drives"
     );
     let admin = Api::new(&wired.workflows.base, &wired.stack.admin_token);
-    wait_status(&admin, &execution_of("inc-1").to_string(), "success").await?;
+    wait_status(&admin, &execution_of("inc-1").to_string(), "completed").await?;
     let row: Option<(String,)> =
         sqlx::query_as("SELECT status FROM webhook_deliveries WHERE delivery_id = 'inc-1'")
             .fetch_optional(&wired.stack.connectors_pool)
@@ -366,7 +366,7 @@ async fn engine_retry_after_comment_no_duplicate() -> TestResult {
     }
     tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
     wired.sim.release();
-    wait_status(&admin, &execution_id.to_string(), "success").await?;
+    wait_status(&admin, &execution_id.to_string(), "completed").await?;
     let posts = wired
         .sim
         .state
@@ -451,7 +451,7 @@ async fn crash_after_post_adopts_marker() -> TestResult {
     )
     .await?;
     wired.connector = connector;
-    let view = wait_status(&admin, &execution_id.to_string(), "success").await?;
+    let view = wait_status(&admin, &execution_id.to_string(), "completed").await?;
     let comments = wired.sim.state.comments_of("octo/hello", 3);
     assert_eq!(
         comments.len(),
@@ -493,7 +493,7 @@ async fn rate_limit_and_error_mapping() -> TestResult {
         &payload,
     )
     .await?;
-    let view = wait_status(&admin, &execution_of("rl-1").to_string(), "success").await?;
+    let view = wait_status(&admin, &execution_of("rl-1").to_string(), "completed").await?;
     assert_eq!(
         view["outcome"]["status"], "completed",
         "the short retry succeeded"
@@ -521,7 +521,7 @@ async fn rate_limit_and_error_mapping() -> TestResult {
         &payload,
     )
     .await?;
-    let view = wait_status(&admin, &execution_of("rl-2").to_string(), "success").await?;
+    let view = wait_status(&admin, &execution_of("rl-2").to_string(), "failed").await?;
     assert_eq!(view["outcome"]["status"], "failed");
     let error = view["outcome"]["context"]["steps"]["comment"]["output"]["error"]
         .as_str()
@@ -552,7 +552,7 @@ async fn rate_limit_and_error_mapping() -> TestResult {
         &payload,
     )
     .await?;
-    let view = wait_status(&admin, &execution_of("rl-3").to_string(), "success").await?;
+    let view = wait_status(&admin, &execution_of("rl-3").to_string(), "failed").await?;
     assert_eq!(view["outcome"]["status"], "failed");
     let error = view["outcome"]["context"]["steps"]["comment"]["output"]["error"]
         .as_str()
@@ -579,7 +579,7 @@ async fn foreign_publisher_denied_and_audited() -> TestResult {
     )
     .await?;
     let admin = Api::new(&wired.workflows.base, &wired.stack.admin_token);
-    wait_status(&admin, &execution_of("own-1").to_string(), "success").await?;
+    wait_status(&admin, &execution_of("own-1").to_string(), "completed").await?;
 
     // a foreign human token on the connector-owned execution: 403 on
     // signal/cancel/get (the execution is owned by the connector service)
@@ -661,7 +661,7 @@ async fn no_secrets_anywhere() -> TestResult {
     )
     .await?;
     let admin = Api::new(&wired.workflows.base, &wired.stack.admin_token);
-    let view = wait_status(&admin, &execution_of("sec-1").to_string(), "success").await?;
+    let view = wait_status(&admin, &execution_of("sec-1").to_string(), "completed").await?;
 
     // the sim DID receive the installation token as a bearer
     let auth = wired
@@ -844,7 +844,7 @@ async fn trigger_filtering() -> TestResult {
         wired.connector.logs()
     );
     let admin = Api::new(&wired.workflows.base, &wired.stack.admin_token);
-    wait_status(&admin, &execution_of("f-4").to_string(), "success").await?;
+    wait_status(&admin, &execution_of("f-4").to_string(), "completed").await?;
 
     // the ignored ones never started an execution
     let started: (i64,) =
@@ -879,7 +879,7 @@ async fn installation_token_renews() -> TestResult {
             &payload,
         )
         .await?;
-        wait_status(&admin, &execution_of(delivery).to_string(), "success").await?;
+        wait_status(&admin, &execution_of(delivery).to_string(), "completed").await?;
     }
     let mints = wired
         .sim
@@ -923,7 +923,7 @@ async fn body_truncation_keeps_marker() -> TestResult {
     )
     .await?;
     let admin = Api::new(&wired.workflows.base, &wired.stack.admin_token);
-    wait_status(&admin, &execution_of("bound-1").to_string(), "success").await?;
+    wait_status(&admin, &execution_of("bound-1").to_string(), "completed").await?;
     let comments = wired.sim.state.comments_of("octo/hello", 3);
     assert_eq!(comments.len(), 1);
     let body = &comments[0].body;
@@ -958,7 +958,7 @@ async fn templating_and_agent_text_capture() -> TestResult {
     )
     .await?;
     let admin = Api::new(&wired.workflows.base, &wired.stack.admin_token);
-    let view = wait_status(&admin, &execution_of("cap-1").to_string(), "success").await?;
+    let view = wait_status(&admin, &execution_of("cap-1").to_string(), "completed").await?;
 
     // the agent step's record carries the captured text
     let triage = &view["outcome"]["context"]["steps"]["triage"];
@@ -1001,7 +1001,7 @@ async fn terminal_without_text_posts_nothing() -> TestResult {
     )
     .await?;
     let admin = Api::new(&wired.workflows.base, &wired.stack.admin_token);
-    let view = wait_status(&admin, &execution_of("notext-1").to_string(), "success").await?;
+    let view = wait_status(&admin, &execution_of("notext-1").to_string(), "failed").await?;
     assert_eq!(view["outcome"]["status"], "failed");
     let triage = &view["outcome"]["context"]["steps"]["triage"];
     assert!(
@@ -1097,8 +1097,13 @@ async fn label_to_comment_one_run_one_comment() -> TestResult {
         github_sim::deliver(&connector.base, WEBHOOK_SECRET, "a12-1", "issues", &payload).await?;
     assert_eq!(status, reqwest::StatusCode::ACCEPTED);
 
-    let view = match wait_status_within(&admin, &execution_of("a12-1").to_string(), "success", 600)
-        .await
+    let view = match wait_status_within(
+        &admin,
+        &execution_of("a12-1").to_string(),
+        "completed",
+        600,
+    )
+    .await
     {
         Ok(view) => view,
         Err(error) => {

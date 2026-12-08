@@ -406,7 +406,7 @@ async fn snapshot_happy_path() -> TestResult {
         "factory-snapshot",
         execution_id,
         snapshot_input(),
-        "success",
+        "completed",
     )
     .await?;
     let step = step_record(&view);
@@ -523,7 +523,7 @@ async fn snapshot_refusals() -> TestResult {
         "factory-snapshot-refuse",
         Uuid::now_v7(),
         json!({ "repository": "unknown" }),
-        "success",
+        "failed",
     )
     .await?;
     let step = step_record(&view);
@@ -560,7 +560,7 @@ async fn snapshot_refusals() -> TestResult {
         "factory-snapshot-refuse",
         Uuid::now_v7(),
         snapshot_input(),
-        "success",
+        "failed",
     )
     .await?;
     let step = step_record(&view);
@@ -586,7 +586,7 @@ async fn snapshot_refusals() -> TestResult {
         "factory-snapshot-refuse",
         Uuid::now_v7(),
         snapshot_input(),
-        "success",
+        "failed",
     )
     .await?;
     let step = step_record(&view);
@@ -654,7 +654,7 @@ async fn snapshot_crash_mid_download() -> TestResult {
     )
     .await?;
     wired.connector = connector;
-    let view = wait_status(&admin, &execution_id.to_string(), "success").await?;
+    let view = wait_status(&admin, &execution_id.to_string(), "completed").await?;
     assert_eq!(
         step_record(&view)["status"],
         "success",
@@ -709,7 +709,7 @@ async fn publish_happy_path() -> TestResult {
         "factory-publish",
         execution_id,
         publish_input(&base_sha, &change_set_key),
-        "success",
+        "completed",
     )
     .await?;
     let step = step_record(&view);
@@ -834,7 +834,7 @@ async fn publish_bounds_title_and_body() -> TestResult {
             "title": long_title,
             "body": long_body,
         }),
-        "success",
+        "completed",
     )
     .await?;
     let step = step_record(&view);
@@ -953,7 +953,7 @@ async fn publish_validation_failures() -> TestResult {
             "factory-publish-refuse",
             Uuid::now_v7(),
             input,
-            "success",
+            "failed",
         )
         .await?;
         let step = step_record(&view);
@@ -980,7 +980,7 @@ async fn publish_validation_failures() -> TestResult {
             "factory-publish-refuse",
             Uuid::now_v7(),
             json!({ "repository": CATALOG_KEY, "base_sha": base_sha, "change_set_key": key, "title": "t", "body": "b" }),
-            "success",
+            "failed",
         )
         .await?;
         let step = step_record(&view);
@@ -1054,7 +1054,7 @@ async fn publish_crash_before_pr_create() -> TestResult {
     )
     .await?;
     wired.connector = connector;
-    let view = wait_status(&admin, &execution_id.to_string(), "success").await?;
+    let view = wait_status(&admin, &execution_id.to_string(), "completed").await?;
     let step = step_record(&view);
     assert_eq!(step["status"], "success", "the healed publish: {view}");
     assert_eq!(
@@ -1130,7 +1130,7 @@ async fn publish_crash_after_pr_create_with_search_miss() -> TestResult {
     wired.connector = connector;
     // the re-execution's first search misses the just-created PR once
     wired.sim.state.miss_next_search();
-    let view = wait_status(&admin, &execution_id.to_string(), "success").await?;
+    let view = wait_status(&admin, &execution_id.to_string(), "completed").await?;
     let step = step_record(&view);
     assert_eq!(step["status"], "success", "the healed publish: {view}");
     assert_eq!(
@@ -1213,7 +1213,7 @@ async fn publish_crash_after_ref_create() -> TestResult {
     )
     .await?;
     wired.connector = connector;
-    let view = wait_status(&admin, &execution_id.to_string(), "success").await?;
+    let view = wait_status(&admin, &execution_id.to_string(), "completed").await?;
     let step = step_record(&view);
     assert_eq!(step["status"], "success", "the healed publish: {view}");
     assert_eq!(
@@ -1265,7 +1265,7 @@ async fn publish_engine_retry_one_pr() -> TestResult {
     // let attempt 1's 2s outcome wait lapse, then release
     tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
     wired.sim.release_pr_create();
-    let view = wait_status(&admin, &execution_id.to_string(), "success").await?;
+    let view = wait_status(&admin, &execution_id.to_string(), "completed").await?;
     assert_eq!(
         step_record(&view)["status"],
         "success",
@@ -1325,7 +1325,7 @@ async fn publish_edge_cases() -> TestResult {
         "factory-publish-edge",
         execution_id,
         publish_input(&base_sha, &change_set_key),
-        "success",
+        "failed",
     )
     .await?;
     let step = step_record(&view);
@@ -1364,7 +1364,7 @@ async fn publish_edge_cases() -> TestResult {
         "factory-publish-edge",
         Uuid::now_v7(),
         publish_input(&base_sha, &change_set_key),
-        "success",
+        "completed",
     )
     .await?;
     let step = step_record(&view);
@@ -1400,7 +1400,7 @@ async fn publish_edge_cases() -> TestResult {
         "factory-publish-edge",
         Uuid::now_v7(),
         publish_input(&base_sha, &empty_key),
-        "success",
+        "completed",
     )
     .await?;
     let step = step_record(&view);
@@ -1471,7 +1471,7 @@ async fn factory_secret_hygiene() -> TestResult {
         "factory-snapshot-h",
         Uuid::now_v7(),
         snapshot_input(),
-        "success",
+        "completed",
     )
     .await?;
     let publish_view = run_execution(
@@ -1479,7 +1479,7 @@ async fn factory_secret_hygiene() -> TestResult {
         "factory-publish-h",
         Uuid::now_v7(),
         publish_input(&base_sha, &change_set_key),
-        "success",
+        "completed",
     )
     .await?;
     assert_eq!(step_record(&snapshot_view)["status"], "success");
