@@ -2249,6 +2249,37 @@ async fn implementation_reconcile_heals_and_maps() -> TestResult {
     let story = create_story(&reporter, &project_id, &epic_id, "Heal me").await?;
     let story_id: Uuid = story["id"].as_str().expect("an id").parse()?;
 
+    // the snapshot step's command needs a captured subject to pend on: with
+    // no stream capturing `workflows.v0.action.github.<seid>.cmd.invoke`
+    // the JetStream publish has no acker, the step errors out within
+    // seconds and the cancel below races that failure (the CI flake:
+    // `Failed` instead of `Cancelled`). The ids are deterministic, so the
+    // exact subject is known before the crash is simulated: a stream
+    // captures it and nothing consumes it — the "no github connector"
+    // posture this scenario means — so the publish is acknowledged and the
+    // step pends on its outcome wait (the definition's 120 s timeout)
+    // until the cancel lands mid-step. The exact subject, never a wildcard
+    // action filter: the wildcard `workflows.v0.action.*.*.cmd.invoke`
+    // overlaps WORKITEMS_ACTION_CMD's `workflows.v0.action.workitems.*.cmd.>`
+    // (action.rs:44-46, WorkQueue) and JetStream refuses the stream (10065);
+    // the exact github subject is disjoint from that filter at segment 4.
+    let execution_id = aioverload_workitems::ids::implementation_job_id(story_id, 1);
+    let snapshot_seid = aioverload_workitems::ids::step_execution_id(execution_id, "snapshot");
+    wired
+        .stack
+        .bus
+        .jetstream()
+        .get_or_create_stream(
+            &aioverload_events::stream::StreamSpec::new(
+                "CONNECTOR_CMD",
+                vec![aioverload_events::subject::SubjectFilter::new(format!(
+                    "workflows.v0.action.github.{snapshot_seid}.cmd.invoke"
+                ))?],
+            )
+            .with_retention(aioverload_events::stream::Retention::WorkQueue),
+        )
+        .await?;
+
     // simulate the crash: the decide transaction committed (implementing,
     // the deterministic ids, the attempt row) but the start never reached
     // workflows
@@ -2300,8 +2331,9 @@ async fn implementation_reconcile_heals_and_maps() -> TestResult {
         "the re-drive carried the persisted input verbatim"
     );
 
-    // cancel the execution (it pends on the snapshot step — no github
-    // connector in this wire): the reconciler maps the terminal state back
+    // cancel the execution (it pends on the snapshot step's outcome wait:
+    // the command's stream captures the publish but no connector consumes
+    // it in this wire): the reconciler maps the terminal state back
     // to in_review with the error activity
     let (status, body) = workflows_admin
         .post(&format!("/v0/executions/{execution_id}/cancel"), &json!({}))
