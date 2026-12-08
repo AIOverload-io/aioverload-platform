@@ -127,8 +127,12 @@ pub struct ApprovalDecision {
     pub comment: Option<String>,
 }
 
-/// The business-terminal status of an execution (the engine's own terminal
-/// states — `cancelled`, `error` — stay engine-level).
+/// The terminal status of an execution: the interpreter's business
+/// outcomes, plus `cancelled` — the cancel path's terminal word (F6: the
+/// cancel handler publishes the terminal fact with it; the interpreter
+/// itself never returns it, an interrupted body has no return value). The
+/// engine's raw states never appear here — the view maps them onto this
+/// vocabulary and keeps the raw token in `engine_status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum OutcomeStatus {
@@ -140,6 +144,34 @@ pub enum OutcomeStatus {
     Rejected,
     /// A wait or approval timed out.
     TimedOut,
+    /// The execution was cancelled before its body finished (the cancel
+    /// path's terminal fact — never an interpreter outcome).
+    Cancelled,
+}
+
+/// The public status of an execution (F5): whether it has ended, and how.
+/// The terminal words are the outcome vocabulary plus `cancelled`; a
+/// not-yet-terminal execution is `running` — the public face exposes only
+/// "is it over, and how", so every live engine state (queued, claimed by an
+/// executor, waiting on an approval, sleeping) is the one non-terminal
+/// word. The engine's raw token stays available in `engine_status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionStatus {
+    /// The execution finished with a completed business outcome.
+    Completed,
+    /// The execution finished with a failed business outcome, an engine
+    /// error, or a record the service could not read honestly.
+    Failed,
+    /// The execution finished on a rejected approval.
+    Rejected,
+    /// The execution finished on a timed-out wait or approval.
+    TimedOut,
+    /// The execution was cancelled before its body finished.
+    Cancelled,
+    /// The execution is not terminal yet (F5): queued, claimed, waiting or
+    /// sleeping — `running`, never an engine-internal distinction.
+    Running,
 }
 
 /// The workflow result: the business outcome plus the final context.
@@ -188,7 +220,8 @@ pub struct StepRecordOut {
 }
 
 /// The execution view returned by the query face: the registry projection
-/// plus the engine's authoritative status and, when finished, the outcome.
+/// plus the engine's authoritative status — mapped onto the public
+/// vocabulary (F5) — and, when finished, the outcome.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, ToSchema)]
 pub struct ExecutionView {
     /// The execution id.
@@ -206,9 +239,16 @@ pub struct ExecutionView {
     pub correlation_id: Uuid,
     /// What caused this execution.
     pub causation_id: Uuid,
-    /// The engine's authoritative status (`pending`, `enqueued`, `success`,
-    /// `error`, `cancelled`, …), lowercased.
-    pub status: String,
+    /// The public status (F5): terminal `completed`/`failed`/`rejected`/
+    /// `timed_out`/`cancelled`, non-terminal `running`. Never an
+    /// engine-internal token — the engine's raw status lives in
+    /// [`Self::engine_status`].
+    pub status: ExecutionStatus,
+    /// The engine's raw status token (`pending`, `enqueued`, `success`,
+    /// `error`, `cancelled`, …), lowercased — a technical field for
+    /// diagnosis, never a contract to branch on.
+    #[serde(default)]
+    pub engine_status: Option<String>,
     /// The business outcome, once the workflow finished successfully.
     pub outcome: Option<ExecutionOutcome>,
     /// When the execution was started.
@@ -267,8 +307,14 @@ pub struct ExecutionStarted {
 }
 
 /// The `workflows.v0.execution.completed` lifecycle event payload: the
-/// business-terminal outcome of an execution (engine-cancelled executions
-/// are queryable but publish no completion event — a documented v0 gap).
+/// terminal outcome of an execution. Naturally finished executions publish
+/// it from the interpreter's last journaled step; an engine-cancelled
+/// execution publishes it from the cancel handler with
+/// `status = cancelled` (F6) under the deterministic `cancel_event_id` —
+/// best-effort, like every lifecycle event: a crash between the engine's
+/// committed cancel and the publish loses the fact, and the authoritative
+/// `GET /v0/executions/{id}` remains the truth (the workitems reconciler
+/// heals on it, never on this event).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, ToSchema)]
 pub struct ExecutionCompleted {
     /// The execution id.

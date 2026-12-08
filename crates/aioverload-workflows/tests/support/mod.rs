@@ -1159,7 +1159,9 @@ pub async fn start_execution(
     Ok(body)
 }
 
-/// Polls the execution view until the engine status matches.
+/// Polls the execution view until the public status matches (F5: the
+/// public vocabulary — `completed`/`failed`/`rejected`/`timed_out`/
+/// `cancelled` terminal, `running` non-terminal — never an engine token).
 pub async fn wait_status(api: &Api, execution_id: &str, expected: &str) -> TestResult<Value> {
     let mut attempt = 0;
     loop {

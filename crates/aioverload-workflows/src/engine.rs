@@ -11,7 +11,9 @@ use dbos::{Children, DBOS, SendMessage, SendOptions, StartOptions, Timeout};
 use serde_json::Value;
 use uuid::Uuid;
 
-use crate::contracts::{ExecutionOutcome, ExecutionView, StepExecutionView};
+use crate::contracts::{
+    ExecutionOutcome, ExecutionStatus, ExecutionView, OutcomeStatus, StepExecutionView,
+};
 use crate::interpreter::{InterpretInput, InterpreterDeps, InterpreterRef, register};
 
 /// The engine configuration.
@@ -30,7 +32,10 @@ pub struct EngineConfig {
 /// The engine's record of one execution, mapped off the engine types.
 #[derive(Debug, Clone)]
 pub struct EngineExecution {
-    /// The engine status, lowercased (`pending`, `success`, `cancelled`, …).
+    /// The engine's raw status token, lowercased (`pending`, `enqueued`,
+    /// `delayed`, `success`, `error`, `cancelled`,
+    /// `max_recovery_attempts_exceeded`) — never exposed as a contract;
+    /// mapped onto the public vocabulary by [`public_status`].
     pub status: String,
     /// The business outcome, once the workflow finished successfully.
     pub outcome: Option<ExecutionOutcome>,
@@ -289,6 +294,41 @@ fn engine_execution(record: dbos::sysdb::types::WorkflowRecord) -> EngineExecuti
     }
 }
 
+/// Maps an engine record onto the public status vocabulary (F5): the raw
+/// engine token never leaves this boundary.
+///
+/// - `pending`/`enqueued`/`delayed` (and any token a future engine adds
+///   that this pin does not know) → `running`: the only honest public
+///   claim is "no terminal fact yet" — an unrecognized state is never
+///   proof of an outcome.
+/// - `success` → the recorded business outcome's word. The engine's
+///   "success" means "the body returned", including a *business-failed*
+///   execution whose failure only the outcome carries; a `success` record
+///   with no readable outcome maps to `failed` — fail-closed: completion
+///   is never claimed without the proof, and the reconciler heals on the
+///   surfaced failure instead of waiting forever.
+/// - `error` → `failed`.
+/// - `cancelled` → `cancelled`.
+/// - `max_recovery_attempts_exceeded` → `failed`: the engine parked the
+///   execution (no resume route exists), so it will never finish —
+///   surfaced as the failure it is, never left looking alive.
+#[must_use]
+pub fn public_status(engine: &EngineExecution) -> ExecutionStatus {
+    match engine.status.as_str() {
+        "success" => match engine.outcome.as_ref().map(|outcome| outcome.status) {
+            Some(OutcomeStatus::Completed) => ExecutionStatus::Completed,
+            Some(OutcomeStatus::Failed) => ExecutionStatus::Failed,
+            Some(OutcomeStatus::Rejected) => ExecutionStatus::Rejected,
+            Some(OutcomeStatus::TimedOut) => ExecutionStatus::TimedOut,
+            Some(OutcomeStatus::Cancelled) | None => ExecutionStatus::Failed,
+        },
+        "error" | "max_recovery_attempts_exceeded" => ExecutionStatus::Failed,
+        "cancelled" => ExecutionStatus::Cancelled,
+        // pending, enqueued, delayed — and anything unknown
+        _ => ExecutionStatus::Running,
+    }
+}
+
 /// Builds the public execution view from the projection row (ownership,
 /// causality) and the engine record (status, outcome).
 #[must_use]
@@ -305,8 +345,126 @@ pub fn execution_view(
         job_id: row.job_id,
         correlation_id: row.correlation_id,
         causation_id: row.causation_id,
-        status: engine.status.clone(),
+        status: public_status(engine),
+        engine_status: Some(engine.status.clone()),
         outcome: engine.outcome.clone(),
         created_at: row.created_at,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::contracts::ExecutionStatus;
+
+    /// A test engine record with the given raw token and outcome status.
+    fn record(status: &str, outcome: Option<OutcomeStatus>) -> EngineExecution {
+        EngineExecution {
+            status: status.to_string(),
+            outcome: outcome.map(|status| ExecutionOutcome {
+                execution_id: "test".to_string(),
+                status,
+                context: serde_json::json!({}),
+                error: None,
+            }),
+            definition_name: "test".to_string(),
+            definition_version: 1,
+            correlation_id: Uuid::nil(),
+            causation_id: Uuid::nil(),
+            created_at: chrono::DateTime::from_timestamp(0, 0).unwrap_or_default(),
+        }
+    }
+
+    /// F5's contract test: every status the pinned engine can record maps
+    /// onto the closed public vocabulary, and none of the engine-internal
+    /// tokens (`success`, `error`, `pending`, `enqueued`, `delayed`,
+    /// `max_recovery_attempts_exceeded`) is ever the public word — the one
+    /// shared spelling is `cancelled`, a deliberate public terminal word.
+    /// Iterates the engine's own enum — the real wire spellings, not a
+    /// hand-copied list.
+    #[test]
+    fn no_engine_token_leaks_into_the_public_status() {
+        let engine_statuses = [
+            dbos::sysdb::types::WorkflowStatus::Pending,
+            dbos::sysdb::types::WorkflowStatus::Enqueued,
+            dbos::sysdb::types::WorkflowStatus::Delayed,
+            dbos::sysdb::types::WorkflowStatus::Success,
+            dbos::sysdb::types::WorkflowStatus::Error,
+            dbos::sysdb::types::WorkflowStatus::Cancelled,
+            dbos::sysdb::types::WorkflowStatus::MaxRecoveryAttemptsExceeded,
+        ];
+        let vocabulary: Vec<String> = [
+            ExecutionStatus::Completed,
+            ExecutionStatus::Failed,
+            ExecutionStatus::Rejected,
+            ExecutionStatus::TimedOut,
+            ExecutionStatus::Cancelled,
+            ExecutionStatus::Running,
+        ]
+        .iter()
+        .filter_map(|status| {
+            serde_json::to_value(*status)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+        })
+        .collect();
+        for status in engine_statuses {
+            // the read facade lowercases the serde spelling — the exact
+            // string `engine_execution` produces for this record
+            let token = serde_json::to_value(status)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_lowercase))
+                .unwrap_or_default();
+            let public = public_status(&record(&token, None));
+            let word = serde_json::to_value(public)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            assert!(
+                vocabulary.contains(&word),
+                "the public status for `{token}` must be a public word, got `{word}`"
+            );
+            if token != "cancelled" {
+                assert_ne!(
+                    word, token,
+                    "the public status for `{token}` must never be the raw engine token"
+                );
+            }
+            let expected = match token.as_str() {
+                "pending" | "enqueued" | "delayed" => ExecutionStatus::Running,
+                "error" | "max_recovery_attempts_exceeded" => ExecutionStatus::Failed,
+                "cancelled" => ExecutionStatus::Cancelled,
+                _ => continue,
+            };
+            assert_eq!(public, expected, "the engine token `{token}`");
+        }
+        // the engine's `success` defers to the recorded business outcome —
+        // and never claims completion without one (fail-closed)
+        assert_eq!(
+            public_status(&record("success", Some(OutcomeStatus::Completed))),
+            ExecutionStatus::Completed
+        );
+        assert_eq!(
+            public_status(&record("success", Some(OutcomeStatus::Failed))),
+            ExecutionStatus::Failed
+        );
+        assert_eq!(
+            public_status(&record("success", Some(OutcomeStatus::Rejected))),
+            ExecutionStatus::Rejected
+        );
+        assert_eq!(
+            public_status(&record("success", Some(OutcomeStatus::TimedOut))),
+            ExecutionStatus::TimedOut
+        );
+        assert_eq!(
+            public_status(&record("success", None)),
+            ExecutionStatus::Failed,
+            "a success record with no readable outcome is fail-closed to failed"
+        );
+        // an unknown token (a future engine state) carries no terminal fact
+        assert_eq!(
+            public_status(&record("parked-by-a-future-engine", None)),
+            ExecutionStatus::Running
+        );
     }
 }

@@ -70,7 +70,7 @@ async fn segmented_action_routing() -> TestResult {
         None,
     )
     .await?;
-    let view = wait_status(&wired.admin, &execution_id, "success").await?;
+    let view = wait_status(&wired.admin, &execution_id, "completed").await?;
     assert_eq!(view["outcome"]["status"], "completed");
 
     // each command arrived on its connector's exact subject
@@ -145,7 +145,7 @@ async fn agent_text_capture_flows_into_params() -> TestResult {
         None,
     )
     .await?;
-    let view = wait_status(&wired.admin, &execution_id, "success").await?;
+    let view = wait_status(&wired.admin, &execution_id, "completed").await?;
     assert_eq!(view["outcome"]["status"], "completed");
 
     // the agent step's record carries the captured text
@@ -197,7 +197,7 @@ async fn terminal_without_text_fails_the_template_pre_effect() -> TestResult {
         None,
     )
     .await?;
-    let view = wait_status(&wired.admin, &execution_id, "success").await?;
+    let view = wait_status(&wired.admin, &execution_id, "failed").await?;
     assert_eq!(view["outcome"]["status"], "failed");
 
     // the agent step succeeded but recorded no text

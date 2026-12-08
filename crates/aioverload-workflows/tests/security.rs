@@ -127,7 +127,7 @@ async fn forged_approval_signal_is_rejected_on_both_faces() -> TestResult {
         .get(&format!("/v0/executions/{execution_id}"))
         .await?;
     assert_eq!(
-        view["status"], "pending",
+        view["status"], "running",
         "the forgery never woke the execution"
     );
 
@@ -140,7 +140,7 @@ async fn forged_approval_signal_is_rejected_on_both_faces() -> TestResult {
         )
         .await?;
     assert_eq!(decision["approved"], true);
-    wait_status(&wired.admin, &execution_id, "success").await?;
+    wait_status(&wired.admin, &execution_id, "completed").await?;
 
     // and a legitimate wait event signal flows on a non-reserved topic
     publish_definition(
@@ -171,7 +171,7 @@ async fn forged_approval_signal_is_rejected_on_both_faces() -> TestResult {
             &json!({ "topic": "ci-finished", "payload": { "ci": "green" } }),
         )
         .await?;
-    wait_status(&wired.admin, &wait_exec, "success").await?;
+    wait_status(&wired.admin, &wait_exec, "completed").await?;
     println!("FORGERY-REJECTED OK: {execution_id}");
     Ok(())
 }
@@ -244,7 +244,7 @@ async fn two_approvals_each_decides_only_their_own_step() -> TestResult {
         )
         .await?;
     assert_eq!(decision["decided_by"], bob_id.to_string());
-    wait_status(&wired.admin, &execution_id, "success").await?;
+    wait_status(&wired.admin, &execution_id, "completed").await?;
     let (decided,): (i64,) = sqlx::query_as(
         "SELECT count(*) FROM approval_tasks WHERE execution_id = $1 AND status = 'decided'",
     )
@@ -344,7 +344,7 @@ async fn job_start_replay_and_cardinality() -> TestResult {
     assert_eq!(count, 1, "one execution for the concurrent job starts");
 
     // the original execution completes (the connector double executes it)
-    wait_status(&wired.admin, &execution_id, "success").await?;
+    wait_status(&wired.admin, &execution_id, "completed").await?;
     println!("JOB-REPLAY OK: {execution_id}");
     Ok(())
 }
@@ -510,8 +510,8 @@ async fn approval_replay_resends_without_duplicating() -> TestResult {
     .fetch_one(&wired.stack.pool)
     .await?;
     assert_eq!(decided, 1, "exactly one decision despite the replay");
-    wait_status(&wired.admin, &execution_id, "success").await?;
-    let view = wait_status(&wired.admin, &execution_id, "success").await?;
+    wait_status(&wired.admin, &execution_id, "completed").await?;
+    let view = wait_status(&wired.admin, &execution_id, "completed").await?;
     assert_eq!(view["outcome"]["status"], "completed");
     println!("APPROVAL-REPLAY OK: {execution_id}");
     Ok(())

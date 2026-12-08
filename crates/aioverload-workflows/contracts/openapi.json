@@ -228,7 +228,7 @@
         "tags": [
           "executions"
         ],
-        "summary": "Lists executions (the projection, enriched with the engine status).",
+        "summary": "Lists executions (the projection, enriched with the public status).",
         "operationId": "list_executions",
         "responses": {
           "200": {
@@ -363,7 +363,7 @@
         "tags": [
           "executions"
         ],
-        "summary": "Reads one execution: the projection plus the engine's authoritative\nstatus and outcome.",
+        "summary": "Reads one execution: the projection plus the public status (the\nengine's authoritative state, mapped onto the public vocabulary) and,\nwhen finished, the outcome.",
         "operationId": "read_execution",
         "parameters": [
           {
@@ -1068,7 +1068,7 @@
       },
       "ExecutionCompleted": {
         "type": "object",
-        "description": "The `workflows.v0.execution.completed` lifecycle event payload: the\nbusiness-terminal outcome of an execution (engine-cancelled executions\nare queryable but publish no completion event — a documented v0 gap).",
+        "description": "The `workflows.v0.execution.completed` lifecycle event payload: the\nterminal outcome of an execution. Naturally finished executions publish\nit from the interpreter's last journaled step; an engine-cancelled\nexecution publishes it from the cancel handler with\n`status = cancelled` (F6) under the deterministic `cancel_event_id` —\nbest-effort, like every lifecycle event: a crash between the engine's\ncommitted cancel and the publish loses the fact, and the authoritative\n`GET /v0/executions/{id}` remains the truth (the workitems reconciler\nheals on it, never on this event).",
         "required": [
           "execution_id",
           "status",
@@ -1212,9 +1212,21 @@
           }
         }
       },
+      "ExecutionStatus": {
+        "type": "string",
+        "description": "The public status of an execution (F5): whether it has ended, and how.\nThe terminal words are the outcome vocabulary plus `cancelled`; a\nnot-yet-terminal execution is `running` — the public face exposes only\n\"is it over, and how\", so every live engine state (queued, claimed by an\nexecutor, waiting on an approval, sleeping) is the one non-terminal\nword. The engine's raw token stays available in `engine_status`.",
+        "enum": [
+          "completed",
+          "failed",
+          "rejected",
+          "timed_out",
+          "cancelled",
+          "running"
+        ]
+      },
       "ExecutionView": {
         "type": "object",
-        "description": "The execution view returned by the query face: the registry projection\nplus the engine's authoritative status and, when finished, the outcome.",
+        "description": "The execution view returned by the query face: the registry projection\nplus the engine's authoritative status — mapped onto the public\nvocabulary (F5) — and, when finished, the outcome.",
         "required": [
           "execution_id",
           "name",
@@ -1239,6 +1251,13 @@
             "type": "string",
             "format": "date-time",
             "description": "When the execution was started."
+          },
+          "engine_status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The engine's raw status token (`pending`, `enqueued`, `success`,\n`error`, `cancelled`, …), lowercased — a technical field for\ndiagnosis, never a contract to branch on."
           },
           "execution_id": {
             "type": "string",
@@ -1276,8 +1295,8 @@
             "description": "The owning principal (the starter); `None` for engine-side child\nexecutions, which inherit the root's ownership."
           },
           "status": {
-            "type": "string",
-            "description": "The engine's authoritative status (`pending`, `enqueued`, `success`,\n`error`, `cancelled`, …), lowercased."
+            "$ref": "#/components/schemas/ExecutionStatus",
+            "description": "The public status (F5): terminal `completed`/`failed`/`rejected`/\n`timed_out`/`cancelled`, non-terminal `running`. Never an\nengine-internal token — the engine's raw status lives in\n[`Self::engine_status`]."
           },
           "version": {
             "type": "integer",
@@ -1289,12 +1308,13 @@
       },
       "OutcomeStatus": {
         "type": "string",
-        "description": "The business-terminal status of an execution (the engine's own terminal\nstates — `cancelled`, `error` — stay engine-level).",
+        "description": "The terminal status of an execution: the interpreter's business\noutcomes, plus `cancelled` — the cancel path's terminal word (F6: the\ncancel handler publishes the terminal fact with it; the interpreter\nitself never returns it, an interrupted body has no return value). The\nengine's raw states never appear here — the view maps them onto this\nvocabulary and keeps the raw token in `engine_status`.",
         "enum": [
           "completed",
           "failed",
           "rejected",
-          "timed_out"
+          "timed_out",
+          "cancelled"
         ]
       },
       "ParallelSpec": {

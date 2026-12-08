@@ -125,7 +125,7 @@ async fn the_agent_step_carries_the_workspace_and_surfaces_the_change_set_key() 
         None,
     )
     .await?;
-    let view = wait_status(&admin, &execution_id, "success").await?;
+    let view = wait_status(&admin, &execution_id, "completed").await?;
     assert_eq!(view["outcome"]["status"], "completed", "{view}");
 
     // the run-create command carried the resolved workspace
@@ -290,7 +290,7 @@ async fn a_terminally_failed_agent_step_stops_its_run() -> TestResult {
         None,
     )
     .await?;
-    let view = wait_status(&admin, &execution_id, "success").await?;
+    let view = wait_status(&admin, &execution_id, "failed").await?;
     assert_eq!(
         view["outcome"]["status"], "failed",
         "the step's timeout is a business-terminal failure: {view}"

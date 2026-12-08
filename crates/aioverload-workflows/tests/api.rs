@@ -176,6 +176,6 @@ async fn executions_start_replay_conflict_and_ownership() -> TestResult {
     assert!(allows.iter().any(|entry| entry["kind"] == "allow"));
 
     // the execution completes (the connector double executes the effect)
-    wait_status(&alice, &execution_id, "success").await?;
+    wait_status(&alice, &execution_id, "completed").await?;
     Ok(())
 }
