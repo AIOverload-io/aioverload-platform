@@ -100,20 +100,21 @@
     "feature_configs": [
       ""
     ],
-    "test_args": "",
+    "test_args": "-- --test-threads=2",
     "doc_pre_clean": false,
     "sqlx_offline": false,
-    "sqlx": false
+    "sqlx": false,
+    "note": "--test-threads=2 bounds the concurrent Postgres/IAM test stacks under Docker Desktop (unbounded runs drop connections with os error 10054); test configuration only, no product behavior change"
   },
   "aioverload-launcher": {
     "feature_configs": [
       ""
     ],
-    "test_args": "",
+    "test_args": "-- --test-threads=2",
     "doc_pre_clean": false,
     "sqlx_offline": true,
     "sqlx": true,
     "bridge_image": true,
-    "note": "pre-test step builds aioverload-bridge:test from the workspace-root context (tests/bridge.Dockerfile, correction 4); online sqlx boots BOTH the sandbox and own schemas; SQLX_OFFLINE on the test step as in the source CI"
+    "note": "pre-test step builds aioverload-bridge:test from the workspace-root context (tests/bridge.Dockerfile, correction 4); online sqlx boots BOTH the sandbox and own schemas; SQLX_OFFLINE on the test step as in the source CI; --test-threads=2 bounds the concurrent Postgres/IAM test stacks under Docker Desktop (unbounded runs drop connections with os error 10054), test configuration only"
   }
 }
