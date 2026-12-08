@@ -1200,9 +1200,11 @@ pub async fn ensure_stream(bus: &EventBus) -> SharedResult<aioverload_events::st
         )
         .await?;
     // the deployed filter: a pre-M3 stream captures the item arm only —
-    // extend it additively, keeping every other setting exactly as the
-    // wrapper's spec builds them (the config mirror of
-    // `aioverload_events::stream::stream_config`, private there)
+    // extend it additively, rebuilding over the LIVE config so that ONLY
+    // the subjects change: an out-of-band tuned setting (the operator's
+    // own `nats stream update`) survives the deploy-time extension instead
+    // of being reset to the library defaults (the M3 NIT; the durable twin
+    // below keeps the same discipline)
     let info = stream.info().await?;
     let mut live: Vec<String> = info.config.subjects.clone();
     live.sort();
@@ -1213,16 +1215,11 @@ pub async fn ensure_stream(bus: &EventBus) -> SharedResult<aioverload_events::st
     desired.sort();
     if live != desired {
         let raw = async_nats::jetstream::new(bus.client().clone());
-        raw.update_stream(async_nats::jetstream::stream::Config {
-            name: DEFAULT_STREAM.to_string(),
-            subjects: desired.clone(),
-            storage: async_nats::jetstream::stream::StorageType::File,
-            retention: async_nats::jetstream::stream::RetentionPolicy::WorkQueue,
-            duplicate_window: DUPLICATE_WINDOW,
-            ..Default::default()
-        })
-        .await
-        .map_err(|e| format!("failed to extend the `{DEFAULT_STREAM}` subjects: {e}"))?;
+        let mut config = info.config;
+        config.subjects = desired.clone();
+        raw.update_stream(config)
+            .await
+            .map_err(|e| format!("failed to extend the `{DEFAULT_STREAM}` subjects: {e}"))?;
         tracing::info!(
             stream = DEFAULT_STREAM,
             subjects = ?desired,

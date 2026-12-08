@@ -28,7 +28,7 @@ use crate::guard::IamDelegationSource;
 use crate::ids;
 use crate::start::StartClient;
 use crate::status;
-use crate::store::Store;
+use crate::store::{ProjectIdTaken, Store};
 use crate::types;
 
 /// Why an operation refused.
@@ -62,6 +62,25 @@ impl std::error::Error for OpError {}
 
 fn internal(error: impl std::fmt::Display) -> OpError {
     OpError::Internal(error.to_string())
+}
+
+/// A same-id insert race (the TOCTOU between the existence read and the
+/// insert): the row stands under the id, which is retry-safe — the caller
+/// replays the command and gets the standing row or the content conflict
+/// — so the primary-key violation answers a conflict (409), never an
+/// internal failure (500). The M3 project NIT and the M4-noted item twin
+/// share this one shape.
+fn duplicate_id_conflict(error: sqlx::Error, kind: &str, id: Uuid) -> OpError {
+    if error
+        .as_database_error()
+        .is_some_and(|db| db.is_unique_violation())
+    {
+        OpError::Conflict(format!(
+            "the {kind} `{id}` already stands under a taken id; a concurrent create won it — replay the command for the idempotent answer"
+        ))
+    } else {
+        internal(error)
+    }
 }
 
 /// The envelope of one cancel drive (ADR-0026 §7): the deterministic v5
@@ -207,8 +226,9 @@ impl Ops {
     /// # Errors
     ///
     /// An absent, unknown or archived project (422), a non-member caller
-    /// (denied + audited), unknown type, a hierarchy violation, or a
-    /// store failure.
+    /// (denied + audited), unknown type, a hierarchy violation, a
+    /// same-id create (conflict — the id is the identity, the standing
+    /// item is untouched), or a store failure.
     pub async fn create_item(
         &self,
         request: &CreateItemRequest,
@@ -272,7 +292,10 @@ impl Ops {
         )
         .execute(self.store.pool())
         .await
-        .map_err(internal)?;
+        // a same-id create has no existence read in front of it (the id
+        // is the identity): the primary key IS the gate — the M4-noted
+        // twin of the project NIT, retry-safe, answered as a conflict
+        .map_err(|e| duplicate_id_conflict(e, "work item", id))?;
         self.record_activity(
             id,
             "created",
@@ -1512,8 +1535,9 @@ impl Ops {
     ///
     /// # Errors
     ///
-    /// A non-human or delegated caller (denied + audited), or a store
-    /// failure.
+    /// A non-human or delegated caller (denied + audited), a concurrent
+    /// same-id create (conflict — retry-safe, the standing row is
+    /// untouched), or a store failure.
     pub async fn create_project(
         &self,
         request: &CreateProjectRequest,
@@ -1551,11 +1575,23 @@ impl Ops {
             }
             return Ok((existing, false));
         }
-        let project = self
+        let project = match self
             .store
             .create_project(id, &request.name, &request.description, actor)
             .await
-            .map_err(internal)?;
+        {
+            Ok(project) => project,
+            // the take-race (the M3 NIT): a concurrent create committed
+            // the id between the pre-read above and this insert —
+            // retry-safe, so the replay-or-conflict answer is a conflict
+            // here, never a 500 (the loser replays the command)
+            Err(error) if error.downcast_ref::<ProjectIdTaken>().is_some() => {
+                return Err(OpError::Conflict(format!(
+                    "the project `{id}` already stands under a taken id; a concurrent create won it — replay the command for the idempotent answer"
+                )));
+            }
+            Err(error) => return Err(internal(error)),
+        };
         self.events
             .project_created(&ProjectCreated {
                 project_id: id,

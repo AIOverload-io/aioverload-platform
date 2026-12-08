@@ -19,7 +19,9 @@
 //! client whose callback returns the current in-memory JWT recovers on its own
 //! after a drop at expiry once the callback starts returning a fresh JWT — no
 //! client rebuild, no file — while a credentials-file client never recovers
-//! because the file is read once at options build.
+//! because the file is read once at options build; and a publish against a
+//! stopped server surfaces at the flushed write barrier, never as a silent
+//! wait.
 //!
 //! SP3 proves the production-shaped seam end to end: the accepted user-JWT
 //! shape plus the bus's `BusOptions::with_auth_credential`, including the
@@ -343,6 +345,14 @@ impl OperatorNats {
             .await?;
         Ok((account, signing_key))
     }
+
+    /// Stops the server container at once (SIGKILL) — the fast-fail
+    /// proof's dead server: a publish against it must surface at the
+    /// flush, not as a silent wait.
+    async fn stop(&self) -> TestResult<()> {
+        self._container.stop_with_timeout(Some(0)).await?;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -442,6 +452,90 @@ impl EventLog {
     }
 }
 
+/// Renders the clients' recorded connection events for a failure
+/// message — the diagnosis a bare `Elapsed(())` timeout cannot give (the
+/// CI-incident follow-up: a never-arriving publish surfaces the clients'
+/// connection history, not just the 25 s bound).
+fn describe_events(logs: &[(&str, &EventLog)]) -> String {
+    logs.iter()
+        .map(|(name, log)| format!("{name} client events: {}", log.describe()))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Flushes the publishing client after a publish under test, bounded by
+/// [`WAIT_TIMEOUT`] — the CI-incident hardening. async-nats 0.50's
+/// `publish` is fire-and-forget: the message lands in the client's write
+/// buffer, so a dead socket would otherwise surface only as the silent
+/// bounded wait at the delivery assertion. `flush` drains that write
+/// buffer to the socket — a client-side write barrier, verified against
+/// the async-nats source: it is not a PING/PONG roundtrip and it neither
+/// consumes nor reorders the monitors' deliveries, so it cannot mask the
+/// allow-list assertions (for a forbidden publish it makes the negative
+/// window STRICTER: the message provably reached the server). The bound
+/// keeps the failure inside the test budget: flush otherwise waits for a
+/// reconnect, and async-nats' default reconnect budget is unbounded.
+async fn flush_publisher(
+    client: &nats::Client,
+    what: &str,
+    logs: &[(&str, &EventLog)],
+) -> TestResult {
+    let error: Box<dyn std::error::Error + Send + Sync> =
+        match tokio::time::timeout(WAIT_TIMEOUT, client.flush()).await {
+            Err(_) => format!(
+                "{what} could not flush within {WAIT_TIMEOUT:?}: {}",
+                describe_events(logs)
+            )
+            .into(),
+            Ok(Err(error)) => {
+                format!("{what} flush failed: {error}: {}", describe_events(logs)).into()
+            }
+            Ok(Ok(())) => return Ok(()),
+        };
+    Err(error)
+}
+
+/// The bus-based twin of [`flush_publisher`]: the bus rides core NATS
+/// publish on its underlying client, exposed as the escape hatch. The
+/// bus wires no client event log, so the failure path carries the
+/// connection state instead.
+async fn flush_bus(bus: &EventBus) -> TestResult {
+    let error: Box<dyn std::error::Error + Send + Sync> =
+        match tokio::time::timeout(WAIT_TIMEOUT, bus.client().flush()).await {
+            Err(_) => format!(
+                "the bus client could not flush within {WAIT_TIMEOUT:?}: connection state {:?}",
+                bus.connection_state()
+            )
+            .into(),
+            Ok(Err(error)) => format!(
+                "the bus client flush failed: {error}: connection state {:?}",
+                bus.connection_state()
+            )
+            .into(),
+            Ok(Ok(())) => return Ok(()),
+        };
+    Err(error)
+}
+
+/// Awaits the next delivery on a raw subscription within
+/// [`WAIT_TIMEOUT`], failing on every path with the clients' recorded
+/// connection events — the diagnosable form of the allow-list wait (the
+/// bare `Elapsed(())` failure class of the CI incident).
+async fn next_delivery(
+    what: &str,
+    subscription: &mut nats::Subscriber,
+    logs: &[(&str, &EventLog)],
+) -> nats::Message {
+    match tokio::time::timeout(WAIT_TIMEOUT, subscription.next()).await {
+        Ok(Some(message)) => message,
+        Ok(None) => panic!("{what}: the subscription closed: {}", describe_events(logs)),
+        Err(_) => panic!(
+            "{what} did not arrive within {WAIT_TIMEOUT:?}: {}",
+            describe_events(logs)
+        ),
+    }
+}
+
 /// Polls a condition until it holds or the timeout elapses.
 async fn wait_for(
     what: &str,
@@ -500,7 +594,11 @@ fn render_credentials_file(jwt: &str, seed: &str) -> String {
 // ---------------------------------------------------------------------------
 
 /// SP1.1: a user JWT signed by the account signing key authenticates, and its
-/// exact publish/subscribe allow lists are enforced by the server.
+/// exact publish/subscribe allow lists are enforced by the server. Both
+/// clients carry event logs, every publish is flushed and every delivery
+/// wait prints the recorded client events on failure — the CI-incident
+/// hardening, so a never-arriving publish surfaces the clients'
+/// connection history instead of a bare `Elapsed(())` bound.
 #[tokio::test]
 async fn a_signing_key_signed_user_jwt_authenticates_and_allow_lists_are_enforced() -> TestResult {
     let fixture = OperatorNats::start().await?;
@@ -525,8 +623,17 @@ async fn a_signing_key_signed_user_jwt_authenticates_and_allow_lists_are_enforce
         &Scope::empty().publishing(">").subscribing(">"),
         LONG_TTL,
     )?;
-    let scoped_client = connect_user(&fixture.url, &scoped).await?;
-    let monitor_client = connect_user(&fixture.url, &monitor).await?;
+    let scoped_log = EventLog::default();
+    let scoped_client = jwt_options(&scoped)
+        .event_callback(scoped_log.callback())
+        .connect(&fixture.url)
+        .await?;
+    let monitor_log = EventLog::default();
+    let monitor_client = jwt_options(&monitor)
+        .event_callback(monitor_log.callback())
+        .connect(&fixture.url)
+        .await?;
+    let logs = [("scoped", &scoped_log), ("monitor", &monitor_log)];
 
     let mut monitor_allowed = monitor_client.subscribe("spike.v0.>").await?;
     // SUB is fire-and-forget: flush so the server has the subscription
@@ -539,17 +646,22 @@ async fn a_signing_key_signed_user_jwt_authenticates_and_allow_lists_are_enforce
     scoped_client
         .publish("spike.v0.ping", "allowed".into())
         .await?;
-    let message = tokio::time::timeout(WAIT_TIMEOUT, monitor_allowed.next())
-        .await
-        .expect("the allowed publish must arrive")
-        .expect("the monitor subscription stays open");
+    // PUBLISH is fire-and-forget too: flush the publisher so a dead
+    // socket surfaces HERE, not as the silent 25 s wait below (the
+    // CI-incident failure class)
+    flush_publisher(&scoped_client, "the scoped client", &logs).await?;
+    let message = next_delivery("the allowed publish", &mut monitor_allowed, &logs).await;
     assert_eq!(message.payload.as_ref(), b"allowed");
 
     // Forbidden publish: audit.v0.> is outside the allow list; the message
-    // must never reach a subscriber that may listen there.
+    // must never reach a subscriber that may listen there. The flush makes
+    // the negative proof strict: the message provably reached the server,
+    // so the silent window below is the server's enforcement, never a
+    // lagging client socket.
     scoped_client
         .publish("audit.v0.trail", "forbidden".into())
         .await?;
+    flush_publisher(&scoped_client, "the scoped client", &logs).await?;
     assert!(
         tokio::time::timeout(Duration::from_millis(500), monitor_forbidden.next())
             .await
@@ -563,6 +675,7 @@ async fn a_signing_key_signed_user_jwt_authenticates_and_allow_lists_are_enforce
     monitor_client
         .publish("audit.v0.trail", "monitor-only".into())
         .await?;
+    flush_publisher(&monitor_client, "the monitor client", &logs).await?;
     assert!(
         tokio::time::timeout(Duration::from_millis(500), scoped_forbidden.next())
             .await
@@ -574,10 +687,13 @@ async fn a_signing_key_signed_user_jwt_authenticates_and_allow_lists_are_enforce
     scoped_client
         .publish("spike.v0.pong", "still-allowed".into())
         .await?;
-    let message = tokio::time::timeout(WAIT_TIMEOUT, monitor_allowed.next())
-        .await
-        .expect("the allowed publish must arrive")
-        .expect("the monitor subscription stays open");
+    flush_publisher(&scoped_client, "the scoped client", &logs).await?;
+    let message = next_delivery(
+        "the allowed publish after the violations",
+        &mut monitor_allowed,
+        &logs,
+    )
+    .await;
     assert_eq!(message.payload.as_ref(), b"still-allowed");
     Ok(())
 }
@@ -807,16 +923,23 @@ async fn claims_update_revocation_closes_the_live_connection_and_a_clean_rebuild
         LONG_TTL,
     )?;
     assert_eq!(fresh.user_public_key, user.user_public_key);
-    let fresh_client = connect_user(&fixture.url, &fresh).await?;
+    let fresh_log = EventLog::default();
+    let fresh_client = jwt_options(&fresh)
+        .event_callback(fresh_log.callback())
+        .connect(&fixture.url)
+        .await?;
     let mut subscriber = fresh_client.subscribe("spike.v0.>").await?;
     fresh_client.flush().await?;
     fresh_client
         .publish("spike.v0.after", "safe".into())
         .await?;
-    let message = tokio::time::timeout(WAIT_TIMEOUT, subscriber.next())
-        .await
-        .expect("the fresh JWT must work after the clean rebuild")
-        .expect("the subscription stays open");
+    flush_publisher(&fresh_client, "the fresh client", &[("fresh", &fresh_log)]).await?;
+    let message = next_delivery(
+        "the fresh JWT's publish after the clean rebuild",
+        &mut subscriber,
+        &[("fresh", &fresh_log)],
+    )
+    .await;
     assert_eq!(message.payload.as_ref(), b"safe");
     Ok(())
 }
@@ -913,10 +1036,13 @@ async fn an_auth_callback_client_recovers_after_expiry_with_a_fresh_jwt() -> Tes
     let mut subscriber = client.subscribe("spike.v0.>").await?;
     client.flush().await?;
     client.publish("spike.v0.before", "alive".into()).await?;
-    let message = tokio::time::timeout(WAIT_TIMEOUT, subscriber.next())
-        .await
-        .expect("the pre-expiry publish must arrive")
-        .expect("the subscription stays open");
+    flush_publisher(&client, "the auth-callback client", &[("client", &log)]).await?;
+    let message = next_delivery(
+        "the pre-expiry publish",
+        &mut subscriber,
+        &[("client", &log)],
+    )
+    .await;
     assert_eq!(message.payload.as_ref(), b"alive");
 
     // Dropped at expiry; reconnects with the stale JWT keep being refused
@@ -958,10 +1084,13 @@ async fn an_auth_callback_client_recovers_after_expiry_with_a_fresh_jwt() -> Tes
     .await?;
 
     client.publish("spike.v0.after", "recovered".into()).await?;
-    let message = tokio::time::timeout(WAIT_TIMEOUT, subscriber.next())
-        .await
-        .expect("the post-recovery publish must arrive")
-        .expect("the subscription survives the reconnect");
+    flush_publisher(&client, "the auth-callback client", &[("client", &log)]).await?;
+    let message = next_delivery(
+        "the post-recovery publish",
+        &mut subscriber,
+        &[("client", &log)],
+    )
+    .await;
     assert_eq!(message.payload.as_ref(), b"recovered");
     Ok(())
 }
@@ -998,6 +1127,9 @@ async fn a_credentials_file_client_does_not_recover_after_expiry() -> TestResult
     let envelope = EventEnvelope::new("spike", env_created("before"));
     let subject = Subject::new("spike", Version::V0, "ping")?;
     bus.publish(&subject, &envelope).await?;
+    // the bus's underlying client gets the same flush discipline (the
+    // bus wires no event log; the failure path carries the state)
+    flush_bus(&bus).await?;
     let received = receive(&mut events).await;
     assert_eq!(received.envelope.id, envelope.id);
 
@@ -1041,6 +1173,9 @@ async fn a_credentials_file_client_does_not_recover_after_expiry() -> TestResult
     let monitor_client = connect_user(&fixture.url, &monitor).await?;
     let mut monitor_events = monitor_client.subscribe("spike.v0.>").await?;
     monitor_client.flush().await?;
+    // no flush of the bus here, by design: this publisher is EXPECTED
+    // dead and its silence IS the assertion — flushing it would wait on
+    // a reconnect that must never come
     bus.publish(
         &subject,
         &EventEnvelope::new("spike", env_created("buffered")),
@@ -1056,6 +1191,84 @@ async fn a_credentials_file_client_does_not_recover_after_expiry() -> TestResult
     drop(events);
     drop(bus);
     std::fs::remove_file(&path).ok();
+    Ok(())
+}
+
+/// SP2 (the hardening pin): a publish against a STOPPED server surfaces
+/// at the flush — fast, as an ERROR, with the client events recorded —
+/// never as the silent bounded wait at a delivery assertion (the
+/// CI-incident class: `the allowed publish must arrive: Elapsed(())`
+/// carried no diagnosis). async-nats' default reconnect budget is
+/// unbounded, which is exactly why the flush hardening bounds it: this
+/// client gets a small budget and a tight connect timeout — a stopped
+/// container's published port can BLACK-HOLE instead of refusing (the
+/// dial hangs to the connect timeout) — so the budget is spent quickly
+/// and the flush errors instead of hanging.
+#[tokio::test]
+async fn a_publish_against_a_stopped_server_surfaces_at_the_flush() -> TestResult {
+    let fixture = OperatorNats::start().await?;
+    let sys = fixture.sys_client().await?;
+    let (account, signing_key) = fixture.provision_account(&sys).await?;
+    let user = mint_user_jwt(
+        Uuid::now_v7(),
+        &account.public_key(),
+        &signing_key.seed()?,
+        None,
+        &Scope::empty()
+            .publishing("spike.v0.>")
+            .subscribing("spike.v0.>"),
+        LONG_TTL,
+    )?;
+    let log = EventLog::default();
+    let client = jwt_options(&user)
+        .event_callback(log.callback())
+        .max_reconnects(3)
+        .connection_timeout(Duration::from_secs(1))
+        .reconnect_delay_callback(|_| Duration::from_secs(1))
+        .connect(&fixture.url)
+        .await?;
+
+    // healthy first: a publish, flushed and delivered
+    let mut subscriber = client.subscribe("spike.v0.>").await?;
+    client.flush().await?;
+    client.publish("spike.v0.before", "alive".into()).await?;
+    flush_publisher(&client, "the client", &[("client", &log)]).await?;
+    let message = next_delivery("the pre-stop publish", &mut subscriber, &[("client", &log)]).await;
+    assert_eq!(message.payload.as_ref(), b"alive");
+
+    // the server dies; the client sees it
+    fixture.stop().await?;
+    wait_for(
+        "the client to see the stopped server",
+        Duration::from_secs(10),
+        || log.disconnected() > 0,
+    )
+    .await?;
+
+    // the publish STILL SUCCEEDS — async-nats buffers it silently on the
+    // dead connection; this is exactly the silent-wait class the flush
+    // exists to surface
+    client.publish("spike.v0.after", "dead".into()).await?;
+
+    // the flush surfaces the failure well inside the 25 s wait class,
+    // and the recorded events explain it
+    let start = Instant::now();
+    let flushed = tokio::time::timeout(Duration::from_secs(15), client.flush()).await;
+    assert!(
+        matches!(&flushed, Ok(Err(_))),
+        "the flush must surface the dead client: {flushed:?}: {}",
+        log.describe()
+    );
+    assert!(
+        start.elapsed() < WAIT_TIMEOUT,
+        "the flush surfaced the failure inside the bounded-wait class: {:?}",
+        start.elapsed()
+    );
+    assert!(
+        log.count(|event| matches!(event, nats::Event::ClientError(_))) > 0,
+        "the refused reconnect attempts are recorded for the diagnosis: {}",
+        log.describe()
+    );
     Ok(())
 }
 
@@ -1095,6 +1308,7 @@ async fn the_bus_auth_credential_recovers_after_expiry_without_a_rebuild() -> Te
     let subject = Subject::new("spike", Version::V0, "ping")?;
     let envelope = EventEnvelope::new("spike", env_created("before"));
     bus.publish(&subject, &envelope).await?;
+    flush_bus(&bus).await?;
     let received = receive(&mut events).await;
     assert_eq!(received.envelope.id, envelope.id);
 
@@ -1125,6 +1339,7 @@ async fn the_bus_auth_credential_recovers_after_expiry_without_a_rebuild() -> Te
 
     let envelope = EventEnvelope::new("spike", env_created("after"));
     bus.publish(&subject, &envelope).await?;
+    flush_bus(&bus).await?;
     let received = receive(&mut events).await;
     assert_eq!(received.envelope.id, envelope.id);
     Ok(())

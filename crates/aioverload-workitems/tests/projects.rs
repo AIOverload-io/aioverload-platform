@@ -10,7 +10,7 @@
 mod support;
 
 use aioverload_workitems::commands::WorkitemsOwners;
-use aioverload_workitems::store::{JOURNAL_LEASE, Store};
+use aioverload_workitems::store::{JOURNAL_LEASE, ProjectIdTaken, Store};
 use support::*;
 use uuid::Uuid;
 
@@ -299,6 +299,45 @@ async fn project_crud_and_the_status_machine_are_first_writer_wins() -> TestResu
             .set_project_status(unknown, "archived", "active")
             .await?
     );
+
+    postgres.remove(&docker).await;
+    Ok(())
+}
+
+/// M3-NIT — the take-race in the create path: `Store::create_project`
+/// has no existence read in front of it (the ops layer's pre-read is the
+/// idempotence path), so a same-id insert hits the primary key and must
+/// answer the TYPED `ProjectIdTaken` error — the marker the ops layer
+/// maps to 409 — never a generic failure string the faces would map to
+/// 500. The standing row is untouched either way.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_same_id_project_create_answers_the_take_race_error_not_a_failure() -> TestResult {
+    let (docker, postgres, store) = boot_store().await?;
+    let owner = Uuid::now_v7();
+    let id = Uuid::now_v7();
+    store
+        .create_project(id, "Platform", "the platform work", owner)
+        .await?;
+
+    // the store insert has no pre-read: the second create with the same
+    // id IS the take-race — the marker, not a 500-shaped failure
+    let raced = store
+        .create_project(id, "Squatted", "", Uuid::now_v7())
+        .await;
+    let error = raced.expect_err("a same-id create is the take-race");
+    assert!(
+        error.downcast_ref::<ProjectIdTaken>().is_some(),
+        "the take-race answers the typed marker, got: {error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "the project id is taken by a concurrent create"
+    );
+
+    // the standing row is untouched — neither rewritten nor hijacked
+    let standing = store.project(id).await?.expect("the project stands");
+    assert_eq!(standing.name, "Platform");
+    assert_eq!(standing.owner_id, owner);
 
     postgres.remove(&docker).await;
     Ok(())

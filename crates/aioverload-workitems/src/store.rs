@@ -474,12 +474,36 @@ pub struct ProjectAttributes {
     pub members: Vec<Uuid>,
 }
 
+/// A project create lost the same-id race (ADR-0029 §8, the M3 NIT): the
+/// caller's existence read saw no row and a concurrent create committed
+/// one before this insert reached the primary key. Retry-safe — the
+/// caller replays the command and gets the standing row (same id and
+/// content) or the content conflict — so the ops layer maps this to a
+/// conflict (409), never an internal failure (500).
+#[derive(Debug)]
+pub struct ProjectIdTaken;
+
+impl std::fmt::Display for ProjectIdTaken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the project id is taken by a concurrent create")
+    }
+}
+
+impl std::error::Error for ProjectIdTaken {}
+
 /// The Project storage (ADR-0029 §2/§3): the aggregate root, membership
 /// and repository references, the item filing reads and the authorization
 /// facts — the storage layer the M3 faces compose their operations over.
 /// These are plain storage writes: validation, activity rows and events
 /// belong to the ops layer (M3); every add is idempotent — the replay
 /// shape returns the existing row.
+///
+/// The create is the one exception with a race: [`Store::create_project`]
+/// has no existence read in front of it (the ops layer's pre-read is the
+/// idempotence path), so a concurrent same-id create commits between the
+/// pre-read and the insert and the primary key fires — reported as
+/// [`ProjectIdTaken`] so the ops layer answers a conflict, never a 500
+/// (the M3 NIT: retry-safe, the row stands either way).
 impl Store {
     /// Creates a project and reads it back. The id is caller-supplied
     /// (the item pattern: the ops layer generates v7 when absent); the
@@ -487,7 +511,9 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Returns the database error.
+    /// [`ProjectIdTaken`] when a concurrent create committed the same id
+    /// between the caller's existence read and this insert; otherwise the
+    /// database error.
     pub async fn create_project(
         &self,
         id: Uuid,
@@ -504,7 +530,19 @@ impl Store {
         )
         .execute(&self.pool)
         .await
-        .map_err(|e| format!("failed to create the project `{id}`: {e}"))?;
+        .map_err(|e| {
+            // the take-race (the M3 NIT): the PK violation is retry-safe —
+            // the caller replays the command and gets the standing row or
+            // the content conflict — so it answers the typed error, never
+            // a generic failure the faces would map to 500
+            if e.as_database_error()
+                .is_some_and(|db| db.is_unique_violation())
+            {
+                Box::new(ProjectIdTaken) as Box<dyn std::error::Error + Send + Sync>
+            } else {
+                format!("failed to create the project `{id}`: {e}").into()
+            }
+        })?;
         self.project(id)
             .await?
             .ok_or_else(|| format!("the created project `{id}` is missing").into())

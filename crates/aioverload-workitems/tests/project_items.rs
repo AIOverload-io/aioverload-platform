@@ -365,6 +365,68 @@ async fn item_create_requires_a_live_project_and_membership_on_both_faces() -> T
     Ok(())
 }
 
+/// M4-NIT — the item create's same-id twin of the M3 project NIT (the
+/// shared shape): the create has NO existence read in front of the
+/// insert (the id is the identity, the primary key is the gate), so a
+/// re-POST of a taken item id hits the primary key and must answer 409 —
+/// retry-safe, the standing item untouched — never an internal 500.
+/// The NATS face shares the very same ops method (the error reply
+/// carries the conflict text), so the HTTP pin covers the branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_same_id_item_create_conflicts_never_answers_a_500() -> TestResult {
+    let wired = wire().await?;
+    let (reporter_token, _) = wired
+        .stack
+        .create_human("reporter", "reporter-password")
+        .await?;
+    let reporter = Api::new(&wired.service.base, &reporter_token);
+    let project = project_fixture(&reporter, "Platform").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+
+    // the first create owns the id
+    let id = Uuid::now_v7();
+    let (status, created) = reporter
+        .post(
+            "/v0/items",
+            &json!({ "id": id, "type_name": "epic", "title": "First", "project_id": project_id }),
+        )
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::CREATED, "{created}");
+    assert_eq!(created["id"], id.to_string());
+
+    // the same id re-POSTed — the take-race's sequential shape (the
+    // concurrent one lands on the same primary key): 409, never 500
+    let (status, refusal) = reporter
+        .post(
+            "/v0/items",
+            &json!({ "id": id, "type_name": "epic", "title": "Second", "project_id": project_id }),
+        )
+        .await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CONFLICT,
+        "a taken item id answers a conflict, never a 500: {refusal}"
+    );
+    assert!(
+        refusal["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("already stands"),
+        "the refusal names the rule: {refusal}"
+    );
+
+    // the standing item is untouched
+    let (status, detail) = reporter.get(&format!("/v0/items/{id}")).await?;
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(
+        detail["item"]["title"], "First",
+        "the standing item keeps its first writer's content: {detail}"
+    );
+
+    wired.stack.teardown().await;
+    Ok(())
+}
+
 /// M4-2 — the hierarchy stays inside one project (ADR-0029 §2): a story's
 /// parent must be filed under the very same project — a cross-project
 /// parent refuses the create (422), an unfiled legacy parent refuses it
