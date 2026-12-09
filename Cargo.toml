@@ -13,6 +13,7 @@ members = [
     "crates/aioverload-bridge",
     "crates/aioverload-harness",
     "crates/aioverload-launcher",
+    "crates/aioverload-portal",
     "tools/xtask",
 ]
 
