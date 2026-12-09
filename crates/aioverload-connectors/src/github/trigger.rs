@@ -12,6 +12,13 @@
 //! started → 202; start failure → 502. GitHub does **not** automatically
 //! redeliver after a 502/timeout — it marks the delivery failed; re-delivery
 //! is manual (UI/API) or a new label = a new Job.
+//!
+//! `POST /webhooks/github/verify` is the API gateway's forwardAuth target
+//! (ADR-0032 §4): the same HMAC verification over the same raw body, 200 or
+//! 401, and nothing else — no ledger, no command, no external call. It stays
+//! internal: the gateway routes only the exact `POST /webhooks/github`
+//! publicly, and the webhook route re-verifies behind the gateway
+//! (defense-in-depth).
 
 use std::sync::Arc;
 
@@ -38,13 +45,50 @@ pub struct TriggerState {
     pub config: Arc<crate::github::config::GithubConnectorConfig>,
 }
 
-/// The ingress router: the public webhook route and the health probe.
+/// The ingress router: the public webhook route, the gateway's internal
+/// verification endpoint and the health probe.
 pub fn router(state: Arc<TriggerState>) -> axum::Router {
     axum::Router::new()
         .route("/webhooks/github", post(webhook))
+        .route("/webhooks/github/verify", post(verify))
         .route("/healthz", get(|| async { "ok" }))
         .layer(axum::extract::DefaultBodyLimit::max(ingress::BODY_LIMIT))
         .with_state(state)
+}
+
+/// The configured webhook secret, or empty when unset — verification fails
+/// closed either way.
+fn webhook_secret(state: &TriggerState) -> &str {
+    state
+        .config
+        .github
+        .webhook_secret
+        .as_ref()
+        .map(|secret| secret.expose())
+        .unwrap_or_default()
+}
+
+/// The gateway's forwardAuth target (ADR-0032 §4): verifies the raw-body
+/// HMAC exactly like the webhook route — same primitive, same secret, same
+/// body cap — and answers 200 or 401. The gateway never routes it publicly
+/// (the webhook router forwards only the exact `POST /webhooks/github`).
+/// No ledger write, no command, no external call, no delivery logging: the
+/// real webhook route re-verifies behind it, so a probe here proves nothing
+/// about acceptance.
+async fn verify(
+    State(state): State<Arc<TriggerState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> StatusCode {
+    let signature = headers
+        .get("x-hub-signature-256")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    if ingress::verify_hmac_sha256(webhook_secret(&state), &body, signature) {
+        StatusCode::OK
+    } else {
+        StatusCode::UNAUTHORIZED
+    }
 }
 
 /// One webhook delivery. The HMAC runs before anything else; the ledger is
@@ -69,14 +113,7 @@ async fn webhook(
         .get("x-hub-signature-256")
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    let secret = state
-        .config
-        .github
-        .webhook_secret
-        .as_ref()
-        .map(|secret| secret.expose())
-        .unwrap_or_default();
-    if !ingress::verify_hmac_sha256(secret, &body, signature) {
+    if !ingress::verify_hmac_sha256(webhook_secret(&state), &body, signature) {
         // the warning never carries the body
         tracing::warn!(%delivery_id, %event, "a webhook delivery failed the HMAC verification");
         return StatusCode::UNAUTHORIZED.into_response();

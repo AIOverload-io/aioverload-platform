@@ -225,6 +225,88 @@ fn status_of(response: &reqwest::Response) -> reqwest::StatusCode {
     response.status()
 }
 
+/// POSTs one delivery to the gateway-verification route (ADR-0032 §4),
+/// signed or not.
+async fn post_verify(
+    base: &str,
+    signature: Option<&str>,
+    body: Vec<u8>,
+) -> TestResult<reqwest::Response> {
+    let mut request = reqwest::Client::new()
+        .post(format!("{base}/webhooks/github/verify"))
+        .header("x-github-delivery", "verify-probe")
+        .header("x-github-event", "issues")
+        .header("content-type", "application/json")
+        .body(body);
+    if let Some(signature) = signature {
+        request = request.header("x-hub-signature-256", signature);
+    }
+    Ok(request.send().await?)
+}
+
+/// The gateway's forwardAuth target (ADR-0032 §4, M1b-R2):
+/// `POST /webhooks/github/verify` runs the same HMAC verification over the
+/// same raw body — 200 on a valid signature, 401 on a missing, malformed or
+/// invalid one, 413 over the body cap, a non-UTF-8 body accepted — and
+/// touches nothing: no ledger row, no execution, no delivery id in the
+/// logs. The real webhook route re-verifies behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn verify_endpoint_checks_hmac_without_side_effects() -> TestResult {
+    let wired = wire(Some("triage text".to_string()), 45_000).await?;
+    let payload = github_sim::labeled_delivery(INSTALLATION, 7, "octo/hello", 3, "triage");
+    let body = serde_json::to_vec(&payload)?;
+    let signature = aioverload_connectors::ingress::sign_hmac_sha256(WEBHOOK_SECRET, &body);
+
+    let rows_before: (i64,) = sqlx::query_as("SELECT count(*) FROM webhook_deliveries")
+        .fetch_one(&wired.stack.connectors_pool)
+        .await?;
+
+    // a valid signature over the raw body -> 200
+    let response = post_verify(&wired.connector.base, Some(&signature), body.clone()).await?;
+    assert_eq!(status_of(&response), reqwest::StatusCode::OK);
+
+    // a missing, malformed or invalid signature -> 401
+    let response = post_verify(&wired.connector.base, None, body.clone()).await?;
+    assert_eq!(status_of(&response), reqwest::StatusCode::UNAUTHORIZED);
+    let response = post_verify(&wired.connector.base, Some("sha256=zz"), body.clone()).await?;
+    assert_eq!(status_of(&response), reqwest::StatusCode::UNAUTHORIZED);
+    let response = post_verify(&wired.connector.base, Some("not-even-hex"), body.clone()).await?;
+    assert_eq!(status_of(&response), reqwest::StatusCode::UNAUTHORIZED);
+    // a tampered body: the valid signature of another body -> 401
+    let tampered = aioverload_connectors::ingress::sign_hmac_sha256(WEBHOOK_SECRET, b"{}");
+    let response = post_verify(&wired.connector.base, Some(&tampered), body.clone()).await?;
+    assert_eq!(status_of(&response), reqwest::StatusCode::UNAUTHORIZED);
+
+    // a non-UTF-8 body with a valid signature -> 200: the raw bytes are
+    // verified, never parsed
+    let raw = vec![0xff, 0xfe, 0x00, 0x9c, 0x80];
+    let raw_signature = aioverload_connectors::ingress::sign_hmac_sha256(WEBHOOK_SECRET, &raw);
+    let response = post_verify(&wired.connector.base, Some(&raw_signature), raw).await?;
+    assert_eq!(status_of(&response), reqwest::StatusCode::OK);
+
+    // over the 1 MiB body cap -> 413, before any verification
+    let big = vec![b'x'; aioverload_connectors::ingress::BODY_LIMIT + 1];
+    let response = post_verify(&wired.connector.base, Some(&signature), big).await?;
+    assert_eq!(status_of(&response), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+
+    // no side effect: the ledger did not move and the probe's delivery id
+    // never reached the logs
+    let rows_after: (i64,) = sqlx::query_as("SELECT count(*) FROM webhook_deliveries")
+        .fetch_one(&wired.stack.connectors_pool)
+        .await?;
+    assert_eq!(
+        rows_after.0, rows_before.0,
+        "the verify route never writes the ledger"
+    );
+    let logs = wired.connector.logs();
+    assert!(
+        !logs.contains("verify-probe"),
+        "the verify route never logs the delivery id: {logs}"
+    );
+    wired.stack.teardown().await;
+    Ok(())
+}
+
 /// A2 — duplicate delivery: the same `X-GitHub-Delivery` twice → the second
 /// is a 200 fast-path ack; exactly one execution, Job, run and comment.
 #[tokio::test(flavor = "multi_thread")]
