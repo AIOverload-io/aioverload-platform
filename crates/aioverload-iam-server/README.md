@@ -23,7 +23,7 @@ generator fed by route contracts.
 | `GET /v0/principals` | signed-in | org admins |
 | `POST /v0/principals` | signed-in | org admins |
 | `GET /v0/principals/{id}` | signed-in | org admins, or the principal itself |
-| `POST /v0/principals/{id}/roles` | signed-in | org admins |
+| `POST /v0/principals/{id}/roles` | signed-in | org admins — revoking `org-admin` from the last enabled org-admin is refused `409`, audited (the same advisory-lock last-admin guard as the disable) |
 | `POST /v0/principals/{id}/disable` | signed-in | org admins — the mid-life identity cut, idempotent; the exchange refuses the principal and every guarded decision of a still-valid token fails from the next read; a self-disable and the last enabled org-admin are refused `409`, audited |
 | `POST /v0/principals/{id}/enable` | signed-in | org admins — the restoration, idempotent |
 | `POST /v0/api-keys` | signed-in | org admins — the key is printed once, only an argon2id hash is stored |

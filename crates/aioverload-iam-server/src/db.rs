@@ -301,11 +301,14 @@ pub struct ScopeSubjectRow {
     pub subject: String,
 }
 
-/// The advisory-lock key of the disable critical section: the ascii
-/// big-endian of `"iam.disb"`, one fixed constant so every disable on every
-/// connection contends on the same key (`pg_advisory_xact_lock`, released
-/// at commit or rollback).
-pub const DISABLE_LOCK_KEY: i64 = 0x69616D2E64697362;
+/// The advisory-lock key of the last-admin critical section: the ascii
+/// big-endian of `"iam.disb"`, one fixed constant so every removal path that
+/// can produce the zero-enabled-org-admin state — the principal disable and
+/// the org-admin role revocation — contends on the same key on every
+/// connection (`pg_advisory_xact_lock`, released at commit or rollback). The
+/// value is historical and never changes: the serialization domain is the
+/// key, so every guarded path must share it.
+pub const LAST_ADMIN_LOCK_KEY: i64 = 0x69616D2E64697362;
 
 /// The outcome of a disable inside the advisory-lock critical section: what
 /// happened, so the handler answers and audits the exact truth.
@@ -318,6 +321,21 @@ pub enum GuardedDisable {
     AlreadyDisabled,
     /// Refused: the target is the last enabled org-admin, and disabling it
     /// would lock the organization out.
+    RefusedLastAdmin,
+    /// The principal is unknown — answered `404`, never an audited change.
+    Unknown,
+}
+
+/// The outcome of a role revocation inside the advisory-lock critical
+/// section: what happened, so the handler answers and audits the exact
+/// truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuardedRoleRevoke {
+    /// The revocation committed — including the replay of a role the
+    /// principal does not hold, which deletes nothing and is never an error.
+    Revoked,
+    /// Refused: the revocation would strip org-admin from the last enabled
+    /// org-admin, and the organization would be locked out.
     RefusedLastAdmin,
     /// The principal is unknown — answered `404`, never an audited change.
     Unknown,
@@ -416,11 +434,15 @@ impl Store {
     /// the last-admin count and the update are one serialized transaction,
     /// so two concurrent disables can never both pass the count and clear
     /// the last enabled org-admins. The sequence under
-    /// [`pg_advisory_xact_lock`](DISABLE_LOCK_KEY): the fresh target state
+    /// [`pg_advisory_xact_lock`](LAST_ADMIN_LOCK_KEY): the fresh target state
     /// (disabled flag, org-admin role), the enabled-org-admins-beside count
     /// when the target is an enabled org-admin, and the first-writer-wins
     /// update — refused disables roll the transaction back, and the lock
-    /// releases with it.
+    /// releases with it. The section is shared with the org-admin role
+    /// revocation ([`Store::revoke_roles_guarded`]): every removal path that
+    /// can produce the zero-enabled-admin state serializes on the one key,
+    /// so a disable and a revocation can never interleave into the lockout
+    /// either.
     ///
     /// # Errors
     ///
@@ -432,11 +454,11 @@ impl Store {
             .begin()
             .await
             .map_err(|e| format!("failed to open the disable transaction: {e}"))?;
-        sqlx::query_file!("queries/disable_advisory_lock.sql", DISABLE_LOCK_KEY)
+        sqlx::query_file!("queries/last_admin_lock.sql", LAST_ADMIN_LOCK_KEY)
             .execute(&mut *tx)
             .await
-            .map_err(|e| format!("failed to take the disable lock: {e}"))?;
-        let Some(state) = sqlx::query_file!("queries/principal_disable_guard.sql", id)
+            .map_err(|e| format!("failed to take the last-admin lock: {e}"))?;
+        let Some(state) = sqlx::query_file!("queries/principal_guard_state.sql", id)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| format!("failed to read the disable target `{id}`: {e}"))?
@@ -502,9 +524,9 @@ impl Store {
     }
 
     /// The enabled org-admins beside one principal — the last-admin lockout
-    /// guard: a disable that would leave this count at zero locks the
-    /// organization out (no bootstrap runs while an org-admin exists,
-    /// enabled or not).
+    /// guard: a disable or an org-admin role revocation that would leave
+    /// this count at zero locks the organization out (no bootstrap runs
+    /// while an org-admin exists, enabled or not).
     ///
     /// # Errors
     ///
@@ -534,20 +556,84 @@ impl Store {
         Ok(())
     }
 
-    /// Revokes roles from a principal.
+    /// Revokes roles from a principal inside the advisory-lock critical
+    /// section — the same [`pg_advisory_xact_lock`](LAST_ADMIN_LOCK_KEY)
+    /// discipline as the disable path, so a role revocation can never
+    /// interleave with a disable (or another revocation) into the
+    /// zero-enabled-admin lockout. The fresh target state, the last-admin
+    /// count and the delete are one serialized transaction: revoking
+    /// `org-admin` from an enabled org-admin falls only when another
+    /// enabled org-admin stands — decided on the fresh state under the
+    /// lock. A target that does not hold the role (a replay) or is disabled
+    /// never changes the enabled-admin count, so the count is read only on
+    /// the path that can zero it, and a role the principal does not hold
+    /// deletes nothing — an idempotent replay, never an error. An empty
+    /// revocation set is a no-op.
     ///
     /// # Errors
     ///
-    /// Returns an error when the delete fails.
-    pub async fn revoke_roles(&self, principal_id: Uuid, roles: &[String]) -> SharedResult<()> {
+    /// Returns an error when the transaction fails; the caller fails
+    /// closed (no revocation happened).
+    pub async fn revoke_roles_guarded(
+        &self,
+        principal_id: Uuid,
+        roles: &[String],
+    ) -> SharedResult<GuardedRoleRevoke> {
         if roles.is_empty() {
-            return Ok(());
+            return Ok(GuardedRoleRevoke::Revoked);
+        }
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| format!("failed to open the role revocation transaction: {e}"))?;
+        sqlx::query_file!("queries/last_admin_lock.sql", LAST_ADMIN_LOCK_KEY)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("failed to take the last-admin lock: {e}"))?;
+        let Some(state) = sqlx::query_file!("queries/principal_guard_state.sql", principal_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("failed to read the revocation target `{principal_id}`: {e}"))?
+        else {
+            // Unknown principal: nothing was written; the lock releases with
+            // the rolled-back transaction.
+            tx.rollback()
+                .await
+                .map_err(|e| format!("failed to roll back the role revocation: {e}"))?;
+            return Ok(GuardedRoleRevoke::Unknown);
+        };
+        // The last-admin lockout guard, the disable path's own discipline:
+        // the revocation removes org-admin only when the target holds it,
+        // and an enabled org-admin target falls only when another enabled
+        // org-admin stands — decided on the fresh state under the lock.
+        if !state.disabled
+            && state.org_admin.unwrap_or(false)
+            && roles.iter().any(|role| role == "org-admin")
+        {
+            let row = sqlx::query_file!("queries/org_admins_enabled_beside.sql", principal_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| {
+                    format!("failed to count the enabled org-admins beside `{principal_id}`: {e}")
+                })?;
+            if row.enabled_beside.unwrap_or(0) == 0 {
+                // Fail closed: a count of zero (or a NULL that could only
+                // be zero) refuses the revocation; nothing was written.
+                tx.rollback()
+                    .await
+                    .map_err(|e| format!("failed to roll back the role revocation: {e}"))?;
+                return Ok(GuardedRoleRevoke::RefusedLastAdmin);
+            }
         }
         sqlx::query_file!("queries/principal_roles_revoke.sql", principal_id, roles)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| format!("failed to revoke the roles: {e}"))?;
-        Ok(())
+        tx.commit()
+            .await
+            .map_err(|e| format!("failed to commit the role revocation transaction: {e}"))?;
+        Ok(GuardedRoleRevoke::Revoked)
     }
 
     /// Lists the roles of a principal.

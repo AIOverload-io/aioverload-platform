@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The enabled org-admins beside one principal — the last-admin lockout\n-- guard: a disable or an org-admin role revocation that would leave this\n-- count at zero is refused, or the organization could never administer\n-- itself again (no bootstrap runs while an org-admin exists, enabled or\n-- not).\nSELECT count(*) AS enabled_beside\nFROM principals p\nJOIN principal_roles r ON r.principal_id = p.id\nWHERE r.role = 'org-admin'\n  AND p.id <> $1\n  AND NOT p.disabled\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "enabled_beside",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "236c19923b4c285fb0c89cc1c571a430ffb32be5b58ae5427ae4eb506c051032"
+}

@@ -440,6 +440,17 @@ pub async fn read_principal(State(state): State<Arc<AppState>>, Path(id): Path<U
 
 /// Grants or revokes roles for a principal; the next decision already sees
 /// the change.
+///
+/// The revocation half rides the same last-admin guard as the disable path:
+/// revoking `org-admin` from the last enabled org-admin would lock the
+/// organization out, so the fresh target state, the enabled-org-admin count
+/// and the delete run inside the store's advisory-lock critical section
+/// (shared with the disable, one serialized decision per cut) and the
+/// refusal answers `409`, audited as a deny naming the rule. When both a
+/// grant and a refused revocation are supplied, the grant has already
+/// committed and is audited — no requested role is silently lost, and the
+/// admin count never moves. A revocation of a role the principal does not
+/// hold stays an idempotent no-op success.
 #[utoipa::path(
     post,
     path = "/v0/principals/{id}/roles",
@@ -451,6 +462,7 @@ pub async fn read_principal(State(state): State<Arc<AppState>>, Path(id): Path<U
         (status = 200, description = "The roles held after the change", body = RolesResponse),
         (status = 400, description = "Unknown role"),
         (status = 404, description = "Unknown principal"),
+        (status = 409, description = "Refused: the revocation would strip org-admin from the last enabled org-admin"),
     ),
     extensions(
         ("x-aioverload-contract" = json!({
@@ -497,8 +509,34 @@ pub async fn assign_roles(
         }
     }
     if !request.revoke.is_empty() {
-        if let Err(error) = state.store.revoke_roles(id, &request.revoke).await {
-            return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string());
+        // The last-admin lockout guard, the disable path's own discipline:
+        // the fresh target state, the count and the delete are one
+        // serialized transaction under the shared advisory lock, so no
+        // revocation — alone or racing a disable — can leave the
+        // organization with zero enabled org-admins. The grant above has
+        // already committed: a refused revocation loses no requested role.
+        let guarded = match state.store.revoke_roles_guarded(id, &request.revoke).await {
+            Ok(guarded) => guarded,
+            Err(error) => return error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
+        };
+        match guarded {
+            crate::db::GuardedRoleRevoke::RefusedLastAdmin => {
+                let reason = "refusing to revoke org-admin from the last enabled org-admin: the organization would be locked out";
+                audit_deny(
+                    &state,
+                    aioverload_iam::AuditEvent::new(AuditKind::Deny, SERVICE_NAME)
+                        .for_principal(actor.id)
+                        .with_action("iam.role.assign")
+                        .with_resource(format!("Principal::{id}"))
+                        .with_reason(reason),
+                )
+                .await;
+                return error_json(StatusCode::CONFLICT, reason);
+            }
+            crate::db::GuardedRoleRevoke::Unknown => {
+                return error_json(StatusCode::NOT_FOUND, "unknown principal");
+            }
+            crate::db::GuardedRoleRevoke::Revoked => {}
         }
         let audit = state
             .audit
