@@ -285,6 +285,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aioverload-portal"
+version = "0.1.0"
+dependencies = [
+ "aioverload-shared",
+ "axum",
+ "clap",
+ "serde",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "aioverload-sandbox"
 version = "0.1.0"
 dependencies = [

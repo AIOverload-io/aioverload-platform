@@ -1,0 +1,17 @@
+[package]
+name = "aioverload-portal"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+description = "The presentation-only Portal of the standalone stack (ADR-0032 §1, M2): serves its own static assets (vanilla HTML/CSS/JS, no framework, no build step) behind the API gateway. No database, no NATS, no object store, no token and no authorization logic of its own — the browser calls the guarded services same-origin with the caller's bearer, and the services' IAM guards stay the only authorization layer."
+
+[dependencies]
+aioverload-shared = { version = "0.1.0", path = "../aioverload-shared" }
+axum = "0.8"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

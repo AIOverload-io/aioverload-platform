@@ -68,6 +68,11 @@ name = "aioverload-launcher"
 git_tag_name = "{{ package }}-v{{ version }}"
 changelog_path = "crates/aioverload-launcher/CHANGELOG.md"
 
+[[package]]
+name = "aioverload-portal"
+git_tag_name = "{{ package }}-v{{ version }}"
+changelog_path = "crates/aioverload-portal/CHANGELOG.md"
+
 # Tooling, never released (version 0.0.0, publish = false in its manifest).
 [[package]]
 name = "xtask"

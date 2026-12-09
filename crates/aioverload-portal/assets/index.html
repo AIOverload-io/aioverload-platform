@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AiOverload Portal</title>
+<link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+<header class="topbar">
+  <span class="brand">AiOverload Portal</span>
+  <span class="identity">
+    <span id="identity-label" class="identity-label" hidden></span>
+    <button id="logout-button" type="button" hidden>Sign out</button>
+  </span>
+</header>
+
+<div id="banner" class="banner" role="alert" hidden></div>
+
+<main id="main">
+  <!-- Sign in -->
+  <section id="view-login" class="view" hidden>
+    <h1>Sign in</h1>
+    <p class="muted">The token lives only in this tab's session storage and is
+    sent straight to the gateway — the Portal server never sees it.</p>
+    <form id="login-form" class="card form">
+      <label for="login-username">Username</label>
+      <input id="login-username" name="username" type="text" autocomplete="username" required>
+      <label for="login-password">Password</label>
+      <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+      <button type="submit">Sign in</button>
+      <p id="login-error" class="error" role="alert" hidden></p>
+    </form>
+  </section>
+
+  <!-- Projects -->
+  <section id="view-projects" class="view" hidden>
+    <div class="view-head">
+      <h1>Projects</h1>
+      <button id="projects-reload" type="button" class="secondary">Reload</button>
+    </div>
+    <p id="projects-loading" class="muted" hidden>Loading…</p>
+    <ul id="projects-list" class="cards"></ul>
+    <form id="project-create-form" class="card form">
+      <h2>New project</h2>
+      <label for="project-name">Name</label>
+      <input id="project-name" name="name" type="text" required>
+      <label for="project-description">Description (optional)</label>
+      <textarea id="project-description" name="description" rows="2"></textarea>
+      <button type="submit">Create project</button>
+    </form>
+  </section>
+
+  <!-- One project -->
+  <section id="view-project" class="view" hidden>
+    <nav class="crumbs"><a href="#/projects">← Projects</a></nav>
+    <div class="view-head">
+      <h1 id="project-title"></h1>
+      <button id="project-reload" type="button" class="secondary">Reload</button>
+    </div>
+    <p id="project-meta" class="muted"></p>
+
+    <h2>Repositories</h2>
+    <p class="muted">A repository is registered by its connector catalog key —
+    never by an arbitrary URL.</p>
+    <ul id="repo-list" class="cards"></ul>
+    <form id="repo-add-form" class="card form">
+      <label for="repo-key">Catalog key</label>
+      <input id="repo-key" name="key" type="text" placeholder="smoke" required>
+      <p class="muted">The allowlisted connector catalog slug (e.g.
+      <code>smoke</code>) — a slug without <code>/</code>, never a URL.</p>
+      <button type="submit">Register repository (github)</button>
+    </form>
+
+    <h2>Tickets</h2>
+    <p id="items-loading" class="muted" hidden>Loading…</p>
+    <ul id="items-list" class="cards"></ul>
+
+    <div class="columns">
+      <form id="epic-create-form" class="card form">
+        <h2>New Epic</h2>
+        <label for="epic-title">Title</label>
+        <input id="epic-title" name="title" type="text" required>
+        <label for="epic-description">Description</label>
+        <textarea id="epic-description" name="description" rows="3"></textarea>
+        <button type="submit">Create Epic</button>
+      </form>
+
+      <form id="story-create-form" class="card form">
+        <h2>New Story</h2>
+        <label for="story-epic">Epic</label>
+        <select id="story-epic" name="parent_id" required></select>
+        <label for="story-title">Title</label>
+        <input id="story-title" name="title" type="text" required>
+        <label for="story-description">Description</label>
+        <textarea id="story-description" name="description" rows="3"></textarea>
+        <label for="story-acceptance">Acceptance criteria</label>
+        <textarea id="story-acceptance" name="acceptance_criteria" rows="3"></textarea>
+        <label for="story-repo">Target repository</label>
+        <select id="story-repo" name="target_repo" required></select>
+        <button type="submit">Create Story</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- One ticket -->
+  <section id="view-item" class="view" hidden>
+    <nav class="crumbs"><a id="item-back" href="#/projects">← Project</a></nav>
+    <div class="view-head">
+      <h1 id="item-title"></h1>
+      <button id="item-reload" type="button" class="secondary">Reload</button>
+    </div>
+    <p id="item-meta" class="muted"></p>
+    <p><span id="item-status" class="badge"></span></p>
+    <dl id="item-fields" class="fields"></dl>
+
+    <section id="item-actions-section" hidden>
+      <h2>Actions</h2>
+      <p class="muted">Visibility follows the status machine for ergonomics
+      only — the service's IAM guard stays the only authority.</p>
+      <div id="item-actions" class="actions"></div>
+      <form id="decide-comment-box" class="card form" hidden>
+        <label for="decide-comment">Comment</label>
+        <textarea id="decide-comment" rows="3"></textarea>
+        <p id="decide-comment-hint" class="muted"></p>
+        <button type="submit" class="danger">Confirm rejection</button>
+      </form>
+    </section>
+
+    <section id="item-assign-section" hidden>
+      <h2>Assign to an agent</h2>
+      <form id="assign-form" class="card form">
+        <label for="assign-agent-name">Agent name</label>
+        <input id="assign-agent-name" name="agent_name" type="text" required>
+        <p class="muted">Scopes delegated: <code>events.agent</code> (the
+        minimal set the factory path needs, within the caller's own scopes) —
+        TTL 1 hour. The delegation is created first, then the assignment;
+        the Portal never creates a privileged identity.</p>
+        <button type="submit">Create delegation &amp; assign</button>
+      </form>
+    </section>
+
+    <h2>Proposals</h2>
+    <ul id="proposal-list" class="cards"></ul>
+
+    <h2>Implementation attempts</h2>
+    <ul id="attempt-list" class="cards"></ul>
+
+    <h2>Runs</h2>
+    <p id="runs-loading" class="muted" hidden>Loading…</p>
+    <div id="run-list"></div>
+
+    <h2>Executions</h2>
+    <div id="execution-list"></div>
+
+    <h2>Activity</h2>
+    <ol id="activity-list" class="activity"></ol>
+  </section>
+</main>
+
+<script type="module" src="/assets/app.js"></script>
+</body>
+</html>

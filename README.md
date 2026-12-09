@@ -1,7 +1,7 @@
 # aioverload-platform
 
 The AiOverload platform monorepo (ADR-0024): one cargo workspace, one
-concern per crate, every crate building on `aioverload-shared`. All twelve
+concern per crate, every crate building on `aioverload-shared`. All thirteen
 crates are here — this repository is the canonical, public source for the
 platform; the eight legacy per-crate repositories are archived read-only
 history (see [Legacy](#legacy)).
@@ -26,6 +26,7 @@ mechanics moved into one workspace.
 | [`aioverload-bridge`](crates/aioverload-bridge) | The deployment bridge sidecar: the only credentialed path between an agent and the platform — one versioned JSON-lines agent protocol, a guarded NATS command face |
 | [`aioverload-harness`](crates/aioverload-harness) | The agent runtime: sessions with the codex event taxonomy, the agent loop over rig providers, MCP tools through rmcp, every tool call Cedar-gated, rollout logs on object storage |
 | [`aioverload-launcher`](crates/aioverload-launcher) | Agent launches: one guarded API turning a prompt into a running harness — catalog-driven dispatch, a delegated agent in a sandboxed environment, streamed and recorded output, artifacts, lifecycle on the bus |
+| [`aioverload-portal`](crates/aioverload-portal) | The presentation-only Portal (ADR-0032, M2): its own static assets (vanilla HTML/CSS/JS, no framework, no build step) served behind the gateway — no store, no token, no authorization logic; the browser calls the guarded services with the caller's bearer |
 | [`tools/xtask`](tools/xtask) | The std-only task runner (`cargo xtask ...`): affected-crates computation from the cargo-metadata DAG plus the committed non-Cargo edges; repo automation, excluded from releases |
 
 ## Platform principles
