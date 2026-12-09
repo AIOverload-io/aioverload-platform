@@ -23,8 +23,12 @@ http:
     # match it and reach the guard), so the boundary rides `(/|$)` — the
     # prefix and its real sub-routes pass, a lookalike prefix falls through
     # to the 404. Authorization and the query string ride through untouched.
+    # The delegation door rides too (M1-live): the human's assignment
+    # journey creates its agent delegation through the gateway like every
+    # other guarded call — the strict-subset rule and the Cedar contract
+    # stay iam's, the gateway only forwards.
     iam-api:
-      rule: "PathRegexp(`^/v0/(tokens/exchange|audit)(/|$)`)"
+      rule: "PathRegexp(`^/v0/(tokens/exchange|audit|delegations)(/|$)`)"
       service: iam
       middlewares:
         - api-rate-limit
