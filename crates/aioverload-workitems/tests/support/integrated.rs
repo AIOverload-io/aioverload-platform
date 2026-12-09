@@ -13,10 +13,11 @@ use std::time::Duration;
 
 use aioverload_events::EventBus;
 use aioverload_iam::TokenAuthority;
+use aioverload_shared::object_store::ObjectStoreExt;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use super::{Container, TestResult, start_container};
+use super::{Api, Container, TestResult, start_container};
 
 /// The admin password of the integrated stack's iam.
 pub const ADMIN_PASSWORD: &str = "connectors-itest-admin";
@@ -287,8 +288,11 @@ pub struct IamParts {
     pub admin: Token,
 }
 
-/// Boots iam and its database.
-pub async fn boot_iam(datastores: &Datastores) -> TestResult<IamParts> {
+/// Boots iam and its database. `token_ttl_seconds` is the minted tokens'
+/// lifetime: 900 for the scripted suites, longer for the live smoke whose
+/// real-model run outlives a quarter hour (the services hold their tokens
+/// statically).
+pub async fn boot_iam(datastores: &Datastores, token_ttl_seconds: u64) -> TestResult<IamParts> {
     use aioverload_iam_server::policy_gen;
     use aioverload_iam_server::state::{AppState as IamState, Config, SERVICE_NAME, ServerAudit};
 
@@ -302,7 +306,7 @@ pub async fn boot_iam(datastores: &Datastores) -> TestResult<IamParts> {
 
     let mut config = Config::default();
     config.db.url = datastores.iam_db_url.clone();
-    config.token.ttl_seconds = 900;
+    config.token.ttl_seconds = token_ttl_seconds;
     config.token.signing_key = Some(signing_secret);
     config.token.signing_public_key = Some(signing_public.clone());
     config.policy.reload_seconds = 3600;
@@ -495,9 +499,11 @@ pub async fn boot_real_sandbox(
     Ok((served, command_task))
 }
 
-/// The local model endpoint the integrated scenario points the harness at.
+/// The model endpoint the integrated scenario points the harness at — the
+/// fake OpenAI-compatible one of the simulated suites, or the real one of
+/// the live smoke.
 pub struct IntegratedModel {
-    /// The fake OpenAI-compatible endpoint's base URL.
+    /// The OpenAI-compatible endpoint's base URL.
     pub base_url: String,
     /// The model profile id configured into the harness's model registry.
     pub profile_id: String,
@@ -505,21 +511,37 @@ pub struct IntegratedModel {
     pub model: String,
 }
 
-/// Boots the REAL harness daemon in process behind its FF1 guard.
+/// The fake model's catalog profile. rig's openai dialect demands a
+/// credential read from the environment; this test binary runs a single
+/// scenario, so the set is safe.
+pub fn fake_model_profile(model: &IntegratedModel) -> aioverload_harness::providers::ModelProfile {
+    unsafe { std::env::set_var(MODEL_KEY_ENV, "integrated-test-key") };
+    aioverload_harness::providers::ModelProfile {
+        id: model.profile_id.clone(),
+        description: "the integrated test's local OpenAI-compatible fake".to_string(),
+        reference_prefix: "openai".to_string(),
+        api_key_env: Some(MODEL_KEY_ENV.to_string()),
+        base_url: Some(model.base_url.clone()),
+        base_url_required: true,
+    }
+}
+
+/// Boots the REAL harness daemon in process behind its FF1 guard, with the
+/// given catalog profile (the fake's, or the live smoke's real endpoint —
+/// the profile's `api_key_env` names the credential the harness reads at
+/// connect time) and the given turn limits (the scripted suites need only a
+/// couple of round-trips; a real model gets headroom).
 pub async fn boot_real_harness(
     iam: &IamParts,
     datastores: &Datastores,
     sandbox_base: &str,
-    model: &IntegratedModel,
+    profile: &aioverload_harness::providers::ModelProfile,
+    turn_limits: aioverload_harness::agent_loop::TurnLimits,
 ) -> TestResult<(
     ServedRouter,
     aioverload_harness::session::SessionStore,
     tokio::task::JoinHandle<()>,
 )> {
-    // rig's openai dialect demands a credential read from the environment;
-    // this test binary runs a single scenario, so the set is safe.
-    unsafe { std::env::set_var(MODEL_KEY_ENV, "integrated-test-key") };
-
     let pool = aioverload_harness::session::connect(&datastores.harness_db_url).await?;
     aioverload_harness::session::migrate(&pool).await?;
     let store = aioverload_harness::session::SessionStore::new(pool);
@@ -580,17 +602,9 @@ pub async fn boot_real_harness(
         ))),
     );
 
-    let profile = aioverload_harness::providers::ModelProfile {
-        id: model.profile_id.clone(),
-        description: "the integrated test's local OpenAI-compatible fake".to_string(),
-        reference_prefix: "openai".to_string(),
-        api_key_env: Some(MODEL_KEY_ENV.to_string()),
-        base_url: Some(model.base_url.clone()),
-        base_url_required: true,
-    };
     let models = Arc::new(aioverload_harness::providers::ModelRegistry::new(
         aioverload_harness::providers::ModelCatalog::load_committed()?
-            .with_extras(vec![profile])?,
+            .with_extras(vec![profile.clone()])?,
     ));
     let state = Arc::new(aioverload_harness::http::AppState::new(
         store.clone(),
@@ -598,10 +612,7 @@ pub async fn boot_real_harness(
         registry,
         gate,
         models,
-        aioverload_harness::agent_loop::TurnLimits {
-            max_turn_steps: 4,
-            max_context_tokens: 8_000,
-        },
+        turn_limits,
     ));
     let replies = aioverload_harness::commands::ReplyPublisher::new(
         bus.clone(),
@@ -1233,10 +1244,20 @@ pub async fn boot_integrated_stack(
 ) -> TestResult<IntegratedStack> {
     let mut started = Vec::new();
     let datastores = boot_datastores(docker, &mut started).await?;
-    let iam = boot_iam(&datastores).await?;
+    let iam = boot_iam(&datastores, 900).await?;
     let (sandbox, sandbox_command_task) = boot_real_sandbox(&iam, &datastores).await?;
-    let (harness, _harness_store, harness_command_task) =
-        boot_real_harness(&iam, &datastores, &sandbox.base, model).await?;
+    let profile = fake_model_profile(model);
+    let (harness, _harness_store, harness_command_task) = boot_real_harness(
+        &iam,
+        &datastores,
+        &sandbox.base,
+        &profile,
+        aioverload_harness::agent_loop::TurnLimits {
+            max_turn_steps: 4,
+            max_context_tokens: 8_000,
+        },
+    )
+    .await?;
 
     let launcher_pool = aioverload_launcher::state::connect(&datastores.launcher_db_url).await?;
     aioverload_launcher::state::migrate(&launcher_pool).await?;
@@ -1729,6 +1750,47 @@ fn connector_binary() -> TestResult<std::path::PathBuf> {
     Ok(path)
 }
 
+/// The GitHub App coordinates the factory connector boots with — the
+/// simulated App of the acceptance, or the real App of the live smoke
+/// (ADR-0026 §9). The private key and the webhook secret are secrets: they
+/// ride the child process env, never a log.
+pub struct ConnectorGithubConfig {
+    /// The App id (the `iss` of the App JWT).
+    pub app_id: String,
+    /// The App installation covering the test repository.
+    pub installation: u64,
+    /// The vendor API base — the sim, or `https://api.github.com`.
+    pub api_base: String,
+    /// The App's RS256 private key (PEM). A secret.
+    pub private_key: String,
+    /// The webhook secret (the factory actions never use webhooks; the
+    /// connector config requires one). A secret.
+    pub webhook_secret: String,
+    /// The catalog key the stories target (`target_repo`).
+    pub catalog_key: String,
+    /// The `owner/repo` the catalog key resolves to.
+    pub owner_repo: String,
+    /// The branch the snapshot pins and the pull request targets.
+    pub base_branch: String,
+}
+
+impl ConnectorGithubConfig {
+    /// The simulated GitHub App of the acceptance suite, pointed at the
+    /// spawned sim.
+    fn simulated(sim_base: &str) -> Self {
+        ConnectorGithubConfig {
+            app_id: github_sim::SIM_APP_ID.to_string(),
+            installation: FACTORY_INSTALLATION,
+            api_base: sim_base.to_string(),
+            private_key: github_sim::SIM_APP_KEY_PEM.to_string(),
+            webhook_secret: FACTORY_WEBHOOK_SECRET.to_string(),
+            catalog_key: FACTORY_CATALOG_KEY.to_string(),
+            owner_repo: FACTORY_REPOSITORY.to_string(),
+            base_branch: "main".to_string(),
+        }
+    }
+}
+
 /// The github-connector process of the factory stack (kill -9 semantics,
 /// mirroring the connectors suite's ConnectorProc).
 pub struct FactoryConnector {
@@ -1742,13 +1804,14 @@ pub struct FactoryConnector {
 
 impl FactoryConnector {
     /// Spawns the connector against the factory stack and waits for its
-    /// health probe: the sim as the vendor API, the catalog entry
-    /// `platform → octo/platform`, the shared SeaweedFS as the object store.
+    /// health probe: the configured vendor API (the sim or the real
+    /// GitHub), the configured catalog entry, the shared SeaweedFS as the
+    /// object store.
     async fn spawn(
         datastores: &Datastores,
         iam_base: &str,
         signing_public: &str,
-        sim_base: &str,
+        github: &ConnectorGithubConfig,
         service_token: &str,
         objects: &FactoryObjects,
     ) -> TestResult<Self> {
@@ -1757,6 +1820,10 @@ impl FactoryConnector {
         let port = probe.local_addr()?.port();
         drop(probe);
         let bind = format!("127.0.0.1:{port}");
+        let catalog_prefix = format!(
+            "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__{}",
+            github.catalog_key.to_ascii_uppercase()
+        );
         let mut child = tokio::process::Command::new(binary)
             .arg("--log-level")
             .arg("debug")
@@ -1765,32 +1832,26 @@ impl FactoryConnector {
             .env("GITHUB_CONNECTOR_GUARD__IAM_URL", iam_base)
             .env("GITHUB_CONNECTOR_GUARD__TOKEN_PUBLIC_KEY", signing_public)
             .env("GITHUB_CONNECTOR_IAM__SERVICE_TOKEN", service_token)
-            .env("GITHUB_CONNECTOR_GITHUB__APP_ID", github_sim::SIM_APP_ID)
+            .env("GITHUB_CONNECTOR_GITHUB__APP_ID", &github.app_id)
             .env(
                 "GITHUB_CONNECTOR_GITHUB__INSTALLATIONS",
-                FACTORY_INSTALLATION.to_string(),
+                github.installation.to_string(),
             )
             .env("GITHUB_CONNECTOR_GITHUB__TRIAGE_LABEL", "triage")
-            .env("GITHUB_CONNECTOR_GITHUB__API_BASE", sim_base)
-            .env(
-                "GITHUB_CONNECTOR_GITHUB__PRIVATE_KEY",
-                github_sim::SIM_APP_KEY_PEM,
-            )
+            .env("GITHUB_CONNECTOR_GITHUB__API_BASE", &github.api_base)
+            .env("GITHUB_CONNECTOR_GITHUB__PRIVATE_KEY", &github.private_key)
             .env(
                 "GITHUB_CONNECTOR_GITHUB__WEBHOOK_SECRET",
-                FACTORY_WEBHOOK_SECRET,
+                &github.webhook_secret,
+            )
+            .env(format!("{catalog_prefix}__OWNER_REPO"), &github.owner_repo)
+            .env(
+                format!("{catalog_prefix}__INSTALLATION"),
+                github.installation.to_string(),
             )
             .env(
-                "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__OWNER_REPO",
-                FACTORY_REPOSITORY,
-            )
-            .env(
-                "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__INSTALLATION",
-                FACTORY_INSTALLATION.to_string(),
-            )
-            .env(
-                "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__BASE_BRANCH",
-                "main",
+                format!("{catalog_prefix}__BASE_BRANCH"),
+                &github.base_branch,
             )
             .env("GITHUB_CONNECTOR_JOURNAL__LEASE_MS", "45000")
             .env("GITHUB_CONNECTOR_OBJECTS__S3__ENDPOINT", &objects.endpoint)
@@ -2017,22 +2078,207 @@ impl Drop for FactoryStack {
     }
 }
 
-/// Boots the whole REAL factory stack.
+// ---------------------------------------------------------------------------
+// The live smoke (ADR-0026 §9, the connectors README runbook): the same real
+// stack, but the connector drives the REAL GitHub API and the harness a REAL
+// OpenAI-compatible model endpoint. Every coordinate arrives from the process
+// environment — nothing is committed, and no secret is ever printed.
+// ---------------------------------------------------------------------------
+
+/// The one repository the live smoke may touch — the runbook's dedicated
+/// private test repository. The guard refuses anything else before any boot.
+pub const LIVE_REPOSITORY: &str = "AIOverload-io/factory-smoke";
+/// The catalog key the live stories target (`target_repo`).
+pub const LIVE_CATALOG_KEY: &str = "smoke";
+/// The harness model profile id of the live smoke.
+pub const LIVE_MODEL_PROFILE: &str = "factory-live";
+
+/// The hard guard of the live smoke: the target repository must be EXACTLY
+/// the allowlisted smoke repository — no other owner, no other name, no
+/// case or whitespace variation.
+pub fn require_live_repository(owner_repo: &str) -> TestResult<()> {
+    if owner_repo != LIVE_REPOSITORY {
+        return Err(format!(
+            "the live factory smoke runs only against `{LIVE_REPOSITORY}`; refusing `{owner_repo}`"
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Reads one required live env var, naming it (never its value) on failure.
+fn live_env(name: &str) -> TestResult<String> {
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => Ok(value),
+        _ => Err(format!("the live smoke needs `{name}` set in the environment").into()),
+    }
+}
+
+/// The live smoke's external coordinates, read from the process environment:
+/// the real GitHub App and the real model endpoint. The secret fields are
+/// read, never printed (this type deliberately has no `Debug`).
+pub struct LiveFactoryEnv {
+    /// The GitHub App id (`AIOVERLOAD_LIVE_GITHUB_APP_ID`).
+    pub app_id: String,
+    /// The App installation covering the smoke repository
+    /// (`AIOVERLOAD_LIVE_GITHUB_INSTALLATION_ID`).
+    pub installation: u64,
+    /// The App's private key PEM, read at runtime from the file
+    /// `AIOVERLOAD_LIVE_GITHUB_PRIVATE_KEY_PATH` names. A secret.
+    pub private_key_pem: String,
+    /// The webhook secret (`AIOVERLOAD_LIVE_GITHUB_WEBHOOK_SECRET`) — the
+    /// connector config requires one; the factory actions never use it. A
+    /// secret.
+    pub webhook_secret: String,
+    /// The OpenAI-compatible base URL of the real model
+    /// (`AIOVERLOAD_LIVE_MODEL_BASE_URL`).
+    pub model_base_url: String,
+    /// The real model name (`AIOVERLOAD_LIVE_MODEL`).
+    pub model: String,
+}
+
+impl LiveFactoryEnv {
+    /// Reads and validates the live coordinates. The repository guard runs
+    /// FIRST — nothing is read or booted for any other target. The Kimi
+    /// credential is only proven present: the harness reads `KIMI_API_KEY`
+    /// from the process environment at connect time; the value is never
+    /// stored here and never printed.
+    pub fn from_env() -> TestResult<Self> {
+        require_live_repository(LIVE_REPOSITORY)?;
+        let app_id = live_env("AIOVERLOAD_LIVE_GITHUB_APP_ID")?;
+        let installation: u64 = live_env("AIOVERLOAD_LIVE_GITHUB_INSTALLATION_ID")?
+            .parse()
+            .map_err(|_| "AIOVERLOAD_LIVE_GITHUB_INSTALLATION_ID is not a number")?;
+        let key_path = live_env("AIOVERLOAD_LIVE_GITHUB_PRIVATE_KEY_PATH")?;
+        let private_key_pem = std::fs::read_to_string(&key_path).map_err(|e| {
+            format!("the App private key named by AIOVERLOAD_LIVE_GITHUB_PRIVATE_KEY_PATH cannot be read: {e}")
+        })?;
+        if !private_key_pem.contains("PRIVATE KEY") {
+            return Err("the App private key file is not a PEM".into());
+        }
+        let webhook_secret = live_env("AIOVERLOAD_LIVE_GITHUB_WEBHOOK_SECRET")?;
+        if webhook_secret.len() < 8 {
+            return Err(
+                "AIOVERLOAD_LIVE_GITHUB_WEBHOOK_SECRET is too short to be scanned for safely (8+ characters)"
+                    .into(),
+            );
+        }
+        let model_base_url = live_env("AIOVERLOAD_LIVE_MODEL_BASE_URL")?;
+        let model = live_env("AIOVERLOAD_LIVE_MODEL")?;
+        match std::env::var("KIMI_API_KEY") {
+            Ok(value) if !value.trim().is_empty() => {}
+            _ => {
+                return Err(
+                    "KIMI_API_KEY must be set to the real model credential (it is never printed)"
+                        .into(),
+                );
+            }
+        }
+        Ok(LiveFactoryEnv {
+            app_id,
+            installation,
+            private_key_pem,
+            webhook_secret,
+            model_base_url,
+            model,
+        })
+    }
+
+    /// The harness catalog profile of the real model: the openai dialect
+    /// against the supplied endpoint, the credential read from
+    /// `KIMI_API_KEY` at connect time.
+    pub fn model_profile(&self) -> aioverload_harness::providers::ModelProfile {
+        aioverload_harness::providers::ModelProfile {
+            id: LIVE_MODEL_PROFILE.to_string(),
+            description: "the live factory smoke's real OpenAI-compatible endpoint".to_string(),
+            reference_prefix: "openai".to_string(),
+            api_key_env: Some("KIMI_API_KEY".to_string()),
+            base_url: Some(self.model_base_url.clone()),
+            base_url_required: true,
+        }
+    }
+
+    /// The connector's GitHub coordinates: the REAL API, the real App and
+    /// the one allowlisted repository.
+    pub fn github_config(&self) -> ConnectorGithubConfig {
+        ConnectorGithubConfig {
+            app_id: self.app_id.clone(),
+            installation: self.installation,
+            api_base: "https://api.github.com".to_string(),
+            private_key: self.private_key_pem.clone(),
+            webhook_secret: self.webhook_secret.clone(),
+            catalog_key: LIVE_CATALOG_KEY.to_string(),
+            owner_repo: LIVE_REPOSITORY.to_string(),
+            base_branch: "main".to_string(),
+        }
+    }
+}
+
+/// Boots the whole REAL factory stack against the simulated GitHub and the
+/// scripted fake model (every existing factory test — unchanged behavior).
 pub async fn boot_factory_stack(
     docker: &bollard::Docker,
     model: &FactoryModel,
 ) -> TestResult<FactoryStack> {
-    let mut started = Vec::new();
-    let datastores = boot_datastores(docker, &mut started).await?;
-    let iam = boot_iam(&datastores).await?;
-    let (sandbox, sandbox_command_task) = boot_real_sandbox(&iam, &datastores).await?;
     let integrated_model = IntegratedModel {
         base_url: model.base.clone(),
         profile_id: "factory".to_string(),
         model: model.state.model.clone(),
     };
+    let profile = fake_model_profile(&integrated_model);
+    boot_factory_stack_with(docker, &integrated_model, &profile, None).await
+}
+
+/// Boots the whole REAL factory stack against the LIVE GitHub API and the
+/// real model endpoint (the opt-in smoke of ADR-0026 §9): the connector
+/// drives the real App on the one allowlisted repository, the harness
+/// connects through the real model profile, and the sim stays dormant (it
+/// still fills the stack's `sim` field; nothing talks to it).
+pub async fn boot_live_factory_stack(
+    docker: &bollard::Docker,
+    live: &LiveFactoryEnv,
+) -> TestResult<FactoryStack> {
+    let integrated_model = IntegratedModel {
+        base_url: live.model_base_url.clone(),
+        profile_id: LIVE_MODEL_PROFILE.to_string(),
+        model: live.model.clone(),
+    };
+    boot_factory_stack_with(
+        docker,
+        &integrated_model,
+        &live.model_profile(),
+        Some(live.github_config()),
+    )
+    .await
+}
+
+/// The shared factory assembly. `live` carries the real GitHub coordinates;
+/// `None` spawns the simulated GitHub, registers the simulated installation
+/// on it and points the connector at it.
+async fn boot_factory_stack_with(
+    docker: &bollard::Docker,
+    model: &IntegratedModel,
+    profile: &aioverload_harness::providers::ModelProfile,
+    live: Option<ConnectorGithubConfig>,
+) -> TestResult<FactoryStack> {
+    debug_assert_eq!(
+        profile.id, model.profile_id,
+        "the harness profile and the launcher profiles name the same catalog entry"
+    );
+    let mut started = Vec::new();
+    let datastores = boot_datastores(docker, &mut started).await?;
+    // the live smoke's real-model run outlives the scripted suites' 900 s
+    // tokens and needs more model round-trips than the scripted two
+    let live_mode = live.is_some();
+    let token_ttl_seconds = if live_mode { 14_400 } else { 900 };
+    let turn_limits = aioverload_harness::agent_loop::TurnLimits {
+        max_turn_steps: if live_mode { 12 } else { 4 },
+        max_context_tokens: if live_mode { 32_000 } else { 8_000 },
+    };
+    let iam = boot_iam(&datastores, token_ttl_seconds).await?;
+    let (sandbox, sandbox_command_task) = boot_real_sandbox(&iam, &datastores).await?;
     let (harness, _harness_store, harness_command_task) =
-        boot_real_harness(&iam, &datastores, &sandbox.base, &integrated_model).await?;
+        boot_real_harness(&iam, &datastores, &sandbox.base, profile, turn_limits).await?;
 
     let launcher_pool = aioverload_launcher::state::connect(&datastores.launcher_db_url).await?;
     aioverload_launcher::state::migrate(&launcher_pool).await?;
@@ -2050,14 +2296,14 @@ pub async fn boot_factory_stack(
     launcher_config.sandbox.service_token = Some(iam.admin.token.clone());
     for name in ["ours", "github-triage", "story-analyst"] {
         let profile = launcher_config.profiles.get_mut(name).expect("the profile");
-        profile.provider_profile = Some(integrated_model.profile_id.clone());
-        profile.model = Some(integrated_model.model.clone());
+        profile.provider_profile = Some(model.profile_id.clone());
+        profile.model = Some(model.model.clone());
     }
     // the story-implementation definition's agent step names the
     // `story-implementer` profile — the implementer's tools (ADR-0026 §2)
     let mut implementer = aioverload_launcher::config::HarnessProfile {
-        provider_profile: Some(integrated_model.profile_id.clone()),
-        model: Some(integrated_model.model.clone()),
+        provider_profile: Some(model.profile_id.clone()),
+        model: Some(model.model.clone()),
         tools: vec![
             "exec".to_string(),
             "read_file".to_string(),
@@ -2080,13 +2326,19 @@ pub async fn boot_factory_stack(
     )
     .await?;
 
-    // the simulated GitHub and the REAL connector binary
+    // the GitHub face: the sim (spawned and registered) or the live API
     let sim = github_sim::GithubSim::spawn().await?;
-    sim.state
-        .installations
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(FACTORY_INSTALLATION);
+    let github = match live {
+        Some(config) => config,
+        None => {
+            sim.state
+                .installations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(FACTORY_INSTALLATION);
+            ConnectorGithubConfig::simulated(&sim.base)
+        }
+    };
     let bus = EventBus::connect(datastores.service_bus_options()?).await?;
     let workflows_pool = sqlx::PgPool::connect(&datastores.workflows_db_url).await?;
     let workitems_pool = sqlx::PgPool::connect(&datastores.workitems_db_url).await?;
@@ -2127,7 +2379,7 @@ pub async fn boot_factory_stack(
         &datastores,
         &stack.iam_base,
         &stack.signing_public,
-        &sim.base,
+        &github,
         &connector_token,
         &objects,
     )
@@ -2141,4 +2393,119 @@ pub async fn boot_factory_stack(
         launcher_config,
         datastores,
     })
+}
+
+// ---------------------------------------------------------------------------
+// The factory vertical's shared drivers — extracted from factory.rs so the
+// live smoke drives the identical steps against the real services.
+// ---------------------------------------------------------------------------
+
+/// Creates an epic through the HTTP face, filed under the project.
+pub async fn create_epic(api: &Api, project_id: &str, title: &str) -> TestResult<Value> {
+    let (status, body) = api
+        .post(
+            "/v0/items",
+            &json!({ "type_name": "epic", "title": title, "description": "the epic", "project_id": project_id }),
+        )
+        .await?;
+    if !status.is_success() {
+        return Err(format!("the epic create failed: {status} {body}").into());
+    }
+    Ok(body)
+}
+
+/// Creates a story under an epic, in the epic's project, targeting the
+/// given catalog key.
+pub async fn create_story(
+    api: &Api,
+    project_id: &str,
+    epic_id: &str,
+    title: &str,
+    description: &str,
+    acceptance_criteria: &str,
+    target_repo: &str,
+) -> TestResult<Value> {
+    let (status, body) = api
+        .post(
+            "/v0/items",
+            &json!({
+                "type_name": "story",
+                "parent_id": epic_id,
+                "title": title,
+                "description": description,
+                "acceptance_criteria": acceptance_criteria,
+                "target_repo": target_repo,
+                "project_id": project_id,
+            }),
+        )
+        .await?;
+    if !status.is_success() {
+        return Err(format!("the story create failed: {status} {body}").into());
+    }
+    Ok(body)
+}
+
+/// Polls the item detail until the status matches.
+pub async fn wait_item(reporter: &Api, story_id: &str, want: &str) -> TestResult<Value> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let (_, body) = reporter.get(&format!("/v0/items/{story_id}")).await?;
+        if body["item"]["status"].as_str() == Some(want) {
+            return Ok(body);
+        }
+        if attempt > 450 {
+            return Err(format!("the item never reached `{want}`: {body}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The implement step's run id of one implementation execution.
+pub fn implement_run_id(execution_id: Uuid) -> Uuid {
+    aioverload_workitems::ids::step_execution_id(execution_id, "implement")
+}
+
+/// The publish step's step-execution id (the deterministic branch suffix).
+pub fn publish_seid(execution_id: Uuid) -> Uuid {
+    aioverload_workitems::ids::step_execution_id(execution_id, "publish")
+}
+
+/// The activity kinds of an item detail, in order.
+pub fn activity_kinds(detail: &Value) -> Vec<String> {
+    detail["activity"]
+        .as_array()
+        .expect("activity")
+        .iter()
+        .map(|row| row["kind"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+/// Lists the object-store keys under one prefix.
+pub async fn keys_under(factory: &FactoryStack, prefix: &str) -> TestResult<Vec<String>> {
+    use futures::StreamExt;
+    let mut keys = Vec::new();
+    let mut list =
+        factory
+            .objects
+            .client
+            .list(Some(&aioverload_shared::object_store::path::Path::from(
+                prefix,
+            )));
+    while let Some(entry) = list.next().await {
+        keys.push(entry?.location.to_string());
+    }
+    Ok(keys)
+}
+
+/// Downloads one object.
+pub async fn download(factory: &FactoryStack, key: &str) -> TestResult<Vec<u8>> {
+    let bytes = factory
+        .objects
+        .client
+        .get(&aioverload_shared::object_store::path::Path::from(key))
+        .await?
+        .bytes()
+        .await?;
+    Ok(bytes.to_vec())
 }
