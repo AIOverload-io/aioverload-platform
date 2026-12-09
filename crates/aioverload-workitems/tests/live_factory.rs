@@ -3,10 +3,11 @@
 //! the REAL GitHub and a REAL Kimi (OpenAI-compatible) model endpoint, over
 //! the real factory stack of `support/integrated.rs` — the happy-path
 //! Story → PR run (runbook §3), the review-feedback second attempt
-//! (runbook §5) and the in-flight cancel (runbook §7). Everything else —
-//! Postgres, NATS, iam, workflows, launcher, sandbox, harness, workitems,
-//! the REAL github-connector binary and the SeaweedFS hand-off — is the
-//! identical stack the simulated factory suite drives.
+//! (runbook §5), the in-flight cancel (runbook §7) and the empty
+//! change-set (runbook §8). Everything else — Postgres, NATS, iam,
+//! workflows, launcher, sandbox, harness, workitems, the REAL
+//! github-connector binary and the SeaweedFS hand-off — is the identical
+//! stack the simulated factory suite drives.
 //!
 //! Hard rules:
 //!
@@ -703,7 +704,12 @@ struct LiveStory {
 
 /// Creates the reporter, their project with the smoke repository
 /// registered, one epic, the story and the delegated agent.
-async fn live_story(wire: &LiveWire, title: &str, description: &str) -> TestResult<LiveStory> {
+async fn live_story(
+    wire: &LiveWire,
+    title: &str,
+    description: &str,
+    acceptance: &str,
+) -> TestResult<LiveStory> {
     let (reporter_token, reporter_id) = wire
         .factory
         .stack
@@ -734,7 +740,7 @@ async fn live_story(wire: &LiveWire, title: &str, description: &str) -> TestResu
         &epic_id,
         title,
         description,
-        SMOKE_ACCEPTANCE,
+        acceptance,
         integrated::LIVE_CATALOG_KEY,
     )
     .await?;
@@ -861,19 +867,18 @@ struct VerifiedPr {
     body: String,
 }
 
-/// The REAL-GitHub verification of one published PR (runbook §9): exactly
-/// one open PR on the deterministic branch, base `main`, the effect marker
-/// in the body, the head commit parenting the pinned base SHA, and the diff
-/// EXACTLY the requested one-line SMOKE.md change — anything else the
-/// model touched fails the run here, before any merge.
-async fn verify_pr_on_github(
+/// The shared envelope of every published-PR verification (runbook §9):
+/// exactly one open PR on the deterministic branch, base `main`, the head
+/// matching the item's reference, the effect marker in the body, and the
+/// head commit parenting the pinned base SHA. Returns the PR number, the
+/// verified head SHA and the PR body.
+async fn verify_pr_envelope(
     branch: &str,
     pr_ref: &str,
     pr_url: &str,
     publish_seid: Uuid,
     base_sha: &str,
-    smoke_line: &str,
-) -> TestResult<VerifiedPr> {
+) -> TestResult<(u64, String, String)> {
     // exactly one open PR on the deterministic branch, base main, the
     // effect marker in the body
     let owner = integrated::LIVE_REPOSITORY
@@ -923,6 +928,23 @@ async fn verify_pr_on_github(
         parents[0]["sha"], base_sha,
         "the commit parents the pinned base SHA"
     );
+    Ok((number, head_sha, body))
+}
+
+/// The REAL-GitHub verification of one published PR (runbook §9): the
+/// shared envelope, and the diff EXACTLY the requested one-line SMOKE.md
+/// change — anything else the model touched fails the run here, before any
+/// merge.
+async fn verify_pr_on_github(
+    branch: &str,
+    pr_ref: &str,
+    pr_url: &str,
+    publish_seid: Uuid,
+    base_sha: &str,
+    smoke_line: &str,
+) -> TestResult<VerifiedPr> {
+    let (number, head_sha, body) =
+        verify_pr_envelope(branch, pr_ref, pr_url, publish_seid, base_sha).await?;
 
     // the diff is EXACTLY the requested tiny change
     let files = gh_api(&format!(
@@ -962,6 +984,63 @@ async fn verify_pr_on_github(
         head_sha,
         body,
     })
+}
+
+/// The REAL-GitHub verification of one published EMPTY PR (runbook §8):
+/// the shared envelope, the head commit's tree EXACTLY the base commit's
+/// tree, and a zero-file diff — the empty change-set is visible on GitHub,
+/// never a silent no-op. Returns the verified PR and the base tree SHA
+/// (main must keep it after the merge).
+async fn verify_empty_pr_on_github(
+    branch: &str,
+    pr_ref: &str,
+    pr_url: &str,
+    publish_seid: Uuid,
+    base_sha: &str,
+) -> TestResult<(VerifiedPr, String)> {
+    let (number, head_sha, body) =
+        verify_pr_envelope(branch, pr_ref, pr_url, publish_seid, base_sha).await?;
+
+    // the head tree IS the base tree: the commit changed nothing
+    let head_commit = gh_api(&format!(
+        "repos/{}/git/commits/{head_sha}",
+        integrated::LIVE_REPOSITORY
+    ))
+    .await?;
+    let head_tree = head_commit["tree"]["sha"]
+        .as_str()
+        .expect("the head tree")
+        .to_string();
+    let base_commit = gh_api(&format!(
+        "repos/{}/git/commits/{base_sha}",
+        integrated::LIVE_REPOSITORY
+    ))
+    .await?;
+    let base_tree = base_commit["tree"]["sha"]
+        .as_str()
+        .expect("the base tree")
+        .to_string();
+    assert_eq!(head_tree, base_tree, "the head tree equals the base tree");
+
+    // the diff is EMPTY: zero files — no SMOKE.md, nothing
+    let files = gh_api(&format!(
+        "repos/{}/pulls/{number}/files",
+        integrated::LIVE_REPOSITORY
+    ))
+    .await?;
+    assert_eq!(
+        files.as_array().expect("the PR files").len(),
+        0,
+        "an empty change-set publishes a zero-file diff: {files:?}"
+    );
+    Ok((
+        VerifiedPr {
+            number,
+            head_sha,
+            body,
+        },
+        base_tree,
+    ))
 }
 
 /// Merges exactly this PR — `sha` is GitHub's optimistic-concurrency
@@ -1059,6 +1138,7 @@ async fn live_story_to_pull_request() -> TestResult {
         &format!(
             "Create the file SMOKE.md at the workspace root (or update it, if it already exists) so that it contains exactly this one line:\n\n{smoke_line}\n\nDo not create, modify or delete any other file."
         ),
+        SMOKE_ACCEPTANCE,
     )
     .await?;
     let story_id = story.story_id.clone();
@@ -1166,6 +1246,7 @@ async fn live_review_feedback_second_attempt() -> TestResult {
         &format!(
             "Create the file SMOKE.md at the workspace root (or update it, if it already exists) so that it contains exactly this one line:\n\n{first_line}\n\nDo not create, modify or delete any other file."
         ),
+        SMOKE_ACCEPTANCE,
     )
     .await?;
     let story_id = story.story_id.clone();
@@ -1356,6 +1437,7 @@ async fn live_cancel_mid_implementation() -> TestResult {
         &format!(
             "Create the file SMOKE.md at the workspace root (or update it, if it already exists) so that it contains exactly this one line:\n\n{smoke_line}\n\nDo not create, modify or delete any other file."
         ),
+        SMOKE_ACCEPTANCE,
     )
     .await?;
     let story_id = story.story_id.clone();
@@ -1458,6 +1540,118 @@ async fn live_cancel_mid_implementation() -> TestResult {
     eprintln!("execution: {execution_id} (cancelled)");
     eprintln!("implement run: {run_id} (stopped)");
     eprintln!("branch never published: {branch}");
+
+    // no run environment survives
+    wire.factory.teardown_asserting_no_envs().await?;
+    Ok(())
+}
+
+/// The live empty change-set (runbook §8): the story asks the model to
+/// change NOTHING and still write the manifest with empty lists — the run
+/// succeeds with an honest empty change-set, the publish opens a REAL PR
+/// whose commit tree equals the base tree (a visible zero-file diff, never
+/// a silent no-op), ONLY that PR is merged, `main`'s tree is unchanged by
+/// the merge, and the human attestation closes the story.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live smoke against the real GitHub App and the real Kimi model — run explicitly with the AIOVERLOAD_LIVE_* env and KIMI_API_KEY set (see crates/aioverload-connectors/README.md, the live smoke runbook)"]
+async fn live_empty_change_set() -> TestResult {
+    let _serial = LIVE_LOCK.lock().await;
+    let wire = wire_live().await?;
+
+    let story = live_story(
+        &wire,
+        "Factory smoke: an intentional no-op",
+        "This is an intentional no-op change: do NOT create, modify or delete any file in the workspace. Only write the change-set manifest at .aioverload/changes.json containing exactly {\"changed\": [], \"deleted\": []} (both lists empty), then finish.",
+        "No file was created, modified or deleted; the change-set manifest lists empty changed and deleted lists.",
+    )
+    .await?;
+    let story_id = story.story_id.clone();
+    assign_and_propose(&wire, &story).await?;
+
+    // approve → the implementation runs and publishes the empty change-set
+    let execution_id = approve_implementation(&wire, &story_id).await?;
+    let publish_seid = integrated::publish_seid(execution_id);
+    let branch = format!("aioverload/change-{publish_seid}");
+    let (pr_review, fresh) = wait_pr_review(&wire, &story_id, execution_id, 1).await?;
+    let pr_ref = pr_review["item"]["current_pr"]["ref"]
+        .as_str()
+        .expect("the PR ref")
+        .to_string();
+    let pr_url = pr_review["item"]["current_pr"]["url"]
+        .as_str()
+        .expect("the PR url")
+        .to_string();
+
+    // the change-set artifact exists and is EXACTLY the empty set — the
+    // typed hand-off the launcher uploaded (the agent's changed/deleted
+    // manifest is transformed into this shape before the upload)
+    let change_sets = integrated::keys_under(&wire.factory, "launcher/runs").await?;
+    let change_set_key = change_sets
+        .iter()
+        .find(|key| key.contains("change-set"))
+        .expect("the change-set artifact")
+        .clone();
+    let change_set: aioverload_events::action::ChangeSet =
+        serde_json::from_slice(&integrated::download(&wire.factory, &change_set_key).await?)?;
+    assert!(
+        change_set.files.is_empty(),
+        "an empty files list: {change_set:?}"
+    );
+    assert!(
+        change_set.deletions.is_empty(),
+        "an empty deletions list: {change_set:?}"
+    );
+
+    // the REAL-GitHub verification: the envelope, the tree equality, the
+    // zero-file diff
+    let (verified, base_tree) =
+        verify_empty_pr_on_github(&branch, &pr_ref, &pr_url, publish_seid, &wire.base_sha).await?;
+
+    // merge ONLY this PR; the empty merge leaves main's tree unchanged
+    let merge_sha = merge_pr(verified.number, &verified.head_sha).await?;
+    let main = gh_api(&format!(
+        "repos/{}/git/ref/heads/main",
+        integrated::LIVE_REPOSITORY
+    ))
+    .await?;
+    let main_head = main["object"]["sha"]
+        .as_str()
+        .expect("the main head")
+        .to_string();
+    let main_commit = gh_api(&format!(
+        "repos/{}/git/commits/{main_head}",
+        integrated::LIVE_REPOSITORY
+    ))
+    .await?;
+    assert_eq!(
+        main_commit["tree"]["sha"].as_str().expect("the main tree"),
+        base_tree,
+        "the empty merge left main's tree unchanged"
+    );
+
+    // the human attestation — the empty PR is visible and accepted, never
+    // a silent no-op
+    attest_done(
+        &wire,
+        &story_id,
+        &fresh,
+        format!("merged on GitHub (empty change-set, zero-file diff): {pr_url}"),
+    )
+    .await?;
+
+    // the loop hygiene of runbook §9 (the change-set artifact it asserts is
+    // the one this scenario already read back as empty)
+    assert_loop_hygiene(&wire, story.reporter_id).await?;
+
+    // the evidence — non-secret only
+    eprintln!("=== live empty-change-set smoke evidence ===");
+    eprintln!("story: {story_id}");
+    eprintln!("execution: {execution_id}");
+    eprintln!("branch: {branch}");
+    eprintln!("base sha: {}", wire.base_sha);
+    eprintln!("base tree (unchanged): {base_tree}");
+    eprintln!("pull request: #{} {pr_url}", verified.number);
+    eprintln!("merge commit: {merge_sha}");
 
     // no run environment survives
     wire.factory.teardown_asserting_no_envs().await?;
