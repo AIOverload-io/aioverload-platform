@@ -72,13 +72,16 @@ publishes the stack's only host port, loopback-only:
   ledger write — defense in depth. `/webhooks/github/verify` itself is
   never routed publicly (404).
 - **The fixed API prefixes** forward to the daemons:
-  `/v0/tokens/exchange` and `/v0/audit` to iam, `/v0/items` and
-  `/v0/projects` to workitems, `/v0/agents` to launcher, `/v0/executions`
-  to workflows (`PathRegexp` keeps the segment boundary: `/v0/itemsx` is
-  not `/v0/items` — a plain `PathPrefix` would forward it). Authorization
-  and the query string ride through untouched: the services' IAM guards
-  stay the only authorization layer, and the gateway holds no credential —
-  the webhook secret never enters its container.
+  `/v0/tokens/exchange`, `/v0/audit` and `/v0/delegations` to iam,
+  `/v0/items` and `/v0/projects` to workitems, `/v0/agents` to launcher,
+  `/v0/executions` to workflows (`PathRegexp` keeps the segment boundary:
+  `/v0/itemsx` is not `/v0/items` — a plain `PathPrefix` would forward it).
+  The delegation door rides the gateway so the human's assign-to-agent
+  journey never leaves the public ingress; iam's strict-subset rule and
+  Cedar contract stay the only decision. Authorization and the query string
+  ride through untouched: the services' IAM guards stay the only
+  authorization layer, and the gateway holds no credential — the webhook
+  secret never enters its container.
 - **Everything else is 404**: `/`, `/v0/definitions`, `/v0/envs`,
   `/v0/sessions`, `/v0/harnesses`, unknown routes, and any method other
   than POST on the webhook path.
@@ -170,6 +173,15 @@ an operator can revoke it, and the on-disk state keeps the previous
 (reused-or-refused) key. A key whose id predates the `api_key_id` field
 cannot be revoked — it is abandoned, never used again.
 
+### The admin's delegation scopes
+
+`bootstrap/machines.json` also declares `admin_scopes`
+(`events.agent` + `events.run`): the identities phase grants them to the
+day-one admin idempotently. iam's strict-subset rule refuses a delegation
+from a principal holding no scopes, and the iam-server bootstrap grants the
+org-admin role alone — without this grant the human's assign-to-agent
+journey (the factory path) cannot start. The smoke proves the grant.
+
 ## Token TTL and rotation
 
 `config/iam.toml` sets `token.ttl_seconds = 43200` (12h) for THIS local
@@ -208,28 +220,92 @@ token manager; the API-key exchange/refresh follow-up is a recorded gap.
 - the gateway: an anonymous read via the gateway is a 401 and lands in the
   audit trail; the admin exchange and an authenticated read ride the
   gateway; `/`, `/v0/definitions`, `/v0/envs`, `/v0/sessions`,
-  `/v0/harnesses`, `/webhooks/github/verify` and unknown routes are 404; a
-  forged webhook delivery is a 401 at forwardAuth and its delivery id
-  never appears in the connector logs; a signed ping acks 200 with no
-  execution started;
+  `/v0/harnesses`, `/webhooks/github/verify` and unknown routes are 404; an
+  anonymous `POST /v0/delegations` is a 401 (routed AND guarded — the
+  human's delegation door), never a 404; the admin holds the delegation
+  scopes of `bootstrap/machines.json`; a forged webhook delivery is a 401
+  at forwardAuth and its delivery id never appears in the connector logs; a
+  signed ping acks 200 with no execution started;
 - no secret value appears in any container log — a scan over every
   credential-shaped env value (the Ed25519 signing key included), proven
   to bite by a synthetic marker planted in a throwaway container's log,
   plus synthetic signature/bearer probes proving the gateway's access log
   drops headers; git ignores `secrets/`.
 
+## The live stack smoke (M1-live, R3)
+
+`crates/aioverload-workitems/tests/stack_live.rs` drives ONE real happy
+path against the running Compose stack — never an in-process stack — with
+every platform call riding the gateway (`http://127.0.0.1:8080`): the admin
+human's exchange, the delegation, the project and the allowlisted
+repository registration, the Epic/Story, the assignment, the real Kimi
+proposal, the human approval, the isolated implementation run, exactly ONE
+pull request on `AIOverload-io/factory-smoke`, the full verification (PR,
+diff, base, parent, artifacts, activity, audit), the manual merge of ONLY
+that PR and the Story `done` — then zero residual environment.
+
+Prerequisites:
+
+- the stack is up and the deployment smoke is green (`bash stack/up.sh &&
+  bash stack/smoke.sh`);
+- `secrets/env/harness.env` carries the real `KIMI_API_KEY` and
+  `secrets/github-app.pem` the real App private key (the App
+  `6130437` / installation `190790268`, catalogued to
+  `AIOverload-io/factory-smoke` base `main` only). Restore them WITHOUT
+  printing them, e.g. from Git Bash:
+  `powershell -NoProfile -Command "[Environment]::GetEnvironmentVariable('KIMI_API_KEY','User')"`
+  written into the harness env file, and
+  `cp /c/Users/<you>/Downloads/<app>.private-key.pem secrets/github-app.pem`,
+  then `docker compose -f stack/compose.yml up -d --force-recreate harness github-connector`;
+- the `gh` CLI is authenticated (the verification/merge leg — its token is
+  never read);
+- the local admin is the one `secrets/bootstrap/admin-username` names (the
+  bootstrap granted it the delegation scopes — the retired `admin` login is
+  not used).
+
+Run it (opt-in, `#[ignore]`d — never in CI):
+
+```sh
+cargo test -p aioverload-workitems --test stack_live -- --ignored --nocapture
+```
+
+What it proves, beyond the deployment smoke: the human delegation door
+through the gateway; the assignment/delegation validation; the real model's
+proposal and the human approval; the agent environment's isolation while
+the run is live (no Docker socket, no privilege, an internal network, none
+of the known credentials in its env); exactly one PR on the deterministic
+branch with the pinned base, the parent commit and the exact one-line
+SMOKE.md diff; the run record, the change-set artifact (a Range read
+included) and a few SSE lines through the gateway; the decide/invoke allows
+in the audit trail through the gateway; the merge of ONLY that PR (the
+verified head SHA is the precondition) and the Story `done`; the service
+logs free of every known credential; zero residual environment (the exact
+names are gone, no container carries the run id). A backup cleanup bounds
+any failure to the exact resources the test created (run stop, story
+cancel, the exact environment names) — never a global prune, and nothing on
+GitHub is ever deleted.
+
+Limits (M3, honest): the review-feedback retry, the in-flight cancel, the
+empty change-set and the webhook-triggered journey are NOT covered here —
+they are M3's scoped acceptance, as is any Portal (M2) claim. The in-process
+live harness (`tests/live_factory.rs`) already holds the review-feedback,
+cancel and empty-change-set evidence against the real GitHub/Kimi; this
+smoke re-proves the happy path only, on the real deployment shape.
+
 ## Limits (honest, M1)
 
-- **No Portal, no live run.** The Portal is M2, and the real Kimi/GitHub
-  Story→PR run is R3. The gateway routes the connector's webhook ingress,
-  but no GitHub App points at the loopback — deliveries arrive only when
-  an operator tunnels one in, and nothing here calls GitHub or a model.
+- **No Portal.** The Portal is M2. The real Kimi/GitHub Story→PR happy
+  path is the opt-in live smoke above (R3); the gateway routes the
+  connector's webhook ingress, but no GitHub App points at the loopback —
+  deliveries arrive only when an operator tunnels one in, and the smoke
+  itself never calls GitHub or a model.
 - **The gateway is the local-development posture**: plain HTTP on the
   loopback by default (TLS is the opt-in overlay above), static
   credentials nowhere near it, and no production claim.
 - **SSE and artifact Range streaming through the gateway** is a
   config-level property (no response write timeout, no response
-  buffering); the live traversal proof is R3's.
+  buffering); the live traversal proof is the live smoke's (a Range read
+  and the SSE output head of a real run).
 - **SeaweedFS runs without ACL enforcement** (the stock local posture):
   the S3 credentials in the env files are real values the clients sign
   with, but the server does not verify them. The private Compose network

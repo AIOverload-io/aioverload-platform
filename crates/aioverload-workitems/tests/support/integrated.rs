@@ -73,7 +73,7 @@ async fn query_run_env_names(launcher_db_url: &str) -> TestResult<Vec<EnvNames>>
 }
 
 /// Force-removes one container by name, logging (never swallowing) a failure.
-async fn remove_container_by_name(docker: &bollard::Docker, name: &str) {
+pub async fn remove_container_by_name(docker: &bollard::Docker, name: &str) {
     if let Err(e) = docker
         .remove_container(
             name,
@@ -91,14 +91,14 @@ async fn remove_container_by_name(docker: &bollard::Docker, name: &str) {
 }
 
 /// Removes one network by name, logging a failure.
-async fn remove_network_by_name(docker: &bollard::Docker, name: &str) {
+pub async fn remove_network_by_name(docker: &bollard::Docker, name: &str) {
     if let Err(e) = docker.remove_network(name).await {
         eprintln!("removing the network {name} failed: {e}");
     }
 }
 
 /// Removes one volume by name, logging a failure.
-async fn remove_volume_by_name(docker: &bollard::Docker, name: &str) {
+pub async fn remove_volume_by_name(docker: &bollard::Docker, name: &str) {
     if let Err(e) = docker
         .remove_volume(name, None::<bollard::query_parameters::RemoveVolumeOptions>)
         .await
