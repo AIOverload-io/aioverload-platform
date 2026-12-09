@@ -10,8 +10,9 @@
 #   5. definitions    — the bootstrap one-shot: story-refinement and
 #                       story-implementation, published through the guarded
 #                       workflows API with the admin token
-#   6. gateway        — the API gateway (ADR-0032 §4), the sole published
-#                       port, after the daemons it routes to
+#   6. portal+gateway — the Portal (M2, presentation-only) and the API
+#                       gateway (ADR-0032 §4), the sole published port,
+#                       after the daemons they route to
 #
 # The script is resumable: every phase is idempotent, so re-running it after
 # an interruption continues where the stack stands. It never recreates keys
@@ -84,7 +85,8 @@ echo "== phase 5: the workflow definitions =="
     --workflows-url http://workflows:8903 \
     --definitions-dir /opt/aioverload/definitions
 
-echo "== phase 6: the gateway =="
+echo "== phase 6: the portal and the gateway =="
+"${COMPOSE[@]}" up -d --wait portal
 "${COMPOSE[@]}" up -d --wait gateway
 
 echo "== the stack is up =="

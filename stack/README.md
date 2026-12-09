@@ -1,13 +1,12 @@
-# The standalone stack (ADR-0032, M1b)
+# The standalone stack (ADR-0032, M1b + M2)
 
 One Docker Compose stack running the platform's existing standalone daemons
 with authenticated NATS from the first boot: **postgres, nats, seaweedfs,
 iam-server, workitems, workflows, launcher, harness, sandbox,
-github-connector** — plus the **API gateway** (Traefik OSS, M1b-R2), the
-eleven permanent containers of the M1 stage, one process per container.
-Only the gateway publishes a host port, loopback-only. The Portal is M2
-and does not exist here. The bootstrap and the smoke are transient
-one-shots, never permanent containers.
+github-connector, portal** — plus the **API gateway** (Traefik OSS, M1b-R2),
+the twelve permanent containers, one process per container.
+Only the gateway publishes a host port, loopback-only. The bootstrap and
+the smoke are transient one-shots, never permanent containers.
 
 ## Prerequisites
 
@@ -30,10 +29,10 @@ existing principals and API keys instead of duplicating them.
 
 ## Layout
 
-- `Dockerfile` — one multi-stage build for all eight images (shared build
+- `Dockerfile` — one multi-stage build for all nine images (shared build
   stage, BuildKit cache mounts, `cargo --locked`, non-root runtime except
   the sandbox).
-- `compose.yml` — the eleven services plus the `bootstrap`/`smoke-*` one-shots
+- `compose.yml` — the twelve services plus the `bootstrap`/`smoke-*` one-shots
   (compose profiles, started explicitly only).
 - `gateway/` — the Traefik static/dynamic configuration, the TLS overlay
   and its certificate document (see "The gateway").
@@ -82,7 +81,11 @@ publishes the stack's only host port, loopback-only:
   ride through untouched: the services' IAM guards stay the only
   authorization layer, and the gateway holds no credential — the webhook
   secret never enters its container.
-- **Everything else is 404**: `/`, `/v0/definitions`, `/v0/envs`,
+- **The Portal routes** (M2): exactly `/` and `/assets/` forward to the
+  portal — static bytes behind a strict self-only CSP, no middleware, no
+  credential anywhere near it. The browser then calls the API prefixes
+  above same-origin with the caller's bearer.
+- **Everything else is 404**: `/v0/definitions`, `/v0/envs`,
   `/v0/sessions`, `/v0/harnesses`, unknown routes, and any method other
   than POST on the webhook path.
 - **Limits**: one rate limit per class (webhook 10/s burst 30; API 100/s
@@ -201,7 +204,7 @@ token manager; the API-key exchange/refresh follow-up is a recorded gap.
 
 `stack/smoke.sh` is replayable and asserts, against the live stack:
 
-- the eleven containers are healthy and exactly one host port is
+- the twelve containers are healthy and exactly one host port is
   published, loopback-only (the gateway's `127.0.0.1:8080`);
 - the seven NATS identities work (each service's own stream answers) and
   are denied everywhere else (another service's stream, a foreign
@@ -219,18 +222,111 @@ token manager; the API-key exchange/refresh follow-up is a recorded gap.
   per-service audit publish proof over the authenticated bus;
 - the gateway: an anonymous read via the gateway is a 401 and lands in the
   audit trail; the admin exchange and an authenticated read ride the
-  gateway; `/`, `/v0/definitions`, `/v0/envs`, `/v0/sessions`,
+  gateway; `/v0/definitions`, `/v0/envs`, `/v0/sessions`,
   `/v0/harnesses`, `/webhooks/github/verify` and unknown routes are 404; an
   anonymous `POST /v0/delegations` is a 401 (routed AND guarded — the
   human's delegation door), never a 404; the admin holds the delegation
   scopes of `bootstrap/machines.json`; a forged webhook delivery is a 401
   at forwardAuth and its delivery id never appears in the connector logs; a
   signed ping acks 200 with no execution started;
+- the portal: `/` serves the page with the strict self-only CSP, the three
+  assets serve, unknown portal paths are 404, the anonymous API guards
+  stay intact beside the portal routes, and the portal container carries
+  no credential-shaped env var, no Docker socket and no secret mount;
 - no secret value appears in any container log — a scan over every
   credential-shaped env value (the Ed25519 signing key included), proven
   to bite by a synthetic marker planted in a throwaway container's log,
   plus synthetic signature/bearer probes proving the gateway's access log
   drops headers; git ignores `secrets/`.
+
+## The Portal (M2)
+
+The twelfth container is the presentation-only Portal (ADR-0032 §1):
+`crates/aioverload-portal` serves its own compiled-in assets — vanilla
+HTML/CSS/JS, no framework, no npm, no build step — with a strict self-only
+CSP, and answers 404 to everything else. It has **no database, no NATS, no
+object store, no token and no authorization logic**: the compose service
+carries no env file and no secret, and the smoke proves it. The browser
+holds the session token in the tab's `sessionStorage` and calls the
+guarded API prefixes same-origin through the gateway with the caller's
+bearer — the services' IAM guards stay the only authorization layer.
+
+Open `http://127.0.0.1:8080/` once the stack is up. The UI covers the
+first journey: sign in (`POST /v0/tokens/exchange`), projects and
+repository registration by catalog key, Epics and Stories with acceptance
+criteria, the delegation→assign couple, approve/reject (the review comment
+enforced when the contract requires it)/cancel/mark-done, ticket activity,
+attempts, runs, artifact downloads with the bearer, and a bounded poll of
+the run output. Its honest limits:
+
+- the token rides `sessionStorage` — it survives a tab reload, dies with
+  the tab, and a successful XSS could read it (the strict CSP and the
+  textContent-only rendering are the mitigation); this is the local
+  loopback posture, NOT a production session story;
+- the run output framing is the launcher's current non-standard one
+  (`text/event-stream` with one raw JSON event per blank-line-separated
+  chunk, no `data:` prefix); the UI polls it with a bounded read and does
+  NOT "fix" the framing — that is a recorded follow-up;
+- action visibility mirrors the status machines for ergonomics only —
+  every refusal of the domain (400/403) is surfaced, never worked around;
+- no production claim: plain HTTP on the loopback, no TLS of its own.
+
+The client-side unit tests run with `node --test
+crates/aioverload-portal/tests-js/` (node:test only, no dependency; the CI
+stack job runs them on the Node-equipped runner).
+
+### A local test human for the Portal (browser recipes)
+
+Browser recipes sign in as a dedicated NON-admin human — never as the
+bootstrap admin. Create it once (Git Bash, from `stack/`; the admin
+credential is read from the git-ignored secrets and never printed):
+
+```sh
+cd stack
+ADMIN_USERNAME=$(cat secrets/bootstrap/admin-username 2>/dev/null || echo admin)
+export IAM_TOKEN=$(curl -s -X POST http://127.0.0.1:8080/v0/tokens/exchange \
+  -H 'content-type: application/json' \
+  -d "{\"username\":\"$ADMIN_USERNAME\",\"password\":\"$(cat secrets/bootstrap/admin-password)\"}" \
+  | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+# -e IAM_TOKEN forwards the EXPORTED variable WITHOUT putting it on a
+# command line (an unexported shell variable would not reach the container)
+docker compose -f compose.yml run --rm -e IAM_TOKEN bootstrap \
+  --server-url http://iam:8080 \
+  principals-create --kind human --name portal-tester \
+  --password 'portal-m2-local-only-disposable' \
+  --scopes events.agent,events.run
+```
+
+The password is synthetic and disposable BY DESIGN — it protects nothing
+but a throwaway local account on the loopback stack; rotate it like any
+local secret if the stack ever faces more than your machine. The account
+is NOT an org-admin: it owns what it creates, and the
+`events.agent,events.run` scopes (the same pair the bootstrap grants the
+day-one admin) are what iam's strict-subset rule needs for the
+delegation→assign journey. Re-running the create answers a conflict once
+the name is taken — the account is then simply re-enabled (below).
+
+Disable it (e.g. before handing the machine over) and re-enable it — the
+CLI has no disable/enable subcommand yet, so these ride the existing
+guarded routes from inside the iam container:
+
+```sh
+cd stack
+ADMIN_USERNAME=$(cat secrets/bootstrap/admin-username 2>/dev/null || echo admin)
+export IAM_TOKEN=$(curl -s -X POST http://127.0.0.1:8080/v0/tokens/exchange \
+  -H 'content-type: application/json' \
+  -d "{\"username\":\"$ADMIN_USERNAME\",\"password\":\"$(cat secrets/bootstrap/admin-password)\"}" \
+  | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+TESTER_ID=$(docker compose -f compose.yml exec -T iam \
+  curl -s -H "Authorization: Bearer $IAM_TOKEN" http://127.0.0.1:8080/v0/principals \
+  | sed -n 's/.*"id":"\([^"]*\)","kind":"human","name":"portal-tester".*/\1/p')
+docker compose -f compose.yml exec -T iam \
+  curl -s -X POST -H "Authorization: Bearer $IAM_TOKEN" \
+  "http://127.0.0.1:8080/v0/principals/$TESTER_ID/disable"   # or /enable
+```
+
+A disabled `portal-tester` fails the exchange with a 403 (its tokens die
+with the TTL); enable restores it. Neither command touches the real admin.
 
 ## The live stack smoke (M1-live, R3)
 
@@ -287,15 +383,23 @@ GitHub is ever deleted.
 
 Limits (M3, honest): the review-feedback retry, the in-flight cancel, the
 empty change-set and the webhook-triggered journey are NOT covered here —
-they are M3's scoped acceptance, as is any Portal (M2) claim. The in-process
-live harness (`tests/live_factory.rs`) already holds the review-feedback,
-cancel and empty-change-set evidence against the real GitHub/Kimi; this
-smoke re-proves the happy path only, on the real deployment shape.
+they are M3's scoped acceptance, as is the Portal's browser-level
+acceptance (the M2 Portal exists and the deployment smoke proves its
+HTTP surface; driving it in a real browser is a separate recipe). The
+in-process live harness (`tests/live_factory.rs`) already holds the
+review-feedback, cancel and empty-change-set evidence against the real
+GitHub/Kimi; this smoke re-proves the happy path only, on the real
+deployment shape.
 
-## Limits (honest, M1)
+## Limits (honest, M1+M2)
 
-- **No Portal.** The Portal is M2. The real Kimi/GitHub Story→PR happy
-  path is the opt-in live smoke above (R3); the gateway routes the
+- **The Portal is presentation-only and local**: no database, no NATS, no
+  credential, no authorization logic — and no production claim. Its token
+  rides the tab's `sessionStorage` (XSS-readable in principle; the strict
+  CSP and textContent-only rendering are the mitigation), its run-output
+  read is a bounded poll of the launcher's non-standard JSON-per-blank-line
+  framing (not "fixed" here), and the real Kimi/GitHub Story→PR happy
+  path stays the opt-in live smoke below (R3). The gateway routes the
   connector's webhook ingress, but no GitHub App points at the loopback —
   deliveries arrive only when an operator tunnels one in, and the smoke
   itself never calls GitHub or a model.

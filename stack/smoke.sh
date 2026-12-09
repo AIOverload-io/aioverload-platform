@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# The replayable deployment smoke of the standalone stack (ADR-0032 M1b).
-# Run after up.sh; safe to re-run. Proves, against the live stack:
+# The replayable deployment smoke of the standalone stack (ADR-0032 M1b,
+# extended for the M2 portal). Run after up.sh; safe to re-run. Proves,
+# against the live stack:
 #
-#   1. the eleven permanent containers are healthy;
+#   1. the twelve permanent containers are healthy;
 #   2. exactly one host port is published, loopback-only (the gateway);
 #   3. the NATS ACL matrix holds (smoke/nats-acl.sh: per-service positive
 #      and negative proofs, wrong password refused);
@@ -11,8 +12,11 @@
 #   5. the gateway: the fixed routes forward with the guards sovereign, the
 #      forbidden routes 404, a forged webhook dies at forwardAuth without
 #      reaching the connector, a signed ping acks without a business run;
-#   6. no secret value appears in any container log;
-#   7. git ignores the secrets directory.
+#   6. the portal: `/` and the assets serve with the strict CSP, unknown
+#      paths 404, the API guards stay intact, and the portal container
+#      holds no credential, no store and no socket;
+#   7. no secret value appears in any container log;
+#   8. git ignores the secrets directory.
 #
 # It cleans up its one-shot containers and leaves the stack running.
 set -euo pipefail
@@ -46,8 +50,8 @@ STACK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$STACK_DIR"
 COMPOSE=(docker compose -f compose.yml)
 
-echo "== 1. the eleven permanent containers are healthy =="
-EXPECTED="postgres nats seaweedfs iam sandbox harness launcher workflows workitems github-connector gateway"
+echo "== 1. the twelve permanent containers are healthy =="
+EXPECTED="postgres nats seaweedfs iam sandbox harness launcher workflows workitems github-connector portal gateway"
 PS="$("${COMPOSE[@]}" ps --format '{{.Name}} {{.Status}}')"
 for name in $EXPECTED; do
     line="$(echo "$PS" | grep "aioverload-stack-$name-" || true)"
@@ -94,8 +98,9 @@ code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' "$GW/v0/items/$ITEM_UUID")
 if [ "$code" = "401" ]; then echo "ok: anonymous /v0/items via the gateway -> 401"; else echo "FAIL: anonymous /v0/items via the gateway -> $code (want 401)"; exit 1; fi
 
 # 5.2 the routes the gateway must never serve -> 404 (no router matches;
-# the verify endpoint stays internal)
-for path in / /v0/definitions /v0/envs /v0/sessions /v0/harnesses /webhooks/github/verify /no-such-route; do
+# the verify endpoint stays internal). `/` is NOT in this list: it serves
+# the portal (proven in section 6).
+for path in /v0/definitions /v0/envs /v0/sessions /v0/harnesses /webhooks/github/verify /no-such-route; do
     code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' "$GW$path")
     if [ "$code" != "404" ]; then echo "FAIL: GET $path via the gateway -> $code (want 404)"; exit 1; fi
 done
@@ -199,7 +204,65 @@ curl -s -o "$CURL_DEVNULL" -X POST "$GW/webhooks/github" \
     --data "$PING_BODY"
 curl -s -o "$CURL_DEVNULL" -H "Authorization: Bearer $SYNTH_BEARER" "$GW/v0/projects"
 
-echo "== 6. no secret value appears in any container log =="
+echo "== 6. the portal: assets, CSP, 404s and the no-credential posture =="
+
+# 6.1 the index serves through the gateway with the strict CSP
+INDEX_HEADERS="$(curl -s -o "$CURL_DEVNULL" -D - "$GW/")"
+code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' "$GW/")
+if [ "$code" = "200" ]; then echo "ok: GET / via the gateway -> 200"; else echo "FAIL: GET / via the gateway -> $code (want 200)"; exit 1; fi
+if echo "$INDEX_HEADERS" | grep -iq '^content-security-policy: default-src .self.'; then
+    echo "ok: the index carries the strict self-only CSP"
+else
+    echo "FAIL: the index misses the strict CSP: $INDEX_HEADERS"
+    exit 1
+fi
+if curl -s "$GW/" | grep -q 'AiOverload Portal'; then
+    echo "ok: the index is the portal page"
+else
+    echo "FAIL: GET / did not return the portal page"
+    exit 1
+fi
+
+# 6.2 the assets serve; anything else under the portal prefixes is the
+# portal's own 404 (never a proxy, never a directory)
+for path in /assets/styles.css /assets/api.js /assets/app.js; do
+    code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' "$GW$path")
+    if [ "$code" = "200" ]; then echo "ok: GET $path -> 200"; else echo "FAIL: GET $path -> $code (want 200)"; exit 1; fi
+done
+for path in /assets/unknown.js /assets/ /portal-admin; do
+    code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' "$GW$path")
+    if [ "$code" != "404" ]; then echo "FAIL: GET $path via the gateway -> $code (want 404)"; exit 1; fi
+done
+echo "ok: the unknown portal paths -> 404"
+
+# 6.3 the API guards stay intact beside the portal routes: an anonymous
+# read is still the guard's 401, and the API 404 list of section 5.2 held
+code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' "$GW/v0/projects")
+if [ "$code" = "401" ]; then echo "ok: anonymous /v0/projects via the gateway -> 401 (the guards stay sovereign)"; else echo "FAIL: anonymous /v0/projects via the gateway -> $code (want 401)"; exit 1; fi
+
+# 6.4 the portal container holds no credential, no store and no socket:
+# its env carries no credential-shaped variable and its mounts carry no
+# Docker socket and no secret file
+PORTAL_CONTAINER="$("${COMPOSE[@]}" ps --format '{{.Name}}' | grep 'aioverload-stack-portal-' || true)"
+if [ -z "$PORTAL_CONTAINER" ]; then echo "FAIL: the portal container is not running"; exit 1; fi
+PORTAL_ENV="$(docker inspect --format '{{json .Config.Env}}' "$PORTAL_CONTAINER")"
+if echo "$PORTAL_ENV" | grep -qE '(PASSWORD|TOKEN|SECRET|_KEY)'; then
+    echo "FAIL: the portal container carries a credential-shaped env var: $PORTAL_ENV"
+    exit 1
+fi
+echo "ok: the portal env carries no credential"
+PORTAL_MOUNTS="$(docker inspect --format '{{json .Mounts}}' "$PORTAL_CONTAINER")"
+if echo "$PORTAL_MOUNTS" | grep -q 'docker.sock'; then
+    echo "FAIL: the portal mounts the Docker socket"
+    exit 1
+fi
+if echo "$PORTAL_MOUNTS" | grep -q '/run/secrets'; then
+    echo "FAIL: the portal mounts a secret"
+    exit 1
+fi
+echo "ok: the portal mounts no socket and no secret (its only mount is the committed config)"
+
+echo "== 7. no secret value appears in any container log =="
 LOGS="$("${COMPOSE[@]}" logs --no-color 2>&1)"
 
 # The scan is proven to bite before it is trusted: a synthetic marker is
@@ -253,7 +316,7 @@ if [ "$leaked" -ne 0 ]; then
 fi
 echo "ok: no secret value appears in the container logs"
 
-echo "== 7. git ignores the secrets =="
+echo "== 8. git ignores the secrets =="
 if git check-ignore -q secrets; then
     echo "ok: stack/secrets is git-ignored"
 else

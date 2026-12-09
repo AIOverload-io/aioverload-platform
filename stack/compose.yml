@@ -1,14 +1,15 @@
-# The standalone stack (ADR-0032): the eleven permanent containers of the
-# M1 stage — postgres, nats, seaweedfs, iam-server, workitems, workflows,
-# launcher, harness, sandbox, github-connector, gateway — plus the
-# transient bootstrap and smoke one-shots (never permanent). The Portal is
-# M2 and does not exist here.
+# The standalone stack (ADR-0032): the twelve permanent containers —
+# postgres, nats, seaweedfs, iam-server, workitems, workflows, launcher,
+# harness, sandbox, github-connector, portal, gateway — plus the
+# transient bootstrap and smoke one-shots (never permanent).
 #
 # Only the gateway publishes a host port, loopback-only
 # (127.0.0.1:8080:8080): every daemon's HTTP face stays on the private
 # `stack` network. Secrets come from git-ignored env files under
 # `stack/secrets/` (generated once by `stack/secrets-init.sh`); the
-# committed `stack/config/*.toml` carry every non-secret value.
+# committed `stack/config/*.toml` carry every non-secret value. The portal
+# alone has NO env file and NO secret — it is presentation-only (ADR-0032
+# §1): no database, no NATS, no object store, no token.
 #
 # Drive it with `stack/up.sh` (phased) — see stack/README.md.
 
@@ -238,6 +239,29 @@ services:
       timeout: 3s
       retries: 30
 
+  # The portal (ADR-0032 §1, M2): the twelfth permanent container — the
+  # presentation-only static asset server behind the gateway. No env_file,
+  # no secret, no store, no socket: it serves its compiled-in assets and
+  # answers 404 to everything else; the browser calls the guarded services
+  # same-origin through the gateway with the caller's bearer.
+  portal:
+    build:
+      context: ..
+      dockerfile: stack/Dockerfile
+      target: portal
+    image: aioverload-stack-portal:local
+    restart: unless-stopped
+    networks:
+      - stack
+    volumes:
+      - ./config/portal.toml:/etc/aioverload/portal.toml:ro
+    command: ["--config", "/etc/aioverload/portal.toml"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8920/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
   # The API gateway (ADR-0032 §4, M1b-R2): the sole public ingress, the
   # only published host port (loopback). Traefik OSS with a static file
   # provider — no Docker socket, no dashboard, no API, no secret: the
@@ -266,6 +290,8 @@ services:
       launcher:
         condition: service_healthy
       workflows:
+        condition: service_healthy
+      portal:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "traefik", "healthcheck", "--configFile=/etc/traefik/traefik.yml"]
