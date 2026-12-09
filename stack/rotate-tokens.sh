@@ -28,8 +28,10 @@ STACK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$STACK_DIR"
 COMPOSE=(docker compose -f compose.yml)
 
+ADMIN_USERNAME="$(cat secrets/bootstrap/admin-username 2>/dev/null || printf 'admin')"
 "${COMPOSE[@]}" run --rm bootstrap stack-bootstrap identities \
     --iam-url http://iam:8080 \
+    --admin-username "$ADMIN_USERNAME" \
     --admin-password-file /secrets/bootstrap/admin-password \
     --machines-file /opt/aioverload/machines.json \
     --state-file /secrets/bootstrap/state.json \

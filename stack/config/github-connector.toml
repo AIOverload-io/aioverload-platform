@@ -12,9 +12,10 @@ bind = "0.0.0.0:8904"
 iam_url = "http://iam:8080"
 
 # The GitHub App coordinates of the factory smoke installation (ADR-0026
-# §9). The webhook stays INACTIVE in R1: nothing routes deliveries to the
-# ingress (the gateway's central webhook ingress is R2), and no GitHub call
-# happens in this round.
+# §9). The gateway (ADR-0032 §4, M1b-R2) routes `POST /webhooks/github` to
+# the ingress behind its forwardAuth HMAC verification; no GitHub App
+# points at the loopback, so no delivery arrives unless an operator tunnels
+# one in — and no GitHub call happens in this round.
 [github]
 app_id = "6130437"
 installations = "190790268"

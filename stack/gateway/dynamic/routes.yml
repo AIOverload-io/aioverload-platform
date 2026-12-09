@@ -1,0 +1,108 @@
+# The gateway's routes (ADR-0032 §4): the central webhook ingress and the
+# fixed API prefixes. Everything else answers 404 — no router matches `/`,
+# `/v0/definitions`, `/v0/envs`, `/v0/sessions`, `/v0/harnesses`,
+# `/webhooks/github/verify` or any unknown route. The daemons' IAM guards
+# stay the only authorization layer: Authorization and the query string
+# ride through untouched, and every decision is audited by the services.
+http:
+  routers:
+    # The central webhook ingress: exactly POST /webhooks/github. The
+    # connector's internal endpoint verifies the raw-body HMAC BEFORE the
+    # delivery is forwarded (forwardAuth); the webhook route re-verifies
+    # behind — defense in depth. A forged delivery never reaches the
+    # connector's real route.
+    github-webhook:
+      rule: "Path(`/webhooks/github`) && Method(`POST`)"
+      service: github-connector
+      middlewares:
+        - github-verify
+        - webhook-rate-limit
+
+    # The fixed API prefixes, segment-aware by regular expression:
+    # PathPrefix is a plain string prefix on Traefik 3.6 (/v0/itemsx would
+    # match it and reach the guard), so the boundary rides `(/|$)` — the
+    # prefix and its real sub-routes pass, a lookalike prefix falls through
+    # to the 404. Authorization and the query string ride through untouched.
+    iam-api:
+      rule: "PathRegexp(`^/v0/(tokens/exchange|audit)(/|$)`)"
+      service: iam
+      middlewares:
+        - api-rate-limit
+        - api-buffering
+    workitems-api:
+      rule: "PathRegexp(`^/v0/(items|projects)(/|$)`)"
+      service: workitems
+      middlewares:
+        - api-rate-limit
+        - api-buffering
+    launcher-api:
+      rule: "PathRegexp(`^/v0/agents(/|$)`)"
+      service: launcher
+      middlewares:
+        - api-rate-limit
+        - api-buffering
+    workflows-api:
+      rule: "PathRegexp(`^/v0/executions(/|$)`)"
+      service: workflows
+      middlewares:
+        - api-rate-limit
+        - api-buffering
+
+  middlewares:
+    # forwardAuth (Traefik v3.6): the connector verifies the raw-body HMAC
+    # before anything is forwarded; its non-2xx answer is returned to the
+    # caller as-is. forwardBody sends the raw body to the verifier (it is
+    # buffered for that — bounded by maxBodySize, the connector's own 1 MiB
+    # cap); preserveRequestMethod keeps the POST; maxResponseBodySize
+    # bounds the verifier's (empty) answer. trustForwardHeader=false: the
+    # gateway is the edge, client-supplied X-Forwarded-* are untrusted.
+    github-verify:
+      forwardAuth:
+        address: "http://github-connector:8904/webhooks/github/verify"
+        forwardBody: true
+        preserveRequestMethod: true
+        maxBodySize: 1048576
+        maxResponseBodySize: 1024
+        trustForwardHeader: false
+    # The webhook volume is bounded by deliberate human acts (a label per
+    # delivery); the limit absorbs redelivery bursts without ever queuing
+    # behind the API traffic.
+    webhook-rate-limit:
+      rateLimit:
+        average: 10
+        period: 1s
+        burst: 30
+    api-rate-limit:
+      rateLimit:
+        average: 100
+        period: 1s
+        burst: 200
+    # Buffers the API request bodies with a 2 MiB cap, so a hostile
+    # content-length never streams unbounded into a daemon. Responses stay
+    # unbuffered and streamed (SSE, artifact Range reads).
+    api-buffering:
+      buffering:
+        maxRequestBodyBytes: 2097152
+        memRequestBodyBytes: 1048576
+
+  services:
+    github-connector:
+      loadBalancer:
+        servers:
+          - url: "http://github-connector:8904"
+    iam:
+      loadBalancer:
+        servers:
+          - url: "http://iam:8080"
+    workitems:
+      loadBalancer:
+        servers:
+          - url: "http://workitems:8905"
+    launcher:
+      loadBalancer:
+        servers:
+          - url: "http://launcher:8950"
+    workflows:
+      loadBalancer:
+        servers:
+          - url: "http://workflows:8903"

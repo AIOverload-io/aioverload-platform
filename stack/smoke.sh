@@ -2,14 +2,17 @@
 # The replayable deployment smoke of the standalone stack (ADR-0032 M1b).
 # Run after up.sh; safe to re-run. Proves, against the live stack:
 #
-#   1. the ten permanent containers are healthy;
-#   2. no daemon publishes a host port;
+#   1. the eleven permanent containers are healthy;
+#   2. exactly one host port is published, loopback-only (the gateway);
 #   3. the NATS ACL matrix holds (smoke/nats-acl.sh: per-service positive
 #      and negative proofs, wrong password refused);
 #   4. the guarded HTTP faces, the minted tokens, the definitions and the
 #      audit trail (smoke/http-audit.sh);
-#   5. no secret value appears in any container log;
-#   6. git ignores the secrets directory.
+#   5. the gateway: the fixed routes forward with the guards sovereign, the
+#      forbidden routes 404, a forged webhook dies at forwardAuth without
+#      reaching the connector, a signed ping acks without a business run;
+#   6. no secret value appears in any container log;
+#   7. git ignores the secrets directory.
 #
 # It cleans up its one-shot containers and leaves the stack running.
 set -euo pipefail
@@ -31,12 +34,20 @@ case "$(uname -s)" in
         ;;
 esac
 
+# The host-side curls of the gateway proofs: curl.exe is a native Windows
+# binary and MSYS_NO_PATHCONV=1 (above) hands `/dev/null` to it verbatim —
+# a write error. Use the native null device name there.
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) CURL_DEVNULL="NUL" ;;
+    *) CURL_DEVNULL="/dev/null" ;;
+esac
+
 STACK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$STACK_DIR"
 COMPOSE=(docker compose -f compose.yml)
 
-echo "== 1. the ten permanent containers are healthy =="
-EXPECTED="postgres nats seaweedfs iam sandbox harness launcher workflows workitems github-connector"
+echo "== 1. the eleven permanent containers are healthy =="
+EXPECTED="postgres nats seaweedfs iam sandbox harness launcher workflows workitems github-connector gateway"
 PS="$("${COMPOSE[@]}" ps --format '{{.Name}} {{.Status}}')"
 for name in $EXPECTED; do
     line="$(echo "$PS" | grep "aioverload-stack-$name-" || true)"
@@ -50,13 +61,22 @@ for name in $EXPECTED; do
     esac
 done
 
-echo "== 2. no daemon publishes a host port =="
+echo "== 2. exactly one host port is published, loopback-only (the gateway) =="
 PORTS="$("${COMPOSE[@]}" ps --format '{{.Name}} {{.Ports}}')"
-if echo "$PORTS" | grep -E '0\.0\.0\.0:|\]?:[0-9]+->' ; then
-    echo "FAIL: a host port is published"
+PUBLISHED="$(echo "$PORTS" | grep -E ':[0-9]+->' || true)"
+COUNT="$(echo "$PUBLISHED" | grep -c . || true)"
+if [ "$COUNT" -ne 1 ]; then
+    echo "FAIL: expected exactly one published host port, found $COUNT:"
+    echo "$PUBLISHED"
     exit 1
 fi
-echo "ok: no host port is published"
+case "$PUBLISHED" in
+    *gateway*"127.0.0.1:8080->8080/tcp"*)
+        echo "ok: the gateway alone publishes 127.0.0.1:8080" ;;
+    *)
+        echo "FAIL: the one published port is not the gateway's loopback: $PUBLISHED"
+        exit 1 ;;
+esac
 
 echo "== 3. the NATS ACL proofs =="
 "${COMPOSE[@]}" run --rm smoke-nats
@@ -64,7 +84,114 @@ echo "== 3. the NATS ACL proofs =="
 echo "== 4. the HTTP, token, definitions and audit proofs =="
 "${COMPOSE[@]}" run --rm smoke-http
 
-echo "== 5. no secret value appears in any container log =="
+echo "== 5. the gateway proofs (the loopback entrypoint) =="
+GW="http://127.0.0.1:8080"
+ITEM_UUID="0192c0de-0000-7000-8000-000000000000"
+
+# 5.1 the anonymous guarded read via the gateway -> 401 (a declared GET
+# route, so the answer is the authentication 401, not the undeclared 403)
+code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' "$GW/v0/items/$ITEM_UUID")
+if [ "$code" = "401" ]; then echo "ok: anonymous /v0/items via the gateway -> 401"; else echo "FAIL: anonymous /v0/items via the gateway -> $code (want 401)"; exit 1; fi
+
+# 5.2 the routes the gateway must never serve -> 404 (no router matches;
+# the verify endpoint stays internal)
+for path in / /v0/definitions /v0/envs /v0/sessions /v0/harnesses /webhooks/github/verify /no-such-route; do
+    code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' "$GW$path")
+    if [ "$code" != "404" ]; then echo "FAIL: GET $path via the gateway -> $code (want 404)"; exit 1; fi
+done
+code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' -X POST "$GW/webhooks/github/verify")
+if [ "$code" != "404" ]; then echo "FAIL: POST /webhooks/github/verify via the gateway -> $code (want 404)"; exit 1; fi
+echo "ok: the forbidden and unknown routes -> 404"
+
+# 5.2b the segment-collision probes: a lookalike prefix is NOT forwarded
+# (the 404 is the gateway's — a forwarded collision would answer the
+# guard's 403)
+for path in /v0/itemsx /v0/auditXYZ /v0/tokens/exchangeFOO /v0/agentsx /v0/projectsx /v0/executionsx; do
+    code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' "$GW$path")
+    if [ "$code" != "404" ]; then echo "FAIL: GET $path via the gateway -> $code (want 404 — a forwarded collision answers 403)"; exit 1; fi
+done
+echo "ok: the segment-collision probes -> 404 (never forwarded)"
+
+# 5.3 the admin exchange and an authenticated read ride the gateway (the
+# login name rides a file so a rotated local admin keeps working)
+ADMIN_PASSWORD=$(cat secrets/bootstrap/admin-password)
+ADMIN_USERNAME=$(cat secrets/bootstrap/admin-username 2>/dev/null || echo admin)
+ADMIN_TOKEN=$(curl -s -X POST "$GW/v0/tokens/exchange" \
+    -H 'content-type: application/json' \
+    -d "{\"username\":\"$ADMIN_USERNAME\",\"password\":\"$ADMIN_PASSWORD\"}" \
+    | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+if [ -z "$ADMIN_TOKEN" ]; then echo "FAIL: the admin exchange via the gateway returned no token"; exit 1; fi
+code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' -H "Authorization: Bearer $ADMIN_TOKEN" "$GW/v0/projects")
+if [ "$code" = "200" ]; then echo "ok: the admin exchange and an authenticated read ride the gateway"; else echo "FAIL: authenticated /v0/projects via the gateway -> $code (want 200)"; exit 1; fi
+
+# 5.4 the gateway-probe denial is audited (the bus relay is asynchronous,
+# so the read retries briefly; `since` keeps the proof unambiguous across
+# reruns)
+SINCE="$(date -u -d '5 seconds ago' +%Y-%m-%dT%H:%M:%SZ)"
+curl -s -o "$CURL_DEVNULL" "$GW/v0/items/$ITEM_UUID"
+attempt=0
+audited=""
+while [ "$attempt" -lt 15 ]; do
+    attempt=$((attempt + 1))
+    AUDIT=$(curl -s -H "Authorization: Bearer $ADMIN_TOKEN" "$GW/v0/audit?kind=deny&since=$SINCE&limit=500")
+    if echo "$AUDIT" | grep -q '"workitems-service"'; then audited=yes; break; fi
+    sleep 1
+done
+if [ -n "$audited" ]; then echo "ok: the gateway-probe denial is audited"; else echo "FAIL: no workitems denial audited after the gateway probe"; exit 1; fi
+
+# 5.5 the webhook HMAC gates at forwardAuth: a forged delivery dies with a
+# 401 and never reaches the connector (its delivery id appears in no log);
+# a signed ping acks 200 without a ledger row, a workflow or a log line
+WEBHOOK_SECRET="$(grep '^GITHUB_CONNECTOR_GITHUB__WEBHOOK_SECRET=' secrets/env/github-connector.env | cut -d= -f2-)"
+if [ -z "$WEBHOOK_SECRET" ]; then echo "FAIL: no webhook secret in secrets/env/github-connector.env"; exit 1; fi
+PING_BODY='{"zen":"aioverload stack smoke"}'
+DELIVERY_BAD="smoke-bad-$(openssl rand -hex 8)"
+code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' -X POST "$GW/webhooks/github" \
+    -H "x-github-delivery: $DELIVERY_BAD" \
+    -H "x-github-event: issues" \
+    -H "x-hub-signature-256: sha256=0000000000000000000000000000000000000000000000000000000000000000" \
+    -H 'content-type: application/json' \
+    --data "$PING_BODY")
+if [ "$code" = "401" ]; then echo "ok: a forged webhook delivery -> 401 at the gateway"; else echo "FAIL: a forged webhook delivery -> $code (want 401)"; exit 1; fi
+
+EXECS_BEFORE=$(curl -s -H "Authorization: Bearer $ADMIN_TOKEN" "$GW/v0/executions" | { grep -o '"execution_id"' || true; } | wc -l)
+SIG_HEX="$(printf '%s' "$PING_BODY" | openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" | awk '{print $NF}')"
+DELIVERY_PING="smoke-ping-$(openssl rand -hex 8)"
+code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' -X POST "$GW/webhooks/github" \
+    -H "x-github-delivery: $DELIVERY_PING" \
+    -H "x-github-event: ping" \
+    -H "x-hub-signature-256: sha256=$SIG_HEX" \
+    -H 'content-type: application/json' \
+    --data "$PING_BODY")
+if [ "$code" = "200" ]; then echo "ok: a signed ping -> 200 through forwardAuth and the re-verification"; else echo "FAIL: a signed ping -> $code (want 200)"; exit 1; fi
+sleep 2
+EXECS_AFTER=$(curl -s -H "Authorization: Bearer $ADMIN_TOKEN" "$GW/v0/executions" | { grep -o '"execution_id"' || true; } | wc -l)
+if [ "$EXECS_AFTER" -ne "$EXECS_BEFORE" ]; then echo "FAIL: the signed ping moved the executions count ($EXECS_BEFORE -> $EXECS_AFTER)"; exit 1; fi
+echo "ok: the signed ping started no workflow run"
+
+sleep 1
+CONNECTOR_LOGS="$("${COMPOSE[@]}" logs --no-color github-connector 2>&1)"
+if echo "$CONNECTOR_LOGS" | grep -qF "$DELIVERY_BAD"; then
+    echo "FAIL: the forged delivery id appears in the connector logs (it reached the connector)"
+    exit 1
+fi
+if echo "$CONNECTOR_LOGS" | grep -qF "$DELIVERY_PING"; then
+    echo "FAIL: the ping delivery id appears in the connector logs"
+    exit 1
+fi
+echo "ok: neither delivery id appears in the connector logs"
+
+# 5.6 the gateway never logs credentials: a synthetic signature and bearer
+# ride one probe each; the log scan below must not find them
+SYNTH_SIG="sha256=synthetic$(openssl rand -hex 8)"
+SYNTH_BEARER="synthetic$(openssl rand -hex 8)"
+curl -s -o "$CURL_DEVNULL" -X POST "$GW/webhooks/github" \
+    -H "x-hub-signature-256: $SYNTH_SIG" \
+    -H 'content-type: application/json' \
+    --data "$PING_BODY"
+curl -s -o "$CURL_DEVNULL" -H "Authorization: Bearer $SYNTH_BEARER" "$GW/v0/projects"
+
+echo "== 6. no secret value appears in any container log =="
 LOGS="$("${COMPOSE[@]}" logs --no-color 2>&1)"
 
 # The scan is proven to bite before it is trusted: a synthetic marker is
@@ -105,12 +232,20 @@ if echo "$LOGS" | grep -q "PRIVATE KEY"; then
     echo "FAIL: a private key appears in the container logs"
     leaked=1
 fi
+if echo "$LOGS" | grep -qF "$SYNTH_SIG"; then
+    echo "FAIL: a signature header value appears in the container logs"
+    leaked=1
+fi
+if echo "$LOGS" | grep -qF "$SYNTH_BEARER"; then
+    echo "FAIL: an Authorization header value appears in the container logs"
+    leaked=1
+fi
 if [ "$leaked" -ne 0 ]; then
     exit 1
 fi
 echo "ok: no secret value appears in the container logs"
 
-echo "== 6. git ignores the secrets =="
+echo "== 7. git ignores the secrets =="
 if git check-ignore -q secrets; then
     echo "ok: stack/secrets is git-ignored"
 else

@@ -1,0 +1,27 @@
+# TLS overlay of the gateway (ADR-0032 §4): adds a `websecure` entrypoint
+# terminated by an operator-provided certificate. Opt-in — the default
+# stack stays plain HTTP on the loopback:
+#
+#   mkdir -p /path/to/tls   # holding cert.pem (full chain) and key.pem
+#   AIOVERLOAD_TLS_DIR=/path/to/tls \
+#     docker compose -f compose.yml -f gateway/compose.tls.yml up -d gateway
+#
+# The overlay swaps the static config for gateway/traefik-tls.yml (a
+# superset adding the websecure entrypoint: a config file and CLI flags
+# cannot define entrypoints together — the file wins). The HTTP loopback
+# entrypoint stays published alongside (8443 is additive, still
+# loopback-only). The certificate never enters the committed tree:
+# AIOVERLOAD_TLS_DIR points outside it (stack/secrets/tls works — it is
+# git-ignored).
+services:
+  gateway:
+    command: ["--configFile=/etc/traefik/traefik-tls.yml"]
+    ports:
+      - "127.0.0.1:8443:8443"
+    volumes:
+      - ./gateway/traefik-tls.yml:/etc/traefik/traefik-tls.yml:ro
+      # The dynamic TLS document joins the watched provider directory as a
+      # file mount beside routes.yml; the certificate pair rides a
+      # read-only mount from the operator's dir.
+      - ./gateway/tls.yml:/etc/traefik/dynamic/zz-tls.yml:ro
+      - ${AIOVERLOAD_TLS_DIR:?set AIOVERLOAD_TLS_DIR to the directory holding cert.pem and key.pem}:/etc/traefik/tls:ro

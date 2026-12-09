@@ -1,10 +1,11 @@
-# The standalone stack (ADR-0032 M1b): the ten permanent containers of the
+# The standalone stack (ADR-0032): the eleven permanent containers of the
 # M1 stage — postgres, nats, seaweedfs, iam-server, workitems, workflows,
-# launcher, harness, sandbox, github-connector — plus the transient
-# bootstrap and smoke one-shots (never permanent). The gateway is R2 and
-# the Portal M2; neither exists here.
+# launcher, harness, sandbox, github-connector, gateway — plus the
+# transient bootstrap and smoke one-shots (never permanent). The Portal is
+# M2 and does not exist here.
 #
-# No daemon publishes a host port: every HTTP face stays on the private
+# Only the gateway publishes a host port, loopback-only
+# (127.0.0.1:8080:8080): every daemon's HTTP face stays on the private
 # `stack` network. Secrets come from git-ignored env files under
 # `stack/secrets/` (generated once by `stack/secrets-init.sh`); the
 # committed `stack/config/*.toml` carry every non-secret value.
@@ -233,6 +234,41 @@ services:
         exec github-connector --config /etc/aioverload/github-connector.toml
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8904/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+
+  # The API gateway (ADR-0032 §4, M1b-R2): the sole public ingress, the
+  # only published host port (loopback). Traefik OSS with a static file
+  # provider — no Docker socket, no dashboard, no API, no secret: the
+  # webhook HMAC is verified by the connector behind forwardAuth.
+  gateway:
+    image: traefik:v3.6.25
+    restart: unless-stopped
+    networks:
+      - stack
+    command: ["--configFile=/etc/traefik/traefik.yml"]
+    volumes:
+      # File mounts, not the directory: the TLS overlay adds its own
+      # document beside routes.yml (a file cannot be mounted into an
+      # already read-only bind-mounted directory).
+      - ./gateway/traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./gateway/dynamic/routes.yml:/etc/traefik/dynamic/routes.yml:ro
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      iam:
+        condition: service_healthy
+      github-connector:
+        condition: service_healthy
+      workitems:
+        condition: service_healthy
+      launcher:
+        condition: service_healthy
+      workflows:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "traefik", "healthcheck", "--configFile=/etc/traefik/traefik.yml"]
       interval: 5s
       timeout: 3s
       retries: 30

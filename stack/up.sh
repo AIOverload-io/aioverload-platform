@@ -10,6 +10,8 @@
 #   5. definitions    — the bootstrap one-shot: story-refinement and
 #                       story-implementation, published through the guarded
 #                       workflows API with the admin token
+#   6. gateway        — the API gateway (ADR-0032 §4), the sole published
+#                       port, after the daemons it routes to
 #
 # The script is resumable: every phase is idempotent, so re-running it after
 # an interruption continues where the stack stands. It never recreates keys
@@ -58,8 +60,12 @@ echo "== phase 2: iam =="
 "${COMPOSE[@]}" up -d --wait iam
 
 echo "== phase 3: identities (machine principals, tokens, bucket) =="
+# The admin login name rides a file so a rotated local admin keeps working
+# (default `admin` for secrets dirs that predate the file).
+ADMIN_USERNAME="$(cat secrets/bootstrap/admin-username 2>/dev/null || printf 'admin')"
 "${COMPOSE[@]}" run --rm bootstrap stack-bootstrap identities \
     --iam-url http://iam:8080 \
+    --admin-username "$ADMIN_USERNAME" \
     --admin-password-file /secrets/bootstrap/admin-password \
     --machines-file /opt/aioverload/machines.json \
     --state-file /secrets/bootstrap/state.json \
@@ -73,9 +79,13 @@ echo "== phase 4: the daemons (sandbox, harness, launcher, workflows, workitems,
 echo "== phase 5: the workflow definitions =="
 "${COMPOSE[@]}" run --rm bootstrap stack-bootstrap definitions \
     --iam-url http://iam:8080 \
+    --admin-username "$ADMIN_USERNAME" \
     --admin-password-file /secrets/bootstrap/admin-password \
     --workflows-url http://workflows:8903 \
     --definitions-dir /opt/aioverload/definitions
+
+echo "== phase 6: the gateway =="
+"${COMPOSE[@]}" up -d --wait gateway
 
 echo "== the stack is up =="
 "${COMPOSE[@]}" ps
