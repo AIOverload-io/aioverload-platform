@@ -82,14 +82,12 @@ impl Default for HttpConfig {
     }
 }
 
-/// The event backbone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct EventsConfig {
-    /// The NATS URL; required — the audit trail is not optional.
-    #[serde(default)]
-    pub nats_url: Option<String>,
-}
+/// The event backbone: the bus URL plus the optional static authentication
+/// of the service's bus identity (`nats_user`/`nats_password`, or
+/// `nats_credentials_file` — never both). The one shared type in
+/// `aioverload-events` carries the credential validation and the secret
+/// redaction; the URL stays required — the audit trail is not optional.
+pub use aioverload_events::bus::BusConfig as EventsConfig;
 
 /// The Postgres database.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -260,6 +258,7 @@ impl WorkflowsConfig {
                     .into(),
             );
         }
+        self.events.validate()?;
         if self.db.url.trim().is_empty() {
             return Err(
                 "db.url is required: the own state and the engine's system database live in Postgres"
@@ -328,6 +327,52 @@ mod tests {
         );
         assert_eq!(config.guard.iam_timeout_ms, DEFAULT_IAM_TIMEOUT_MS);
         std::fs::remove_file(&file).ok();
+        Ok(())
+    }
+
+    /// The static NATS identity loads through the env layer, validates as a
+    /// pair and never renders — the shared `BusConfig` path.
+    #[test]
+    fn the_nats_identity_loads_validates_and_never_renders() -> SharedResult<()> {
+        let config = aioverload_shared::config::load_with_env::<WorkflowsConfig, _, _, _>(
+            aioverload_shared::config::ConfigRequest {
+                file: None,
+                env_prefix: "WORKFLOWS_",
+                overrides: &[],
+            },
+            [
+                ("WORKFLOWS_EVENTS__NATS_URL", "nats://127.0.0.1:4222"),
+                ("WORKFLOWS_EVENTS__NATS_USER", "workflows"),
+                ("WORKFLOWS_EVENTS__NATS_PASSWORD", "sentinel-nats-secret"),
+            ],
+        )?;
+        let options = config.events.bus_options(crate::SERVICE)?;
+        assert_eq!(options.url, "nats://127.0.0.1:4222");
+        assert_eq!(options.name.as_deref(), Some(crate::SERVICE));
+        assert_eq!(options.username.as_deref(), Some("workflows"));
+        assert_eq!(options.password.as_deref(), Some("sentinel-nats-secret"));
+        let debug = format!("{:?}", config.events);
+        assert!(!debug.contains("sentinel-nats-secret"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+
+        // defaults unchanged: no authentication
+        let config = load(None)?;
+        assert_eq!(config.events.nats_user, None);
+        assert_eq!(config.events.nats_password, None);
+        assert_eq!(config.events.nats_credentials_file, None);
+
+        // an incomplete pair is refused at config validation, before any
+        // connection
+        let config = aioverload_shared::config::load_with_env::<WorkflowsConfig, _, _, _>(
+            aioverload_shared::config::ConfigRequest {
+                file: None,
+                env_prefix: "WORKFLOWS_",
+                overrides: &[],
+            },
+            [("WORKFLOWS_EVENTS__NATS_USER", "workflows")],
+        )?;
+        let error = config.events.validate().unwrap_err().to_string();
+        assert!(error.contains("without a password"), "{error}");
         Ok(())
     }
 }

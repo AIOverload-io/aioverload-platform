@@ -81,16 +81,15 @@ async fn run(args: Args) -> SharedResult<()> {
     tracing::info!("the github-connector store is migrated and ready");
 
     // The event bus is mandatory: commands, outcomes and the audit trail
-    // travel on it.
-    let nats_url = config.events.nats_url.clone().ok_or(
-        "the guard requires the event bus (events.nats_url): the audit trail is not optional",
-    )?;
+    // travel on it. The config's validated options carry the static bus
+    // identity when one is configured
+    // (`events.nats_user`/`events.nats_password`).
     let bus = aioverload_events::EventBus::connect(
-        aioverload_events::BusOptions::new(nats_url.as_str())
-            .with_name(aioverload_connectors::github::SERVICE),
+        config
+            .events
+            .bus_options(aioverload_connectors::github::SERVICE)?,
     )
-    .await
-    .map_err(|e| format!("failed to connect to NATS at {nats_url}: {e}"))?;
+    .await?;
 
     // The guard: the committed Cedar baseline, the platform's public token
     // key, and the connector journal arbitrating idempotence.

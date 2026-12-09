@@ -108,6 +108,8 @@ bind = "127.0.0.1:8910"
 url = "postgres://..."
 [events]
 nats_url = "nats://..."
+# optional static bus identity (never both, never half a pair):
+# nats_user = "harness" / nats_password = "..." or nats_credentials_file = "..."
 [guard]
 iam_url = "http://127.0.0.1:8900"
 token_public_key = "..."

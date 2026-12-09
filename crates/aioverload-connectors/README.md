@@ -72,6 +72,10 @@ through it:
 - `GITHUB_CONNECTOR_GITHUB__PRIVATE_KEY` — the App's RS256 private key (PEM).
 - `GITHUB_CONNECTOR_GITHUB__WEBHOOK_SECRET` — the webhook HMAC secret.
 - `GITHUB_CONNECTOR_IAM__SERVICE_TOKEN` — the connector's iam credential.
+- `GITHUB_CONNECTOR_EVENTS__NATS_USER` / `GITHUB_CONNECTOR_EVENTS__NATS_PASSWORD`
+  — the connector's optional static bus identity (or
+  `GITHUB_CONNECTOR_EVENTS__NATS_CREDENTIALS_FILE`, never both); validated at
+  boot, never rendered.
 
 Rotation: webhook-secret/private-key rotation = env update + rolling
 restart (GitHub redelivers manually; the ledger fast path and deterministic

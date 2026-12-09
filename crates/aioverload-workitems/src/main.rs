@@ -71,14 +71,7 @@ async fn run(args: Args) -> SharedResult<()> {
         Store::connect_and_migrate(&config.db.url, std::time::Duration::from_secs(45)).await?;
     tracing::info!("the workitems store is migrated and ready");
 
-    let nats_url = config.events.nats_url.clone().ok_or(
-        "the guard requires the event bus (events.nats_url): the audit trail is not optional",
-    )?;
-    let bus = aioverload_events::EventBus::connect(
-        aioverload_events::BusOptions::new(nats_url.as_str()).with_name(SERVICE),
-    )
-    .await
-    .map_err(|e| format!("failed to connect to NATS at {nats_url}: {e}"))?;
+    let bus = aioverload_events::EventBus::connect(config.events.bus_options(SERVICE)?).await?;
     let events = Events::connected(bus.clone());
 
     // the platform guard

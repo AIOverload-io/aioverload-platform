@@ -9,7 +9,10 @@
 //! the URL, so the pair is a first-class option, validated at connect time and never
 //! logged), and an in-memory [`AuthCredential`] for operator-mode (account JWT)
 //! servers, whose material a renewal loop can swap at runtime so a client dropped at
-//! JWT expiry recovers on reconnect without a rebuild or a file.
+//! JWT expiry recovers on reconnect without a rebuild or a file. Standalone services
+//! declare the static half of this in their layered configuration through
+//! [`BusConfig`], which validates the same credential rules and maps onto
+//! [`BusOptions`] with the service's client name.
 //!
 //! Reconnects are handled by the client itself: it reconnects indefinitely with backoff
 //! and re-establishes subscriptions, buffering publishes while disconnected. The
@@ -34,8 +37,8 @@ use aioverload_shared::tracing;
 use aioverload_shared::tracing::instrument::Instrument;
 use async_nats as nats;
 use futures::{Stream, StreamExt};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::SharedResult;
 use crate::events::EventEnvelope;
@@ -316,6 +319,150 @@ impl<T: AsRef<str>> From<T> for BusOptions {
     }
 }
 
+/// A secret configuration value — the static NATS password of a service's
+/// bus identity. Deserialized from the plain string (a bare number from the
+/// layered config's env parsing stringifies, like every numeric-looking
+/// secret), never rendered: `Debug` and `Display` print `<redacted>`.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Secret(String);
+
+impl Secret {
+    /// Wraps a secret value.
+    #[must_use]
+    pub fn new(value: impl Into<String>) -> Self {
+        Secret(value.into())
+    }
+
+    /// Reads the secret value — the only accessor; never logged.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl std::fmt::Display for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl<'de> Deserialize<'de> for Secret {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // the env layer infers types, so a bare `12345` password arrives as
+        // an integer — stringify it instead of failing the boot
+        let value = serde_json::Value::deserialize(deserializer)?;
+        match value {
+            serde_json::Value::String(text) => Ok(Secret(text)),
+            serde_json::Value::Number(number) => Ok(Secret(number.to_string())),
+            other => Err(serde::de::Error::custom(format!(
+                "expected a string or a number, found {other}"
+            ))),
+        }
+    }
+}
+
+/// The event-backbone section of a standalone service's layered
+/// configuration: the bus URL plus the optional static authentication of the
+/// service's own identity — a user/password pair for a server with static
+/// users or an `authorization` block with per-user subject permissions (the
+/// standalone-stack shape), or an nkeys credentials file issued by IAM.
+///
+/// The daemons embed this one type (aliased `EventsConfig`) so the
+/// credential rules, the secret redaction and the mapping onto
+/// [`BusOptions`] live exactly once, here. The operator-mode in-memory
+/// [`AuthCredential`] (ADR-0021) stays a programmatic [`BusOptions`] concern
+/// — no JWT or seed ever lands in a config file through this section.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BusConfig {
+    /// NATS server URL, e.g. `nats://127.0.0.1:4222`. Whether it is required
+    /// is the service's own validation rule; this section only carries it.
+    #[serde(default)]
+    pub nats_url: Option<String>,
+    /// The static user of the service's bus identity, set together with
+    /// `nats_password`.
+    #[serde(default)]
+    pub nats_user: Option<String>,
+    /// The static password of the service's bus identity. A secret — never
+    /// committed, never logged, never rendered.
+    #[serde(default)]
+    pub nats_password: Option<Secret>,
+    /// Path to an nkeys credentials file (`.creds`) issued by IAM, the
+    /// alternative to the user/password pair — never both.
+    #[serde(default)]
+    pub nats_credentials_file: Option<PathBuf>,
+}
+
+/// A formatted config is a log line: the URL prints with its userinfo
+/// redacted and the password never shows; the unset states stay visible.
+impl std::fmt::Debug for BusConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BusConfig")
+            .field("nats_url", &self.nats_url.as_deref().map(redact_userinfo))
+            .field("nats_user", &self.nats_user)
+            .field("nats_password", &self.nats_password)
+            .field("nats_credentials_file", &self.nats_credentials_file)
+            .finish()
+    }
+}
+
+impl BusConfig {
+    /// Validates the authentication combination — a complete user/password
+    /// pair, a credentials file, or nothing; never half a pair, never both
+    /// kinds — through the very rules [`EventBus::connect`] enforces. The
+    /// URL is the service's own validation rule and is not checked here.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the problem, never the secret.
+    pub fn validate(&self) -> SharedResult<()> {
+        self.auth_options().credentials().map(drop)
+    }
+
+    /// The validated bus options for `service`: the configured URL, the
+    /// client name and the static authentication. The credential combination
+    /// is validated here, before any connection is dialed — a half pair or
+    /// an ambiguous combination is a config error, not a connect error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no URL is configured, or when the credential
+    /// combination is invalid; messages name the problem, never the secret.
+    pub fn bus_options(&self, service: &str) -> SharedResult<BusOptions> {
+        let url = self.nats_url.as_deref().ok_or(
+            "a NATS URL is required to build the bus options (the events section's nats_url)",
+        )?;
+        let mut options = self.auth_options();
+        options.url = url.to_string();
+        options.name = Some(service.to_string());
+        options.credentials()?;
+        Ok(options)
+    }
+
+    /// The authentication fields as bare [`BusOptions`], so the one
+    /// credential validation of this crate covers the config path too.
+    fn auth_options(&self) -> BusOptions {
+        let mut options = BusOptions::new(String::new());
+        options.username = self.nats_user.clone();
+        options.password = self
+            .nats_password
+            .as_ref()
+            .map(|password| password.expose().to_string());
+        options.credentials_file = self.nats_credentials_file.clone();
+        options
+    }
+}
+
 /// The NATS event bus: typed publish and subscribe over one connection.
 ///
 /// Cloning a bus is cheap and shares the same connection.
@@ -556,8 +703,11 @@ fn parse_message<T: DeserializeOwned>(message: nats::Message) -> SharedResult<Re
 /// Redacts the userinfo of a URL for display: `nats://user:pass@host` prints as
 /// `nats://user:***@host`. The async-nats client ignores URL userinfo (the explicit
 /// pair is the only credential path), but a URL may still carry one, and no password
-/// may reach a log line, an error message or a `Debug` rendering.
-fn redact_userinfo(url: &str) -> String {
+/// may reach a log line, an error message or a `Debug` rendering. Public so every
+/// service formatting a configured URL (a `Debug` impl, an error) redacts it the
+/// same way.
+#[must_use]
+pub fn redact_userinfo(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
@@ -853,5 +1003,142 @@ mod tests {
             .err()
             .expect("a bad seed must fail the auth payload");
         assert!(!error.to_string().contains("not-a-seed"), "{error}");
+    }
+
+    #[test]
+    fn the_secret_never_renders_but_roundtrips() {
+        let secret = Secret::new("bus-config-s3cret");
+        assert_eq!(format!("{secret:?}"), "<redacted>");
+        assert_eq!(format!("{secret}"), "<redacted>");
+        assert_eq!(secret.expose(), "bus-config-s3cret");
+        // serde is transparent on the way out, tolerant on the way in: the
+        // env layer's magic parsing turns a bare number into an integer
+        let json = serde_json::to_string(&secret).expect("serialize");
+        assert_eq!(json, "\"bus-config-s3cret\"");
+        let back: Secret = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back.expose(), "bus-config-s3cret");
+        let numeric: Secret = serde_json::from_str("12345").expect("a numeric password");
+        assert_eq!(numeric.expose(), "12345");
+        assert!(serde_json::from_str::<Secret>("true").is_err());
+    }
+
+    #[test]
+    fn the_bus_config_defaults_to_no_authentication() {
+        let config = BusConfig::default();
+        assert_eq!(config.nats_url, None);
+        assert_eq!(config.nats_user, None);
+        assert_eq!(config.nats_password, None);
+        assert_eq!(config.nats_credentials_file, None);
+        config.validate().expect("no credentials at all is valid");
+        let error = config
+            .bus_options("svc")
+            .expect_err("the URL is required for options");
+        assert!(error.to_string().contains("nats_url"), "{error}");
+
+        let config = BusConfig {
+            nats_url: Some("nats://127.0.0.1:4222".to_string()),
+            ..BusConfig::default()
+        };
+        let options = config.bus_options("svc").expect("a bare URL is valid");
+        assert_eq!(options.url, "nats://127.0.0.1:4222");
+        assert_eq!(options.name.as_deref(), Some("svc"));
+        assert_eq!(options.username, None);
+        assert_eq!(options.password, None);
+        assert_eq!(options.credentials_file, None);
+    }
+
+    #[test]
+    fn a_complete_pair_builds_authenticated_options() {
+        let config = BusConfig {
+            nats_url: Some("nats://127.0.0.1:4222".to_string()),
+            nats_user: Some("workflows".to_string()),
+            nats_password: Some(Secret::new(PASSWORD)),
+            nats_credentials_file: None,
+        };
+        config.validate().expect("a complete pair is valid");
+        let options = config.bus_options("aioverload-workflows").expect("options");
+        assert_eq!(options.url, "nats://127.0.0.1:4222");
+        assert_eq!(options.name.as_deref(), Some("aioverload-workflows"));
+        assert_eq!(options.username.as_deref(), Some("workflows"));
+        assert_eq!(options.password.as_deref(), Some(PASSWORD));
+        assert_eq!(options.credentials_file, None);
+    }
+
+    #[test]
+    fn a_credentials_file_builds_options_without_the_pair() {
+        let config = BusConfig {
+            nats_url: Some("nats://127.0.0.1:4222".to_string()),
+            nats_credentials_file: Some(PathBuf::from("/run/secrets/nats.creds")),
+            ..BusConfig::default()
+        };
+        config
+            .validate()
+            .expect("a credentials file alone is valid");
+        let options = config.bus_options("svc").expect("options");
+        assert_eq!(
+            options.credentials_file.as_deref(),
+            Some(std::path::Path::new("/run/secrets/nats.creds"))
+        );
+        assert_eq!(options.username, None);
+    }
+
+    #[test]
+    fn an_incomplete_pair_is_refused_before_any_dial_without_leaking() {
+        let user_only = BusConfig {
+            nats_url: Some("nats://127.0.0.1:4222".to_string()),
+            nats_user: Some("workflows".to_string()),
+            ..BusConfig::default()
+        };
+        let error = user_only.validate().expect_err("user without password");
+        assert!(error.to_string().contains("without a password"), "{error}");
+        let error = user_only
+            .bus_options("svc")
+            .expect_err("options refuse the half pair too");
+        assert!(error.to_string().contains("without a password"), "{error}");
+
+        let password_only = BusConfig {
+            nats_url: Some("nats://127.0.0.1:4222".to_string()),
+            nats_password: Some(Secret::new(PASSWORD)),
+            ..BusConfig::default()
+        };
+        let error = password_only.validate().expect_err("password without user");
+        assert!(error.to_string().contains("without a username"), "{error}");
+        assert!(!error.to_string().contains(PASSWORD), "{error}");
+
+        let ambiguous = BusConfig {
+            nats_url: Some("nats://127.0.0.1:4222".to_string()),
+            nats_user: Some("workflows".to_string()),
+            nats_password: Some(Secret::new(PASSWORD)),
+            nats_credentials_file: Some(PathBuf::from("/run/secrets/nats.creds")),
+        };
+        let error = ambiguous.validate().expect_err("file and pair together");
+        assert!(error.to_string().contains("ambiguous"), "{error}");
+        assert!(!error.to_string().contains(PASSWORD), "{error}");
+    }
+
+    #[test]
+    fn the_bus_config_debug_redacts_the_password_and_the_url_userinfo() {
+        let config = BusConfig {
+            nats_url: Some("nats://workflows:url-s3cret@127.0.0.1:4222".to_string()),
+            nats_user: Some("workflows".to_string()),
+            nats_password: Some(Secret::new(PASSWORD)),
+            nats_credentials_file: None,
+        };
+        let debug = format!("{config:?}");
+        assert!(!debug.contains(PASSWORD), "{debug}");
+        assert!(!debug.contains("url-s3cret"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(
+            debug.contains("nats://workflows:***@127.0.0.1:4222"),
+            "the redacted URL shape: {debug}"
+        );
+        assert!(
+            debug.contains("nats_user: Some(\"workflows\")"),
+            "the user stays visible: {debug}"
+        );
+
+        let unset = format!("{:?}", BusConfig::default());
+        assert!(unset.contains("nats_url: None"), "{unset}");
+        assert!(unset.contains("nats_password: None"), "{unset}");
     }
 }

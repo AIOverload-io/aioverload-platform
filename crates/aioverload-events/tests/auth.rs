@@ -3,7 +3,8 @@
 //! Covers the explicit user/password path of `BusOptions`: a successful
 //! authenticated roundtrip, refusal of wrong or missing credentials, per-user
 //! subject permissions from a server `authorization` block (the ACL shape the
-//! bridge relies on), and the no-secret guarantee for errors, `Debug` and logs.
+//! bridge relies on), the `BusConfig` → `BusOptions` path the standalone
+//! daemons ride, and the no-secret guarantee for errors, `Debug` and logs.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use testcontainers::runners::AsyncRunner;
 use testcontainers_modules::nats::{Nats, NatsServerCmd};
 use uuid::Uuid;
 
-use aioverload_events::bus::{BusOptions, EventBus, Received};
+use aioverload_events::bus::{BusConfig, BusOptions, EventBus, Received, Secret};
 use aioverload_events::events::EventEnvelope;
 use aioverload_events::lifecycle::EnvCreated;
 use aioverload_events::subject::{Subject, SubjectFilter, Version};
@@ -250,6 +251,83 @@ async fn per_subject_permissions_are_enforced() -> TestResult {
     );
 
     // The violations did not kill the scoped connection.
+    let again = EventEnvelope::new("sandbox-service", env_created("still-allowed"));
+    bridge.publish(&allowed, &again).await?;
+    let received = receive(&mut bridge_events).await;
+    assert_eq!(received.envelope.id, again.id);
+    Ok(())
+}
+
+/// The config path the standalone daemons ride: a [`BusConfig`] section maps
+/// onto validated [`BusOptions`] and connects with the same per-user ACLs —
+/// an allowed identity round-trips, a wrong secret is refused, a forbidden
+/// subject never delivers. One server, one container: the mapping itself is
+/// unit-tested; this proves the composed path on the real engine.
+#[tokio::test]
+async fn the_bus_config_path_connects_with_the_same_acls() -> TestResult {
+    let (_container, url) = start_nats_with_config(SCOPED_CONFIG).await?;
+    let config = BusConfig {
+        nats_url: Some(url),
+        nats_user: Some(USER.to_owned()),
+        nats_password: Some(Secret::new(PASSWORD)),
+        nats_credentials_file: None,
+    };
+    let bridge = EventBus::connect(config.bus_options("auth-config-test")?).await?;
+
+    // Allowed: the scoped identity publishes and subscribes under
+    // sandbox.v0.>, exactly like the explicit BusOptions path.
+    let allowed = Subject::new("sandbox", Version::V0, "env.created")?;
+    let allowed_filter = SubjectFilter::new("sandbox.v0.env.>")?;
+    let mut bridge_events = bridge.subscribe::<EnvCreated>(&allowed_filter).await?;
+    let envelope = EventEnvelope::new("sandbox-service", env_created("config-allowed"));
+    bridge.publish(&allowed, &envelope).await?;
+    let received = receive(&mut bridge_events).await;
+    assert_eq!(received.envelope.id, envelope.id);
+
+    // Forbidden subscribe: audit.v0.> is outside the identity's permissions,
+    // so an admin's publish there never reaches the config-connected client.
+    let admin_config = BusConfig {
+        nats_user: Some(ADMIN_USER.to_owned()),
+        nats_password: Some(Secret::new(ADMIN_PASSWORD)),
+        ..config.clone()
+    };
+    let admin = EventBus::connect(admin_config.bus_options("auth-config-admin")?).await?;
+    let forbidden_filter = SubjectFilter::new("audit.v0.>")?;
+    let mut denied_events = bridge.subscribe::<EnvCreated>(&forbidden_filter).await?;
+    admin
+        .publish(
+            &Subject::new("audit", Version::V0, "trail")?,
+            &EventEnvelope::new("admin", env_created("admin-only")),
+        )
+        .await?;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), denied_events.next())
+            .await
+            .is_err(),
+        "a subscribe outside the identity's permissions must never deliver"
+    );
+
+    // A wrong secret through the config path is refused, without leaking.
+    let wrong = BusConfig {
+        nats_password: Some(Secret::new(WRONG_PASSWORD)),
+        ..config.clone()
+    };
+    let error = EventBus::connect(wrong.bus_options("auth-config-test")?)
+        .await
+        .err()
+        .expect("a wrong password must be refused");
+    let message = error.to_string();
+    assert!(
+        message.contains("authorization"),
+        "expected an authorization failure, got: {message}"
+    );
+    assert!(
+        !message.contains(WRONG_PASSWORD) && !message.contains(PASSWORD),
+        "no password may leak: {message}"
+    );
+
+    // And the refusal never reached the ACL phase: the good identity still
+    // works on the same server.
     let again = EventEnvelope::new("sandbox-service", env_created("still-allowed"));
     bridge.publish(&allowed, &again).await?;
     let received = receive(&mut bridge_events).await;

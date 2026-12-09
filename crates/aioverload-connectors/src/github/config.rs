@@ -75,14 +75,12 @@ impl Default for HttpConfig {
     }
 }
 
-/// The event backbone.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct EventsConfig {
-    /// The NATS URL; required — the audit trail is not optional.
-    #[serde(default)]
-    pub nats_url: Option<String>,
-}
+/// The event backbone: the bus URL plus the optional static authentication
+/// of the connector's bus identity (`nats_user`/`nats_password`, or
+/// `nats_credentials_file` — never both). The one shared type in
+/// `aioverload-events` carries the credential validation and the secret
+/// redaction; the URL stays required — the audit trail is not optional.
+pub use aioverload_events::bus::BusConfig as EventsConfig;
 
 /// The Postgres database.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -576,6 +574,7 @@ impl GithubConnectorConfig {
                     .into(),
             );
         }
+        self.events.validate()?;
         if self.db.url.trim().is_empty() {
             return Err(
                 "db.url is required: the delivery ledger and the command journal live in Postgres"
@@ -960,5 +959,51 @@ mod tests {
             change_set_prefix: "launcher".to_string(),
         };
         assert!(objects.validate().is_err());
+    }
+
+    /// The static NATS identity loads through the env layer, validates as a
+    /// pair and never renders — the shared `BusConfig` path.
+    #[test]
+    fn the_nats_identity_loads_validates_and_never_renders() -> SharedResult<()> {
+        let load_with = |env: &[(&str, &str)]| {
+            aioverload_shared::config::load_with_env::<GithubConnectorConfig, _, _, _>(
+                aioverload_shared::config::ConfigRequest {
+                    file: None,
+                    env_prefix: "GITHUB_CONNECTOR_",
+                    overrides: &[],
+                },
+                env.iter().copied(),
+            )
+        };
+
+        let config = load_with(&[
+            ("GITHUB_CONNECTOR_EVENTS__NATS_URL", "nats://127.0.0.1:4222"),
+            ("GITHUB_CONNECTOR_EVENTS__NATS_USER", "github-connector"),
+            (
+                "GITHUB_CONNECTOR_EVENTS__NATS_PASSWORD",
+                "sentinel-nats-secret",
+            ),
+        ])?;
+        let options = config.events.bus_options(crate::github::SERVICE)?;
+        assert_eq!(options.url, "nats://127.0.0.1:4222");
+        assert_eq!(options.name.as_deref(), Some("github-connector"));
+        assert_eq!(options.username.as_deref(), Some("github-connector"));
+        assert_eq!(options.password.as_deref(), Some("sentinel-nats-secret"));
+        let debug = format!("{:?}", config.events);
+        assert!(!debug.contains("sentinel-nats-secret"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+
+        // defaults unchanged: no authentication
+        let config = load_with(&[])?;
+        assert_eq!(config.events.nats_user, None);
+        assert_eq!(config.events.nats_password, None);
+        assert_eq!(config.events.nats_credentials_file, None);
+
+        // an incomplete pair is refused at config validation, before any
+        // connection
+        let config = load_with(&[("GITHUB_CONNECTOR_EVENTS__NATS_USER", "github-connector")])?;
+        let error = config.events.validate().unwrap_err().to_string();
+        assert!(error.contains("without a password"), "{error}");
+        Ok(())
     }
 }

@@ -14,8 +14,14 @@ url = "postgres://launcher:launcher@127.0.0.1:5432/launcher"
 
 # The event backbone: run lifecycle events and the guard's audit trail.
 # Required — an allow that cannot be audited is withdrawn (fail closed).
+# The daemon's own bus identity is optional: a static user/password pair
+# (LAUNCHER_EVENTS__NATS_USER / LAUNCHER_EVENTS__NATS_PASSWORD) or an
+# IAM-issued nats_credentials_file — never both, never half a pair.
 [events]
 nats_url = "nats://127.0.0.1:4222"
+# nats_user = "launcher"
+# nats_password = "..."             # secret — env or a 0600 file, never committed
+# nats_credentials_file = "/run/secrets/nats.creds"
 
 # The iam service: delegation minting, NATS credentials, the guard's reads.
 [iam]

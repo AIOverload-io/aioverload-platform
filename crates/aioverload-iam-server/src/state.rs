@@ -140,10 +140,79 @@ fn default_rate_limit() -> u32 {
 }
 
 /// NATS configuration; audit publishing and subscription are off when unset.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+/// The optional static authentication of the service's bus identity
+/// (`user`/`password`, or `credentials_file` — never both) rides the one
+/// shared validation and redaction of `aioverload-events`.
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct NatsConfig {
     /// The NATS server URL, e.g. `nats://127.0.0.1:4222`.
     pub url: Option<String>,
+    /// The static user of the service's bus identity, set together with
+    /// `password`.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// The static password of the service's bus identity. A secret — never
+    /// committed, never logged, never rendered.
+    #[serde(default)]
+    pub password: Option<aioverload_events::bus::Secret>,
+    /// Path to an nkeys credentials file (`.creds`) issued by IAM, the
+    /// alternative to the user/password pair — never both.
+    #[serde(default)]
+    pub credentials_file: Option<std::path::PathBuf>,
+}
+
+/// A formatted config is a log line: the URL prints with its userinfo
+/// redacted and the password never shows; the unset states stay visible.
+impl std::fmt::Debug for NatsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NatsConfig")
+            .field(
+                "url",
+                &self
+                    .url
+                    .as_deref()
+                    .map(aioverload_events::bus::redact_userinfo),
+            )
+            .field("user", &self.user)
+            .field("password", &self.password)
+            .field("credentials_file", &self.credentials_file)
+            .finish()
+    }
+}
+
+impl NatsConfig {
+    /// Validates the authentication combination — a complete user/password
+    /// pair, a credentials file, or nothing; never half a pair, never both.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the problem, never the secret.
+    pub fn validate(&self) -> SharedResult<()> {
+        self.as_bus_config().validate()
+    }
+
+    /// The validated bus options for `service`: the configured URL, the
+    /// client name and the static authentication, validated before any
+    /// connection is dialed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no URL is configured, or when the credential
+    /// combination is invalid; messages name the problem, never the secret.
+    pub fn bus_options(&self, service: &str) -> SharedResult<aioverload_events::BusOptions> {
+        self.as_bus_config().bus_options(service)
+    }
+
+    /// The section as the shared events config: the field names differ
+    /// (`url` here, `nats_url` there), the credential rules are one.
+    fn as_bus_config(&self) -> aioverload_events::bus::BusConfig {
+        aioverload_events::bus::BusConfig {
+            nats_url: self.url.clone(),
+            nats_user: self.user.clone(),
+            nats_password: self.password.clone(),
+            nats_credentials_file: self.credentials_file.clone(),
+        }
+    }
 }
 
 /// Delegation configuration.
@@ -498,6 +567,9 @@ impl Config {
     ///
     /// Returns an error naming the invalid setting.
     pub fn validate(&self) -> SharedResult<()> {
+        // the bus identity's credential combination is a boot-time rule:
+        // a half pair or an ambiguous one never reaches the dial
+        self.nats.validate()?;
         if chrono::Duration::from_std(self.max_delegation_ttl()).is_err() {
             return Err(format!(
                 "delegation.max_ttl_seconds = {} is out of range; the delegation expiry arithmetic cannot represent it",
@@ -764,6 +836,69 @@ mod tests {
         assert_eq!(config.delegation.max_ttl_seconds, 3600);
         assert_eq!(config.command_proof.max_ttl_seconds, 60);
         assert_eq!(config.bootstrap.admin_password, "admin-bootstrap-change-me");
+        Ok(())
+    }
+
+    /// The static NATS identity loads through the env layer, validates as a
+    /// pair, maps onto the shared bus options and never renders.
+    #[test]
+    fn the_nats_identity_loads_validates_and_never_renders() -> SharedResult<()> {
+        // defaults unchanged: the section is off, no authentication
+        let config = Config::default();
+        assert!(config.nats.url.is_none());
+        assert!(config.nats.user.is_none());
+        assert!(config.nats.password.is_none());
+        assert!(config.nats.credentials_file.is_none());
+        config.validate()?;
+
+        // the env layer loads the pair; the options carry it, named
+        let config: Config = aioverload_shared::config::load_with_env(
+            aioverload_shared::config::ConfigRequest {
+                file: None,
+                env_prefix: "IAM_",
+                overrides: &[],
+            },
+            [
+                ("IAM_NATS__URL", "nats://127.0.0.1:4222"),
+                ("IAM_NATS__USER", "iam"),
+                ("IAM_NATS__PASSWORD", "sentinel-nats-secret"),
+            ],
+        )?;
+        config.validate()?;
+        let options = config.nats.bus_options(SERVICE_NAME)?;
+        assert_eq!(options.url, "nats://127.0.0.1:4222");
+        assert_eq!(options.name.as_deref(), Some(SERVICE_NAME));
+        assert_eq!(options.username.as_deref(), Some("iam"));
+        assert_eq!(options.password.as_deref(), Some("sentinel-nats-secret"));
+        let debug = format!("{:?}", config.nats);
+        assert!(!debug.contains("sentinel-nats-secret"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+
+        // the URL's userinfo redacts in Debug the same way
+        let with_userinfo = NatsConfig {
+            url: Some("nats://iam:url-s3cret@127.0.0.1:4222".to_string()),
+            ..NatsConfig::default()
+        };
+        let debug = format!("{with_userinfo:?}");
+        assert!(!debug.contains("url-s3cret"), "{debug}");
+        assert!(debug.contains("nats://iam:***@127.0.0.1:4222"), "{debug}");
+
+        // an incomplete pair fails the boot validation, before any
+        // connection, without echoing the secret
+        let config: Config = aioverload_shared::config::load_with_env(
+            aioverload_shared::config::ConfigRequest {
+                file: None,
+                env_prefix: "IAM_",
+                overrides: &[],
+            },
+            [
+                ("IAM_NATS__URL", "nats://127.0.0.1:4222"),
+                ("IAM_NATS__PASSWORD", "sentinel-nats-secret"),
+            ],
+        )?;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("without a username"), "{error}");
+        assert!(!error.contains("sentinel-nats-secret"), "{error}");
         Ok(())
     }
 

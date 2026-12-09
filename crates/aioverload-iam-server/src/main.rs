@@ -132,10 +132,14 @@ async fn run(args: Args) -> SharedResult<()> {
     aioverload_iam_server::db::migrate(&pool).await?;
     let store = aioverload_iam_server::db::Store::new(pool);
 
-    // The audit publisher when NATS is configured.
+    // The audit publisher when NATS is configured. The config's validated
+    // options carry the static bus identity when one is configured
+    // (`nats.user`/`nats.password`).
     let publisher = match &config.nats.url {
-        Some(url) => {
-            let bus = aioverload_events::bus::EventBus::connect(url).await?;
+        Some(_) => {
+            let bus =
+                aioverload_events::bus::EventBus::connect(config.nats.bus_options(SERVICE_NAME)?)
+                    .await?;
             Some(aioverload_iam::audit::AuditPublisher::new(
                 bus,
                 SERVICE_NAME,
