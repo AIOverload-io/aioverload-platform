@@ -124,7 +124,9 @@ Token signing keys are config (`token.signing_key` /
 generated with a loud warning — tokens die with the process. The rest of
 the surface: `http.bind`, `db.url`, `token.ttl_seconds`,
 `policy.reload_seconds`, `exchange.rate_limit_per_minute`,
-`delegation.max_ttl_seconds`, `nats.url`, `nats_creds.ttl_seconds`,
+`delegation.max_ttl_seconds`, `nats.url` (with the optional static bus
+identity `nats.user`/`nats.password` — or `nats.credentials_file`, never
+both), `nats_creds.ttl_seconds`,
 `command_proof.max_ttl_seconds` (at most sixty), the operator-mode custody
 section and `[audit_retention]`.
 

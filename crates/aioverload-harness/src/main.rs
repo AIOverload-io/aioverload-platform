@@ -89,17 +89,10 @@ async fn run(args: Args) -> SharedResult<()> {
     let store = SessionStore::new(pool);
 
     // the event bus is mandatory: session events and the guard's audit
-    // trail both travel on it
-    let nats_url = config
-        .events
-        .nats_url
-        .clone()
-        .expect("validated: the bus is configured");
-    let bus = aioverload_events::EventBus::connect(
-        aioverload_events::BusOptions::new(nats_url.as_str()).with_name(SERVICE),
-    )
-    .await
-    .map_err(|e| format!("failed to connect to NATS at {nats_url}: {e}"))?;
+    // trail both travel on it. The config's validated options carry the
+    // static bus identity when one is configured
+    // (`events.nats_user`/`events.nats_password`).
+    let bus = aioverload_events::EventBus::connect(config.events.bus_options(SERVICE)?).await?;
 
     // the rollout session log: the append-only artifact on the object
     // store, unless the session log is ephemeral (ADR-0011's option)

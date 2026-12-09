@@ -222,26 +222,13 @@ impl std::fmt::Debug for DbConfig {
     }
 }
 
-/// The event backbone.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct EventsConfig {
-    /// NATS URL, e.g. `nats://127.0.0.1:4222`; `None` disables lifecycle
-    /// publishing (the guard still requires it: the audit trail is not
-    /// optional).
-    #[serde(default)]
-    pub nats_url: Option<String>,
-}
-
-/// A formatted config is a log line: the URL may carry credentials and
-/// never shows; the unset state stays visible.
-impl std::fmt::Debug for EventsConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("EventsConfig")
-            .field("nats_url", &self.nats_url.as_ref().map(|_| "<redacted>"))
-            .finish()
-    }
-}
+/// The event backbone: the bus URL plus the optional static authentication
+/// of the launcher's bus identity (`nats_user`/`nats_password`, or
+/// `nats_credentials_file` — never both). The one shared type in
+/// `aioverload-events` carries the credential validation and the secret
+/// redaction; the guard still requires the URL — the audit trail is not
+/// optional.
+pub use aioverload_events::bus::BusConfig as EventsConfig;
 
 /// The iam service section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1033,6 +1020,7 @@ impl LauncherConfig {
                     .into(),
             );
         }
+        self.events.validate()?;
         if self.db.url.trim().is_empty() {
             return Err("db.url is required: run state lives in Postgres".into());
         }
@@ -1579,10 +1567,11 @@ toolsets = ["shell"]
         assert!(debug.contains("<redacted>"), "{debug}");
         let events = EventsConfig {
             nats_url: Some("nats://user:sentinel-nats-secret@127.0.0.1:4222".to_string()),
+            ..EventsConfig::default()
         };
         let debug = format!("{events:?}");
         assert!(!debug.contains("sentinel-nats-secret"), "{debug}");
-        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(debug.contains("nats://user:***@127.0.0.1:4222"), "{debug}");
 
         // the unset states stay visible
         assert!(
@@ -1623,5 +1612,65 @@ toolsets = ["shell"]
         assert!(!debug.contains("sentinel-nats-secret"), "{debug}");
         assert!(!debug.contains("sentinel-provider-secret"), "{debug}");
         assert!(debug.contains("ANTHROPIC_API_KEY"), "{debug}");
+    }
+
+    /// The static NATS identity loads through the env layer, validates as a
+    /// pair, maps onto the bus options with the service name, and never
+    /// renders — the shared `BusConfig` path every daemon rides.
+    #[test]
+    fn the_nats_identity_loads_validates_and_never_renders() -> SharedResult<()> {
+        // defaults unchanged: no authentication
+        let config = aioverload_shared::config::load_with_env::<LauncherConfig, _, _, _>(
+            aioverload_shared::config::ConfigRequest {
+                file: None,
+                env_prefix: "LAUNCHER_",
+                overrides: &[],
+            },
+            std::iter::empty::<(&str, &str)>(),
+        )?;
+        assert_eq!(config.events.nats_user, None);
+        assert_eq!(config.events.nats_password, None);
+        assert_eq!(config.events.nats_credentials_file, None);
+
+        // the env layer loads the pair; the options carry it, named
+        let config = aioverload_shared::config::load_with_env::<LauncherConfig, _, _, _>(
+            aioverload_shared::config::ConfigRequest {
+                file: None,
+                env_prefix: "LAUNCHER_",
+                overrides: &[],
+            },
+            [
+                ("LAUNCHER_EVENTS__NATS_URL", "nats://127.0.0.1:4222"),
+                ("LAUNCHER_EVENTS__NATS_USER", "launcher"),
+                ("LAUNCHER_EVENTS__NATS_PASSWORD", "sentinel-nats-secret"),
+            ],
+        )?;
+        let options = config.events.bus_options("launcher-service")?;
+        assert_eq!(options.url, "nats://127.0.0.1:4222");
+        assert_eq!(options.name.as_deref(), Some("launcher-service"));
+        assert_eq!(options.username.as_deref(), Some("launcher"));
+        assert_eq!(options.password.as_deref(), Some("sentinel-nats-secret"));
+        let debug = format!("{:?}", config.events);
+        assert!(!debug.contains("sentinel-nats-secret"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+
+        // an incomplete pair is refused at config validation, before any
+        // connection, without echoing the secret
+        let config = aioverload_shared::config::load_with_env::<LauncherConfig, _, _, _>(
+            aioverload_shared::config::ConfigRequest {
+                file: None,
+                env_prefix: "LAUNCHER_",
+                overrides: &[],
+            },
+            [
+                ("LAUNCHER_EVENTS__NATS_URL", "nats://127.0.0.1:4222"),
+                ("LAUNCHER_EVENTS__NATS_USER", "launcher"),
+            ],
+        )?;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("without a password"), "{error}");
+        let error = config.events.bus_options("launcher-service").unwrap_err();
+        assert!(error.to_string().contains("without a password"), "{error}");
+        Ok(())
     }
 }

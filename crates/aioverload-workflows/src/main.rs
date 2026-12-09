@@ -79,15 +79,10 @@ async fn run(args: Args) -> SharedResult<()> {
     tracing::info!("the workflows store is migrated and ready");
 
     // The event bus is mandatory: lifecycle events, the guard's audit trail,
-    // the command face and the effect commands all travel on it.
-    let nats_url = config.events.nats_url.clone().ok_or(
-        "the guard requires the event bus (events.nats_url): the audit trail is not optional",
-    )?;
-    let bus = aioverload_events::EventBus::connect(
-        aioverload_events::BusOptions::new(nats_url.as_str()).with_name(SERVICE),
-    )
-    .await
-    .map_err(|e| format!("failed to connect to NATS at {nats_url}: {e}"))?;
+    // the command face and the effect commands all travel on it. The
+    // config's validated options carry the static bus identity when one is
+    // configured (`events.nats_user`/`events.nats_password`).
+    let bus = aioverload_events::EventBus::connect(config.events.bus_options(SERVICE)?).await?;
     let events = Events::connected(bus.clone());
 
     // The real guard: this service's contracts in iam's types, the committed

@@ -158,15 +158,13 @@ pub struct DbConfig {
     pub url: String,
 }
 
-/// The event backbone configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-pub struct EventsConfig {
-    /// NATS URL, e.g. `nats://127.0.0.1:4222`. The guard's audit trail
-    /// travels on the bus, so this is required.
-    #[serde(default)]
-    pub nats_url: Option<String>,
-}
+/// The event backbone configuration: the bus URL plus the optional static
+/// authentication of the service's bus identity
+/// (`nats_user`/`nats_password`, or `nats_credentials_file` — never both).
+/// The one shared type in `aioverload-events` carries the credential
+/// validation and the secret redaction. The guard's audit trail travels on
+/// the bus, so the URL stays required.
+pub use aioverload_events::bus::BusConfig as EventsConfig;
 
 /// The guard settings — the sandbox's shape, mirrored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -428,6 +426,7 @@ impl HarnessConfig {
                     .into(),
             );
         }
+        self.events.validate()?;
         if self.guard.iam_url.trim().is_empty() {
             return Err(
                 "guard.iam_url is required: fresh principals are read from the iam API".into(),
@@ -598,6 +597,53 @@ mod tests {
         assert_eq!(loaded.sessions.max_turn_steps, DEFAULT_MAX_TURN_STEPS);
         assert_eq!(loaded.tools.mcp_timeout_secs, DEFAULT_MCP_TIMEOUT_SECS);
         let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    /// The static NATS identity loads through the env layer, validates as a
+    /// pair and never renders — the shared `BusConfig` path.
+    #[test]
+    fn the_nats_identity_loads_validates_and_never_renders() -> aioverload_shared::SharedResult<()>
+    {
+        let config = aioverload_shared::config::load_with_env::<HarnessConfig, _, _, _>(
+            aioverload_shared::config::ConfigRequest {
+                file: None,
+                env_prefix: "HARNESS_",
+                overrides: &[],
+            },
+            [
+                ("HARNESS_EVENTS__NATS_URL", "nats://127.0.0.1:4222"),
+                ("HARNESS_EVENTS__NATS_USER", "harness"),
+                ("HARNESS_EVENTS__NATS_PASSWORD", "sentinel-nats-secret"),
+            ],
+        )?;
+        let options = config.events.bus_options("harness-service")?;
+        assert_eq!(options.url, "nats://127.0.0.1:4222");
+        assert_eq!(options.name.as_deref(), Some("harness-service"));
+        assert_eq!(options.username.as_deref(), Some("harness"));
+        assert_eq!(options.password.as_deref(), Some("sentinel-nats-secret"));
+        let debug = format!("{:?}", config.events);
+        assert!(!debug.contains("sentinel-nats-secret"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+
+        // defaults unchanged: no authentication
+        let config = HarnessConfig::default();
+        assert_eq!(config.events.nats_user, None);
+        assert_eq!(config.events.nats_password, None);
+        assert_eq!(config.events.nats_credentials_file, None);
+
+        // an incomplete pair is refused at config validation, before any
+        // connection
+        let config = aioverload_shared::config::load_with_env::<HarnessConfig, _, _, _>(
+            aioverload_shared::config::ConfigRequest {
+                file: None,
+                env_prefix: "HARNESS_",
+                overrides: &[],
+            },
+            [("HARNESS_EVENTS__NATS_USER", "harness")],
+        )?;
+        let error = config.events.validate().unwrap_err().to_string();
+        assert!(error.contains("without a password"), "{error}");
         Ok(())
     }
 }
