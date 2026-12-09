@@ -216,7 +216,12 @@ jobs:
         run: |
           set -euo pipefail
           docker buildx create --use --name stackbuilder 2>/dev/null || docker buildx use stackbuilder
+          # The build context is the monorepo root (..), outside the compose
+          # file's directory: buildx requires the explicit fs.read=..
+          # entitlement for it (CI run 48383411501 failed on this before any
+          # build). Scoped to exactly that path — no broader entitlement.
           docker buildx bake -f compose.yml \
+            --allow=fs.read=.. \
             --set "*.cache-from=type=gha" \
             --set "*.cache-to=type=gha,mode=max" \
             --set "*.output=type=docker"
