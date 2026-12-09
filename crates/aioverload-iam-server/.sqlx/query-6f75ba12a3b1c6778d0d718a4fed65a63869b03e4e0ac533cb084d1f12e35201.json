@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The fresh state of a last-admin-guard target inside the critical section:\n-- the disabled flag and whether it holds the org-admin role — the two bits\n-- the lockout guard decides on, for a disable and for an org-admin role\n-- revocation alike, read under the advisory lock so no concurrent cut can\n-- change them mid-decision. No row: the principal is unknown (the caller\n-- answers 404; the section rolls back, the lock releases with the\n-- transaction).\nSELECT\n    p.disabled,\n    EXISTS (\n        SELECT 1\n        FROM principal_roles r\n        WHERE r.principal_id = p.id\n          AND r.role = 'org-admin'\n    ) AS org_admin\nFROM principals p\nWHERE p.id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "disabled",
+        "type_info": "Bool",
+        "origin": {
+          "Table": {
+            "table": "principals",
+            "name": "disabled"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "org_admin",
+        "type_info": "Bool",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "6f75ba12a3b1c6778d0d718a4fed65a63869b03e4e0ac533cb084d1f12e35201"
+}

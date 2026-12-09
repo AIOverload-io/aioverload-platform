@@ -1,0 +1,11 @@
+-- The last-admin critical section: one serialized writer at a time on every
+-- removal path that can produce the zero-enabled-org-admin state — the
+-- principal disable and the org-admin role revocation — so the last-admin
+-- count and the write are one atomic decision (two concurrent cuts of the
+-- last two org-admins can never both pass the count, whichever path each
+-- takes). The lock is transaction-scoped: it releases at commit or
+-- rollback, so a refused cut never holds the section. The key is a fixed
+-- constant (Store::LAST_ADMIN_LOCK_KEY) — the same key for every caller,
+-- one global section; these cuts are rare admin operations, never a hot
+-- path.
+SELECT pg_advisory_xact_lock($1::bigint)

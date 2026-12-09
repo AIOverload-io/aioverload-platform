@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The last-admin critical section: one serialized writer at a time on every\n-- removal path that can produce the zero-enabled-org-admin state — the\n-- principal disable and the org-admin role revocation — so the last-admin\n-- count and the write are one atomic decision (two concurrent cuts of the\n-- last two org-admins can never both pass the count, whichever path each\n-- takes). The lock is transaction-scoped: it releases at commit or\n-- rollback, so a refused cut never holds the section. The key is a fixed\n-- constant (Store::LAST_ADMIN_LOCK_KEY) — the same key for every caller,\n-- one global section; these cuts are rare admin operations, never a hot\n-- path.\nSELECT pg_advisory_xact_lock($1::bigint)\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pg_advisory_xact_lock",
+        "type_info": "Void",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "f1a5105747b247893a65417d22c57d4c3171d67382086cc04e75f6ca968e65a3"
+}

@@ -987,6 +987,7 @@
           "admin"
         ],
         "summary": "Grants or revokes roles for a principal; the next decision already sees\nthe change.",
+        "description": "The revocation half rides the same last-admin guard as the disable path:\nrevoking `org-admin` from the last enabled org-admin would lock the\norganization out, so the fresh target state, the enabled-org-admin count\nand the delete run inside the store's advisory-lock critical section\n(shared with the disable, one serialized decision per cut) and the\nrefusal answers `409`, audited as a deny naming the rule. When both a\ngrant and a refused revocation are supplied, the grant has already\ncommitted and is audited — no requested role is silently lost, and the\nadmin count never moves. A revocation of a role the principal does not\nhold stays an idempotent no-op success.",
         "operationId": "assign_roles",
         "parameters": [
           {
@@ -1026,6 +1027,9 @@
           },
           "404": {
             "description": "Unknown principal"
+          },
+          "409": {
+            "description": "Refused: the revocation would strip org-admin from the last enabled org-admin"
           }
         },
         "x-aioverload-contract": {
