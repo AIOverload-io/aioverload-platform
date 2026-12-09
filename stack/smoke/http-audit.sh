@@ -55,11 +55,13 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer v4.publi
 if [ "$code" = "401" ]; then pass "a garbage token -> 401"; else bad "a garbage token -> $code (want 401)"; fi
 
 # The admin token, for the definitions and audit reads. The one-field
-# extraction rides the fixed exchange response shape.
+# extraction rides the fixed exchange response shape. The login name rides
+# a file so a rotated local admin keeps working (default `admin`).
 ADMIN_PASSWORD=$(cat /secrets/bootstrap/admin-password)
+ADMIN_USERNAME=$(cat /secrets/bootstrap/admin-username 2>/dev/null || echo admin)
 ADMIN_TOKEN=$(curl -s -X POST "http://iam:8080/v0/tokens/exchange" \
     -H 'content-type: application/json' \
-    -d "{\"username\":\"admin\",\"password\":\"$ADMIN_PASSWORD\"}" \
+    -d "{\"username\":\"$ADMIN_USERNAME\",\"password\":\"$ADMIN_PASSWORD\"}" \
     | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
 if [ -n "$ADMIN_TOKEN" ]; then pass "the admin exchange"; else bad "the admin exchange returned no token"; fi
 

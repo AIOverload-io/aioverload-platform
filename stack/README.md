@@ -3,10 +3,11 @@
 One Docker Compose stack running the platform's existing standalone daemons
 with authenticated NATS from the first boot: **postgres, nats, seaweedfs,
 iam-server, workitems, workflows, launcher, harness, sandbox,
-github-connector** — the ten permanent containers of the M1 stage, one
-process per container, no host port published. The API gateway is R2 and
-the Portal is M2; neither exists here. The bootstrap and the smoke are
-transient one-shots, never permanent containers.
+github-connector** — plus the **API gateway** (Traefik OSS, M1b-R2), the
+eleven permanent containers of the M1 stage, one process per container.
+Only the gateway publishes a host port, loopback-only. The Portal is M2
+and does not exist here. The bootstrap and the smoke are transient
+one-shots, never permanent containers.
 
 ## Prerequisites
 
@@ -32,8 +33,10 @@ existing principals and API keys instead of duplicating them.
 - `Dockerfile` — one multi-stage build for all eight images (shared build
   stage, BuildKit cache mounts, `cargo --locked`, non-root runtime except
   the sandbox).
-- `compose.yml` — the ten services plus the `bootstrap`/`smoke-*` one-shots
+- `compose.yml` — the eleven services plus the `bootstrap`/`smoke-*` one-shots
   (compose profiles, started explicitly only).
+- `gateway/` — the Traefik static/dynamic configuration, the TLS overlay
+  and its certificate document (see "The gateway").
 - `config/*.toml` — the committed, non-secret service configs (binds
   `0.0.0.0` inside the private network; the 12h token TTL is visible in
   `config/iam.toml`).
@@ -50,6 +53,62 @@ existing principals and API keys instead of duplicating them.
 - `smoke/` — the in-container proof scripts.
 - `secrets/` — generated, git-ignored, `0700`. **Never commit it.**
 
+## The gateway (ADR-0032 §4)
+
+The gateway is the stack's sole public ingress: **Traefik OSS** (pinned
+`traefik:v3.6.25`), configured by static files — no Docker provider, no
+socket, no dashboard, no API, no plugin, no custom proxy code. It
+publishes the stack's only host port, loopback-only:
+`127.0.0.1:8080 -> :8080`.
+
+- **The central webhook ingress** is exactly `POST /webhooks/github`. A
+  `forwardAuth` middleware (v3.6: `forwardBody: true`,
+  `preserveRequestMethod: true`, `maxBodySize: 1048576`,
+  `maxResponseBodySize: 1024`) first calls the connector's internal
+  `POST /webhooks/github/verify` with the raw body; a non-2xx answer (a
+  forged or missing HMAC) is returned to the caller and the delivery
+  never reaches the connector's real route. A valid delivery is forwarded
+  to `POST /webhooks/github`, which re-verifies the same HMAC before any
+  ledger write — defense in depth. `/webhooks/github/verify` itself is
+  never routed publicly (404).
+- **The fixed API prefixes** forward to the daemons:
+  `/v0/tokens/exchange` and `/v0/audit` to iam, `/v0/items` and
+  `/v0/projects` to workitems, `/v0/agents` to launcher, `/v0/executions`
+  to workflows (`PathRegexp` keeps the segment boundary: `/v0/itemsx` is
+  not `/v0/items` — a plain `PathPrefix` would forward it). Authorization
+  and the query string ride through untouched: the services' IAM guards
+  stay the only authorization layer, and the gateway holds no credential —
+  the webhook secret never enters its container.
+- **Everything else is 404**: `/`, `/v0/definitions`, `/v0/envs`,
+  `/v0/sessions`, `/v0/harnesses`, unknown routes, and any method other
+  than POST on the webhook path.
+- **Limits**: one rate limit per class (webhook 10/s burst 30; API 100/s
+  burst 200); request bodies buffered with a 2 MiB cap on the API routes
+  (1 MiB at forwardAuth for the webhook); dial 5s and response-header 35s
+  timeouts (the 30s webhook budget with margin — the connector's own
+  start leg is bounded at 5s); no response write timeout, so SSE and
+  artifact Range reads stream unbuffered. Responses are never buffered;
+  redirects are proxied, never followed.
+- **Logs**: the access log drops every header (`defaultmode: drop`) — no
+  Authorization, no signature, no cookie — and bodies are never logged.
+
+### TLS (opt-in)
+
+The default stack is plain HTTP on the loopback. To terminate TLS on the
+gateway with your own certificate:
+
+```sh
+# cert.pem (full chain) and key.pem in a directory OUTSIDE the committed
+# tree — stack/secrets/tls works (git-ignored)
+AIOVERLOAD_TLS_DIR=/path/to/tls \
+  docker compose -f compose.yml -f gateway/compose.tls.yml up -d gateway
+```
+
+The overlay adds a loopback-only `127.0.0.1:8443` entrypoint with TLS on
+by default for every router; the HTTP entrypoint stays. There is no
+second proxy and no production claim: this is the local-development
+posture, and the certificate never enters the committed tree.
+
 ## Secrets
 
 `secrets-init.sh` generates, once: the Postgres superuser and per-service
@@ -60,6 +119,12 @@ from the committed template and writes one env file per service containing
 only what that service needs. The bootstrap state
 (`secrets/bootstrap/state.json`, the machine API keys with their ids) is
 mounted into no daemon — only the bootstrap one-shot reads it.
+
+The local admin login name lives in `secrets/bootstrap/admin-username`
+(written as `admin` at generation): the bootstrap and the smoke read it, so
+a rotated local admin keeps the tooling working — update the file when you
+rotate the local admin. The readers default to `admin` when the file is
+absent (secrets dirs that predate it).
 
 When the committed NATS template changes (an ACL fix), re-render the
 running config WITHOUT regenerating any secret:
@@ -124,7 +189,8 @@ token manager; the API-key exchange/refresh follow-up is a recorded gap.
 
 `stack/smoke.sh` is replayable and asserts, against the live stack:
 
-- the ten containers are healthy and publish no host port;
+- the eleven containers are healthy and exactly one host port is
+  published, loopback-only (the gateway's `127.0.0.1:8080`);
 - the seven NATS identities work (each service's own stream answers) and
   are denied everywhere else (another service's stream, a foreign
   subject), with a wrong password refused;
@@ -139,17 +205,31 @@ token manager; the API-key exchange/refresh follow-up is a recorded gap.
   through the guarded workflows API;
 - iam's audit trail carries a denied decision from every daemon — the
   per-service audit publish proof over the authenticated bus;
+- the gateway: an anonymous read via the gateway is a 401 and lands in the
+  audit trail; the admin exchange and an authenticated read ride the
+  gateway; `/`, `/v0/definitions`, `/v0/envs`, `/v0/sessions`,
+  `/v0/harnesses`, `/webhooks/github/verify` and unknown routes are 404; a
+  forged webhook delivery is a 401 at forwardAuth and its delivery id
+  never appears in the connector logs; a signed ping acks 200 with no
+  execution started;
 - no secret value appears in any container log — a scan over every
   credential-shaped env value (the Ed25519 signing key included), proven
-  to bite by a synthetic marker planted in a throwaway container's log;
-  git ignores `secrets/`.
+  to bite by a synthetic marker planted in a throwaway container's log,
+  plus synthetic signature/bearer probes proving the gateway's access log
+  drops headers; git ignores `secrets/`.
 
 ## Limits (honest, M1)
 
-- **No gateway, no Portal, no live run.** The gateway (HMAC webhook
-  ingress) is R2, the Portal is M2, and the real Kimi/GitHub Story→PR run
-  is R3. The webhook ingress of the connector stays inactive (nothing
-  routes deliveries to it).
+- **No Portal, no live run.** The Portal is M2, and the real Kimi/GitHub
+  Story→PR run is R3. The gateway routes the connector's webhook ingress,
+  but no GitHub App points at the loopback — deliveries arrive only when
+  an operator tunnels one in, and nothing here calls GitHub or a model.
+- **The gateway is the local-development posture**: plain HTTP on the
+  loopback by default (TLS is the opt-in overlay above), static
+  credentials nowhere near it, and no production claim.
+- **SSE and artifact Range streaming through the gateway** is a
+  config-level property (no response write timeout, no response
+  buffering); the live traversal proof is R3's.
 - **SeaweedFS runs without ACL enforcement** (the stock local posture):
   the S3 credentials in the env files are real values the clients sign
   with, but the server does not verify them. The private Compose network

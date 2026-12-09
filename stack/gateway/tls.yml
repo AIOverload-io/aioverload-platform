@@ -1,0 +1,8 @@
+# Mounted by compose.tls.yml as an extra file-provider document: the
+# operator-provided certificate the websecure entrypoint terminates with.
+# Every gateway router serves it (routers without explicit entrypoints
+# listen on all of them; websecure carries http.tls=true).
+tls:
+  certificates:
+    - certFile: /etc/traefik/tls/cert.pem
+      keyFile: /etc/traefik/tls/key.pem

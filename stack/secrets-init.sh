@@ -235,6 +235,10 @@ EOF
 
 # --- the bootstrap's admin credential ---------------------------------------
 printf '%s\n' "$ADMIN_PASSWORD" > "$SECRETS_DIR/bootstrap/admin-password"
+# The admin login name the bootstrap and the smoke authenticate with. Kept
+# in a file (never hard-coded) so a rotated local admin keeps the stack
+# tooling working — the readers default to `admin` when it is absent.
+printf '%s\n' "admin" > "$SECRETS_DIR/bootstrap/admin-username"
 
 # --- the NATS config, rendered from the committed template (the env files
 # now exist, so the shared renderer reads the passwords from them) -----------

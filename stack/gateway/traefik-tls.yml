@@ -1,0 +1,72 @@
+# TLS variant of the gateway's static configuration (ADR-0032 §4): the
+# committed traefik.yml PLUS the websecure entrypoint — mounted by
+# gateway/compose.tls.yml, which points the container at this file.
+# KEEP IN SYNC with traefik.yml: the two differ only by the websecure
+# entrypoint below (a config file and CLI flags cannot define entrypoints
+# together — the file wins — so the overlay swaps the whole file).
+#
+# Logging posture: the access log drops EVERY header (defaultmode: drop),
+# so no Authorization, no signature, no cookie ever reaches a log; bodies
+# are never logged. The webhook secret lives only in the connector — it
+# enters this container never.
+
+entryPoints:
+  web:
+    address: ":8080"
+    transport:
+      respondingTimeouts:
+        # readTimeout bounds the request read (slowloris), never the
+        # response; writeTimeout 0 leaves SSE and large artifact streams
+        # unbounded; idleTimeout bounds keep-alive between requests.
+        readTimeout: 30s
+        writeTimeout: 0s
+        idleTimeout: 90s
+  websecure:
+    address: ":8443"
+    # Every router serves TLS here (routers without explicit entrypoints
+    # listen on all of them); the certificate comes from the mounted
+    # zz-tls.yml dynamic document.
+    http:
+      tls: true
+    transport:
+      respondingTimeouts:
+        readTimeout: 30s
+        writeTimeout: 0s
+        idleTimeout: 90s
+  internal:
+    address: ":8090"
+
+ping:
+  entryPoint: internal
+
+# No phone-home: the stack makes no external call.
+global:
+  checkNewVersion: false
+  sendAnonymousUsage: false
+
+# The API and the dashboard stay off (no `api` section at all).
+
+providers:
+  file:
+    directory: /etc/traefik/dynamic
+    watch: true
+
+log:
+  level: INFO
+
+accessLog:
+  fields:
+    headers:
+      # keep nothing: no Authorization, no X-Hub-Signature-256, no cookie.
+      defaultmode: drop
+
+# Backend transports: the dial and the wait for response headers are
+# bounded — 35s covers the 30s webhook budget with margin (the connector's
+# own start leg is bounded at 5s); once the headers arrive the body streams
+# without a timeout, so SSE and artifact Range reads are never cut.
+# Hop-by-hop headers are Traefik's own job.
+serversTransport:
+  forwardingTimeouts:
+    dialTimeout: 5s
+    responseHeaderTimeout: 35s
+    idleConnTimeout: 90s
