@@ -41,12 +41,14 @@
 
 mod support;
 
-use aioverload_shared::object_store::ObjectStoreExt;
 use serde_json::{Value, json};
 use support::*;
 use uuid::Uuid;
 
-use integrated::{FactoryModel, FactoryStack, ImplementScript};
+use integrated::{
+    FactoryModel, FactoryStack, ImplementScript, activity_kinds, create_epic, create_story,
+    download, implement_run_id, keys_under, publish_seid, wait_item,
+};
 
 /// The story-refinement definition the assignment starts.
 const REFINEMENT_DEFINITION: &str = include_str!("../contracts/workflows/story-refinement.json");
@@ -132,48 +134,6 @@ async fn wire_factory() -> TestResult<FactoryWire> {
     })
 }
 
-/// Creates an epic through the HTTP face, filed under the project.
-async fn create_epic(api: &Api, project_id: &str, title: &str) -> TestResult<Value> {
-    let (status, body) = api
-        .post(
-            "/v0/items",
-            &json!({ "type_name": "epic", "title": title, "description": "the epic", "project_id": project_id }),
-        )
-        .await?;
-    if !status.is_success() {
-        return Err(format!("the epic create failed: {status} {body}").into());
-    }
-    Ok(body)
-}
-
-/// Creates a story under an epic, in the epic's project, targeting the
-/// factory catalog key.
-async fn create_story(
-    api: &Api,
-    project_id: &str,
-    epic_id: &str,
-    title: &str,
-) -> TestResult<Value> {
-    let (status, body) = api
-        .post(
-            "/v0/items",
-            &json!({
-                "type_name": "story",
-                "parent_id": epic_id,
-                "title": title,
-                "description": "the story",
-                "acceptance_criteria": "it works",
-                "target_repo": integrated::FACTORY_CATALOG_KEY,
-                "project_id": project_id,
-            }),
-        )
-        .await?;
-    if !status.is_success() {
-        return Err(format!("the story create failed: {status} {body}").into());
-    }
-    Ok(body)
-}
-
 /// A reporter with one story under one epic, and an agent delegated by the
 /// reporter — the common starting point of the vertical tests. `tag` keeps
 /// the principal names unique across the fixtures of one stack.
@@ -223,7 +183,16 @@ async fn story_fixture(wired: &FactoryWire, tag: &str, title: &str) -> TestResul
     }
     let epic = create_epic(&reporter, &project_id, "Platform").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&reporter, &project_id, &epic_id, title).await?;
+    let story = create_story(
+        &reporter,
+        &project_id,
+        &epic_id,
+        title,
+        "the story",
+        "it works",
+        integrated::FACTORY_CATALOG_KEY,
+    )
+    .await?;
     let story_id = story["id"].as_str().expect("an id").to_string();
     let (_agent_token, agent_id, delegation_id) = wired
         .factory
@@ -259,22 +228,6 @@ async fn assign_and_wait_in_review(fixture: &StoryFixture, story_id: &str) -> Te
     wait_item(&fixture.reporter, story_id, "in_review").await
 }
 
-/// Polls the item detail until the status matches.
-async fn wait_item(reporter: &Api, story_id: &str, want: &str) -> TestResult<Value> {
-    let mut attempt = 0;
-    loop {
-        attempt += 1;
-        let (_, body) = reporter.get(&format!("/v0/items/{story_id}")).await?;
-        if body["item"]["status"].as_str() == Some(want) {
-            return Ok(body);
-        }
-        if attempt > 450 {
-            return Err(format!("the item never reached `{want}`: {body}").into());
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
-}
-
 /// The effective status of an execution view: the PUBLIC status word (F5) —
 /// terminal `completed`/`failed`/`rejected`/`timed_out`/`cancelled`,
 /// non-terminal `running`. The outcome-aware reading this helper used to
@@ -299,45 +252,6 @@ async fn wait_execution(admin: &Api, execution_id: &str, want: &str) -> TestResu
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-}
-
-/// The implement step's run id of one implementation execution.
-fn implement_run_id(execution_id: Uuid) -> Uuid {
-    aioverload_workitems::ids::step_execution_id(execution_id, "implement")
-}
-
-/// The publish step's step-execution id (the deterministic branch suffix).
-fn publish_seid(execution_id: Uuid) -> Uuid {
-    aioverload_workitems::ids::step_execution_id(execution_id, "publish")
-}
-
-/// Lists the object-store keys under one prefix.
-async fn keys_under(factory: &FactoryStack, prefix: &str) -> TestResult<Vec<String>> {
-    use futures::StreamExt;
-    let mut keys = Vec::new();
-    let mut list =
-        factory
-            .objects
-            .client
-            .list(Some(&aioverload_shared::object_store::path::Path::from(
-                prefix,
-            )));
-    while let Some(entry) = list.next().await {
-        keys.push(entry?.location.to_string());
-    }
-    Ok(keys)
-}
-
-/// Downloads one object.
-async fn download(factory: &FactoryStack, key: &str) -> TestResult<Vec<u8>> {
-    let bytes = factory
-        .objects
-        .client
-        .get(&aioverload_shared::object_store::path::Path::from(key))
-        .await?
-        .bytes()
-        .await?;
-    Ok(bytes.to_vec())
 }
 
 /// The `succeeded` ⇒ change-set ordering watch (ADR-0026 §3): polls the
@@ -480,16 +394,6 @@ async fn wait_envs_gone(factory: &FactoryStack, envs: &[integrated::EnvNames]) {
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-}
-
-/// The activity kinds of an item detail, in order.
-fn activity_kinds(detail: &Value) -> Vec<String> {
-    detail["activity"]
-        .as_array()
-        .expect("activity")
-        .iter()
-        .map(|row| row["kind"].as_str().unwrap_or_default().to_string())
-        .collect()
 }
 
 /// F1 — the happy path (ADR-0026 §9): story with `target_repo` → assign →
