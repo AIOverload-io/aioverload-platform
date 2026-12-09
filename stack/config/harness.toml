@@ -1,0 +1,36 @@
+# The harness daemon config of the standalone stack (non-secret values
+# only). Secrets arrive via the environment (secrets/env/harness.env):
+# db.url, events.nats_user/password, guard.token_public_key, s3 credentials
+# and KIMI_API_KEY (read by the model profile at session connect time).
+
+[http]
+bind = "0.0.0.0:8910"
+
+[guard]
+iam_url = "http://iam:8080"
+
+# The harness's sandbox tools ride the sandbox HTTP API with the session
+# caller's bearer — the same shape the proven factory path used
+# (launcher->sandbox, launcher->harness and harness->sandbox are HTTP).
+[tools]
+sandbox_transport = "http"
+sandbox_url = "http://sandbox:8900"
+
+# The rollout session log lands in the shared artifacts bucket (its own
+# sessions/ prefix); the store is the platform SeaweedFS.
+[s3]
+endpoint = "http://seaweedfs:8333"
+bucket = "artifacts"
+region = "us-east-1"
+allow_http = true
+
+# The Kimi for Coding profile, through rig's openai dialect. The API key is
+# read from KIMI_API_KEY at session connect time and lives only in this
+# service's environment. No model call happens in R1.
+[[catalogs.models]]
+id = "kimi"
+description = "Kimi for Coding through rig's openai dialect"
+reference_prefix = "openai"
+api_key_env = "KIMI_API_KEY"
+base_url = "https://api.kimi.ai/coding/v1"
+base_url_required = true

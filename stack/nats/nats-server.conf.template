@@ -1,0 +1,191 @@
+# The standalone stack's NATS server (ADR-0032 M1b): static per-service
+# user/password identities with exact subject ACLs, rendered by
+# secrets-init.sh from this template (the __*_NATS_PASSWORD__ placeholders
+# become the generated secrets; the rendered file is git-ignored).
+#
+# The matrix is derived from the daemons' code, not copied from a table:
+#
+# - every service publishes its own lifecycle/reply subjects and
+#   iam.v0.audit.> (the guard's audit trail); only iam subscribes there;
+# - every JetStream command-face owner gets exactly its own stream's
+#   $JS.API STREAM/CONSUMER/MSG.NEXT and $JS.ACK subjects;
+# - cross-service publishes are exactly the proven ones:
+#   workflows -> launcher.v0.run.*.cmd.> (the agent step's run create and
+#   the cancel chain's run stop), workitems and the github connector ->
+#   workflows.v0.execution.*.cmd.> (start/cancel), the action outcomes ->
+#   workflows.v0.action.<connector>.*.evt.completed;
+# - reply waits: workitems and the connector subscribe
+#   workflows.v0.execution.*.evt.reply; workflows subscribes
+#   run.v0.completed (the agent step's completion);
+# - every JetStream client subscribes _INBOX.> (the API/publish acks);
+# - an explicit deny keeps every daemon from publishing COMMANDS to
+#   itself: the broad own-domain allow (sandbox.v0.>, …) would otherwise
+#   include the daemon's own .cmd.> subjects (NATS deny wins over allow).
+#
+# Anything not listed is denied. There is deliberately no admin user and no
+# monitoring authentication: the monitoring port stays container-internal
+# (no host publish) — the private network is the M1 boundary.
+
+port: 4222
+http_port: 8222
+
+jetstream {
+  store_dir: /data
+}
+
+authorization {
+  users: [
+    # iam-server: the audit trail's publisher and its only subscriber.
+    { user: iam, password: "__IAM_NATS_PASSWORD__", permissions: {
+        publish: ["iam.v0.audit.>"],
+        subscribe: ["iam.v0.audit.>"] } },
+
+    # sandbox: env lifecycle + command replies; the SANDBOX_CMD stream.
+    { user: sandbox, password: "__SANDBOX_NATS_PASSWORD__", permissions: {
+        publish: {
+          allow: [
+            "sandbox.v0.>",
+            "iam.v0.audit.>",
+            "$JS.API.STREAM.INFO.SANDBOX_CMD",
+            "$JS.API.STREAM.CREATE.SANDBOX_CMD",
+            "$JS.API.CONSUMER.INFO.SANDBOX_CMD.>",
+            "$JS.API.CONSUMER.CREATE.SANDBOX_CMD",
+            "$JS.API.CONSUMER.CREATE.SANDBOX_CMD.>",
+            "$JS.API.CONSUMER.DURABLE.CREATE.SANDBOX_CMD.>",
+            "$JS.API.CONSUMER.MSG.NEXT.SANDBOX_CMD.>",
+            "$JS.ACK.SANDBOX_CMD.>"
+          ],
+          deny: ["sandbox.v0.env.*.cmd.>"] },
+        subscribe: ["_INBOX.>"] } },
+
+    # harness: session lifecycle (harness.v0.session.* events, the
+    # canonical session.v0.started) + command replies; HARNESS_CMD.
+    { user: harness, password: "__HARNESS_NATS_PASSWORD__", permissions: {
+        publish: {
+          allow: [
+            "harness.v0.>",
+            "session.v0.>",
+            "iam.v0.audit.>",
+            "$JS.API.STREAM.INFO.HARNESS_CMD",
+            "$JS.API.STREAM.CREATE.HARNESS_CMD",
+            "$JS.API.CONSUMER.INFO.HARNESS_CMD.>",
+            "$JS.API.CONSUMER.CREATE.HARNESS_CMD",
+            "$JS.API.CONSUMER.CREATE.HARNESS_CMD.>",
+            "$JS.API.CONSUMER.DURABLE.CREATE.HARNESS_CMD.>",
+            "$JS.API.CONSUMER.MSG.NEXT.HARNESS_CMD.>",
+            "$JS.ACK.HARNESS_CMD.>"
+          ],
+          deny: ["harness.v0.session.*.cmd.>"] },
+        subscribe: ["_INBOX.>"] } },
+
+    # launcher: run/agent lifecycle + command replies; LAUNCHER_CMD.
+    { user: launcher, password: "__LAUNCHER_NATS_PASSWORD__", permissions: {
+        publish: {
+          allow: [
+            "launcher.v0.>",
+            "agent.v0.>",
+            "run.v0.>",
+            "iam.v0.audit.>",
+            "$JS.API.STREAM.INFO.LAUNCHER_CMD",
+            "$JS.API.STREAM.CREATE.LAUNCHER_CMD",
+            "$JS.API.CONSUMER.INFO.LAUNCHER_CMD.>",
+            "$JS.API.CONSUMER.CREATE.LAUNCHER_CMD",
+            "$JS.API.CONSUMER.CREATE.LAUNCHER_CMD.>",
+            "$JS.API.CONSUMER.DURABLE.CREATE.LAUNCHER_CMD.>",
+            "$JS.API.CONSUMER.MSG.NEXT.LAUNCHER_CMD.>",
+            "$JS.ACK.LAUNCHER_CMD.>"
+          ],
+          deny: ["launcher.v0.run.*.cmd.>"] },
+        subscribe: ["_INBOX.>"] } },
+
+    # workflows: execution lifecycle + replies + the action invokes, the
+    # agent step's run create/stop on the launcher's stream; WORKFLOWS_CMD
+    # and the WORKFLOWS_EFFECTS outcome stream (whose outcome consumer is
+    # ack-less, so no $JS.ACK there). It never publishes execution,
+    # definition or approval commands — it consumes them.
+    { user: workflows, password: "__WORKFLOWS_NATS_PASSWORD__", permissions: {
+        publish: {
+          allow: [
+            "workflows.v0.definition.>",
+            "workflows.v0.execution.>",
+            "workflows.v0.approval.>",
+            "workflows.v0.action.*.*.cmd.>",
+            "launcher.v0.run.*.cmd.>",
+            "iam.v0.audit.>",
+            "$JS.API.STREAM.INFO.WORKFLOWS_CMD",
+            "$JS.API.STREAM.CREATE.WORKFLOWS_CMD",
+            "$JS.API.CONSUMER.INFO.WORKFLOWS_CMD.>",
+            "$JS.API.CONSUMER.CREATE.WORKFLOWS_CMD",
+            "$JS.API.CONSUMER.CREATE.WORKFLOWS_CMD.>",
+            "$JS.API.CONSUMER.DURABLE.CREATE.WORKFLOWS_CMD.>",
+            "$JS.API.CONSUMER.MSG.NEXT.WORKFLOWS_CMD.>",
+            "$JS.ACK.WORKFLOWS_CMD.>",
+            "$JS.API.STREAM.INFO.WORKFLOWS_EFFECTS",
+            "$JS.API.STREAM.CREATE.WORKFLOWS_EFFECTS",
+            "$JS.API.CONSUMER.INFO.WORKFLOWS_EFFECTS.>",
+            "$JS.API.CONSUMER.CREATE.WORKFLOWS_EFFECTS",
+            "$JS.API.CONSUMER.CREATE.WORKFLOWS_EFFECTS.>",
+            "$JS.API.CONSUMER.MSG.NEXT.WORKFLOWS_EFFECTS.>"
+          ],
+          deny: [
+            "workflows.v0.definition.*.cmd.>",
+            "workflows.v0.execution.*.cmd.>",
+            "workflows.v0.approval.*.cmd.>"
+          ] },
+        subscribe: ["_INBOX.>", "run.v0.completed"] } },
+
+    # workitems: item/project lifecycle + replies, the execution
+    # start/cancel and its own action outcomes; WORKITEMS_CMD (with the
+    # additive stream/durable updates of ADR-0029 §8) and
+    # WORKITEMS_ACTION_CMD.
+    { user: workitems, password: "__WORKITEMS_NATS_PASSWORD__", permissions: {
+        publish: {
+          allow: [
+            "workitems.v0.>",
+            "workflows.v0.execution.*.cmd.>",
+            "workflows.v0.action.workitems.*.evt.completed",
+            "iam.v0.audit.>",
+            "$JS.API.STREAM.INFO.WORKITEMS_CMD",
+            "$JS.API.STREAM.CREATE.WORKITEMS_CMD",
+            "$JS.API.STREAM.UPDATE.WORKITEMS_CMD",
+            "$JS.API.CONSUMER.INFO.WORKITEMS_CMD.>",
+            "$JS.API.CONSUMER.CREATE.WORKITEMS_CMD",
+            "$JS.API.CONSUMER.CREATE.WORKITEMS_CMD.>",
+            "$JS.API.CONSUMER.DURABLE.CREATE.WORKITEMS_CMD.>",
+            "$JS.API.CONSUMER.UPDATE.WORKITEMS_CMD.>",
+            "$JS.API.CONSUMER.MSG.NEXT.WORKITEMS_CMD.>",
+            "$JS.ACK.WORKITEMS_CMD.>",
+            "$JS.API.STREAM.INFO.WORKITEMS_ACTION_CMD",
+            "$JS.API.STREAM.CREATE.WORKITEMS_ACTION_CMD",
+            "$JS.API.CONSUMER.INFO.WORKITEMS_ACTION_CMD.>",
+            "$JS.API.CONSUMER.CREATE.WORKITEMS_ACTION_CMD",
+            "$JS.API.CONSUMER.CREATE.WORKITEMS_ACTION_CMD.>",
+            "$JS.API.CONSUMER.DURABLE.CREATE.WORKITEMS_ACTION_CMD.>",
+            "$JS.API.CONSUMER.MSG.NEXT.WORKITEMS_ACTION_CMD.>",
+            "$JS.ACK.WORKITEMS_ACTION_CMD.>"
+          ],
+          deny: [
+            "workitems.v0.item.*.cmd.>",
+            "workitems.v0.project.*.cmd.>"
+          ] },
+        subscribe: ["_INBOX.>", "workflows.v0.execution.*.evt.reply"] } },
+
+    # github-connector: the action outcomes and the trigger's execution
+    # starts; CONNECTOR_GITHUB_CMD.
+    { user: github-connector, password: "__GITHUB_CONNECTOR_NATS_PASSWORD__", permissions: {
+        publish: [
+          "workflows.v0.action.github.*.evt.completed",
+          "workflows.v0.execution.*.cmd.>",
+          "iam.v0.audit.>",
+          "$JS.API.STREAM.INFO.CONNECTOR_GITHUB_CMD",
+          "$JS.API.STREAM.CREATE.CONNECTOR_GITHUB_CMD",
+          "$JS.API.CONSUMER.INFO.CONNECTOR_GITHUB_CMD.>",
+          "$JS.API.CONSUMER.CREATE.CONNECTOR_GITHUB_CMD",
+          "$JS.API.CONSUMER.CREATE.CONNECTOR_GITHUB_CMD.>",
+          "$JS.API.CONSUMER.DURABLE.CREATE.CONNECTOR_GITHUB_CMD.>",
+          "$JS.API.CONSUMER.MSG.NEXT.CONNECTOR_GITHUB_CMD.>",
+          "$JS.ACK.CONNECTOR_GITHUB_CMD.>"
+        ],
+        subscribe: ["_INBOX.>", "workflows.v0.execution.*.evt.reply"] } }
+  ]
+}

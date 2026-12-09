@@ -1,0 +1,15 @@
+# The sandbox daemon config of the standalone stack (non-secret values
+# only). Secrets arrive via the environment (secrets/env/sandbox.env):
+# db.url, events.nats_user/password, guard.token_public_key.
+
+[http]
+bind = "0.0.0.0:8900"
+
+[guard]
+iam_url = "http://iam:8080"
+
+[gc]
+# The label-based sweep of abandoned environments: once at startup, then
+# hourly, destroying environments older than a day.
+max_age_secs = 86400
+interval_secs = 3600

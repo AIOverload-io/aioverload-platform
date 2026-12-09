@@ -1,0 +1,29 @@
+{
+  "machines": [
+    {
+      "name": "workitems-service",
+      "scopes": ["events.sandbox"],
+      "roles": ["delegation-reader"],
+      "tokens": ["WORKITEMS_IAM__SERVICE_TOKEN"]
+    },
+    {
+      "name": "workflows-service",
+      "scopes": ["events.sandbox"],
+      "roles": [],
+      "tokens": ["WORKFLOWS_IAM__SERVICE_TOKEN"]
+    },
+    {
+      "name": "github-connector",
+      "scopes": ["events.sandbox"],
+      "roles": [],
+      "tokens": ["GITHUB_CONNECTOR_IAM__SERVICE_TOKEN"],
+      "file": "github-connector-service.token.env"
+    },
+    {
+      "name": "launcher-service",
+      "scopes": ["events.agent", "events.run"],
+      "roles": [],
+      "tokens": ["LAUNCHER_SANDBOX__SERVICE_TOKEN", "LAUNCHER_HARNESS_API__SERVICE_TOKEN"]
+    }
+  ]
+}

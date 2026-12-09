@@ -17,6 +17,7 @@ jobs:
     outputs:
       matrix: ${{ steps.affected.outputs.matrix }}
       sqlx_matrix: ${{ steps.affected.outputs.sqlx_matrix }}
+      stack: ${{ steps.affected.outputs.stack }}
     steps:
       - uses: actions/checkout@v5
         with:
@@ -36,6 +37,16 @@ jobs:
           cargo xtask affected --base "$base"
           echo "matrix=$(cargo xtask affected --base "$base" --format matrix)" >> "$GITHUB_OUTPUT"
           echo "sqlx_matrix=$(cargo xtask affected --base "$base" --format sqlx-matrix)" >> "$GITHUB_OUTPUT"
+          # The standalone-stack job is targeted: it runs when the stack or
+          # its bootstrap (the iam-cli) changed — never on every unrelated
+          # PR — and always on main (main stays the truth).
+          if [ -z "$base" ]; then
+            echo "stack=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only "$base" HEAD | grep -qE '^(stack/|crates/aioverload-iam-cli/)'; then
+            echo "stack=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "stack=false" >> "$GITHUB_OUTPUT"
+          fi
 
   # Workspace-wide cheap gates, every run.
   fmt:
@@ -180,12 +191,50 @@ jobs:
           cd "crates/${{ matrix.crate }}"
           cargo sqlx prepare --check
 
+  # The standalone Compose stack (ADR-0032 M1b): built and booted for real
+  # — images, authenticated NATS with exact ACLs, the phased bootstrap, the
+  # deployment smoke — only when the stack or its bootstrap changed (the
+  # `stack` output of the changes job), never on every unrelated PR. The
+  # images build once through the shared BuildKit stage with a GHA cache.
+  stack:
+    needs: changes
+    if: needs.changes.outputs.stack == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Run the one-shots as the runner user
+        # The bootstrap/smoke one-shots write and read the bind-mounted
+        # secrets (0700/0600, owned by the runner): they must run as the
+        # runner's uid/gid or a native-Linux checkout denies them (EACCES).
+        run: |
+          echo "STACK_UID=$(id -u)" >> "$GITHUB_ENV"
+          echo "STACK_GID=$(id -g)" >> "$GITHUB_ENV"
+      - name: Generate the throwaway CI secrets
+        run: bash stack/secrets-init.sh
+      - name: Build the stack images (shared stage, GHA cache)
+        working-directory: stack
+        run: |
+          set -euo pipefail
+          docker buildx create --use --name stackbuilder 2>/dev/null || docker buildx use stackbuilder
+          docker buildx bake -f compose.yml \
+            --set "*.cache-from=type=gha" \
+            --set "*.cache-to=type=gha,mode=max" \
+            --set "*.output=type=docker"
+      - name: Boot the stack and run the deployment smoke
+        run: |
+          set -euo pipefail
+          bash stack/up.sh
+          bash stack/smoke.sh
+      - name: Tear the stack down (the volumes die with the runner)
+        if: always()
+        run: bash stack/down.sh
+
   # Stable aggregate required check (correction 6): one name to require in
   # branch protection, green when every needed job succeeded or was skipped.
   ci-required:
     name: ci-required
     if: always()
-    needs: [changes, fmt, audit, tools, crate, sqlx]
+    needs: [changes, fmt, audit, tools, crate, sqlx, stack]
     runs-on: ubuntu-latest
     steps:
       - run: |

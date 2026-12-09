@@ -1,0 +1,42 @@
+# The github-connector config of the standalone stack (non-secret values
+# only). Secrets arrive via the environment (secrets/env/github-connector.env
+# and github-connector-service.token.env) plus the mounted App private key:
+# db.url, events.nats_user/password, guard.token_public_key,
+# iam.service_token, github.private_key, github.webhook_secret, objects.s3
+# credentials.
+
+[http]
+bind = "0.0.0.0:8904"
+
+[guard]
+iam_url = "http://iam:8080"
+
+# The GitHub App coordinates of the factory smoke installation (ADR-0026
+# §9). The webhook stays INACTIVE in R1: nothing routes deliveries to the
+# ingress (the gateway's central webhook ingress is R2), and no GitHub call
+# happens in this round.
+[github]
+app_id = "6130437"
+installations = "190790268"
+triage_label = "triage"
+api_base = "https://api.github.com"
+
+# The allowlisted repository catalog (ADR-0026 §4): the only target a Story
+# may name. The private repository of the factory smoke, base main.
+[github.repositories.smoke]
+owner_repo = "AIOverload-io/factory-smoke"
+installation = 190790268
+base_branch = "main"
+
+# The snapshot/publish hand-off rides the shared artifacts bucket; the
+# change-set rule reads only under the launcher's prefix.
+[objects]
+change_set_prefix = "launcher"
+[objects.s3]
+endpoint = "http://seaweedfs:8333"
+bucket = "artifacts"
+region = "us-east-1"
+allow_http = true
+
+[journal]
+lease_ms = 45000

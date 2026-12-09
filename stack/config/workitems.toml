@@ -1,0 +1,25 @@
+# The workitems config of the standalone stack (non-secret values only).
+# Secrets arrive via the environment (secrets/env/workitems.env and
+# workitems-service.token.env): db.url, events.nats_user/password,
+# guard.token_public_key, iam.service_token.
+
+[http]
+bind = "0.0.0.0:8905"
+
+[guard]
+iam_url = "http://iam:8080"
+
+[workflows]
+url = "http://workflows:8903"
+
+# The two committed definitions the bootstrap publishes (ADR-0026 §2).
+[story_workflow]
+name = "story-refinement"
+version = 1
+
+[implementation_workflow]
+name = "story-implementation"
+version = 1
+
+[reconcile]
+interval_secs = 15
