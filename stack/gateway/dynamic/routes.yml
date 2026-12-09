@@ -1,9 +1,12 @@
-# The gateway's routes (ADR-0032 §4): the central webhook ingress and the
-# fixed API prefixes. Everything else answers 404 — no router matches `/`,
-# `/v0/definitions`, `/v0/envs`, `/v0/sessions`, `/v0/harnesses`,
-# `/webhooks/github/verify` or any unknown route. The daemons' IAM guards
-# stay the only authorization layer: Authorization and the query string
-# ride through untouched, and every decision is audited by the services.
+# The gateway's routes (ADR-0032 §4): the central webhook ingress, the
+# fixed API prefixes and the Portal (M2). Everything else answers 404 — no
+# router matches `/v0/definitions`, `/v0/envs`, `/v0/sessions`,
+# `/v0/harnesses`, `/webhooks/github/verify` or any unknown route. The
+# daemons' IAM guards stay the only authorization layer: Authorization and
+# the query string ride through untouched, and every decision is audited by
+# the services. The Portal is presentation-only: it receives no credential
+# and makes no decision — the browser's API calls ride the API prefixes
+# below with the caller's bearer.
 http:
   routers:
     # The central webhook ingress: exactly POST /webhooks/github. The
@@ -17,6 +20,17 @@ http:
       middlewares:
         - github-verify
         - webhook-rate-limit
+
+    # The Portal (M2): the index at exactly `/` and its compiled-in assets
+    # under `/assets/`. No middleware, no credential: the portal serves
+    # static bytes and the strict CSP; its own 404 covers anything else
+    # under those prefixes.
+    portal-root:
+      rule: "Path(`/`)"
+      service: portal
+    portal-assets:
+      rule: "PathPrefix(`/assets/`)"
+      service: portal
 
     # The fixed API prefixes, segment-aware by regular expression:
     # PathPrefix is a plain string prefix on Traefik 3.6 (/v0/itemsx would
@@ -110,3 +124,7 @@ http:
       loadBalancer:
         servers:
           - url: "http://workflows:8903"
+    portal:
+      loadBalancer:
+        servers:
+          - url: "http://portal:8920"

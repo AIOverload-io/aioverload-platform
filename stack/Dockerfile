@@ -30,6 +30,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
         -p aioverload-workitems \
         -p aioverload-connectors \
         -p aioverload-iam-cli \
+        -p aioverload-portal \
     && mkdir -p /out \
     && cp target/release/aioverload-iam-server \
           target/release/aioverload-sandbox \
@@ -39,6 +40,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
           target/release/aioverload-workitems \
           target/release/github-connector \
           target/release/aioverload-iam-cli \
+          target/release/aioverload-portal \
           /out/
 
 # The shared runtime: non-root by default (the sandbox is the documented
@@ -96,6 +98,14 @@ FROM runtime AS github-connector
 COPY --from=build /out/github-connector /usr/local/bin/github-connector
 USER aioverload
 ENTRYPOINT ["github-connector"]
+
+# The portal (ADR-0032 §1, M2): the presentation-only static asset server —
+# no store, no bus, no credential; the non-root runtime like every daemon
+# except the sandbox.
+FROM runtime AS portal
+COPY --from=build /out/aioverload-portal /usr/local/bin/aioverload-portal
+USER aioverload
+ENTRYPOINT ["aioverload-portal"]
 
 # The bootstrap one-shot: the iam-cli plus the stack's machine declarations
 # and the committed workflow definitions. Never a permanent container.

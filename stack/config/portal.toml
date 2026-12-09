@@ -1,0 +1,8 @@
+# The portal config of the standalone stack (non-secret values only — the
+# portal holds NO secret at all: no database, no NATS, no object store, no
+# token; nothing arrives via the environment).
+
+[http]
+# The internal port on the private stack network; the gateway alone
+# publishes a host port.
+bind = "0.0.0.0:8920"

@@ -38,12 +38,14 @@ jobs:
           echo "matrix=$(cargo xtask affected --base "$base" --format matrix)" >> "$GITHUB_OUTPUT"
           echo "sqlx_matrix=$(cargo xtask affected --base "$base" --format sqlx-matrix)" >> "$GITHUB_OUTPUT"
           # The standalone-stack job is targeted: it runs when the stack,
-          # its bootstrap (the iam-cli) or the connectors (the /verify
-          # forwardAuth contract with the gateway) changed — never on every
-          # unrelated PR — and always on main (main stays the truth).
+          # its bootstrap (the iam-cli), the connectors (the /verify
+          # forwardAuth contract with the gateway) or the portal (the
+          # twelfth container and the gateway's / routes) changed — never
+          # on every unrelated PR — and always on main (main stays the
+          # truth).
           if [ -z "$base" ]; then
             echo "stack=true" >> "$GITHUB_OUTPUT"
-          elif git diff --name-only "$base" HEAD | grep -qE '^(stack/|crates/aioverload-iam-cli/|crates/aioverload-connectors/)'; then
+          elif git diff --name-only "$base" HEAD | grep -qE '^(stack/|crates/aioverload-iam-cli/|crates/aioverload-connectors/|crates/aioverload-portal/)'; then
             echo "stack=true" >> "$GITHUB_OUTPUT"
           else
             echo "stack=false" >> "$GITHUB_OUTPUT"
@@ -212,6 +214,8 @@ jobs:
           echo "STACK_GID=$(id -g)" >> "$GITHUB_ENV"
       - name: Generate the throwaway CI secrets
         run: bash stack/secrets-init.sh
+      - name: Run the portal's client-side tests (node:test, no dependency — the runner has Node)
+        run: node --test crates/aioverload-portal/tests-js/
       - name: Build the stack images (shared stage, GHA cache)
         working-directory: stack
         run: |
