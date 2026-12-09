@@ -1,0 +1,25 @@
+# The iam-server config of the standalone stack (non-secret values only).
+# Secrets arrive via the environment (secrets/env/iam.env): db.url,
+# nats.user/password, token.signing_key, bootstrap.admin_password.
+
+[http]
+# Inside the container the daemon must bind every interface; no host port
+# is published — the face stays on the private stack network.
+bind = "0.0.0.0:8080"
+
+[token]
+# LOCAL STACK POSTURE (ADR-0032 M1b): 12h tokens so a day's work survives a
+# lunch break. The services hold their tokens statically; rotation is
+# `stack/rotate-tokens.sh` (bootstrap identities + recreate). This also
+# bounds the local human admin login. The exchange/refresh follow-up per
+# API key is a recorded gap — no token manager is built here.
+ttl_seconds = 43200
+
+[policy]
+reload_seconds = 30
+
+[exchange]
+# Local stack headroom: one bootstrap run makes ~10 exchanges from one
+# container IP (admin + the four machines); the production default (20)
+# would trip on a quick up.sh re-run.
+rate_limit_per_minute = 100

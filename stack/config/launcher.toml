@@ -1,0 +1,66 @@
+# The launcher config of the standalone stack (non-secret values only).
+# Secrets arrive via the environment (secrets/env/launcher.env and
+# launcher-service.token.env): db.url, events.nats_user/password,
+# guard.token_public_key, artifacts.s3 credentials, and the launcher
+# machine's service token (sandbox.service_token +
+# harness_api.service_token).
+
+[http]
+bind = "0.0.0.0:8950"
+
+[iam]
+url = "http://iam:8080"
+# The delegated agent token carries exactly this subset; the launcher
+# machine holds events.agent + events.run so the strict-subset rule passes.
+delegation_scopes = ["events.agent"]
+
+# The launcher->sandbox leg is HTTP with the caller's bearer — the shape
+# the proven factory path used. The machine's service token remains the
+# teardown/pipeline credential of the NATS command face.
+[sandbox]
+url = "http://sandbox:8900"
+transport = "http"
+
+# The launcher->harness leg is HTTP and REQUIRED for the current Story
+# tools (ADR-0032 §6): the caller's bearer does not cross JetStream.
+# message_timeout_ms must cover a full implementation turn (30 minutes).
+[harness_api]
+url = "http://harness:8910"
+transport = "http"
+message_timeout_ms = 1800000
+stop_timeout_ms = 5000
+stop_grace_ms = 2000
+
+[catalog]
+file = "/etc/aioverload/harnesses.toml"
+
+# The story-refinement definition's agent step names this profile.
+[profiles.story-analyst]
+provider_profile = "kimi"
+model = "kimi-for-coding"
+tools = []
+[profiles.story-analyst.manifest]
+toolsets = ["shell"]
+
+# The story-implementation definition's agent step names this profile
+# (ADR-0026 §2): the implementer's tools, the shell toolset for the
+# launcher's hard-coded seed extraction.
+[profiles.story-implementer]
+provider_profile = "kimi"
+model = "kimi-for-coding"
+tools = ["exec", "read_file", "write_file"]
+[profiles.story-implementer.manifest]
+toolsets = ["shell"]
+
+# Run artifacts land in the shared bucket under the launcher's prefix (the
+# connector's change-set rule reads only <prefix>/runs/).
+[artifacts]
+prefix = "launcher"
+[artifacts.s3]
+endpoint = "http://seaweedfs:8333"
+bucket = "artifacts"
+region = "us-east-1"
+allow_http = true
+
+[guard]
+# token_public_key arrives from the environment.

@@ -1,0 +1,19 @@
+# The workflows config of the standalone stack (non-secret values only).
+# Secrets arrive via the environment (secrets/env/workflows.env and
+# workflows-service.token.env): db.url, events.nats_user/password,
+# guard.token_public_key, iam.service_token.
+
+[http]
+bind = "0.0.0.0:8903"
+
+[guard]
+iam_url = "http://iam:8080"
+
+# The agent step reconciles a run's terminal state against the launcher's
+# authoritative run record (with the workflows machine's service token).
+[launcher]
+url = "http://launcher:8950"
+
+[engine]
+app_name = "aioverload-workflows"
+app_version = "0.1.0"

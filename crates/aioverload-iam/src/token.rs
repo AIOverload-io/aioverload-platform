@@ -127,7 +127,9 @@ impl TokenAuthority {
     }
 
     /// Restores an authority from its configured keys: the base64 (standard
-    /// alphabet) 32-byte secret seed and the 32-byte public key.
+    /// alphabet) 64-byte Ed25519 secret key — the expanded form pasetors
+    /// expects, seed ‖ public key, exactly what [`Self::to_config`] emits —
+    /// and the base64 32-byte public key.
     ///
     /// The pair is proven consistent at construction by signing and verifying
     /// a probe token, so a mismatched configuration fails at boot, not at the

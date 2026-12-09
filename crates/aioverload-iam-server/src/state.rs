@@ -73,9 +73,10 @@ pub struct TokenConfig {
     /// How long an issued token lives, in seconds (minutes, not hours).
     #[serde(default = "default_token_ttl")]
     pub ttl_seconds: u64,
-    /// Base64 (standard) 32-byte Ed25519 seed of the signing key, for a
-    /// stable authority across restarts; a fresh ephemeral key is generated
-    /// when unset (tokens die with the process).
+    /// Base64 (standard) 64-byte Ed25519 secret key — the expanded form
+    /// pasetors expects (seed ‖ public key), as `TokenAuthority::to_config`
+    /// emits — for a stable authority across restarts; a fresh ephemeral key
+    /// is generated when unset (tokens die with the process).
     pub signing_key: Option<String>,
     /// Base64 32-byte public key matching `signing_key`.
     pub signing_public_key: Option<String>,
