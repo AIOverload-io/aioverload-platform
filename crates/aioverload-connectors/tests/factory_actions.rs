@@ -1393,7 +1393,16 @@ async fn publish_edge_cases() -> TestResult {
         "the commit parents the pinned base, never the moved branch"
     );
 
-    // the empty change-set is honest: zero file changes, one PR
+    // the empty change-set is honest: zero file changes, one PR — and NOT
+    // ONE git/trees call (the real API rejects an empty tree; the publish
+    // reuses the base tree without a vendor call)
+    let calls_before = wired
+        .sim
+        .state
+        .git_calls
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .len();
     let empty_key = upload_change_set(&wired.objects, &[], &[]).await?;
     let view = run_execution(
         &admin,
@@ -1427,6 +1436,22 @@ async fn publish_edge_cases() -> TestResult {
     assert_eq!(
         head_commit.tree_sha, base_commit.tree_sha,
         "an empty change-set commits the base tree unchanged"
+    );
+    let calls_after: Vec<String> = wired
+        .sim
+        .state
+        .git_calls
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    assert_eq!(
+        calls_after[calls_before..]
+            .iter()
+            .filter(|call| call.contains("/git/trees"))
+            .count(),
+        0,
+        "the empty publish never calls git/trees: {:?}",
+        &calls_after[calls_before..]
     );
     wired.teardown().await;
     Ok(())
