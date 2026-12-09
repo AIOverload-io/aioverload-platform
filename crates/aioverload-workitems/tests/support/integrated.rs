@@ -1709,9 +1709,17 @@ async fn boot_factory_objects(
     })
 }
 
-/// Locates the github-connector binary, building it once when missing (the
-/// workitems test build does not produce it; the committed sqlx cache makes
-/// the build offline-capable).
+/// Locates the github-connector binary, ALWAYS building it first: the
+/// workitems test build does not produce it, and a file on disk is not a
+/// freshness check — a stale pre-fix binary once spawned against the live
+/// GitHub because only the library had been rebuilt. Cargo always
+/// checks/rebuilds the standalone connector, so a stale binary is never
+/// spawned; the committed sqlx cache keeps the build offline-capable.
+/// shortcut: the build relinks when switching between the test dependency
+/// graph and the standalone bin (~60–70 s measured on this Windows host
+/// across cargo test invocations; later spawns within one invocation are
+/// cheap no-ops) — upgrade to a dedicated CARGO_TARGET_DIR only if
+/// profiling justifies the extra disk.
 fn connector_binary() -> TestResult<std::path::PathBuf> {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let name = if cfg!(windows) {
@@ -1723,9 +1731,6 @@ fn connector_binary() -> TestResult<std::path::PathBuf> {
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|_| root.join("target"));
     let path = target.join("debug").join(name);
-    if path.exists() {
-        return Ok(path);
-    }
     let status = std::process::Command::new(env!("CARGO"))
         .args([
             "build",
@@ -1902,15 +1907,15 @@ impl FactoryConnector {
         Ok(connector)
     }
 
-    /// Polls the health probe until the connector answers.
+    /// Polls the health probe until the connector answers. One client for
+    /// every probe — a fresh client per attempt measurably multiplied the
+    /// wait.
     async fn wait_healthy(&self) -> TestResult<()> {
+        let http = reqwest::Client::new();
         let mut attempt = 0;
         loop {
             attempt += 1;
-            if let Ok(response) = reqwest::Client::new()
-                .get(format!("{}/healthz", self.base))
-                .send()
-                .await
+            if let Ok(response) = http.get(format!("{}/healthz", self.base)).send().await
                 && response.status().is_success()
             {
                 return Ok(());
