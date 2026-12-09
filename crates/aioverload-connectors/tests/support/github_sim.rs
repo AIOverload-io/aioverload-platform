@@ -1074,6 +1074,15 @@ async fn create_tree(
     let Some(entries) = body["tree"].as_array() else {
         return (StatusCode::UNPROCESSABLE_ENTITY, "a tree is required").into_response();
     };
+    if entries.is_empty() {
+        // the real API rejects an empty tree — the sim mirrors it, so an
+        // empty POST can never hide here what GitHub would refuse
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the tree must not be empty",
+        )
+            .into_response();
+    }
     for entry in entries {
         let Some(path) = entry["path"].as_str() else {
             return (

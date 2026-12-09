@@ -537,7 +537,10 @@ impl GithubClient {
     /// Creates one tree over the base tree
     /// (`POST /repos/{repository}/git/trees`): changed and added files as
     /// inline-content entries, deletions as `sha: null` entries — one call,
-    /// no per-file blob calls (ADR-0026 §3).
+    /// no per-file blob calls (ADR-0026 §3). An EMPTY change-set makes no
+    /// vendor call at all: the real API rejects an empty `tree` array with
+    /// a 422, and the base tree already is the answer — the deterministic
+    /// commit that follows parents the identical content.
     pub async fn create_tree(
         &self,
         installation_id: u64,
@@ -545,6 +548,9 @@ impl GithubClient {
         base_tree: &str,
         changes: &[TreeChange],
     ) -> Result<String, GithubCallError> {
+        if changes.is_empty() {
+            return Ok(base_tree.to_string());
+        }
         let entries: Vec<serde_json::Value> = changes
             .iter()
             .map(|change| match change {
