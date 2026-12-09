@@ -59,11 +59,20 @@ if [ "$code" = "401" ]; then pass "a garbage token -> 401"; else bad "a garbage 
 # a file so a rotated local admin keeps working (default `admin`).
 ADMIN_PASSWORD=$(cat /secrets/bootstrap/admin-password)
 ADMIN_USERNAME=$(cat /secrets/bootstrap/admin-username 2>/dev/null || echo admin)
-ADMIN_TOKEN=$(curl -s -X POST "http://iam:8080/v0/tokens/exchange" \
+ADMIN_EXCHANGE=$(curl -s -X POST "http://iam:8080/v0/tokens/exchange" \
     -H 'content-type: application/json' \
-    -d "{\"username\":\"$ADMIN_USERNAME\",\"password\":\"$ADMIN_PASSWORD\"}" \
-    | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+    -d "{\"username\":\"$ADMIN_USERNAME\",\"password\":\"$ADMIN_PASSWORD\"}")
+ADMIN_TOKEN=$(echo "$ADMIN_EXCHANGE" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+ADMIN_ID=$(echo "$ADMIN_EXCHANGE" | sed -n 's/.*"principal_id":"\([^"]*\)".*/\1/p')
 if [ -n "$ADMIN_TOKEN" ]; then pass "the admin exchange"; else bad "the admin exchange returned no token"; fi
+
+# 2b. the day-one admin holds the delegation scopes (the bootstrap's
+# admin_scopes grant): iam's strict-subset rule refuses a delegation from a
+# principal holding no scopes, so without this grant the human's
+# assign-to-agent journey cannot start (M1-live).
+ADMIN_DETAIL=$(aioverload-iam-cli --server-url http://iam:8080 --token "$ADMIN_TOKEN" principals-get "$ADMIN_ID")
+if echo "$ADMIN_DETAIL" | grep -q '"events.agent"'; then pass "the admin holds events.agent (the delegation scopes grant)"; else bad "the admin misses the events.agent scope"; fi
+if echo "$ADMIN_DETAIL" | grep -q '"events.run"'; then pass "the admin holds events.run (the delegation scopes grant)"; else bad "the admin misses the events.run scope"; fi
 
 # 3. the two committed definitions are published.
 DEFS=$(curl -s -H "Authorization: Bearer $ADMIN_TOKEN" "http://workflows:8903/v0/definitions")

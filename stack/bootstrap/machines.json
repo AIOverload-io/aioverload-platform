@@ -1,4 +1,5 @@
 {
+  "admin_scopes": ["events.agent", "events.run"],
   "machines": [
     {
       "name": "workitems-service",

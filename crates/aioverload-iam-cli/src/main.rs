@@ -729,6 +729,12 @@ fn token_keygen(out: &std::path::Path, force: bool) -> SharedResult<()> {
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MachinesFile {
+    /// The scopes granted to the day-one admin so it can delegate to
+    /// agents (the factory journey): iam's strict-subset rule refuses a
+    /// delegation from a principal holding no scopes, and the admin
+    /// bootstrap grants the role alone.
+    #[serde(default)]
+    admin_scopes: Vec<String>,
     /// The machine principals the stack needs.
     machines: Vec<MachineSpec>,
 }
@@ -1112,6 +1118,33 @@ async fn bootstrap_identities(
             created,
             env_file,
         });
+    }
+    // The day-one admin's delegation scopes: the admin bootstrap grants the
+    // org-admin role alone, and iam's strict-subset rule refuses a
+    // delegation from a principal holding no scopes — without this grant
+    // the human's assign-to-agent journey (the factory path) cannot start.
+    // Idempotent like the machine grants (`ON CONFLICT DO NOTHING`).
+    if !machines.admin_scopes.is_empty() {
+        let admin_id = principals
+            .iter()
+            .find(|principal| {
+                principal["name"].as_str() == Some(admin_username)
+                    && principal["kind"].as_str() == Some("human")
+            })
+            .and_then(|principal| principal["id"].as_str())
+            .ok_or_else(|| {
+                format!("the admin principal `{admin_username}` is not in the principals list")
+            })?
+            .parse::<Uuid>()
+            .map_err(|e| format!("the admin principal `{admin_username}` has a bad id: {e}"))?;
+        call(
+            &client,
+            iam_url,
+            reqwest::Method::POST,
+            &format!("/v0/principals/{admin_id}/scopes"),
+            Some(json!({ "grant": machines.admin_scopes, "revoke": [] })),
+        )
+        .await?;
     }
     // The artifacts bucket: SeaweedFS answers the plain S3 PUT; an existing
     // bucket (409) is the idempotent case.
@@ -1674,6 +1707,8 @@ mod tests {
         refused_keys: Vec<String>,
         /// The ids revoked through POST /v0/api-keys/{id}/revoke.
         revoked_ids: Vec<String>,
+        /// The scope grants, as (principal_id, granted scopes).
+        scope_grants: Vec<(String, Vec<String>)>,
         /// The published definitions.
         definitions: Vec<Value>,
         /// POST /v0/principals calls.
@@ -1683,6 +1718,10 @@ mod tests {
         /// PUT /<bucket> calls.
         bucket_puts: usize,
     }
+
+    /// The admin human's id in the bootstrap stub (the principals list
+    /// carries it beside the machines, like the real iam).
+    const STUB_ADMIN_ID: &str = "0192c0de-0000-7000-8000-00000000adad";
 
     /// Serves the bootstrap stub on an ephemeral port.
     async fn serve_bootstrap_stub(
@@ -1728,12 +1767,13 @@ mod tests {
             State(stub): State<std::sync::Arc<std::sync::Mutex<BootstrapStub>>>,
         ) -> axum::Json<Value> {
             let stub = stub.lock().expect("the stub mutex");
-            axum::Json(json!(
-                stub.principals
-                    .iter()
-                    .map(|(id, name)| json!({ "id": id, "kind": "machine", "name": name, "disabled": false }))
-                    .collect::<Vec<_>>()
-            ))
+            let mut list = vec![
+                json!({ "id": STUB_ADMIN_ID, "kind": "human", "name": "admin", "disabled": false }),
+            ];
+            list.extend(stub.principals.iter().map(|(id, name)| {
+                json!({ "id": id, "kind": "machine", "name": name, "disabled": false })
+            }));
+            axum::Json(json!(list))
         }
 
         async fn create_principal(
@@ -1754,6 +1794,27 @@ mod tests {
             State(_stub): State<std::sync::Arc<std::sync::Mutex<BootstrapStub>>>,
             axum::Json(_body): axum::Json<Value>,
         ) -> axum::Json<Value> {
+            axum::Json(json!({ "ok": true }))
+        }
+
+        async fn grant_scopes(
+            State(stub): State<std::sync::Arc<std::sync::Mutex<BootstrapStub>>>,
+            Path(id): Path<String>,
+            axum::Json(body): axum::Json<Value>,
+        ) -> axum::Json<Value> {
+            let granted: Vec<String> = body["grant"]
+                .as_array()
+                .map(|scopes| {
+                    scopes
+                        .iter()
+                        .filter_map(|scope| scope.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            stub.lock()
+                .expect("the stub mutex")
+                .scope_grants
+                .push((id, granted));
             axum::Json(json!({ "ok": true }))
         }
 
@@ -1852,7 +1913,7 @@ mod tests {
                 get(list_principals).post(create_principal),
             )
             .route("/v0/principals/{id}/roles", post(grant))
-            .route("/v0/principals/{id}/scopes", post(grant))
+            .route("/v0/principals/{id}/scopes", post(grant_scopes))
             .route("/v0/api-keys", post(create_key))
             .route("/v0/api-keys/{id}/revoke", post(revoke_key))
             .route("/artifacts", axum::routing::put(create_bucket))
@@ -1877,6 +1938,7 @@ mod tests {
         std::fs::write(
             dir.join("machines.json"),
             serde_json::to_string(&json!({
+                "admin_scopes": ["events.agent", "events.run"],
                 "machines": [
                     { "name": "workitems-service", "scopes": ["events.sandbox"], "roles": ["delegation-reader"], "tokens": ["WORKITEMS_IAM__SERVICE_TOKEN"] },
                     { "name": "github-connector", "scopes": ["events.sandbox"], "roles": [], "tokens": ["GITHUB_CONNECTOR_IAM__SERVICE_TOKEN"], "file": "github-connector-service.token.env" },
@@ -1925,6 +1987,16 @@ mod tests {
             assert_eq!(stub.principal_creates, 3);
             assert_eq!(stub.key_creates, 3);
             assert_eq!(stub.bucket_puts, 1);
+            // the day-one admin's delegation scopes are granted (the
+            // factory journey's strict-subset precondition)
+            assert!(
+                stub.scope_grants.contains(&(
+                    STUB_ADMIN_ID.to_string(),
+                    vec!["events.agent".to_string(), "events.run".to_string()]
+                )),
+                "the admin delegation scopes are granted: {:?}",
+                stub.scope_grants
+            );
         }
         let workitems_env = std::fs::read_to_string(env_dir.join("workitems-service.token.env"))?;
         assert!(workitems_env.contains("WORKITEMS_IAM__SERVICE_TOKEN=v4.public.token-for-ak-1"));
@@ -1960,6 +2032,14 @@ mod tests {
             assert_eq!(stub.principal_creates, 3, "no duplicate principal");
             assert_eq!(stub.key_creates, 3, "no duplicate API key");
             assert_eq!(stub.bucket_puts, 2, "the bucket PUT is idempotent");
+            assert_eq!(
+                stub.scope_grants
+                    .iter()
+                    .filter(|(id, _)| id == STUB_ADMIN_ID)
+                    .count(),
+                2,
+                "the admin scope grant re-runs idempotently"
+            );
         }
 
         // A revoked key is replaced, never duplicated: the env file gains
