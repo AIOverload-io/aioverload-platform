@@ -2,11 +2,11 @@
 //! `crates/aioverload-connectors/README.md`): opt-in live scenarios against
 //! the REAL GitHub and a REAL Kimi (OpenAI-compatible) model endpoint, over
 //! the real factory stack of `support/integrated.rs` — the happy-path
-//! Story → PR run (runbook §3) and the review-feedback second attempt
-//! (runbook §5). Everything else — Postgres, NATS, iam, workflows,
-//! launcher, sandbox, harness, workitems, the REAL github-connector binary
-//! and the SeaweedFS hand-off — is the identical stack the simulated
-//! factory suite drives.
+//! Story → PR run (runbook §3), the review-feedback second attempt
+//! (runbook §5) and the in-flight cancel (runbook §7). Everything else —
+//! Postgres, NATS, iam, workflows, launcher, sandbox, harness, workitems,
+//! the REAL github-connector binary and the SeaweedFS hand-off — is the
+//! identical stack the simulated factory suite drives.
 //!
 //! Hard rules:
 //!
@@ -118,6 +118,27 @@ async fn gh_api(path: &str) -> TestResult<Value> {
     Ok(serde_json::from_str(&gh(&["api", path]).await?)?)
 }
 
+/// One `gh api` read that expects absence: `None` on a 404, the parsed
+/// body otherwise (any other failure is an error).
+async fn gh_api_absent(path: &str) -> TestResult<Option<Value>> {
+    let output = tokio::process::Command::new("gh")
+        .args(["api", path])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| {
+            format!("the gh CLI is not runnable ({e}) — install it and `gh auth login`")
+        })?;
+    if output.status.success() {
+        return Ok(Some(serde_json::from_slice(&output.stdout)?));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("HTTP 404") {
+        return Ok(None);
+    }
+    Err(format!("`gh api {path}` failed: {stderr}").into())
+}
+
 // ---------------------------------------------------------------------------
 // The live-only helpers (auth-refreshing waits — the run outlives iam's
 // token TTL — and the audit read).
@@ -220,6 +241,155 @@ async fn audit_allows(
             return Err(format!("no allow audit entries for `{action}`").into());
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Polls the launcher store until the EXACT run records its environment —
+/// the run is then provably live (the environment exists before the model
+/// turn completes). Returns the environment's exact engine names.
+async fn wait_run_env_live(
+    factory: &integrated::FactoryStack,
+    run_id: Uuid,
+) -> TestResult<integrated::EnvNames> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let run = factory.stack.launcher_store.run(run_id).await?;
+        if let Some(run) = run
+            && let Some(env_id) = run.env_id
+        {
+            return Ok(integrated::EnvNames::of(run_id, env_id));
+        }
+        if attempt > 1500 {
+            return Err(format!("the run {run_id} never recorded its environment").into());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Polls the authoritative workflows execution read until the status
+/// matches. A DIFFERENT terminal status fails immediately — for the cancel
+/// scenario that is the proof the in-flight window was missed.
+async fn wait_execution_status(wire: &LiveWire, execution_id: Uuid, want: &str) -> TestResult<()> {
+    let admin = wire.workflows_admin();
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let (status, body) = admin.get(&format!("/v0/executions/{execution_id}")).await?;
+        let current = body["status"].as_str().unwrap_or_default();
+        if status.is_success() && current == want {
+            return Ok(());
+        }
+        if status.is_success()
+            && matches!(
+                current,
+                "completed" | "failed" | "rejected" | "timed_out" | "cancelled"
+            )
+        {
+            return Err(format!(
+                "the execution reached `{current}` instead of `{want}` — the cancel missed the in-flight window"
+            )
+            .into());
+        }
+        if attempt > 150 {
+            return Err(format!("the execution never reached `{want}`: {body}").into());
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// Polls the launcher store until the run reaches `stopped` (the cancelled
+/// run's terminal word). A `succeeded`/`failed` run fails immediately —
+/// the cancel missed the in-flight window.
+async fn wait_run_stopped(factory: &integrated::FactoryStack, run_id: Uuid) -> TestResult<()> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let run = factory.stack.launcher_store.run(run_id).await?;
+        match run.as_ref().map(|run| &run.status) {
+            Some(aioverload_launcher::state::RunStatus::Stopped) => return Ok(()),
+            Some(aioverload_launcher::state::RunStatus::Succeeded)
+            | Some(aioverload_launcher::state::RunStatus::Failed) => {
+                return Err(format!(
+                    "the run ended {:?} — the cancel missed the in-flight window",
+                    run.map(|r| r.status)
+                )
+                .into());
+            }
+            _ => {}
+        }
+        if attempt > 450 {
+            return Err(format!("the run never stopped: {:?}", run.map(|r| r.status)).into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Waits until every named environment resource is gone from the engine,
+/// then proves it strictly (all four exact names answer 404).
+async fn wait_envs_gone_live(
+    factory: &integrated::FactoryStack,
+    envs: &[integrated::EnvNames],
+) -> TestResult<()> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let mut gone = true;
+        for env in envs {
+            if factory
+                .stack
+                .docker
+                .inspect_container(&env.container, None)
+                .await
+                .is_ok()
+                || factory
+                    .stack
+                    .docker
+                    .inspect_network(&env.network, None)
+                    .await
+                    .is_ok()
+                || factory
+                    .stack
+                    .docker
+                    .inspect_volume(&env.volume)
+                    .await
+                    .is_ok()
+            {
+                gone = false;
+            }
+        }
+        if gone {
+            break;
+        }
+        if attempt > 300 {
+            return Err("the run environment was never destroyed".into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    integrated::assert_envs_gone(&factory.stack.docker, envs).await;
+    Ok(())
+}
+
+/// Polls the workitems database until the cancel chain marks the story
+/// settled (`cancel_settled_at`).
+async fn wait_cancel_settled(factory: &integrated::FactoryStack, story_id: &str) -> TestResult<()> {
+    let story_uuid: Uuid = story_id.parse()?;
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let settled: (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM work_items WHERE id = $1 AND cancel_settled_at IS NOT NULL",
+        )
+        .bind(story_uuid)
+        .fetch_one(&factory.stack.workitems_pool)
+        .await?;
+        if settled.0 == 1 {
+            return Ok(());
+        }
+        if attempt > 150 {
+            return Err("the cancel chain never settled".into());
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
 }
 
@@ -834,11 +1004,10 @@ async fn attest_done(
     Ok(())
 }
 
-/// The loop hygiene of runbook §9 shared by the live scenarios: the loop's
-/// allows are readable in iam's trail, the launcher's change-set artifact
-/// exists (the connector read it from the hand-off), and no secret leaked
-/// into any reachable corpus.
-async fn assert_loop_hygiene(wire: &LiveWire, reporter_id: Uuid) -> TestResult<()> {
+/// The audit and secret hygiene of runbook §9 shared by every live
+/// scenario: the loop's allows are readable in iam's trail, and no secret
+/// leaked into any reachable corpus.
+async fn assert_loop_audit_and_secrets(wire: &LiveWire, reporter_id: Uuid) -> TestResult<()> {
     let decides = audit_allows(&wire.factory, "workitems.items.decide", Some(reporter_id)).await?;
     assert!(
         !decides.is_empty(),
@@ -849,12 +1018,21 @@ async fn assert_loop_hygiene(wire: &LiveWire, reporter_id: Uuid) -> TestResult<(
         !invokes.is_empty(),
         "the workflow action invokes are audited"
     );
+    assert_no_secret_leaks(&wire.factory, &wire.service, &wire.live).await?;
+    Ok(())
+}
+
+/// The loop hygiene of runbook §9 for the scenarios that publish: the
+/// audit and secret hygiene, plus the launcher's change-set artifact (the
+/// connector read it from the hand-off). A cancelled run owes no
+/// change-set, so the cancel scenario calls the audit/secret half only.
+async fn assert_loop_hygiene(wire: &LiveWire, reporter_id: Uuid) -> TestResult<()> {
+    assert_loop_audit_and_secrets(wire, reporter_id).await?;
     let change_sets = integrated::keys_under(&wire.factory, "launcher/runs").await?;
     assert!(
         change_sets.iter().any(|key| key.contains("change-set")),
         "the change-set artifact is stored: {change_sets:?}"
     );
-    assert_no_secret_leaks(&wire.factory, &wire.service, &wire.live).await?;
     Ok(())
 }
 
@@ -1148,6 +1326,138 @@ async fn live_review_feedback_second_attempt() -> TestResult {
     eprintln!("base sha: {}", wire.base_sha);
     eprintln!("merged pull request: #{} {second_url}", second.number);
     eprintln!("merge commit: {merge_sha}");
+
+    // no run environment survives
+    wire.factory.teardown_asserting_no_envs().await?;
+    Ok(())
+}
+
+/// The live in-flight cancel (runbook §7): a story approved into
+/// implementation is cancelled the moment its EXACT implement run records
+/// its environment — the run is provably live, its model turn still open
+/// (the environment exists before the model answers) — so the cancel chain
+/// is exercised for real: the story commits `cancelled`, the authoritative
+/// execution ends `cancelled`, the launcher run stops, the exact
+/// environment disappears, NO branch and NO PR ever appear for the
+/// deterministic publish branch, and the chain settles
+/// (`cancel_settled_at`) without ever resurrecting the story. A run that
+/// reached the publish first fails the stopped/no-branch/no-PR assertions
+/// — the scenario never silently accepts the orphan race.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live smoke against the real GitHub App and the real Kimi model — run explicitly with the AIOVERLOAD_LIVE_* env and KIMI_API_KEY set (see crates/aioverload-connectors/README.md, the live smoke runbook)"]
+async fn live_cancel_mid_implementation() -> TestResult {
+    let _serial = LIVE_LOCK.lock().await;
+    let wire = wire_live().await?;
+
+    let smoke_line = format!("AiOverload factory smoke: {}", Uuid::now_v7().simple());
+    let story = live_story(
+        &wire,
+        "Factory smoke: cancel me mid-run",
+        &format!(
+            "Create the file SMOKE.md at the workspace root (or update it, if it already exists) so that it contains exactly this one line:\n\n{smoke_line}\n\nDo not create, modify or delete any other file."
+        ),
+    )
+    .await?;
+    let story_id = story.story_id.clone();
+    assign_and_propose(&wire, &story).await?;
+
+    // approve → the implementation starts; the cancel token is minted
+    // BEFORE the wait so the cancel fires the moment the run is live
+    let execution_id = approve_implementation(&wire, &story_id).await?;
+    let run_id = integrated::implement_run_id(execution_id);
+    let publish_seid = integrated::publish_seid(execution_id);
+    let branch = format!("aioverload/change-{publish_seid}");
+    let cancel_token = exchange(&wire.factory.stack.iam_base).await?;
+
+    // the EXACT implement run's environment is recorded — the run is live,
+    // its model turn still open
+    let env = wait_run_env_live(&wire.factory, run_id).await?;
+
+    // cancel immediately: the story commits `cancelled`
+    let (status, body) = Api::new(&wire.service.base, &cancel_token)
+        .post(
+            &format!("/v0/items/{story_id}/transition"),
+            &json!({ "to": "cancelled" }),
+        )
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(
+        body["status"], "cancelled",
+        "the story committed the cancel"
+    );
+
+    // the authoritative execution ends `cancelled`, the run stops, the
+    // exact environment disappears (each wait fails fast if the run
+    // finished first — the missed window is a failure, never the orphan
+    // race)
+    wait_execution_status(&wire, execution_id, "cancelled").await?;
+    wait_run_stopped(&wire.factory, run_id).await?;
+    wait_envs_gone_live(&wire.factory, std::slice::from_ref(&env)).await?;
+
+    // no publish ever ran: no change branch, no PR
+    let owner = integrated::LIVE_REPOSITORY
+        .split('/')
+        .next()
+        .expect("the owner");
+    let reference = gh_api_absent(&format!(
+        "repos/{}/git/ref/heads/{branch}",
+        integrated::LIVE_REPOSITORY
+    ))
+    .await?;
+    assert!(
+        reference.is_none(),
+        "no change branch for a cancelled implementation: {reference:?}"
+    );
+    let prs = gh_api(&format!(
+        "repos/{}/pulls?state=all&head={owner}:{branch}",
+        integrated::LIVE_REPOSITORY
+    ))
+    .await?;
+    assert_eq!(
+        prs.as_array().expect("the PR list").len(),
+        0,
+        "no PR for a cancelled implementation"
+    );
+
+    // the chain settles (`cancel_settled_at`); after a few reconciler
+    // sweeps (the interval is 2 s) the story must still be cancelled, with
+    // exactly one settle row and no failure row
+    wait_cancel_settled(&wire.factory, &story_id).await?;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (_, detail) = story.reporter.get(&format!("/v0/items/{story_id}")).await?;
+    assert_eq!(detail["item"]["status"], "cancelled", "never resurrected");
+    let activity = detail["activity"].as_array().expect("activity");
+    assert!(
+        !activity.iter().any(|row| row["kind"] == "cancel_failed"),
+        "the cancel chain answered Ok: {activity:?}"
+    );
+    assert_eq!(
+        activity
+            .iter()
+            .filter(|row| row["kind"] == "cancel_settled")
+            .count(),
+        1,
+        "the chain settled exactly once: {activity:?}"
+    );
+
+    // the cancel is audited; a cancelled run owes no change-set artifact,
+    // so the publishing scenarios' artifact assertion does not apply here
+    assert_loop_audit_and_secrets(&wire, story.reporter_id).await?;
+    let transitions = audit_allows(
+        &wire.factory,
+        "workitems.items.transition",
+        Some(story.reporter_id),
+    )
+    .await?;
+    assert!(!transitions.is_empty(), "the cancel transition is audited");
+
+    // the evidence — non-secret only (nothing was published; the cancelled
+    // story is the whole trace)
+    eprintln!("=== live cancel smoke evidence ===");
+    eprintln!("story: {story_id}");
+    eprintln!("execution: {execution_id} (cancelled)");
+    eprintln!("implement run: {run_id} (stopped)");
+    eprintln!("branch never published: {branch}");
 
     // no run environment survives
     wire.factory.teardown_asserting_no_envs().await?;
