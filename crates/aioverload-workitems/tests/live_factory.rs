@@ -1,25 +1,30 @@
 //! The live factory smoke (ADR-0026 §9 — the runbook in
-//! `crates/aioverload-connectors/README.md`): ONE opt-in happy-path
-//! Story → PR run against the REAL GitHub and a REAL Kimi
-//! (OpenAI-compatible) model endpoint, over the real factory stack of
-//! `support/integrated.rs`. Everything else — Postgres, NATS, iam,
-//! workflows, launcher, sandbox, harness, workitems, the REAL
-//! github-connector binary and the SeaweedFS hand-off — is the identical
-//! stack the simulated factory suite drives.
+//! `crates/aioverload-connectors/README.md`): opt-in live scenarios against
+//! the REAL GitHub and a REAL Kimi (OpenAI-compatible) model endpoint, over
+//! the real factory stack of `support/integrated.rs` — the happy-path
+//! Story → PR run (runbook §3) and the review-feedback second attempt
+//! (runbook §5). Everything else — Postgres, NATS, iam, workflows,
+//! launcher, sandbox, harness, workitems, the REAL github-connector binary
+//! and the SeaweedFS hand-off — is the identical stack the simulated
+//! factory suite drives.
 //!
 //! Hard rules:
 //!
-//! - the live test is `#[ignore]`d: it runs only when invoked explicitly,
-//!   with the `AIOVERLOAD_LIVE_*` environment and `KIMI_API_KEY` present;
-//! - it touches ONLY the allowlisted repository `AIOverload-io/factory-smoke`:
+//! - the live tests are `#[ignore]`d: they run only when invoked
+//!   explicitly, with the `AIOVERLOAD_LIVE_*` environment and
+//!   `KIMI_API_KEY` present;
+//! - they touch ONLY the allowlisted repository `AIOverload-io/factory-smoke`:
 //!   the guard refuses anything else before any boot, and the preflight
 //!   re-proves the target through the GitHub API;
+//! - the scenarios serialize on an in-process lock — they share the one
+//!   repository, and a concurrent merge would move `main` under the other
+//!   scenario's pinned-base assertions;
 //! - no secret is ever printed: the Kimi key, the App PEM, the webhook
 //!   secret and the GitHub tokens are read from the environment, used, and
 //!   hunted in every reachable corpus — failure messages name the corpus
 //!   and the secret KIND, never the value.
 //!
-//! Run it — the required environment (the `AIOVERLOAD_LIVE_*` variables
+//! Run them — the required environment (the `AIOVERLOAD_LIVE_*` variables
 //! and `KIMI_API_KEY`) is defined by `LiveFactoryEnv::from_env` in
 //! `support/integrated.rs` and validated before any boot:
 //!
@@ -40,10 +45,18 @@ const REFINEMENT_DEFINITION: &str = include_str!("../contracts/workflows/story-r
 /// The story-implementation definition the decide starts.
 const IMPL_DEFINITION: &str = include_str!("../contracts/workflows/story-implementation.json");
 
-/// The reporter's credentials (a throwaway principal of the test iam).
+/// The reporter's credentials (a throwaway principal of the test iam — each
+/// scenario boots its own stack, so the name never collides).
 const REPORTER_NAME: &str = "reporter-live";
 /// The reporter's password.
 const REPORTER_PASSWORD: &str = "reporter-live-password";
+/// The acceptance criteria of every smoke story.
+const SMOKE_ACCEPTANCE: &str = "SMOKE.md exists at the workspace root and holds exactly the requested line; no other file was created, modified or deleted.";
+
+/// Serializes the live scenarios: they share the one allowlisted
+/// repository, and a concurrent merge would move `main` under the other
+/// scenario's pinned-base assertions.
+static LIVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The hard guard is exact: only `AIOverload-io/factory-smoke` passes; every
 /// look-alike is refused before anything boots. This test needs no
@@ -413,17 +426,37 @@ async fn assert_no_secret_leaks(
     Ok(())
 }
 
-/// The live happy path (runbook §3, HTTP face): create project / repo
-/// registration / epic / story → assign → the real model's proposal →
-/// approve → the real snapshot + seeded run → the real model edits the
-/// workspace and writes the change-set → the real connector publishes the
-/// PR → `pr_review`. Then the REAL-GitHub verification (exactly one PR on
-/// the deterministic branch, base `main`, the effect marker, the commit
-/// parenting the pinned base SHA, the diff exactly the requested tiny
-/// change), the merge of ONLY that PR, and the human attestation to `done`.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "live smoke against the real GitHub App and the real Kimi model — run explicitly with the AIOVERLOAD_LIVE_* env and KIMI_API_KEY set (see crates/aioverload-connectors/README.md, the live smoke runbook)"]
-async fn live_story_to_pull_request() -> TestResult {
+// ---------------------------------------------------------------------------
+// The shared scenario steps — the wiring, the story fixture and the
+// verification every live scenario drives.
+// ---------------------------------------------------------------------------
+
+/// The wired live stack: the real factory stack (the live GitHub API, the
+/// real model endpoint), the workflows and workitems services with both
+/// definitions published, and the preflight's pinned base SHA.
+struct LiveWire {
+    /// The live coordinates (the secret scan reads them).
+    live: integrated::LiveFactoryEnv,
+    /// The pinned base SHA (main's head at the preflight).
+    base_sha: String,
+    /// The real factory stack.
+    factory: integrated::FactoryStack,
+    /// The workflows service.
+    workflows: WorkflowsService,
+    /// The workitems service.
+    service: WorkitemsProc,
+}
+
+impl LiveWire {
+    /// The workflows admin face (the stalled-run diagnostics).
+    fn workflows_admin(&self) -> Api {
+        Api::new(&self.workflows.base, &self.factory.stack.admin.token)
+    }
+}
+
+/// The environment guard, the preflight, the real stack and the service
+/// wiring — everything a live scenario needs before driving a story.
+async fn wire_live() -> TestResult<LiveWire> {
     // the environment and the hard guard — before ANY boot
     let live = integrated::LiveFactoryEnv::from_env()?;
     let base_sha = preflight().await?;
@@ -474,15 +507,39 @@ async fn live_story_to_pull_request() -> TestResult {
         &workitems_token,
     )
     .await?;
+    Ok(LiveWire {
+        live,
+        base_sha,
+        factory,
+        workflows,
+        service,
+    })
+}
 
-    // the story: a deterministic, tiny, non-empty change (the run-unique
-    // line keeps the diff non-empty even after a previous merged smoke)
-    let smoke_line = format!("AiOverload factory smoke: {}", Uuid::now_v7().simple());
-    let (reporter_token, reporter_id) = factory
+/// A live story fixture: the reporter and their project (the smoke catalog
+/// key registered), one epic, the story and the delegated agent.
+struct LiveStory {
+    /// The reporter's client (the reads).
+    reporter: Api,
+    /// The reporter's principal id (the audit read).
+    reporter_id: Uuid,
+    /// The story id.
+    story_id: String,
+    /// The delegated agent's id.
+    agent_id: Uuid,
+    /// The delegation id.
+    delegation_id: Uuid,
+}
+
+/// Creates the reporter, their project with the smoke repository
+/// registered, one epic, the story and the delegated agent.
+async fn live_story(wire: &LiveWire, title: &str, description: &str) -> TestResult<LiveStory> {
+    let (reporter_token, reporter_id) = wire
+        .factory
         .stack
         .create_human(REPORTER_NAME, REPORTER_PASSWORD)
         .await?;
-    let reporter = Api::new(&service.base, &reporter_token);
+    let reporter = Api::new(&wire.service.base, &reporter_token);
     let (status, project) = reporter
         .post("/v0/projects", &json!({ "name": "Factory smoke" }))
         .await?;
@@ -505,35 +562,45 @@ async fn live_story_to_pull_request() -> TestResult {
         &reporter,
         &project_id,
         &epic_id,
-        "Factory smoke: write SMOKE.md",
-        &format!(
-            "Create the file SMOKE.md at the workspace root (or update it, if it already exists) so that it contains exactly this one line:\n\n{smoke_line}\n\nDo not create, modify or delete any other file."
-        ),
-        "SMOKE.md exists at the workspace root and holds exactly the requested line; no other file was created, modified or deleted.",
+        title,
+        description,
+        SMOKE_ACCEPTANCE,
         integrated::LIVE_CATALOG_KEY,
     )
     .await?;
     let story_id = story["id"].as_str().expect("an id").to_string();
-    let (_agent_token, agent_id, delegation_id) = factory
+    let (_agent_token, agent_id, delegation_id) = wire
+        .factory
         .stack
         .create_agent_with_delegation("implementer-live", &reporter_token, &["events.agent"])
         .await?;
+    Ok(LiveStory {
+        reporter,
+        reporter_id,
+        story_id,
+        agent_id,
+        delegation_id,
+    })
+}
 
-    // assign → the real model's analysis lands a proposal (its text is
-    // free-form — only its presence is asserted, never scripted content)
-    let (status, body) = reporter
+/// Assigns the story to the agent and waits for the real model's analysis:
+/// exactly one proposal with a non-empty body (its text is free-form —
+/// only its presence is asserted, never scripted content).
+async fn assign_and_propose(wire: &LiveWire, story: &LiveStory) -> TestResult<()> {
+    let (status, body) = story
+        .reporter
         .post(
-            &format!("/v0/items/{story_id}/assign"),
-            &json!({ "assignee_id": agent_id, "delegation_id": delegation_id }),
+            &format!("/v0/items/{}/assign", story.story_id),
+            &json!({ "assignee_id": story.agent_id, "delegation_id": story.delegation_id }),
         )
         .await?;
     if !status.is_success() {
         return Err(format!("the assignment failed: {status} {body}").into());
     }
     let (in_review, _) = wait_item_live(
-        &factory.stack.iam_base,
-        &service.base,
-        &story_id,
+        &wire.factory.stack.iam_base,
+        &wire.service.base,
+        &story.story_id,
         "in_review",
         &["ready", "cancelled"],
         Duration::from_secs(15 * 60),
@@ -547,11 +614,14 @@ async fn live_story_to_pull_request() -> TestResult {
             .is_some_and(|body| !body.trim().is_empty()),
         "a non-empty proposal body"
     );
+    Ok(())
+}
 
-    // approve → the implementation starts (snapshot → real model edits →
-    // the connector publishes)
-    let fresh = exchange(&factory.stack.iam_base).await?;
-    let (status, body) = Api::new(&service.base, &fresh)
+/// Approves the story over HTTP and returns the implementation execution
+/// id the decide started.
+async fn approve_implementation(wire: &LiveWire, story_id: &str) -> TestResult<Uuid> {
+    let fresh = exchange(&wire.factory.stack.iam_base).await?;
+    let (status, body) = Api::new(&wire.service.base, &fresh)
         .post(
             &format!("/v0/items/{story_id}/decide"),
             &json!({ "approved": true }),
@@ -559,18 +629,32 @@ async fn live_story_to_pull_request() -> TestResult {
         .await?;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
     assert_eq!(body["status"], "implementing");
-    let execution_id: Uuid = body["implementation_execution_id"]
+    Ok(body["implementation_execution_id"]
         .as_str()
         .expect("the execution id")
-        .parse()?;
-    let run_id = integrated::implement_run_id(execution_id);
-    let publish_seid = integrated::publish_seid(execution_id);
-    let branch = format!("aioverload/change-{publish_seid}");
+        .parse()?)
+}
 
+/// Waits for `pr_review` (dumping the diagnostic state on a stall) and
+/// asserts the attempt shape: the provider reference, exactly
+/// `expected_attempts` attempt rows, and the LAST attempt carrying the
+/// pinned base, this execution's deterministic branch and its run id.
+/// Returns the detail and a fresh reporter token.
+async fn wait_pr_review(
+    wire: &LiveWire,
+    story_id: &str,
+    execution_id: Uuid,
+    expected_attempts: usize,
+) -> TestResult<(Value, String)> {
+    let run_id = integrated::implement_run_id(execution_id);
+    let branch = format!(
+        "aioverload/change-{}",
+        integrated::publish_seid(execution_id)
+    );
     let (pr_review, fresh) = match wait_item_live(
-        &factory.stack.iam_base,
-        &service.base,
-        &story_id,
+        &wire.factory.stack.iam_base,
+        &wire.service.base,
+        story_id,
         "pr_review",
         &["in_review", "cancelled"],
         Duration::from_secs(60 * 60),
@@ -579,41 +663,49 @@ async fn live_story_to_pull_request() -> TestResult {
     {
         Ok(done) => done,
         Err(error) => {
-            dump_live_state(&factory, &workflows_admin, execution_id).await;
+            dump_live_state(&wire.factory, &wire.workflows_admin(), execution_id).await;
             return Err(error);
         }
     };
     assert_eq!(pr_review["item"]["current_pr"]["provider"], "github");
-    let pr_ref = pr_review["item"]["current_pr"]["ref"]
-        .as_str()
-        .expect("the PR ref")
-        .to_string();
-    let pr_url = pr_review["item"]["current_pr"]["url"]
-        .as_str()
-        .expect("the PR url")
-        .to_string();
     let attempts = pr_review["attempts"].as_array().expect("attempts");
-    assert_eq!(attempts.len(), 1, "exactly one attempt");
+    assert_eq!(attempts.len(), expected_attempts, "the attempt rows");
+    let attempt = &attempts[expected_attempts - 1];
     assert_eq!(
-        attempts[0]["base_sha"], base_sha,
+        attempt["base_sha"], wire.base_sha,
         "the snapshot pinned the preflight main"
     );
-    assert_eq!(attempts[0]["branch"], branch, "the deterministic branch");
-    assert_eq!(attempts[0]["run_id"], run_id.to_string());
-    assert_eq!(
-        integrated::activity_kinds(&pr_review),
-        vec![
-            "created",
-            "assigned",
-            "proposal_recorded",
-            "decided",
-            "implementation_recorded"
-        ],
-        "the activity at pr_review"
-    );
+    assert_eq!(attempt["branch"], branch, "the deterministic branch");
+    assert_eq!(attempt["run_id"], run_id.to_string());
+    Ok((pr_review, fresh))
+}
 
-    // the REAL-GitHub verification (runbook §9): exactly one open PR on the
-    // deterministic branch, base main, the effect marker in the body
+/// One published PR verified on the REAL GitHub.
+struct VerifiedPr {
+    /// The PR number.
+    number: u64,
+    /// The verified head commit SHA (the merge precondition and the
+    /// untouched-comparison anchor).
+    head_sha: String,
+    /// The PR body (the untouched-comparison anchor).
+    body: String,
+}
+
+/// The REAL-GitHub verification of one published PR (runbook §9): exactly
+/// one open PR on the deterministic branch, base `main`, the effect marker
+/// in the body, the head commit parenting the pinned base SHA, and the diff
+/// EXACTLY the requested one-line SMOKE.md change — anything else the
+/// model touched fails the run here, before any merge.
+async fn verify_pr_on_github(
+    branch: &str,
+    pr_ref: &str,
+    pr_url: &str,
+    publish_seid: Uuid,
+    base_sha: &str,
+    smoke_line: &str,
+) -> TestResult<VerifiedPr> {
+    // exactly one open PR on the deterministic branch, base main, the
+    // effect marker in the body
     let owner = integrated::LIVE_REPOSITORY
         .split('/')
         .next()
@@ -632,11 +724,11 @@ async fn live_story_to_pull_request() -> TestResult {
         "the item's PR is the branch's PR"
     );
     assert_eq!(prs[0]["base"]["ref"], "main");
-    assert_eq!(prs[0]["head"]["ref"], branch.as_str());
+    assert_eq!(prs[0]["head"]["ref"], branch);
     assert_eq!(prs[0]["html_url"].as_str().unwrap_or_default(), pr_url);
-    let pr_body = prs[0]["body"].as_str().unwrap_or_default();
+    let body = prs[0]["body"].as_str().unwrap_or_default().to_string();
     assert!(
-        pr_body.contains(&format!("<!-- aioverload:effect:{publish_seid} -->")),
+        body.contains(&format!("<!-- aioverload:effect:{publish_seid} -->")),
         "the effect marker rides the PR body"
     );
 
@@ -662,8 +754,7 @@ async fn live_story_to_pull_request() -> TestResult {
         "the commit parents the pinned base SHA"
     );
 
-    // the diff is EXACTLY the requested tiny change — verified before any
-    // merge; anything else the model touched fails the run here
+    // the diff is EXACTLY the requested tiny change
     let files = gh_api(&format!(
         "repos/{}/pulls/{number}/files",
         integrated::LIVE_REPOSITORY
@@ -696,11 +787,17 @@ async fn live_story_to_pull_request() -> TestResult {
         smoke_line,
         "SMOKE.md holds exactly the requested line"
     );
+    Ok(VerifiedPr {
+        number,
+        head_sha,
+        body,
+    })
+}
 
-    // merge ONLY this PR, then the human attestation closes the story
-    // (runbook §3 step 6). `sha` is GitHub's optimistic-concurrency
-    // precondition: the merge refuses if the head moved since the
-    // verification above.
+/// Merges exactly this PR — `sha` is GitHub's optimistic-concurrency
+/// precondition: the merge refuses if the head moved since the
+/// verification — and returns the merge commit SHA.
+async fn merge_pr(number: u64, head_sha: &str) -> TestResult<String> {
     let merged = gh(&[
         "api",
         "-X",
@@ -712,11 +809,21 @@ async fn live_story_to_pull_request() -> TestResult {
     .await?;
     let merged: Value = serde_json::from_str(&merged)?;
     assert_eq!(merged["merged"], true, "the PR merged: {merged}");
-    let merge_sha = merged["sha"].as_str().unwrap_or_default().to_string();
-    let (status, body) = Api::new(&service.base, &fresh)
+    Ok(merged["sha"].as_str().unwrap_or_default().to_string())
+}
+
+/// The human attestation (runbook §3 step 6): approve at `pr_review` →
+/// `done`.
+async fn attest_done(
+    wire: &LiveWire,
+    story_id: &str,
+    token: &str,
+    comment: String,
+) -> TestResult<()> {
+    let (status, body) = Api::new(&wire.service.base, token)
         .post(
             &format!("/v0/items/{story_id}/decide"),
-            &json!({ "approved": true, "comment": format!("merged on GitHub: {pr_url}") }),
+            &json!({ "approved": true, "comment": comment }),
         )
         .await?;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
@@ -724,29 +831,115 @@ async fn live_story_to_pull_request() -> TestResult {
         body["status"], "done",
         "the human attestation closes the story"
     );
+    Ok(())
+}
 
-    // the loop's allows are readable in iam's trail (runbook §9)
-    let decides = audit_allows(&factory, "workitems.items.decide", Some(reporter_id)).await?;
+/// The loop hygiene of runbook §9 shared by the live scenarios: the loop's
+/// allows are readable in iam's trail, the launcher's change-set artifact
+/// exists (the connector read it from the hand-off), and no secret leaked
+/// into any reachable corpus.
+async fn assert_loop_hygiene(wire: &LiveWire, reporter_id: Uuid) -> TestResult<()> {
+    let decides = audit_allows(&wire.factory, "workitems.items.decide", Some(reporter_id)).await?;
     assert!(
         !decides.is_empty(),
         "the reporter's decide allow is audited"
     );
-    let invokes = audit_allows(&factory, "workflows.action.invoke", None).await?;
+    let invokes = audit_allows(&wire.factory, "workflows.action.invoke", None).await?;
     assert!(
         !invokes.is_empty(),
         "the workflow action invokes are audited"
     );
-
-    // the launcher's change-set artifact exists (the connector read it from
-    // the hand-off)
-    let change_sets = integrated::keys_under(&factory, "launcher/runs").await?;
+    let change_sets = integrated::keys_under(&wire.factory, "launcher/runs").await?;
     assert!(
         change_sets.iter().any(|key| key.contains("change-set")),
         "the change-set artifact is stored: {change_sets:?}"
     );
+    assert_no_secret_leaks(&wire.factory, &wire.service, &wire.live).await?;
+    Ok(())
+}
 
-    // the secret hygiene of the whole run
-    assert_no_secret_leaks(&factory, &service, &live).await?;
+/// The live happy path (runbook §3, HTTP face): create project / repo
+/// registration / epic / story → assign → the real model's proposal →
+/// approve → the real snapshot + seeded run → the real model edits the
+/// workspace and writes the change-set → the real connector publishes the
+/// PR → `pr_review`. Then the REAL-GitHub verification (exactly one PR on
+/// the deterministic branch, base `main`, the effect marker, the commit
+/// parenting the pinned base SHA, the diff exactly the requested tiny
+/// change), the merge of ONLY that PR, and the human attestation to `done`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live smoke against the real GitHub App and the real Kimi model — run explicitly with the AIOVERLOAD_LIVE_* env and KIMI_API_KEY set (see crates/aioverload-connectors/README.md, the live smoke runbook)"]
+async fn live_story_to_pull_request() -> TestResult {
+    let _serial = LIVE_LOCK.lock().await;
+    let wire = wire_live().await?;
+
+    // the story: a deterministic, tiny, non-empty change (the run-unique
+    // line keeps the diff non-empty even after a previous merged smoke)
+    let smoke_line = format!("AiOverload factory smoke: {}", Uuid::now_v7().simple());
+    let story = live_story(
+        &wire,
+        "Factory smoke: write SMOKE.md",
+        &format!(
+            "Create the file SMOKE.md at the workspace root (or update it, if it already exists) so that it contains exactly this one line:\n\n{smoke_line}\n\nDo not create, modify or delete any other file."
+        ),
+    )
+    .await?;
+    let story_id = story.story_id.clone();
+
+    // assign → the real model's analysis lands a proposal
+    assign_and_propose(&wire, &story).await?;
+
+    // approve → the implementation starts (snapshot → real model edits →
+    // the connector publishes)
+    let execution_id = approve_implementation(&wire, &story_id).await?;
+    let run_id = integrated::implement_run_id(execution_id);
+    let publish_seid = integrated::publish_seid(execution_id);
+    let branch = format!("aioverload/change-{publish_seid}");
+
+    let (pr_review, fresh) = wait_pr_review(&wire, &story_id, execution_id, 1).await?;
+    assert_eq!(
+        integrated::activity_kinds(&pr_review),
+        vec![
+            "created",
+            "assigned",
+            "proposal_recorded",
+            "decided",
+            "implementation_recorded"
+        ],
+        "the activity at pr_review"
+    );
+    let pr_ref = pr_review["item"]["current_pr"]["ref"]
+        .as_str()
+        .expect("the PR ref")
+        .to_string();
+    let pr_url = pr_review["item"]["current_pr"]["url"]
+        .as_str()
+        .expect("the PR url")
+        .to_string();
+
+    // the REAL-GitHub verification (runbook §9)
+    let verified = verify_pr_on_github(
+        &branch,
+        &pr_ref,
+        &pr_url,
+        publish_seid,
+        &wire.base_sha,
+        &smoke_line,
+    )
+    .await?;
+
+    // merge ONLY this PR, then the human attestation closes the story
+    // (runbook §3 step 6)
+    let merge_sha = merge_pr(verified.number, &verified.head_sha).await?;
+    attest_done(
+        &wire,
+        &story_id,
+        &fresh,
+        format!("merged on GitHub: {pr_url}"),
+    )
+    .await?;
+
+    // the loop hygiene of runbook §9
+    assert_loop_hygiene(&wire, story.reporter_id).await?;
 
     // the evidence — non-secret only (the merged PR stays on the
     // repository as the run's artifact; nothing on GitHub is deleted)
@@ -755,12 +948,208 @@ async fn live_story_to_pull_request() -> TestResult {
     eprintln!("execution: {execution_id}");
     eprintln!("implement run: {run_id}");
     eprintln!("branch: {branch}");
-    eprintln!("base sha: {base_sha}");
-    eprintln!("pull request: #{number} {pr_url}");
+    eprintln!("base sha: {}", wire.base_sha);
+    eprintln!("pull request: #{} {pr_url}", verified.number);
     eprintln!("merge commit: {merge_sha}");
 
     // no run environment survives (the launcher's finalize destroyed it;
     // the Drop guard proves nothing remains)
-    factory.teardown_asserting_no_envs().await?;
+    wire.factory.teardown_asserting_no_envs().await?;
+    Ok(())
+}
+
+/// The live review-feedback loop (runbook §5): a story driven to
+/// `pr_review`, an empty/whitespace reject refused (the house 422) without
+/// starting anything, then a reject WITH a concrete comment requesting new
+/// content — a SECOND implementation starts (seq 2, a new execution, a new
+/// deterministic branch), exactly one NEW PR appears, the first PR stays
+/// open and byte-untouched, the second PR passes the full verification,
+/// ONLY the second is merged, and the human attestation closes the story.
+/// The first PR stays open on the repository as the run's evidence.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live smoke against the real GitHub App and the real Kimi model — run explicitly with the AIOVERLOAD_LIVE_* env and KIMI_API_KEY set (see crates/aioverload-connectors/README.md, the live smoke runbook)"]
+async fn live_review_feedback_second_attempt() -> TestResult {
+    let _serial = LIVE_LOCK.lock().await;
+    let wire = wire_live().await?;
+
+    // the first attempt's story; the feedback will request the second,
+    // run-unique line
+    let first_line = format!(
+        "AiOverload factory smoke: {} (first attempt)",
+        Uuid::now_v7().simple()
+    );
+    let second_line = format!(
+        "AiOverload factory smoke: {} (second attempt)",
+        Uuid::now_v7().simple()
+    );
+    let story = live_story(
+        &wire,
+        "Factory smoke: revise SMOKE.md",
+        &format!(
+            "Create the file SMOKE.md at the workspace root (or update it, if it already exists) so that it contains exactly this one line:\n\n{first_line}\n\nDo not create, modify or delete any other file."
+        ),
+    )
+    .await?;
+    let story_id = story.story_id.clone();
+    assign_and_propose(&wire, &story).await?;
+
+    // the first implementation lands its PR, fully verified
+    let first_execution = approve_implementation(&wire, &story_id).await?;
+    let first_publish_seid = integrated::publish_seid(first_execution);
+    let first_branch = format!("aioverload/change-{first_publish_seid}");
+    let (first_review, _) = wait_pr_review(&wire, &story_id, first_execution, 1).await?;
+    let first_ref = first_review["item"]["current_pr"]["ref"]
+        .as_str()
+        .expect("the PR ref")
+        .to_string();
+    let first_url = first_review["item"]["current_pr"]["url"]
+        .as_str()
+        .expect("the PR url")
+        .to_string();
+    let first = verify_pr_on_github(
+        &first_branch,
+        &first_ref,
+        &first_url,
+        first_publish_seid,
+        &wire.base_sha,
+        &first_line,
+    )
+    .await?;
+
+    // an empty or whitespace-only reject is the house 422 (HTTP 400) and
+    // starts nothing
+    for comment in ["", "   "] {
+        let fresh = exchange(&wire.factory.stack.iam_base).await?;
+        let (status, body) = Api::new(&wire.service.base, &fresh)
+            .post(
+                &format!("/v0/items/{story_id}/decide"),
+                &json!({ "approved": false, "comment": comment }),
+            )
+            .await?;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST,
+            "an empty/whitespace reject is a 422: {body}"
+        );
+    }
+    let (_, detail) = story.reporter.get(&format!("/v0/items/{story_id}")).await?;
+    assert_eq!(detail["item"]["status"], "pr_review", "nothing committed");
+    assert_eq!(detail["item"]["implementation_seq"], 1, "no new execution");
+    assert_eq!(
+        detail["attempts"].as_array().expect("attempts").len(),
+        1,
+        "no new attempt"
+    );
+
+    // reject with the concrete feedback → a SECOND attempt starts
+    let feedback = format!(
+        "The SMOKE.md content is wrong. Update SMOKE.md to contain exactly this one line instead:\n\n{second_line}\n\nDo not create, modify or delete any other file."
+    );
+    let fresh = exchange(&wire.factory.stack.iam_base).await?;
+    let (status, body) = Api::new(&wire.service.base, &fresh)
+        .post(
+            &format!("/v0/items/{story_id}/decide"),
+            &json!({ "approved": false, "comment": feedback }),
+        )
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "implementing");
+    assert_eq!(body["implementation_seq"], 2, "a new seq");
+    let second_execution: Uuid = body["implementation_execution_id"]
+        .as_str()
+        .expect("the execution id")
+        .parse()?;
+    assert_ne!(first_execution, second_execution, "a new execution id");
+    let second_run_id = integrated::implement_run_id(second_execution);
+    let second_publish_seid = integrated::publish_seid(second_execution);
+    let second_branch = format!("aioverload/change-{second_publish_seid}");
+
+    // the second implementation lands a SECOND PR on the NEW branch
+    let (second_review, fresh) = wait_pr_review(&wire, &story_id, second_execution, 2).await?;
+    assert_eq!(
+        second_review["item"]["implementation_seq"], 2,
+        "the detail carries the new seq"
+    );
+    let attempts = second_review["attempts"].as_array().expect("attempts");
+    assert_eq!(
+        attempts[1]["input"]["review_feedback"], feedback,
+        "the comment is the new attempt's feedback"
+    );
+    assert_eq!(
+        attempts[0]["branch"], first_branch,
+        "the first attempt's row is untouched"
+    );
+    assert_ne!(first_branch, second_branch, "a new deterministic branch");
+    let second_ref = second_review["item"]["current_pr"]["ref"]
+        .as_str()
+        .expect("the PR ref")
+        .to_string();
+    let second_url = second_review["item"]["current_pr"]["url"]
+        .as_str()
+        .expect("the PR url")
+        .to_string();
+
+    // the FIRST PR is untouched: still open, same head, same body
+    let first_now = gh_api(&format!(
+        "repos/{}/pulls/{}",
+        integrated::LIVE_REPOSITORY,
+        first.number
+    ))
+    .await?;
+    assert_eq!(first_now["state"], "open", "the first PR stays open");
+    assert_eq!(
+        first_now["head"]["sha"], first.head_sha,
+        "the first PR's head is unchanged"
+    );
+    assert_eq!(
+        first_now["body"].as_str().unwrap_or_default(),
+        first.body,
+        "the first PR's body is unchanged"
+    );
+
+    // the SECOND PR passes the full verification (exactly one open PR on
+    // the new branch, base, parent, marker, exact diff)
+    assert_ne!(first.number.to_string(), second_ref, "a NEW PR");
+    let second = verify_pr_on_github(
+        &second_branch,
+        &second_ref,
+        &second_url,
+        second_publish_seid,
+        &wire.base_sha,
+        &second_line,
+    )
+    .await?;
+
+    // merge ONLY the second PR; the first stays open as the evidence
+    let merge_sha = merge_pr(second.number, &second.head_sha).await?;
+    attest_done(
+        &wire,
+        &story_id,
+        &fresh,
+        format!("merged on GitHub: {second_url}"),
+    )
+    .await?;
+
+    // the loop hygiene of runbook §9
+    assert_loop_hygiene(&wire, story.reporter_id).await?;
+
+    // the evidence — non-secret only (both PRs stay on the repository:
+    // the second merged, the first open and untouched)
+    eprintln!("=== live review-feedback smoke evidence ===");
+    eprintln!("story: {story_id}");
+    eprintln!("first execution: {first_execution}");
+    eprintln!(
+        "first pull request (left open): #{} {first_url}",
+        first.number
+    );
+    eprintln!("second execution: {second_execution}");
+    eprintln!("second implement run: {second_run_id}");
+    eprintln!("second branch: {second_branch}");
+    eprintln!("base sha: {}", wire.base_sha);
+    eprintln!("merged pull request: #{} {second_url}", second.number);
+    eprintln!("merge commit: {merge_sha}");
+
+    // no run environment survives
+    wire.factory.teardown_asserting_no_envs().await?;
     Ok(())
 }
