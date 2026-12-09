@@ -5,3 +5,7 @@
 .git
 target
 **/target
+# stack/secrets/ holds local credentials (database/NATS passwords, the
+# token signing key, the GitHub App key, the bootstrap state): it must
+# never enter the build context, a layer or the cache.
+stack/secrets/
