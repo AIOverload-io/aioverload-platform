@@ -147,8 +147,10 @@ pub struct IamConfig {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GithubConfig {
-    /// The App's client id — the `iss` of the App JWT.
-    #[serde(default)]
+    /// The App's client id — the `iss` of the App JWT. The env layer parses
+    /// a bare number as an integer, so this accepts a string or a number
+    /// and stringifies.
+    #[serde(default, deserialize_with = "string_or_number")]
     pub app_id: String,
     /// The configured installation ids, comma-separated (the code is
     /// installation-keyed; a richer multi-installation surface is a later
@@ -784,6 +786,29 @@ mod tests {
         assert!(!debug.contains("s3-secret-value"), "{debug}");
         // a configured store builds its client at boot
         config.objects.validate()?;
+        Ok(())
+    }
+
+    /// The App identity loads through the env layer exactly as a real
+    /// deployment sets it: a bare numeric App id or installation id arrives
+    /// as an integer (the env layer infers types) and must stringify — the
+    /// first live smoke run failed on a numeric App id before
+    /// `string_or_number` covered `app_id`.
+    #[test]
+    fn the_app_identity_loads_numeric_env_values() -> SharedResult<()> {
+        let config = aioverload_shared::config::load_with_env::<GithubConnectorConfig, _, _, _>(
+            aioverload_shared::config::ConfigRequest {
+                file: None,
+                env_prefix: "GITHUB_CONNECTOR_",
+                overrides: &[],
+            },
+            [
+                ("GITHUB_CONNECTOR_GITHUB__APP_ID", "1234567"),
+                ("GITHUB_CONNECTOR_GITHUB__INSTALLATIONS", "7654321"),
+            ],
+        )?;
+        assert_eq!(config.github.app_id, "1234567");
+        assert_eq!(config.github.installations, "7654321");
         Ok(())
     }
 
