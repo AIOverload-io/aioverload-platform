@@ -1,6 +1,6 @@
 //! The M3 live stack acceptance (ADR-0032 §8): the scoped recipe of the
 //! standalone Compose stack, driven through its API gateway — never an
-//! in-process stack. Four `#[ignore]`d live scenarios, serialized on one
+//! in-process stack. Five `#[ignore]`d live scenarios, serialized on one
 //! in-process lock (they share the one allowlisted repository, and a
 //! concurrent merge would move `main` under another scenario's pinned-base
 //! assertions):
@@ -20,7 +20,19 @@
 //!    no PR, the chain settled exactly once, never resurrected;
 //! 4. `live_stack_empty_change_set` — the intentional no-op: a REAL PR
 //!    whose head tree equals the base tree (a visible zero-file diff),
-//!    `main` untouched, only that PR merged.
+//!    `main` untouched, only that PR merged;
+//! 5. `live_stack_external_issue_import` — the ADR-0035/ADR-0036 R3 proof:
+//!    a REAL GitHub issue on the allowlisted repository travels the real
+//!    App webhook delivery through the operator's tunnel to the gateway,
+//!    the connector's import family upserts it (one deterministic import
+//!    Epic + ready Story, the machine reporter, the external reference),
+//!    and a disposable NON-ADMIN project member drives it through the
+//!    existing guarded APIs — read via the members arm, assign with their
+//!    OWN delegation, approve, follow the runs/artifacts/output as the
+//!    persisted initiator — to exactly one real Kimi PR, manually merged,
+//!    the story done; a real external edit then moves only the imported
+//!    fields (no internal reset, the issue stays OPEN), the outsider is
+//!    denied and audited, and the disposable principals are disabled.
 //!
 //! Hard rules (the same discipline as the in-process live smoke):
 //!
@@ -112,6 +124,14 @@ fn workspace_root() -> std::path::PathBuf {
 /// published elsewhere (never required to leave the loopback locally).
 fn gateway_base() -> String {
     std::env::var("AIOVERLOAD_STACK_GATEWAY").unwrap_or_else(|_| GATEWAY_DEFAULT.to_string())
+}
+
+/// The compose project of the stack under test: `COMPOSE_PROJECT_NAME`
+/// overrides the committed top-level `name:` (an isolated acceptance stack
+/// — the default stays exactly `aioverload-stack`). The service-log scan
+/// derives its container-name prefix from it.
+fn stack_project() -> String {
+    std::env::var("COMPOSE_PROJECT_NAME").unwrap_or_else(|_| "aioverload-stack".to_string())
 }
 
 /// Reads one secret file, trimmed; the error names the path, never content.
@@ -241,7 +261,10 @@ async fn exchange(base: &str, username: &str, password: &str) -> TestResult<(Str
     ))
 }
 
-/// The authenticated admin face over the gateway.
+/// The authenticated human face over the gateway (the admin, or a
+/// disposable scenario principal — the import scenario's member logs in
+/// through the same shape); an expired token is re-exchanged once per
+/// call (the local TTL is 12h — a belt, not a brace).
 struct Admin {
     /// The gateway base URL.
     base: String,
@@ -1055,7 +1078,7 @@ async fn assert_service_logs_clean(
                 .all(true)
                 .filters(&std::collections::HashMap::from([(
                     "name".to_string(),
-                    vec!["aioverload-stack-".to_string()],
+                    vec![format!("{}-", stack_project())],
                 )]))
                 .build(),
         ))
@@ -2262,6 +2285,692 @@ async fn live_stack_empty_change_set() -> TestResult {
     eprintln!("base tree (unchanged): {base_tree}");
     eprintln!("pull request: #{} {pr_url}", verified.number);
     eprintln!("merge commit: {merge_sha}");
+
+    ctx.guard.disarm();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 5 — the ADR-0035/ADR-0036 external issue import (R3).
+// ---------------------------------------------------------------------------
+
+/// Creates one delegation through the given human face and returns the
+/// agent and delegation ids (the human's OWN delegation — the import
+/// scenario's member assigns with it, never with a third party's).
+async fn create_delegation(client: &Admin, agent_name: &str) -> TestResult<(Uuid, Uuid)> {
+    let (status, delegation) = client
+        .post(
+            "/v0/delegations",
+            &json!({
+                "agent_name": agent_name,
+                "scopes": ["events.agent"],
+                "ttl_seconds": 3600,
+            }),
+        )
+        .await?;
+    if !status.is_success() {
+        return Err(format!("the delegation failed: {status} {delegation}").into());
+    }
+    Ok((
+        delegation["agent_id"]
+            .as_str()
+            .expect("an agent id")
+            .parse()?,
+        delegation["delegation_id"]
+            .as_str()
+            .expect("a delegation id")
+            .parse()?,
+    ))
+}
+
+/// The one active project registering the live catalog key (ADR-0035 §4 —
+/// the import's own resolution rule): reuses the single existing
+/// registration (a re-run on the same stack converges instead of
+/// duplicating), creates the project and registers the key when none
+/// exists, and refuses loudly on any other shape — the scenario never
+/// creates the ambiguity the import refuses, and it never deletes,
+/// archives or restores anything.
+async fn import_project(admin: &Admin) -> TestResult<String> {
+    let (status, projects) = admin.get("/v0/projects").await?;
+    if !status.is_success() {
+        return Err(format!("the project list failed: {status} {projects}").into());
+    }
+    let mut registering = Vec::new();
+    for project in projects.as_array().cloned().unwrap_or_default() {
+        let id = project["id"].as_str().expect("an id").to_string();
+        let (status, detail) = admin.get(&format!("/v0/projects/{id}")).await?;
+        if !status.is_success() {
+            return Err(format!("the project read failed: {status} {detail}").into());
+        }
+        let registered = detail["repositories"].as_array().is_some_and(|repos| {
+            repos
+                .iter()
+                .any(|repo| repo["key"] == integrated::LIVE_CATALOG_KEY)
+        });
+        if registered {
+            let status = project["status"].as_str().unwrap_or_default().to_string();
+            registering.push((id, status));
+        }
+    }
+    match registering.as_slice() {
+        [] => {
+            let (status, project) = admin
+                .post("/v0/projects", &json!({ "name": "Factory import smoke" }))
+                .await?;
+            if !status.is_success() {
+                return Err(format!("the project create failed: {status} {project}").into());
+            }
+            let project_id = project["id"].as_str().expect("an id").to_string();
+            let (status, body) = admin
+                .post(
+                    &format!("/v0/projects/{project_id}/repositories"),
+                    &json!({ "key": integrated::LIVE_CATALOG_KEY, "provider": "github" }),
+                )
+                .await?;
+            if !status.is_success() {
+                return Err(format!("the repository registration failed: {status} {body}").into());
+            }
+            Ok(project_id)
+        }
+        [(id, status)] if status == "active" => Ok(id.clone()),
+        rows => Err(format!(
+            "the live import needs exactly one active project registering the `{}` key (ADR-0035 §4) — found {} {rows:?}; clean the registrations up explicitly, the scenario never deletes anything",
+            integrated::LIVE_CATALOG_KEY,
+            rows.len()
+        )
+        .into()),
+    }
+}
+
+/// Polls the item detail through the given face until the import lands
+/// (the read answers 200) — before it exists the read is a denial or a
+/// 404, both tolerated. The timeout names the operational suspicion (the
+/// App webhook, the tunnel), never a secret.
+async fn wait_imported_item(member: &Admin, story_id: &str, budget: Duration) -> TestResult<Value> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        let (status, body) = member.get(&format!("/v0/items/{story_id}")).await?;
+        if status.is_success() {
+            return Ok(body);
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(format!(
+                "the imported item never appeared through the gateway (last read {status}): is the GitHub App webhook active and pointing at the live tunnel URL? A manual redelivery of the issue's `opened` delivery re-drives the import safely (the upsert is idempotent by the deterministic id)"
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+/// Polls the item detail until its title matches (a fresher external edit
+/// applied). No fallback status is watched: an external edit never moves
+/// the internal status, so there is nothing to bail on.
+async fn wait_item_title(
+    member: &Admin,
+    story_id: &str,
+    want: &str,
+    budget: Duration,
+) -> TestResult<Value> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        let (status, body) = member.get(&format!("/v0/items/{story_id}")).await?;
+        if status.is_success() && body["item"]["title"].as_str() == Some(want) {
+            return Ok(body);
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(format!("the item title never became `{want}`: {body}").into());
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+/// The ADR-0035 §8 live proof, end to end on the real stack: a REAL GitHub
+/// issue on the allowlisted repository travels the real App webhook
+/// delivery — through the operator's tunnel to the gateway's forwardAuth,
+/// the connector's import family, the durable JetStream accept and the
+/// guarded workitems upsert — and lands as ONE deterministic import Epic +
+/// ready Story with the machine reporter and the external reference
+/// matching the issue's id/number/url. A disposable NON-ADMIN project
+/// member then drives the existing guarded APIs (never the in-process
+/// stack, never a hand-signed delivery): the project list and item detail
+/// through the members arm, the assignment with their OWN delegation, the
+/// refinement execution/run followed as the persisted initiator
+/// (ADR-0035 §5), the human approval, the implementation run with its
+/// artifacts and output, exactly ONE real Kimi PR verified on the real
+/// GitHub (head/base/parent/diff/marker), the manual merge of ONLY that PR
+/// and the human attestation to `done`. A real external edit after a safe
+/// timestamp margin then moves ONLY the imported fields — the internal
+/// state never resets — and the issue stays OPEN (no auto-close), with no
+/// second PR and no platform merge. The outsider is denied on every face
+/// and the denials are audited; the disposable principals are disabled
+/// afterwards (the established portal-tester practice — never deleted),
+/// and nothing on GitHub is ever deleted: the issue, the merged PR and its
+/// branch stay as the run's evidence.
+///
+/// Prerequisites beyond the other scenarios': the GitHub App's webhook is
+/// ACTIVE and points at a live tunnel to this stack's gateway (the
+/// orchestrator's activation step — without it the import wait times out
+/// naming exactly that), and the stack's connector catalog carries the
+/// allowlisted repository with `import_issues = true` (the committed
+/// config).
+///
+/// Remains for the operator UI (never faked here): the Portal's RENDERING
+/// of the external reference in the browser — the data assertions below
+/// cover the guarded API the Portal reads, and the client-side view logic
+/// is unit-tested in `aioverload-portal/tests-js`; the visual check stays
+/// a manual recipe.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live smoke against the real Compose stack, the real GitHub App webhook and the real Kimi model — boot the stack (stack/up.sh), restore the secrets, activate the App webhook at the live tunnel URL, then run explicitly (see stack/README.md, \"The live stack smoke\")"]
+async fn live_stack_external_issue_import() -> TestResult {
+    let _serial = LIVE_LOCK.lock().await;
+    let ctx = LiveCtx::open().await?;
+    let admin = &ctx.admin;
+
+    // ---- the setup, BEFORE any GitHub effect: the project + repository
+    // key (exactly one active — the import resolves through it), the
+    // disposable non-admin member (a project member) and the outsider
+    let marker = Uuid::now_v7().simple().to_string();
+    let project_id = import_project(admin).await?;
+    let project_uuid: Uuid = project_id.parse()?;
+
+    let member_name = format!("import-member-{marker}");
+    let member_password = format!("import-member-{}-password", Uuid::now_v7().simple());
+    let (status, created) = admin
+        .post(
+            "/v0/principals",
+            &json!({
+                "kind": "human",
+                "name": member_name,
+                "password": member_password,
+                "scopes": ["events.agent", "events.run"],
+            }),
+        )
+        .await?;
+    if !status.is_success() {
+        return Err(format!("the member creation failed: {status} {created}").into());
+    }
+    let member_id: Uuid = created["id"].as_str().expect("an id").parse()?;
+    let (status, body) = admin
+        .post(
+            &format!("/v0/projects/{project_id}/members"),
+            &json!({ "principal_id": member_id }),
+        )
+        .await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::CREATED,
+        "the member joins the project: {body}"
+    );
+
+    let outsider_name = format!("import-outsider-{marker}");
+    let outsider_password = format!("import-outsider-{}-password", Uuid::now_v7().simple());
+    let (status, created) = admin
+        .post(
+            "/v0/principals",
+            &json!({ "kind": "human", "name": outsider_name, "password": outsider_password }),
+        )
+        .await?;
+    if !status.is_success() {
+        return Err(format!("the outsider creation failed: {status} {created}").into());
+    }
+    let outsider_id: Uuid = created["id"].as_str().expect("an id").parse()?;
+
+    // the connector's machine principal — the imported items' reporter
+    let (status, principals) = admin.get("/v0/principals").await?;
+    if !status.is_success() {
+        return Err(format!("the principals list failed: {status} {principals}").into());
+    }
+    let connector_id: Uuid = principals
+        .as_array()
+        .expect("the principals")
+        .iter()
+        .find(|principal| principal["name"] == "github-connector" && principal["kind"] == "machine")
+        .and_then(|principal| principal["id"].as_str())
+        .expect("the github-connector machine principal")
+        .parse()?;
+
+    // ---- the REAL issue on the allowlisted repository (the first GitHub
+    // effect): the body is the tiny SMOKE.md instruction the imported
+    // Story's description carries; the existing `bug` label proves the
+    // labels import as data
+    let smoke_line = format!("AiOverload factory import smoke: {marker}");
+    let title = "Factory import smoke: write SMOKE.md";
+    let issue_body = description_with_line(&smoke_line);
+    let issue_url = gh(&[
+        "issue",
+        "create",
+        "--repo",
+        integrated::LIVE_REPOSITORY,
+        "--title",
+        title,
+        "--body",
+        &issue_body,
+        "--label",
+        "bug",
+    ])
+    .await?;
+    let issue_number: u64 = issue_url
+        .trim()
+        .rsplit('/')
+        .next()
+        .and_then(|tail| tail.parse().ok())
+        .ok_or_else(|| format!("the issue URL did not parse: {issue_url}"))?;
+    let issue = gh_api(&format!(
+        "repos/{}/issues/{issue_number}",
+        integrated::LIVE_REPOSITORY
+    ))
+    .await?;
+    assert_eq!(issue["state"], "open", "the fresh issue is open");
+    let issue_id = issue["id"].as_u64().expect("the numeric issue id");
+    let issue_html_url = issue["html_url"]
+        .as_str()
+        .expect("the issue url")
+        .to_string();
+    let issue_updated = issue["updated_at"]
+        .as_str()
+        .expect("the issue updated_at")
+        .to_string();
+    // the deterministic coordinates the import must land on (the EXACT
+    // derivations the service recomputes)
+    let story_uuid = aioverload_workitems::ids::external_item_id(
+        "github",
+        integrated::LIVE_CATALOG_KEY,
+        &issue_id.to_string(),
+    );
+    let story_id = story_uuid.to_string();
+    let epic_uuid = aioverload_workitems::ids::import_epic_id(
+        project_uuid,
+        "github",
+        integrated::LIVE_CATALOG_KEY,
+    );
+
+    // ---- the import lands through the REAL delivery (the App webhook →
+    // the tunnel → the gateway → the connector → JetStream → workitems);
+    // the member's own read is the proof the members arm sees it
+    let member = Admin::login(&ctx.gateway, &member_name, &member_password).await?;
+    let imported = wait_imported_item(&member, &story_id, Duration::from_secs(10 * 60)).await?;
+    let item = &imported["item"];
+    assert_eq!(item["type_name"], "story");
+    assert_eq!(
+        item["status"], "ready",
+        "the imported Story is ready: {imported}"
+    );
+    assert_eq!(item["parent_id"], epic_uuid.to_string());
+    assert_eq!(item["project_id"], project_id);
+    assert_eq!(item["target_repo"], integrated::LIVE_CATALOG_KEY);
+    assert_eq!(
+        item["reporter_id"],
+        connector_id.to_string(),
+        "the machine reporter — never a payload field"
+    );
+    assert_eq!(item["title"], title);
+    assert!(
+        item["description"]
+            .as_str()
+            .is_some_and(|description| description.contains(&smoke_line)),
+        "the issue body is the Story description: {item}"
+    );
+    assert_eq!(item["acceptance_criteria"], "");
+    let reference = &item["external_ref"];
+    assert_eq!(reference["provider"], "github");
+    assert_eq!(reference["repository_key"], integrated::LIVE_CATALOG_KEY);
+    assert_eq!(reference["external_id"], issue_id.to_string());
+    assert_eq!(reference["external_number"], issue_number.to_string());
+    assert_eq!(reference["url"], issue_html_url);
+    assert_eq!(reference["labels"], json!(["bug"]));
+    assert_eq!(reference["external_updated_at"], issue_updated);
+    assert_eq!(
+        integrated::activity_kinds(&imported),
+        vec!["external_imported"],
+        "one external activity on the fresh Story"
+    );
+
+    // exactly ONE deterministic import Epic, machine-owned, root — and the
+    // member's project list carries it and the Story exactly once each
+    let (status, epic_detail) = member.get(&format!("/v0/items/{epic_uuid}")).await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{epic_detail}");
+    let epic = &epic_detail["item"];
+    assert_eq!(epic["type_name"], "epic");
+    assert_eq!(epic["parent_id"], Value::Null, "the import Epic is root");
+    assert_eq!(
+        epic["title"],
+        format!("External issues (github:{})", integrated::LIVE_CATALOG_KEY)
+    );
+    assert_eq!(epic["reporter_id"], connector_id.to_string());
+    assert_eq!(epic["project_id"], project_id);
+    let (status, items) = member
+        .get(&format!("/v0/projects/{project_id}/items"))
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{items}");
+    let items = items.as_array().expect("the project items");
+    assert_eq!(
+        items
+            .iter()
+            .filter(|row| row["id"] == epic_uuid.to_string())
+            .count(),
+        1,
+        "exactly one import Epic in the project: {items:?}"
+    );
+    let listed_story = items
+        .iter()
+        .find(|row| row["id"] == story_id)
+        .expect("the imported Story in the member's project list");
+    assert_eq!(listed_story["parent_id"], epic_uuid.to_string());
+    assert_eq!(
+        listed_story["external_ref"]["external_id"],
+        issue_id.to_string(),
+        "the list read carries the external reference too"
+    );
+
+    // ---- the member journey: the OWN delegation, the assignment, the
+    // refinement followed as the persisted initiator
+    let (agent_id, delegation_id) =
+        create_delegation(&member, &format!("factory-import-{marker}")).await?;
+    let story = LiveStory {
+        story_id: story_id.clone(),
+        agent_id,
+        delegation_id,
+    };
+    let refinement_run_id = assign_and_propose(&member, &story).await?;
+    ctx.guard.story(&story_id);
+    ctx.guard.run(refinement_run_id);
+    let (status, detail) = member.get(&format!("/v0/items/{story_id}")).await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{detail}");
+    let analysis_execution_id: Uuid = detail["item"]["analysis_execution_id"]
+        .as_str()
+        .expect("the analysis execution id")
+        .parse()?;
+    // the member IS the persisted initiator (ADR-0035 §5): the execution
+    // and the run reads pass the initiator arm, never the admin's
+    let (status, execution) = member
+        .get(&format!("/v0/executions/{analysis_execution_id}"))
+        .await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "the member reads the refinement execution as its initiator: {execution}"
+    );
+    let (status, run) = member
+        .get(&format!("/v0/agents/{refinement_run_id}"))
+        .await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "the member reads the refinement run as its initiator: {run}"
+    );
+
+    // the human approval (the member decides in person — the human-only
+    // predicate), then the implementation run followed live
+    let execution_id = approve_implementation(&member, &story_id).await?;
+    let run_id = integrated::implement_run_id(execution_id);
+    let publish_seid = integrated::publish_seid(execution_id);
+    let branch = format!("aioverload/change-{publish_seid}");
+    ctx.guard.run(run_id);
+    let (env_id, _) = wait_run_env(&member, run_id, Duration::from_secs(10 * 60)).await?;
+    let env = EnvNames::of(run_id, env_id);
+    ctx.guard.env(env.clone());
+    inspect_agent_env(&ctx.docker, &env, &ctx.secrets).await?;
+
+    // exactly ONE real Kimi PR, verified on the real GitHub
+    let pr_review = wait_pr_review(&member, &story_id, execution_id, &ctx.base_sha, 1).await?;
+    assert_eq!(
+        integrated::activity_kinds(&pr_review),
+        vec![
+            "external_imported",
+            "assigned",
+            "proposal_recorded",
+            "decided",
+            "implementation_recorded"
+        ],
+        "the activity at pr_review"
+    );
+    let (pr_ref, pr_url) = pr_coordinates(&pr_review)?;
+    let verified = verify_pr_on_github(
+        &branch,
+        &pr_ref,
+        &pr_url,
+        publish_seid,
+        &ctx.base_sha,
+        &smoke_line,
+    )
+    .await?;
+
+    // the run record, the change-set artifact and the output stream, read
+    // by the member (the initiator arm) through the gateway
+    let (change_set_id, change_set_bytes) =
+        assert_run_change_set(&member, run_id, &["SMOKE.md"]).await?;
+    assert_output_stream(&member, run_id).await?;
+
+    // the manual merge of ONLY that PR (the verified head SHA is the
+    // precondition), then the member's attestation closes the story
+    let merge_sha = merge_pr(verified.number, &verified.head_sha).await?;
+    attest_done(&member, &story_id, format!("merged on GitHub: {pr_url}")).await?;
+
+    // ---- the real external edit, after a safe timestamp margin: the
+    // provider's clock orders the freshness guard (second precision), so
+    // any same-second window is waited out — the whole journey above is
+    // the margin in practice, asserted never assumed
+    let imported_at = chrono::DateTime::parse_from_rfc3339(&issue_updated)?;
+    let elapsed = chrono::Utc::now().signed_duration_since(imported_at);
+    if elapsed < chrono::Duration::seconds(2) {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    let edited_title = format!("{title} (edited)");
+    gh(&[
+        "issue",
+        "edit",
+        &issue_number.to_string(),
+        "--repo",
+        integrated::LIVE_REPOSITORY,
+        "--title",
+        &edited_title,
+    ])
+    .await?;
+    let edited = gh_api(&format!(
+        "repos/{}/issues/{issue_number}",
+        integrated::LIVE_REPOSITORY
+    ))
+    .await?;
+    let edited_updated = edited["updated_at"]
+        .as_str()
+        .expect("the edited updated_at")
+        .to_string();
+    assert!(
+        chrono::DateTime::parse_from_rfc3339(&edited_updated)?
+            > chrono::DateTime::parse_from_rfc3339(&issue_updated)?,
+        "the edit moved the provider timestamp strictly forward (the safe margin)"
+    );
+    let after_edit = wait_item_title(
+        &member,
+        &story_id,
+        &edited_title,
+        Duration::from_secs(5 * 60),
+    )
+    .await?;
+    let edited_item = &after_edit["item"];
+    assert_eq!(
+        edited_item["status"], "done",
+        "an external edit never resets the internal state"
+    );
+    assert_eq!(
+        edited_item["assignee_id"],
+        agent_id.to_string(),
+        "the assignee stands through the external edit"
+    );
+    assert_eq!(edited_item["implementation_seq"], 1, "no new attempt");
+    assert_eq!(
+        after_edit["attempts"].as_array().expect("attempts").len(),
+        1,
+        "the attempt rows stand"
+    );
+    assert_eq!(
+        edited_item["external_ref"]["external_updated_at"], edited_updated,
+        "the fresher external data moved"
+    );
+    assert_eq!(
+        edited_item["external_ref"]["external_number"],
+        issue_number.to_string()
+    );
+    assert_eq!(
+        integrated::activity_kinds(&after_edit),
+        vec![
+            "external_imported",
+            "assigned",
+            "proposal_recorded",
+            "decided",
+            "implementation_recorded",
+            "decided",
+            "external_edited"
+        ],
+        "the external edit appended its activity, nothing else moved"
+    );
+
+    // no auto-merge by the platform, no second PR, no issue auto-close —
+    // after two reconciler sweeps (the stack's interval is 15 s)
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    let owner = integrated::LIVE_REPOSITORY
+        .split('/')
+        .next()
+        .expect("the owner");
+    let prs = gh_api(&format!(
+        "repos/{}/pulls?state=all&head={owner}:{branch}",
+        integrated::LIVE_REPOSITORY
+    ))
+    .await?;
+    let prs = prs.as_array().expect("the PR list");
+    assert_eq!(prs.len(), 1, "no second PR ever appears: {prs:?}");
+    assert_eq!(
+        prs[0]["number"].as_u64().expect("the number"),
+        verified.number
+    );
+    assert!(
+        prs[0]["merged_at"].as_str().is_some(),
+        "the one PR is the merged one — no platform auto-merge, no auto-close of the PR"
+    );
+    let main = gh_api(&format!(
+        "repos/{}/git/ref/heads/main",
+        integrated::LIVE_REPOSITORY
+    ))
+    .await?;
+    assert_eq!(
+        main["object"]["sha"], merge_sha,
+        "nothing but this test's merge moved main"
+    );
+    let issue_now = gh_api(&format!(
+        "repos/{}/issues/{issue_number}",
+        integrated::LIVE_REPOSITORY
+    ))
+    .await?;
+    assert_eq!(
+        issue_now["state"], "open",
+        "the issue stays OPEN after the Story is done — the platform never auto-closes"
+    );
+    let (status, detail) = member.get(&format!("/v0/items/{story_id}")).await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{detail}");
+    assert_eq!(detail["item"]["status"], "done", "the story stands done");
+
+    // ---- the outsider: denied on every face, no effect, audited — and the
+    // project doors refuse them too (never a member)
+    let (outsider_token, _) = exchange(&ctx.gateway, &outsider_name, &outsider_password).await?;
+    let outsider = Api::new(&ctx.gateway, &outsider_token);
+    for (face, path) in [
+        ("project", format!("/v0/projects/{project_id}")),
+        ("project items", format!("/v0/projects/{project_id}/items")),
+        ("item", format!("/v0/items/{story_id}")),
+        ("execution", format!("/v0/executions/{execution_id}")),
+        ("run", format!("/v0/agents/{run_id}")),
+        (
+            "artifact",
+            format!("/v0/agents/{run_id}/artifacts/{change_set_id}"),
+        ),
+        ("output", format!("/v0/agents/{run_id}/output")),
+    ] {
+        let (status, _) = outsider.get(&path).await?;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::FORBIDDEN,
+            "the outsider's {face} read is denied"
+        );
+    }
+    let (status, detail) = admin.get(&format!("/v0/items/{story_id}")).await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{detail}");
+    assert_eq!(
+        detail["item"]["status"], "done",
+        "the outsider changed nothing"
+    );
+    let denies = audit_denies_cover(
+        admin,
+        outsider_id,
+        &[
+            "workitems.projects.get",
+            "workitems.projects.items",
+            "workitems.items.get",
+            "workflows.executions.get",
+            "launcher.agents.read",
+            "launcher.agents.output",
+        ],
+    )
+    .await?;
+    assert!(!denies.is_empty(), "the outsider's denials are audited");
+
+    // the loop's audit: the machine's import, the member's decides, the
+    // workflow action invokes
+    let imports =
+        audit_allows(admin, "workitems.items.import_external", Some(connector_id)).await?;
+    assert!(
+        !imports.is_empty(),
+        "the machine's import command is audited"
+    );
+    let decides = audit_allows(admin, "workitems.items.decide", Some(member_id)).await?;
+    assert!(
+        !decides.is_empty(),
+        "the member's decide allows are audited"
+    );
+    let invokes = audit_allows(admin, "workflows.action.invoke", None).await?;
+    assert!(
+        !invokes.is_empty(),
+        "the workflow action invokes are audited"
+    );
+
+    // zero residual environment, then the run's secret hygiene
+    assert_envs_gone_for_runs(admin, &ctx.docker, &[refinement_run_id, run_id]).await?;
+    assert_service_logs_clean(&ctx.docker, &ctx.secrets, &change_set_bytes).await?;
+
+    // the disposable principals are disabled (the established
+    // portal-tester practice — never deleted); the member's exchange then
+    // fails closed
+    for principal in [member_id, outsider_id] {
+        let (status, body) = admin
+            .post(&format!("/v0/principals/{principal}/disable"), &json!({}))
+            .await?;
+        assert_eq!(status, reqwest::StatusCode::OK, "the disable: {body}");
+    }
+    assert!(
+        exchange(&ctx.gateway, &member_name, &member_password)
+            .await
+            .is_err(),
+        "a disabled member no longer exchanges"
+    );
+
+    // the evidence — non-secret only (the issue, the merged PR and its
+    // branch stay on the repository as the run's artifacts; nothing on
+    // GitHub is ever deleted)
+    eprintln!("=== live stack smoke evidence (external issue import) ===");
+    eprintln!("issue: #{issue_number} {issue_html_url} (left OPEN)");
+    eprintln!("project: {project_id}");
+    eprintln!("import epic: {epic_uuid}");
+    eprintln!("story: {story_id}");
+    eprintln!("refinement execution: {analysis_execution_id}");
+    eprintln!("implementation execution: {execution_id}");
+    eprintln!("refinement run: {refinement_run_id}");
+    eprintln!("implement run: {run_id}");
+    eprintln!("branch: {branch}");
+    eprintln!("base sha: {}", ctx.base_sha);
+    eprintln!("pull request: #{} {pr_url} (merged)", verified.number);
+    eprintln!("merge commit: {merge_sha}");
+    eprintln!("member (disabled): {member_id}");
+    eprintln!("outsider (denied, audited, disabled): {outsider_id}");
 
     ctx.guard.disarm();
     Ok(())
