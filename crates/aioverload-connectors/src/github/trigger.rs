@@ -1,29 +1,25 @@
-//! The github trigger's ingress handler (ADR-0022 §3, §4, ADR-0035 §6):
-//! the vendor half of the public webhook boundary. `POST /webhooks/github`
-//! sits outside the IAM guard (GitHub holds no PASETO); the neutral HMAC
-//! verification runs before anything else. Two independent trigger
-//! families map disjoint event actions:
-//!
-//! - the triage trigger: the `issues` webhook event, action `labeled`,
-//!   with `payload.label.name == config.triage_label`, on a configured
-//!   installation — everything else is ignored. A human applies the triage
-//!   label, which bounds volume, makes every run auditable to a deliberate
-//!   act, and gives a re-drive path (re-label = new delivery = new Job).
-//! - the import family (ADR-0035 §6): `issues.opened` / `edited` /
-//!   `closed` / `reopened`, on a configured installation, resolved against
-//!   the operator catalog by exact owner_repo + installation — an unknown
-//!   repository is a deterministic durable `failed` + 202 (no command), a
-//!   known repository without `import_issues` is an ignored 202, and an
-//!   opted-in one drives the guarded workitems import command after its
-//!   bounded JetStream PublishAck. `labeled` / `unlabeled` are never import
-//!   triggers, so a label-only change drifts the imported labels until the
-//!   next family event — documented, accepted.
+//! The github trigger's ingress handler (ADR-0022 §4, ADR-0035 §6,
+//! ADR-0036): the vendor half of the public webhook boundary. `POST
+//! /webhooks/github` sits outside the IAM guard (GitHub holds no PASETO);
+//! the neutral HMAC verification runs before anything else. Exactly one
+//! trigger family remains — the import family (ADR-0035 §6):
+//! `issues.opened` / `edited` / `closed` / `reopened`, on a configured
+//! installation, resolved against the operator catalog by exact
+//! owner_repo/installation match — an unknown repository is a deterministic
+//! durable `failed` + 202 (no command), a known repository without
+//! `import_issues` is an ignored 202, and an opted-in one drives the
+//! guarded workitems import command after its bounded JetStream PublishAck.
+//! Every other delivery — `labeled`, `unlabeled`, every other action and
+//! every other event — is ignored 202 like any filtered delivery: the
+//! legacy `issues.labeled[triage_label]` workflow-starting trigger is
+//! removed (ADR-0036), so a label-only change drifts the imported labels
+//! until the next family event — documented, accepted.
 //!
 //! Responses (the neutral vocabulary): `ping` → 200; filtered-out → 202;
-//! started/accepted → 202; a terminally ledgered redelivery → 200; start or
-//! publish failure → 502. GitHub does **not** automatically redeliver after
-//! a 502/timeout — it marks the delivery failed; re-delivery is manual
-//! (UI/API) or a new trigger act (a label, a new family event).
+//! durably accepted → 202; a terminally ledgered redelivery → 200; a
+//! publish failure → 502. GitHub does **not** automatically redeliver
+//! after a 502/timeout — it marks the delivery failed; re-delivery is
+//! manual (UI/API) or a new family event.
 //!
 //! `POST /webhooks/github/verify` is the API gateway's forwardAuth target
 //! (ADR-0032 §4): the same HMAC verification over the same raw body, 200 or
@@ -42,18 +38,15 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::Value;
 
+use crate::ids;
 use crate::import::{ImportClient, ImportRequest};
 use crate::ingress::{self, IngressStatus};
-use crate::start::{StartClient, StartRequest};
 use crate::store::ConnectorStore;
-use crate::{ids, start};
 
 /// Everything the ingress needs.
 pub struct TriggerState {
     /// The delivery ledger.
     pub store: ConnectorStore,
-    /// The idempotent start client.
-    pub start: StartClient,
     /// The durable import client (ADR-0035 §6).
     pub import: ImportClient,
     /// The connector configuration.
@@ -170,9 +163,9 @@ async fn webhook(
         tracing::warn!(error = %error, %delivery_id, "the delivery ledger write failed; the flow carries on");
     }
 
-    // the import trigger family (ADR-0035 §6): issues.opened/edited/closed/
-    // reopened on a configured installation — disjoint from the triage
-    // trigger by action, so the two families never compete for a delivery
+    // the one trigger family (ADR-0035 §6, ADR-0036): issues.opened/edited/
+    // closed/reopened on a configured installation — every other delivery
+    // is ignored
     let installation_configured = installation_id.is_some_and(|id| {
         state
             .config
@@ -192,81 +185,18 @@ async fn webhook(
         .await;
     }
 
-    // the one triage trigger: issues.labeled with the configured triage
-    // label, on a configured installation — everything else is ignored
-    let triage_label = &state.config.github.triage_label;
-    let labelled = action == Some("labeled")
-        && payload["label"]["name"].as_str() == Some(triage_label.as_str());
-    if event != "issues" || !labelled || !installation_configured {
-        if let Err(error) = state
-            .store
-            .mark_delivery(&delivery_id, "ignored", None, None, None)
-            .await
-        {
-            tracing::warn!(error = %error, %delivery_id, "the delivery ledger mark failed");
-        }
-        return StatusCode::from_u16(IngressStatus::Ignored.code())
-            .unwrap_or(StatusCode::ACCEPTED)
-            .into_response();
+    // everything outside the import family — labeled, unlabeled, every
+    // other action and every other event — is ignored (ADR-0036 §4)
+    if let Err(error) = state
+        .store
+        .mark_delivery(&delivery_id, "ignored", None, None, None)
+        .await
+    {
+        tracing::warn!(error = %error, %delivery_id, "the delivery ledger mark failed");
     }
-
-    // the fast path: only a terminal started/ignored row short-circuits; an
-    // absent, pending or failed row — or a read failure — always re-drives
-    // the idempotent start
-    match state.store.delivery(&delivery_id).await {
-        Ok(Some(row)) if row.status == "started" || row.status == "ignored" => {
-            return StatusCode::OK.into_response();
-        }
-        Ok(_) => {}
-        Err(error) => {
-            tracing::warn!(error = %error, %delivery_id, "the delivery ledger read failed; re-driving the idempotent start");
-        }
-    }
-
-    let request = match build_start(&state, &delivery_id, &payload) {
-        Ok(request) => request,
-        Err(error) => {
-            tracing::warn!(error = %error, %delivery_id, "the delivery payload is incomplete");
-            return (
-                StatusCode::BAD_REQUEST,
-                "the delivery payload is incomplete",
-            )
-                .into_response();
-        }
-    };
-    let job_id = request.job_id;
-    match state.start.start(&request).await {
-        Ok(execution_id) => {
-            if let Err(error) = state
-                .store
-                .mark_delivery(
-                    &delivery_id,
-                    "started",
-                    Some(&execution_id.to_string()),
-                    Some(job_id),
-                    None,
-                )
-                .await
-            {
-                // a write failure after a successful start never changes the 202
-                tracing::warn!(error = %error, %delivery_id, "the delivery ledger mark failed after the start");
-            }
-            StatusCode::from_u16(IngressStatus::Started.code())
-                .unwrap_or(StatusCode::ACCEPTED)
-                .into_response()
-        }
-        Err(error) => {
-            tracing::warn!(error = %error, %delivery_id, "the workflow start failed; GitHub marks the delivery failed (no automatic redelivery)");
-            if let Err(mark_error) = state
-                .store
-                .mark_delivery(&delivery_id, "failed", None, None, Some(&error.to_string()))
-                .await
-            {
-                tracing::warn!(error = %mark_error, %delivery_id, "the delivery ledger mark failed");
-            }
-            (StatusCode::BAD_GATEWAY, "the workflow start failed").into_response()
-        }
-    }
+    StatusCode::from_u16(IngressStatus::Ignored.code())
+        .unwrap_or(StatusCode::ACCEPTED)
+        .into_response()
 }
 
 /// One import-family delivery (ADR-0035 §6): the catalog resolves the
@@ -286,7 +216,7 @@ async fn handle_import(
     repository: Option<&str>,
 ) -> Response {
     let accepted =
-        StatusCode::from_u16(IngressStatus::Started.code()).unwrap_or(StatusCode::ACCEPTED);
+        StatusCode::from_u16(IngressStatus::Accepted.code()).unwrap_or(StatusCode::ACCEPTED);
     let matched = repository.and_then(|full_name| {
         state
             .config
@@ -327,13 +257,11 @@ async fn handle_import(
         return accepted.into_response();
     }
 
-    // the fast path: only a terminal started/ignored/accepted row
-    // short-circuits; an absent, pending or failed row — or a read failure —
-    // always re-drives the idempotent publish
+    // the fast path: only a terminal ignored/accepted row short-circuits;
+    // an absent, pending or failed row — or a read failure — always
+    // re-drives the idempotent publish
     match state.store.delivery(delivery_id).await {
-        Ok(Some(row))
-            if row.status == "started" || row.status == "ignored" || row.status == "accepted" =>
-        {
+        Ok(Some(row)) if row.status == "ignored" || row.status == "accepted" => {
             return StatusCode::OK.into_response();
         }
         Ok(_) => {}
@@ -392,43 +320,3 @@ async fn handle_import(
         }
     }
 }
-
-/// Builds the start request of one `issues.labeled` delivery: deterministic
-/// WorkItem/Job ids, the issue coordinates as the execution input.
-fn build_start(
-    state: &Arc<TriggerState>,
-    delivery_id: &str,
-    payload: &Value,
-) -> Result<StartRequest, String> {
-    let installation_id = payload["installation"]["id"]
-        .as_u64()
-        .ok_or("the delivery carries no installation id")?;
-    let repository_id = payload["repository"]["id"]
-        .as_u64()
-        .ok_or("the delivery carries no repository id")?;
-    let issue_number = payload["issue"]["number"]
-        .as_u64()
-        .ok_or("the delivery carries no issue number")?;
-    Ok(StartRequest {
-        name: state.config.workflow.name.clone(),
-        version: state.config.workflow.version,
-        delivery_id: delivery_id.to_string(),
-        input: serde_json::json!({
-            "installation_id": installation_id,
-            "repository": payload["repository"]["full_name"],
-            "repository_id": repository_id,
-            "issue_number": issue_number,
-            "issue_title": payload["issue"]["title"],
-            "issue_body": payload["issue"]["body"],
-            "issue_url": payload["issue"]["html_url"],
-            "label": payload["label"]["name"],
-            "delivery_id": delivery_id,
-        }),
-        job_id: ids::job_id(delivery_id),
-        correlation_id: ids::workitem_id(installation_id, repository_id, issue_number),
-        causation_id: ids::job_id(delivery_id),
-    })
-}
-
-/// The start bound, re-exported for the binary's documentation.
-pub const START_BOUND: std::time::Duration = start::START_BOUND;

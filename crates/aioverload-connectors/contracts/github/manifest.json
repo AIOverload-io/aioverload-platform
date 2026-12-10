@@ -8,13 +8,10 @@
   "configuration": [
     "github.app_id",
     "github.installations",
-    "github.triage_label",
     "github.api_base",
     "github.repositories",
     "objects.s3",
-    "objects.change_set_prefix",
-    "workflow.name",
-    "workflow.version"
+    "objects.change_set_prefix"
   ],
   "credentials": [
     {
@@ -38,11 +35,6 @@
       "env": "GITHUB_CONNECTOR_OBJECTS__S3__SECRET_ACCESS_KEY"
     }
   ],
-  "trigger": {
-    "event": "issues",
-    "action": "labeled",
-    "label_config": "github.triage_label"
-  },
   "import_trigger": {
     "event": "issues",
     "actions": [

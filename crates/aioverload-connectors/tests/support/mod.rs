@@ -27,7 +27,6 @@ use uuid::Uuid;
 pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 pub mod github_sim;
-pub mod integrated;
 
 // ---------------------------------------------------------------------------
 // Containers through bollard (the org's precedent — no testcontainers).
@@ -585,8 +584,8 @@ impl WorkflowsService {
         .await
     }
 
-    /// Boots the workflows service against explicit coordinates (the A12
-    /// integrated stack has its own datastores).
+    /// Boots the workflows service against explicit coordinates (a caller
+    /// with its own datastores).
     pub async fn boot_with(
         db_url: &str,
         nats_url: &str,
@@ -1163,8 +1162,8 @@ impl ConnectorProc {
         .await
     }
 
-    /// Spawns the connector against explicit coordinates (the A12 integrated
-    /// stack has its own datastores). `objects` wires the snapshot/publish
+    /// Spawns the connector against explicit coordinates (a caller with its
+    /// own datastores). `objects` wires the snapshot/publish
     /// hand-off: the S3 endpoint and bucket of the test's object store, plus
     /// the allowlisted repository catalog entry `platform → octo/platform`.
     /// `import_issues` opts the catalog into the ADR-0035 §6 import family
@@ -1199,7 +1198,6 @@ impl ConnectorProc {
             .env("GITHUB_CONNECTOR_IAM__SERVICE_TOKEN", service_token)
             .env("GITHUB_CONNECTOR_GITHUB__APP_ID", github_sim::SIM_APP_ID)
             .env("GITHUB_CONNECTOR_GITHUB__INSTALLATIONS", installations)
-            .env("GITHUB_CONNECTOR_GITHUB__TRIAGE_LABEL", "triage")
             .env("GITHUB_CONNECTOR_GITHUB__API_BASE", sim_base)
             .env(
                 "GITHUB_CONNECTOR_GITHUB__PRIVATE_KEY",

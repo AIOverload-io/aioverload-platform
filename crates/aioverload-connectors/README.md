@@ -8,14 +8,15 @@ journaled NATS action wire of aioverload-events. A connector never imports
 the orchestrator or its engine, and no agent ever sees a connector
 credential.
 
-The first vendor is **GitHub**: an issue labeled with the configured triage
-label starts a durable workflow; a bounded agent step runs through the real
-launcher; a comment is published back by the GitHub App bot. A second,
-independent trigger family (ADR-0035 §6) imports external issues one way:
-on a catalog repository that opts in (`import_issues`, default false), the
-`issues.opened` / `edited` / `closed` / `reopened` events drive the guarded
-workitems `import_external` command after a bounded JetStream PublishAck —
-the 202 means "durably accepted", never "imported".
+The first vendor is **GitHub**: external issues are imported one way into
+the WorkItem world (ADR-0035 §6, ADR-0036) — on a catalog repository that
+opts in (`import_issues`, default false), the `issues.opened` / `edited` /
+`closed` / `reopened` events drive the guarded workitems `import_external`
+command after a bounded JetStream PublishAck — the 202 means "durably
+accepted", never "imported". The legacy `issues.labeled[triage_label]`
+workflow-starting trigger is removed (ADR-0036): a labeled delivery is an
+ordinary ignored 202, and re-drive lives in the WorkItem world's
+assignment/reconciler paths, never in a GitHub label.
 
 ## Layout
 
@@ -26,8 +27,6 @@ One crate, no plugin machinery:
 - `src/store.rs` — the delivery ledger (audit and fast path, **never a
   gate**) and the connector command journal (its own idempotence
   authority), exactly two tables (`migrations/0001`).
-- `src/start.rs` — the idempotent start client: deterministic
-  WorkItem/Job/execution/envelope ids, the guarded journaled start command.
 - `src/import.rs` — the durable import client (ADR-0035 §6): the guarded
   journaled `import_external` command, the bounded PublishAck before the
   202, never a business-reply wait.
@@ -35,14 +34,14 @@ One crate, no plugin machinery:
   budget, the outcome publish and replay.
 - `src/guard.rs` — the iam/events guard adapters (proof, delegation, Cedar,
   audit, minting).
-- `src/ids.rs` — the deterministic UUIDv5 derivations (including the
+- `src/ids.rs` — the deterministic UUIDv5 derivations (the
   workitems-mirrored external-item id and the import envelope id).
 - `src/config.rs` — the redacted-secret configuration helper.
 - `src/github/` — the GitHub vendor module: the committed ConnectorManifest
   (`contracts/github/manifest.json`), the `GITHUB_CONNECTOR_` configuration,
   the App API client (RS256 App JWT, installation tokens, marker search,
-  comment create), the `issues.labeled[triage_label]` trigger, the import
-  family's payload mapping, and the `issue.comment` action.
+  comment create), the import trigger family's payload mapping, and the
+  `issue.comment` action.
 - `src/bin/github-connector.rs` — the independently deployable binary.
 
 Adding a vendor = one module + one binary + one manifest, with zero
@@ -54,17 +53,16 @@ neutral-library change.
   only; in-memory cache with a re-mint margin.
 - HMAC-SHA256 over the raw body, constant-time, 1 MiB cap, GitHub's official
   test vector committed. GitHub does **not** automatically redeliver after a
-  502/timeout — re-delivery is manual (UI/API) or a new label = a new Job.
-- Exactly one workflow-starting trigger: `issues.labeled` with
-  `triage_label`. The import family (ADR-0035 §6) starts no workflow:
-  `issues.opened` / `edited` / `closed` / `reopened` on an opted-in catalog
-  repository map to the guarded workitems import command — `labeled` /
-  `unlabeled` are never import triggers, so a label-only change drifts the
-  imported labels until the next family event (documented, accepted).
-- The delivery ledger is audit and fast path, never a gate; every incomplete
-  redelivery re-drives the idempotent start. The import path adds the
-  `accepted` terminal state (the PublishAck arrived) and one scoped
-  exception to the write-failure rule: an uncatalogued repository's
+  502/timeout — re-delivery is manual (UI/API) or a new family event.
+- Exactly one trigger family (ADR-0035 §6, ADR-0036): the import family
+  starts no workflow — `issues.opened` / `edited` / `closed` / `reopened`
+  on an opted-in catalog repository map to the guarded workitems import
+  command; `labeled` / `unlabeled` and every other delivery are ignored, so
+  a label-only change drifts the imported labels until the next family
+  event (documented, accepted).
+- The delivery ledger is audit and fast path, never a gate. The import path
+  carries the `accepted` terminal state (the PublishAck arrived) and one
+  scoped exception to the write-failure rule: an uncatalogued repository's
   `failed` mark MUST land before its 202 — a ledger-write failure there is
   a retryable 502, never an unaudited false success.
 - Bounded hold ≤ 30 s, journal lease 45 s, `ack_wait` 60 s; long retry
@@ -74,7 +72,9 @@ neutral-library change.
 - The `ConnectorAction` contract (any verified publisher, deliberate) with
   confinement by exact per-service NATS ACLs and the connector subject
   segment; the import command's subject is exactly
-  `workitems.v0.item.*.cmd.import_external` in the stack ACLs.
+  `workitems.v0.item.*.cmd.import_external` in the stack ACLs — and the
+  connector identity can no longer publish an execution start at all (the
+  triage-only grants are removed, ADR-0036).
 - Secrets only via connector env/file config (`GITHUB_CONNECTOR_` prefix),
   redacted `Debug`, never in agents, the database, JetStream or logs —
   proven by test.
@@ -135,25 +135,22 @@ posture lives in `docs/storage-security.md`.
 
 ## Acceptance and the live-GitHub limit
 
-The acceptance suite (`tests/github_acceptance.rs`) proves A1–A14 of the
-design against the REAL workflows service, real IAM/NATS/Postgres, and a
-simulated GitHub — the only doubled external service. The factory suite
-(`tests/factory_actions.rs`) proves the ADR-0026 round-4 actions
-(`github.repo.snapshot`, `github.pull_request.publish`) the same way,
-including the crash/adoption windows and the secret hygiene of the
-hand-off. **No live GitHub App is claimed.** The later human smoke
-checklist for the triage slice:
-
-1. Register a real GitHub App (Issues: write, a webhook secret, a private
-   key), install it on a test repository.
-2. Configure the connector with the real App credentials and a public
-   webhook URL.
-3. Apply the triage label to a real issue; observe one delivery, one
-   workflow run, one bot-authored comment (the marker invisible).
-4. Redeliver the delivery from the GitHub UI; observe the fast-path ack and
-   no duplicate.
-5. Observe the real rate-limit headers and the 10-second ack under real
-   latency.
+The acceptance suite (`tests/github_acceptance.rs`) proves the vendor
+boundary and the generic `issue.comment` action against the REAL workflows
+service, real IAM/NATS/Postgres, and a simulated GitHub — the only doubled
+external service: the HMAC boundary and the gateway verify endpoint, the
+engine retry and crash-adoption windows, the rate-limit/error mapping, the
+guard denial, the secret hygiene, the installation-token re-mint and the
+comment body bound — all driven through direct executions of inline
+definitions (the removed triage trigger no longer starts workflows,
+ADR-0036). The import suite (`tests/github_import.rs`) proves the ADR-0035
+§6 family the same way — the opt-in, the exact upsert mapping, the
+PublishAck-gated 202, the ledger honesty and the labeled-delivery negative
+proof. The factory suite (`tests/factory_actions.rs`) proves the ADR-0026
+round-4 actions (`github.repo.snapshot`, `github.pull_request.publish`)
+the same way, including the crash/adoption windows and the secret hygiene
+of the hand-off. **No live GitHub App is claimed** — the live validation
+is the Story → PR runbook below.
 
 ## Live smoke runbook — the Software Factory loop (ADR-0026 §9)
 
@@ -183,13 +180,13 @@ uses the simulator only — the first real run may surface behavioral deltas
    **Pull requests: write** (PR creation), **Issues: write** (the existing
    comment action). No other permission.
 3. Generate a private key (PEM download); note the App ID; set a webhook
-   secret (the triage trigger needs it; the factory actions do not use
+   secret (the webhook ingress needs it; the factory actions do not use
    webhooks).
 4. Install the App **on the test repository only**; note the installation
    id (the URL of the installation page ends with it).
-5. If the App already exists from the triage slice, **widen its
-   permissions** with Contents: write and Pull requests: write and accept
-   the new permissions on the installation.
+5. If the App already exists, **widen its permissions** with Contents:
+   write and Pull requests: write and accept the new permissions on the
+   installation.
 
 ### 2. Configure the platform
 
@@ -313,11 +310,10 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo sqlx prepare --check                # against a migrated Postgres
 ```
 
-The acceptance composes the workflows service in process from its published
-library; the A12 suite composes the REAL launcher, sandbox and harness in
-process too (`tests/support/integrated.rs`, ported from the launcher's own
-integrated composition) — the fake model and the GitHub simulator are the
-only doubled external services.
+The acceptance composes the workflows service in process from its
+published library — the GitHub simulator is the only doubled external
+service; the workitems suite's `tests/import_ingress.rs` drives the TRUE
+delivery→item path against the real workitems service with this binary.
 
 ## License
 

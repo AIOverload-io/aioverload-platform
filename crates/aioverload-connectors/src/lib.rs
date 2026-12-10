@@ -14,8 +14,6 @@
 //!   constant-time, 1 MiB, and the response vocabulary.
 //! - [`store`]: the delivery ledger (audit and fast path, **never a gate**)
 //!   and the connector command journal (its own idempotence authority).
-//! - [`start`]: the idempotent start client — deterministic ids, the
-//!   guarded journaled start command, the bounded reply wait.
 //! - [`import`]: the durable external work-item import client (ADR-0035
 //!   §6) — the guarded journaled import command, the bounded PublishAck
 //!   before the 202, never a business-reply wait.
@@ -34,7 +32,6 @@ pub mod guard;
 pub mod ids;
 pub mod import;
 pub mod ingress;
-pub mod start;
 pub mod store;
 
 pub use aioverload_shared::SharedResult;

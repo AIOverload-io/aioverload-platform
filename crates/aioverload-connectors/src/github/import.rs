@@ -1,10 +1,11 @@
 //! The github import trigger family's vendor half (ADR-0035 §6, R2): the
 //! four issue events — `issues.opened` / `edited` / `closed` / `reopened`
 //! — mapped to the provider-neutral `ExternalWorkItemUpsert` payload the
-//! guarded workitems command carries. The family is independent of the
-//! triage trigger: `labeled` / `unlabeled` are NEVER import triggers (the
-//! triage `labeled` path is untouched), so a label-only change drifts the
-//! imported labels until the next family event — documented, accepted.
+//! guarded workitems command carries. The family is the connector's one
+//! trigger family (ADR-0036): `labeled` / `unlabeled` are NEVER import
+//! triggers — they are ignored like every non-family delivery — so a
+//! label-only change drifts the imported labels until the next family
+//! event — documented, accepted.
 //!
 //! The mapping is pure and total: a payload missing the coordinates the
 //! upsert needs is a deterministic error (the ingress answers 400), never

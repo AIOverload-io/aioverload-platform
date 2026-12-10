@@ -1,10 +1,9 @@
 //! The ConnectorManifest as committed data (ADR-0022 §10, ADR-0023 §5,
-//! ADR-0026 §4, ADR-0035 §6): the github connector declares its id,
-//! version, roles, configuration, credential *references* (env names,
-//! never values), its one triage trigger, its import trigger family and
-//! its three actions. The committed document lives at
-//! `contracts/github/manifest.json` and is validated at boot — the manifest
-//! is data, not code.
+//! ADR-0026 §4, ADR-0035 §6, ADR-0036): the github connector declares its
+//! id, version, roles, configuration, credential *references* (env names,
+//! never values), its one import trigger family and its three actions. The
+//! committed document lives at `contracts/github/manifest.json` and is
+//! validated at boot — the manifest is data, not code.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -37,22 +36,10 @@ pub struct CredentialRef {
     pub env: String,
 }
 
-/// The one trigger the connector ships: the `issues` webhook event, action
-/// `labeled`, with `payload.label.name == <triage_label>`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-pub struct TriggerDecl {
-    /// The webhook event, e.g. `issues`.
-    pub event: String,
-    /// The event action, e.g. `labeled`.
-    pub action: String,
-    /// The configuration key holding the label name that arms the trigger.
-    pub label_config: String,
-}
-
 /// The import trigger family (ADR-0035 §6): the four issue events mapped to
 /// the guarded workitems import command, per catalog repository that opts
-/// in. Declared as data beside the triage trigger — the families are
-/// independent mappings of disjoint event actions.
+/// in. The connector's one trigger family — the legacy triage
+/// `issues.labeled` trigger is removed (ADR-0036).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ImportTriggerDecl {
     /// The webhook event, `issues`.
@@ -88,8 +75,6 @@ pub struct ConnectorManifest {
     pub configuration: Vec<String>,
     /// The credentials the connector needs, by env reference.
     pub credentials: Vec<CredentialRef>,
-    /// The one trigger.
-    pub trigger: TriggerDecl,
     /// The import trigger family (ADR-0035 §6).
     pub import_trigger: ImportTriggerDecl,
     /// The actions the connector ships.
@@ -108,13 +93,10 @@ impl ConnectorManifest {
             configuration: vec![
                 "github.app_id".to_string(),
                 "github.installations".to_string(),
-                "github.triage_label".to_string(),
                 "github.api_base".to_string(),
                 "github.repositories".to_string(),
                 "objects.s3".to_string(),
                 "objects.change_set_prefix".to_string(),
-                "workflow.name".to_string(),
-                "workflow.version".to_string(),
             ],
             credentials: vec![
                 CredentialRef {
@@ -138,11 +120,6 @@ impl ConnectorManifest {
                     env: "GITHUB_CONNECTOR_OBJECTS__S3__SECRET_ACCESS_KEY".to_string(),
                 },
             ],
-            trigger: TriggerDecl {
-                event: "issues".to_string(),
-                action: "labeled".to_string(),
-                label_config: "github.triage_label".to_string(),
-            },
             import_trigger: ImportTriggerDecl {
                 event: "issues".to_string(),
                 actions: crate::github::import::IMPORT_ACTIONS

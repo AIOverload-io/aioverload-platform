@@ -31,7 +31,6 @@ use aioverload_connectors::github::snapshot::SnapshotHandler;
 use aioverload_connectors::github::trigger::TriggerState;
 use aioverload_connectors::github::{contracts, manifest};
 use aioverload_connectors::guard::IamProofMinter;
-use aioverload_connectors::start::StartClient;
 use aioverload_connectors::store::ConnectorStore;
 
 /// The daemon's command line: the shared flags.
@@ -200,11 +199,6 @@ async fn run(args: Args) -> SharedResult<()> {
     )?);
     let state = Arc::new(TriggerState {
         store,
-        start: StartClient::new(
-            bus.clone(),
-            minter.clone(),
-            aioverload_connectors::github::SERVICE,
-        ),
         import: aioverload_connectors::import::ImportClient::new(
             bus.clone(),
             minter,

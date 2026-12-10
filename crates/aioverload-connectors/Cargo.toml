@@ -55,14 +55,10 @@ aioverload-iam-server = { version = "0.1.0", path = "../aioverload-iam-server" }
 # The retention suite's failing-delete object store wrapper (the trait is
 # #[async_trait]-defined) — already in the workspace lock.
 async-trait = "0.1"
-# The acceptance drives the REAL services composed in process (ADR-0023 §5):
-# the workflows engine (the generic segmented subjects, templating and
-# launcher-output capture) for every test, and the launcher, sandbox and
-# harness for the A12 real-launcher acceptance.
+# The acceptance drives the REAL workflows service composed in process
+# (ADR-0023 §5): the engine, the generic segmented subjects, templating and
+# the launcher-output capture.
 aioverload-workflows = { version = "0.1.0", path = "../aioverload-workflows" }
-aioverload-launcher = { version = "0.1.0", path = "../aioverload-launcher" }
-aioverload-sandbox = { version = "0.1.0", path = "../aioverload-sandbox" }
-aioverload-harness = { version = "0.1.0", path = "../aioverload-harness" }
 # The integration tests start real Postgres and NATS containers through
 # bollard itself — the org's precedent (the sandbox's full-stack test) —
 # on the one workspace bollard line (0.20).
@@ -72,8 +68,5 @@ bollard = "0.20"
 bytes = "1"
 tar = "0.4"
 tower = { version = "0.5", default-features = false, features = ["util"] }
-# The A12 harness rollout log lands on an on-disk store (the launcher's
-# integrated-test pattern).
-object_store = { version = "0.14", features = ["fs"] }
-# The A12 test installs a subscriber to surface the in-process daemons' logs.
+# The retention suite installs a subscriber to capture the sweep's logs.
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

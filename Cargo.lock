@@ -91,11 +91,8 @@ name = "aioverload-connectors"
 version = "0.1.0"
 dependencies = [
  "aioverload-events",
- "aioverload-harness",
  "aioverload-iam",
  "aioverload-iam-server",
- "aioverload-launcher",
- "aioverload-sandbox",
  "aioverload-shared",
  "aioverload-workflows",
  "async-nats",
@@ -110,7 +107,6 @@ dependencies = [
  "futures",
  "hmac 0.12.1",
  "jsonwebtoken",
- "object_store",
  "reqwest 0.12.28",
  "schemars 1.2.3",
  "serde",
