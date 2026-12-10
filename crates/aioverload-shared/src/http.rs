@@ -18,6 +18,11 @@
 //! it sees, once for the process lifetime — a request served before `init`
 //! pins the no-op meter and its metrics never exist, and its spans go nowhere
 //! for lack of a subscriber.
+//!
+//! The request scope itself is [`instrument_requests`]: server-owners apply it
+//! to whatever router they serve (the bootstrap applies it too), so every
+//! service shares one request id, one `http.request` span, one request metric
+//! and one completion line.
 
 use std::future::{Future, IntoFuture};
 use std::sync::OnceLock;
@@ -129,7 +134,8 @@ impl ServiceBootstrap {
 
     /// Assemble the bootstrapped router: the service nested under each version
     /// group, the OpenAPI document at the root, and the request-id and
-    /// observability middleware around all of it. Serve it with [`serve`].
+    /// observability middleware around all of it (see
+    /// [`instrument_requests`]). Serve it with [`serve`].
     ///
     /// # Errors
     ///
@@ -164,12 +170,25 @@ impl ServiceBootstrap {
             );
         }
 
-        // added inner first, outer last: the request-id middleware runs before
-        // the observability middleware, so the request span carries the id
-        Ok(api
-            .layer(middleware::from_fn(observability_middleware))
-            .layer(middleware::from_fn(request_id_middleware)))
+        Ok(instrument_requests(api))
     }
+}
+
+/// Apply the shared request scope to a served router: the request id (honored
+/// from `x-request-id`, generated otherwise, echoed back and exposed to
+/// handlers as [`RequestId`]), the `http.request` span, the request counter and
+/// duration histogram, and the request's completion line.
+///
+/// Apply this to every served router, outside the guard, so the span and the
+/// request id cover denials too: a request the guard refuses is still a
+/// request, and its line is what an operator sees next to the audit event.
+/// Applying it twice would open two spans and emit two lines.
+pub fn instrument_requests(router: axum::Router) -> axum::Router {
+    // added inner first, outer last: the request-id middleware runs before the
+    // observability middleware, so the request span carries the id
+    router
+        .layer(middleware::from_fn(observability_middleware))
+        .layer(middleware::from_fn(request_id_middleware))
 }
 
 /// The `x-request-id` header carried in both directions.
@@ -234,12 +253,33 @@ fn instruments() -> &'static Instruments {
 /// unmatched paths cannot explode metric cardinality.
 const UNMATCHED_ROUTE: &str = "unmatched";
 
+/// The liveness and readiness probes: infrastructure, not a unit of work, so
+/// their requests get no completion line.
+const HEALTH_PROBES: [&str; 2] = ["/healthz", "/readyz"];
+
+/// Whether a request is one of the health probes. Matched on the matched
+/// *route* only: a path that merely looks like a probe (`/readyz` with no
+/// route behind it, a nested `/readyz/x`) matched nothing, and a mis-mounted
+/// probe is exactly the request that needs its line.
+fn is_health_probe(route: &str) -> bool {
+    HEALTH_PROBES.contains(&route)
+}
+
 /// Observe every request: a `http.request` span (method, path, request id,
-/// then status and duration once known) and, through the global meter, a
-/// request counter and a duration histogram labeled by method, route and
-/// status. The route label is the matched path template (e.g.
-/// `/v0/principals/{id}`); the version prefix keeps the groups distinct while
-/// a migration runs.
+/// then status and duration once known), through the global meter a request
+/// counter and a duration histogram labeled by method, route and status, and
+/// one completion line inside the span. The route label is the matched path
+/// template (e.g. `/v0/principals/{id}`); the version prefix keeps the groups
+/// distinct while a migration runs.
+///
+/// The completion line is the request's unit-of-work line (see
+/// `docs/observability.md`): `method`, `route`, `request_id`, `status` and
+/// `duration_ms` at `error` for a 5xx, `warn` for a 4xx and `debug` otherwise,
+/// so a healthy request stays quiet at the default levels while a failure
+/// cannot be missed. The request id rides the event itself, and not only the
+/// span: a filter above `info` drops the span, and the line must stay
+/// joinable anyway. Health probes are excluded: a probe every few seconds is
+/// not a unit of work.
 async fn observability_middleware(req: Request, next: Next) -> Response {
     let method = req.method().as_str().to_owned();
     let path = req.uri().path().to_owned();
@@ -270,14 +310,49 @@ async fn observability_middleware(req: Request, next: Next) -> Response {
     let duration_ms = started.elapsed().as_secs_f64() * 1000.0;
     span.record("duration_ms", duration_ms);
 
+    // cloned into the attributes: the completion line below reports the same
+    // two labels once the instruments have taken their copy
     let attributes = [
-        KeyValue::new("http.request.method", method),
-        KeyValue::new("http.route", route),
+        KeyValue::new("http.request.method", method.clone()),
+        KeyValue::new("http.route", route.clone()),
         KeyValue::new("http.response.status_code", i64::from(status)),
     ];
     let instruments = instruments();
     instruments.requests.add(1, &attributes);
     instruments.duration.record(duration_ms, &attributes);
+
+    // one completion line per request, inside its span, its level carrying the
+    // outcome; the counters and the histogram above are untouched by it. The
+    // request id is a field of the line and not only of the span: a filter
+    // above `info` disables the span, and the id must survive it
+    if !is_health_probe(&route) {
+        span.in_scope(|| match status {
+            500..=599 => tracing::error!(
+                method = %method,
+                route = %route,
+                status,
+                duration_ms,
+                request_id = %request_id,
+                "the request completed"
+            ),
+            400..=499 => tracing::warn!(
+                method = %method,
+                route = %route,
+                status,
+                duration_ms,
+                request_id = %request_id,
+                "the request completed"
+            ),
+            _ => tracing::debug!(
+                method = %method,
+                route = %route,
+                status,
+                duration_ms,
+                request_id = %request_id,
+                "the request completed"
+            ),
+        });
+    }
 
     response
 }
@@ -303,6 +378,19 @@ pub async fn serve(
     service: axum::Router,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> SharedResult<()> {
+    serve_with(listener, service, shutdown, shutdown_signal()).await
+}
+
+/// [`serve`] with the force-stop future injected: production passes
+/// [`shutdown_signal`] again, awaited only once the drain has begun. The seam
+/// exists so the tests can drive both shutdown paths deterministically; it
+/// stays crate-private, so the served API is [`serve`] alone.
+pub(crate) async fn serve_with(
+    listener: tokio::net::TcpListener,
+    service: axum::Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    force_stop: impl Future<Output = ()>,
+) -> SharedResult<()> {
     // observing when the drain begins lets the force-stop listen only for the
     // SECOND signal — a listener installed from the start would also see the
     // first one and abort the drain before it began
@@ -311,6 +399,7 @@ pub async fn serve(
         let draining = std::sync::Arc::clone(&draining);
         async move {
             shutdown.await;
+            tracing::info!("the server is draining");
             draining.notify_one();
         }
     };
@@ -325,13 +414,22 @@ pub async fn serve(
 
     let force_stop = async {
         draining.notified().await;
-        shutdown_signal().await;
+        force_stop.await;
     };
 
     tokio::select! {
-        result = &mut server => result.map_err(|error| format!("the HTTP server failed: {error}").into()),
+        result = &mut server => match result {
+            Ok(()) => {
+                tracing::info!("the server stopped");
+                Ok(())
+            }
+            Err(error) => Err(format!("the HTTP server failed: {error}").into()),
+        },
         // dropping `server` closes the listener and aborts the drain
-        () = force_stop => Ok(()),
+        () = force_stop => {
+            tracing::warn!("the drain was force-stopped");
+            Ok(())
+        },
     }
 }
 
@@ -374,11 +472,16 @@ pub async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::logging::{CorrelationLayer, ProductionJsonFormat};
     use axum::body::Body;
     use axum::extract::Extension;
     use axum::http::Request as HttpRequest;
     use axum::http::StatusCode;
+    use std::io;
+    use std::sync::{Arc, Mutex};
     use tower::ServiceExt;
+    use tracing_subscriber::fmt::MakeWriter;
+    use tracing_subscriber::layer::SubscriberExt;
 
     async fn thing() -> &'static str {
         "thing"
@@ -420,6 +523,305 @@ mod tests {
             .await
             .unwrap();
         (status, echoed, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    /// Appends every emitted byte to a shared buffer — the capture technique
+    /// logging.rs's tests use; the subscriber stays thread-local.
+    #[derive(Clone, Default)]
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl CaptureWriter {
+        /// The captured output, parsed as one JSON object per line.
+        fn lines(&self) -> Vec<serde_json::Value> {
+            let buffer = self.0.lock().expect("capture buffer is never poisoned");
+            let text = std::str::from_utf8(&buffer).expect("log output is UTF-8");
+            text.lines()
+                .map(|line| serde_json::from_str(line).expect("each line is one JSON object"))
+                .collect()
+        }
+    }
+
+    /// One writer handed out by [`CaptureWriter`] per emission.
+    struct CaptureGuard<'a>(&'a Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for CaptureGuard<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut buffer = self.0.lock().expect("capture buffer is never poisoned");
+            buffer.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for CaptureWriter {
+        type Writer = CaptureGuard<'a>;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CaptureGuard(&self.0)
+        }
+    }
+
+    /// One `GET path` through `app` inside a scoped, thread-local
+    /// `production-json` subscriber — composed like `crate::init` composes it
+    /// (correlation layer + flat formatter), with [`instrument_requests`] on
+    /// the app. Returns the status, the echoed request id and the captured
+    /// lines; the global subscriber is never touched.
+    fn logged_get(
+        app: axum::Router,
+        path: &str,
+        request_id: Option<&str>,
+    ) -> (StatusCode, Option<String>, Vec<serde_json::Value>) {
+        logged_get_filtered(app, path, request_id, None)
+    }
+
+    /// [`logged_get`] under an optional `EnvFilter`, installed as the layer
+    /// `crate::init` installs it — the way a production filter actually cuts
+    /// levels. `None` keeps every level.
+    fn logged_get_filtered(
+        app: axum::Router,
+        path: &str,
+        request_id: Option<&str>,
+        directives: Option<&str>,
+    ) -> (StatusCode, Option<String>, Vec<serde_json::Value>) {
+        let mut builder = HttpRequest::builder().uri(path);
+        if let Some(id) = request_id {
+            builder = builder.header("x-request-id", id);
+        }
+        let builder = builder;
+        let ((status, echoed), lines) = captured(directives, |runtime| {
+            runtime.block_on(async {
+                let response = app
+                    .oneshot(builder.body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                let status = response.status();
+                let echoed = response
+                    .headers()
+                    .get(REQUEST_ID_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned);
+                (status, echoed)
+            })
+        });
+        (status, echoed, lines)
+    }
+
+    /// Runs `scenario` on a current-thread runtime inside a scoped, thread-local
+    /// `production-json` subscriber (optionally `EnvFilter`-ed, as
+    /// `crate::init` composes it), returning its value and the captured lines.
+    /// Everything runs on this thread, where that dispatcher is the one in
+    /// force; the global subscriber is never installed.
+    fn captured<T>(
+        directives: Option<&str>,
+        scenario: impl FnOnce(&tokio::runtime::Runtime) -> T,
+    ) -> (T, Vec<serde_json::Value>) {
+        let writer = CaptureWriter::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(CorrelationLayer::default())
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .event_format(ProductionJsonFormat::new("test-service"))
+                    .with_ansi(false)
+                    .with_writer(writer.clone()),
+            )
+            .with(directives.map(tracing_subscriber::EnvFilter::new));
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a current-thread runtime");
+        let value = tracing::dispatcher::with_default(&dispatch, || scenario(&runtime));
+        (value, writer.lines())
+    }
+
+    /// A service with one route per outcome the completion line must
+    /// distinguish, plus both health probes.
+    fn outcomes() -> axum::Router {
+        async fn ok() -> &'static str {
+            "ok"
+        }
+        async fn refused() -> StatusCode {
+            StatusCode::FORBIDDEN
+        }
+        async fn broken() -> StatusCode {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+        axum::Router::new()
+            .route("/ok", get(ok))
+            .route("/refused", get(refused))
+            .route("/broken", get(broken))
+            .route("/healthz", get(ok))
+            .route("/readyz", get(ok))
+    }
+
+    /// The lines this module emitted: axum narrates its own shutdown at
+    /// `trace`, and a permissive test subscriber sees that too.
+    fn our_lines(lines: &[serde_json::Value]) -> Vec<&serde_json::Value> {
+        lines
+            .iter()
+            .filter(|line| line["target"] == "aioverload_shared::http")
+            .collect()
+    }
+
+    /// The single completion line a request captured, panicking with the
+    /// captured lines when there are none, several, or no message.
+    fn completion_line(lines: &[serde_json::Value]) -> &serde_json::Value {
+        assert_eq!(lines.len(), 1, "one line per request: {lines:?}");
+        let line = &lines[0];
+        assert_eq!(line["message"], "the request completed");
+        line
+    }
+
+    /// Pins the level rule and the fields of a healthy request: one `debug`
+    /// line, inside the `http.request` span, carrying method, route, status,
+    /// duration and the request id — and the id still rides the response.
+    #[test]
+    fn a_2xx_emits_one_debug_completion_line_and_the_request_id() {
+        let (status, echoed, lines) = logged_get(instrument_requests(outcomes()), "/ok", None);
+        assert_eq!(status, StatusCode::OK);
+        let id = echoed.expect("the request id rides the response");
+        assert!(
+            uuid::Uuid::parse_str(&id).is_ok(),
+            "a generated id is a UUIDv7: {id}"
+        );
+
+        let line = completion_line(&lines);
+        assert_eq!(line["level"], "DEBUG");
+        assert_eq!(line["method"], "GET");
+        assert_eq!(line["route"], "/ok");
+        assert_eq!(line["status"], 200);
+        assert!(
+            line["duration_ms"]
+                .as_f64()
+                .is_some_and(|duration| duration >= 0.0),
+            "a millisecond duration: {line}"
+        );
+        assert_eq!(line["request_id"], id, "the id is a field of the line");
+        assert_eq!(line["span"], "http.request", "emitted inside the span");
+        assert_eq!(line["correlation_id"], id, "the request id joins the line");
+    }
+
+    /// A 4xx is degraded but handled: the same line, at `warn`.
+    #[test]
+    fn a_4xx_emits_the_completion_line_at_warn() {
+        let (status, echoed, lines) = logged_get(instrument_requests(outcomes()), "/refused", None);
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        let id = echoed.expect("the request id rides the response");
+
+        let line = completion_line(&lines);
+        assert_eq!(line["level"], "WARN");
+        assert_eq!(line["route"], "/refused");
+        assert_eq!(line["status"], 403);
+        assert_eq!(line["request_id"], id);
+    }
+
+    /// A 5xx is a failed unit of work: the same line, at `error`.
+    #[test]
+    fn a_5xx_emits_the_completion_line_at_error() {
+        let (status, echoed, lines) = logged_get(instrument_requests(outcomes()), "/broken", None);
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let id = echoed.expect("the request id rides the response");
+
+        let line = completion_line(&lines);
+        assert_eq!(line["level"], "ERROR");
+        assert_eq!(line["route"], "/broken");
+        assert_eq!(line["status"], 500);
+        assert_eq!(line["request_id"], id);
+    }
+
+    /// A probe every few seconds is infrastructure, not a unit of work: both
+    /// probes emit nothing at all, the span notwithstanding.
+    #[test]
+    fn the_health_probes_emit_no_completion_line() {
+        let app = instrument_requests(outcomes());
+        for probe in ["/healthz", "/readyz"] {
+            let (status, echoed, lines) = logged_get(app.clone(), probe, None);
+            assert_eq!(status, StatusCode::OK, "{probe} answers");
+            assert!(
+                echoed.is_some(),
+                "{probe} still gets its request id: the exclusion is the line only"
+            );
+            assert!(lines.is_empty(), "{probe} must log nothing: {lines:?}");
+        }
+    }
+
+    /// The exclusion keys off the matched *route*, never off the requested path:
+    /// the router below has no probe route at all, so `/readyz` matches nothing
+    /// and a mis-mounted probe is exactly the request that needs its line. A
+    /// predicate that also looked at the path would silence it.
+    #[test]
+    fn an_unrouted_probe_still_logs() {
+        async fn ok() -> &'static str {
+            "ok"
+        }
+        let app = instrument_requests(axum::Router::new().route("/ok", get(ok)));
+        let (status, _, lines) = logged_get(app, "/readyz", None);
+        assert_eq!(status, StatusCode::NOT_FOUND, "no route serves the probe");
+
+        let line = completion_line(&lines);
+        assert_eq!(line["level"], "WARN", "a 404 is a 4xx");
+        assert_eq!(line["route"], "unmatched");
+        assert_eq!(line["status"], 404);
+    }
+
+    /// The completion line is the request's correlation carrier: with the
+    /// `production-json` formatter, the line's `correlation_id` is the request
+    /// id, so a request's lines join up in a log pipeline. The id is on the
+    /// event's own fields too.
+    #[test]
+    fn production_json_completion_line_carries_the_request_id() {
+        let (status, echoed, lines) = logged_get(
+            instrument_requests(outcomes()),
+            "/ok",
+            Some("req-completion-7"),
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(echoed.as_deref(), Some("req-completion-7"));
+
+        let line = completion_line(&lines);
+        assert_eq!(line["correlation_id"], "req-completion-7");
+        assert_eq!(line["request_id"], "req-completion-7");
+        assert_eq!(line["service.name"], "test-service");
+        assert_eq!(line["span"], "http.request");
+    }
+
+    /// The filter is exactly where the id used to be lost: `info_span!` on
+    /// `http.request` is dropped by a `warn` filter, so no `CorrelationId`
+    /// extension exists and the line carries no `correlation_id` — the event's
+    /// own `request_id` field keeps the denial joinable anyway.
+    #[test]
+    fn a_warn_only_filter_keeps_the_request_id_on_the_line() {
+        let (status, echoed, lines) = logged_get_filtered(
+            instrument_requests(outcomes()),
+            "/refused",
+            Some("req-under-warn"),
+            Some("warn"),
+        );
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(echoed.as_deref(), Some("req-under-warn"));
+
+        let line = completion_line(&lines);
+        assert_eq!(line["level"], "WARN");
+        assert_eq!(line["route"], "/refused");
+        assert_eq!(line["status"], 403);
+        assert_eq!(
+            line["request_id"], "req-under-warn",
+            "the id survives the filter"
+        );
+        // correlation_id may be absent here, and is: the `info` span that
+        // carries it is filtered out, which is why the line carries the id
+        // itself
+        assert!(
+            line.get("correlation_id").is_none(),
+            "the filtered-out span cannot provide a correlation id: {line}"
+        );
+        assert!(
+            line.get("span").is_none(),
+            "no span at a warn filter: {line}"
+        );
     }
 
     #[tokio::test]
@@ -656,5 +1058,106 @@ mod tests {
             .await
             .unwrap()
             .expect("serve returns Ok after the drain");
+    }
+
+    /// The two lifecycle lines of a clean drain, in order: the drain says so
+    /// when the shutdown future resolves, and the server says so when its own
+    /// future returns `Ok`. The force-stop seam never resolves here.
+    #[test]
+    fn a_resolved_shutdown_reports_draining_then_stopped() {
+        let (result, lines) = captured(None, |runtime| {
+            runtime.block_on(async {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                serve_with(
+                    listener,
+                    outcomes(),
+                    std::future::ready(()),
+                    std::future::pending::<()>(),
+                )
+                .await
+            })
+        });
+        assert!(result.is_ok(), "a drained server returns Ok: {result:?}");
+
+        let lifecycle = our_lines(&lines);
+        assert_eq!(lifecycle.len(), 2, "one line per step: {lifecycle:?}");
+        assert_eq!(lifecycle[0]["message"], "the server is draining");
+        assert_eq!(lifecycle[0]["level"], "INFO");
+        assert_eq!(lifecycle[1]["message"], "the server stopped");
+        assert_eq!(lifecycle[1]["level"], "INFO");
+    }
+
+    /// The force-stop contract: a request still in flight when the second
+    /// signal arrives abandons the drain — `serve_with` returns `Ok` at once
+    /// and says the drain was force-stopped, at `warn`.
+    #[test]
+    fn an_immediate_force_stop_returns_ok_and_says_so() {
+        #[derive(Clone)]
+        struct Gate {
+            entered: tokio::sync::mpsc::Sender<()>,
+            release: std::sync::Arc<tokio::sync::Notify>,
+        }
+        // holds the request open forever: the graceful drain can never finish
+        async fn hold(gate: axum::extract::State<Gate>) -> &'static str {
+            gate.entered.send(()).await.ok();
+            gate.release.notified().await;
+            "released"
+        }
+
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::channel(1);
+        let gate = Gate {
+            entered: entered_tx,
+            release: std::sync::Arc::new(tokio::sync::Notify::new()),
+        };
+        let service = axum::Router::new()
+            .route("/hang", get(hold))
+            .with_state(gate);
+
+        let (result, lines) = captured(None, |runtime| {
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+                let server = tokio::spawn(serve_with(
+                    listener,
+                    service,
+                    async move {
+                        let _ = shutdown_rx.await;
+                    },
+                    // the second signal, already resolved
+                    std::future::ready(()),
+                ));
+                let client = tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                    stream
+                        .write_all(
+                            b"GET /hang HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    std::future::pending::<()>().await;
+                });
+
+                // the request is now inside the handler; signal the drain
+                entered_rx.recv().await.unwrap();
+                shutdown_tx.send(()).unwrap();
+                let result = server.await.unwrap();
+                client.abort();
+                result
+            })
+        });
+
+        assert!(result.is_ok(), "a force stop returns Ok: {result:?}");
+
+        let lifecycle = our_lines(&lines);
+        assert_eq!(
+            lifecycle.len(),
+            2,
+            "the drain line, then the force stop: {lifecycle:?}"
+        );
+        assert_eq!(lifecycle[0]["message"], "the server is draining");
+        assert_eq!(lifecycle[1]["message"], "the drain was force-stopped");
+        assert_eq!(lifecycle[1]["level"], "WARN");
     }
 }

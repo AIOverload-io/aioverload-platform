@@ -7,7 +7,7 @@ license = "Apache-2.0"
 description = "The agent-native work-item service (ADR-0025): the provider-neutral WorkItem domain — Epic→Story hierarchy, status machines, reporter/assignee/delegation, agent proposals and the activity history — with dual guarded HTTP/NATS faces over one ops layer. workflows owns Jobs and execution state; workitems stores only foreign UUIDs."
 
 [dependencies]
-aioverload-shared = { version = "0.1.0", path = "../aioverload-shared" }
+aioverload-shared = { version = "0.1.0", path = "../aioverload-shared", features = ["http"] }
 aioverload-events = { version = "0.1.0", path = "../aioverload-events" }
 aioverload-iam = { version = "0.1.0", path = "../aioverload-iam" }
 async-nats = "0.50"

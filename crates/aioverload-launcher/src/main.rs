@@ -244,9 +244,16 @@ async fn run(args: Args) -> SharedResult<()> {
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(aioverload_shared::http::shutdown_signal())
+    // the launcher serves with its own `axum::serve`: the shared one adds a
+    // second-signal force stop this daemon does not use, so the drain is
+    // announced right here, on the shared server's terms
+    .with_graceful_shutdown(async {
+        aioverload_shared::http::shutdown_signal().await;
+        tracing::info!("the server is draining");
+    })
     .await
     .map_err(|e| format!("the launch API server failed: {e}"))?;
+    tracing::info!("the server stopped");
 
     // stop the retention loops between sweeps, never mid-delete
     retention_loops.shutdown().await;

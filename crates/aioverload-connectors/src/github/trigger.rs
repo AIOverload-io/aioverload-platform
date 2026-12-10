@@ -63,12 +63,15 @@ pub struct TriggerState {
 /// The ingress router: the public webhook route, the gateway's internal
 /// verification endpoint and the health probe.
 pub fn router(state: Arc<TriggerState>) -> axum::Router {
-    axum::Router::new()
+    let app = axum::Router::new()
         .route("/webhooks/github", post(webhook))
         .route("/webhooks/github/verify", post(verify))
         .route("/healthz", get(|| async { "ok" }))
         .layer(axum::extract::DefaultBodyLimit::max(ingress::BODY_LIMIT))
-        .with_state(state)
+        .with_state(state);
+    // the ingress is the vendor boundary: no IAM guard, but the request id and
+    // the span still cover every delivery, rejected or not
+    aioverload_shared::http::instrument_requests(app)
 }
 
 /// The configured webhook secret, or empty when unset — verification fails

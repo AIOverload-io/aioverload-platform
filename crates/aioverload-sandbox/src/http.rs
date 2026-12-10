@@ -169,7 +169,7 @@ pub fn router_with_extra(
     guard: Arc<crate::guard::GuardState>,
     extra: Router<Arc<AppState>>,
 ) -> Router {
-    Router::new()
+    let app = Router::new()
         .route("/v0/envs", post(create_env).get(list_envs))
         .route("/v0/envs/{id}", get(read_env).delete(destroy_env))
         .route("/v0/envs/{id}/exec", post(exec_env))
@@ -182,7 +182,9 @@ pub fn router_with_extra(
         .layer(axum::middleware::from_fn_with_state(
             guard,
             crate::guard::guard_middleware,
-        ))
+        ));
+    // outside the guard: the span and the request id cover denials too
+    aioverload_shared::http::instrument_requests(app)
 }
 
 /// `GET /healthz`: the daemon answers.

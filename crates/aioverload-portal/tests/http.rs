@@ -25,7 +25,14 @@ async fn get(path: &str) -> (StatusCode, axum::http::HeaderMap, String) {
 /// The CSP every answer must carry: self-only, no inline, no framing.
 const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 
-fn assert_security_headers(headers: &axum::http::HeaderMap) {
+/// What every answer carries, whatever the route: the strict security headers
+/// this crate's own layer sets, and the request id the shared request scope
+/// (`instrument_requests`, applied outside that layer) assigns.
+fn assert_every_answer_headers(headers: &axum::http::HeaderMap) {
+    assert!(
+        headers.get("x-request-id").is_some(),
+        "the shared request scope wraps every answer, the 404 fallback included"
+    );
     assert_eq!(
         headers.get(header::CONTENT_SECURITY_POLICY).unwrap(),
         CSP,
@@ -54,7 +61,7 @@ async fn the_index_serves_with_the_strict_security_headers() {
         headers.get(header::CONTENT_TYPE).unwrap(),
         "text/html; charset=utf-8"
     );
-    assert_security_headers(&headers);
+    assert_every_answer_headers(&headers);
     assert!(body.contains("<title>AiOverload Portal</title>"));
     assert!(body.contains("/assets/app.js"));
 }
@@ -81,7 +88,7 @@ async fn the_assets_serve_with_their_content_types() {
             content_type,
             "{path}"
         );
-        assert_security_headers(&headers);
+        assert_every_answer_headers(&headers);
         assert!(body.contains(marker), "{path} carries its marker");
     }
 }
@@ -90,7 +97,7 @@ async fn the_assets_serve_with_their_content_types() {
 async fn the_health_probe_answers() {
     let (status, headers, body) = get("/healthz").await;
     assert_eq!(status, StatusCode::OK);
-    assert_security_headers(&headers);
+    assert_every_answer_headers(&headers);
     assert_eq!(body, "ok");
 }
 
@@ -110,7 +117,7 @@ async fn every_unknown_route_is_a_404_with_the_security_headers() {
     ] {
         let (status, headers, _) = get(path).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{path} is not served");
-        assert_security_headers(&headers);
+        assert_every_answer_headers(&headers);
     }
 }
 

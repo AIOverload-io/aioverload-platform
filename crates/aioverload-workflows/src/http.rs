@@ -450,7 +450,7 @@ async fn decide_approval(
 /// The service router: the guarded `/v0` routes plus the public
 /// infrastructure routes.
 pub fn router(state: Arc<AppState>, guard: Arc<GuardState>) -> Router {
-    Router::new()
+    let app = Router::new()
         .route("/v0/definitions", post(publish_definition))
         .route("/v0/definitions", get(list_definitions))
         .route("/v0/definitions/{name}/{version}", get(read_definition))
@@ -470,5 +470,7 @@ pub fn router(state: Arc<AppState>, guard: Arc<GuardState>) -> Router {
             guard,
             guard_middleware,
         ))
-        .with_state(state)
+        .with_state(state);
+    // outside the guard: the span and the request id cover denials too
+    aioverload_shared::http::instrument_requests(app)
 }

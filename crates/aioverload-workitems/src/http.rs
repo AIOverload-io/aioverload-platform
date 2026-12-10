@@ -915,7 +915,7 @@ async fn remove_project_repository(
 /// The service router: the guarded `/v0` routes plus the public
 /// infrastructure routes.
 pub fn router(state: Arc<AppState>, guard: Arc<GuardState>) -> Router {
-    Router::new()
+    let app = Router::new()
         .route("/v0/items", post(create_item))
         .route("/v0/items/{id}", get(read_item))
         .route("/v0/items/{id}/edit", post(edit_item))
@@ -948,5 +948,7 @@ pub fn router(state: Arc<AppState>, guard: Arc<GuardState>) -> Router {
             guard,
             guard_middleware,
         ))
-        .with_state(state)
+        .with_state(state);
+    // outside the guard: the span and the request id cover denials too
+    aioverload_shared::http::instrument_requests(app)
 }
