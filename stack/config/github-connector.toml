@@ -19,7 +19,6 @@ iam_url = "http://iam:8080"
 [github]
 app_id = "6130437"
 installations = "190790268"
-triage_label = "triage"
 api_base = "https://api.github.com"
 
 # The allowlisted repository catalog (ADR-0026 §4): the only target a Story

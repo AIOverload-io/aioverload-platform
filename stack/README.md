@@ -214,7 +214,10 @@ token manager; the API-key exchange/refresh follow-up is a recorded gap.
 - no daemon can publish COMMANDS to itself (an explicit `deny` over each
   own-domain `.cmd.>` family), while the legitimate cross-service command
   publishes (workitems → execution start, workflows → run stop / action
-  invoke) still pass;
+  invoke) still pass — and the github-connector identity is confined to
+  exactly the import command: another workitems verb, a project command,
+  an execution start and the execution-reply subscription are all denied
+  (ADR-0036);
 - every guarded HTTP face answers 401 anonymously; the four minted service
   tokens verify and are NOT org-admin (403 on iam's admin route); a
   garbage token is 401;

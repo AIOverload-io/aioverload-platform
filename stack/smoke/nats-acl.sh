@@ -123,11 +123,16 @@ expect_ok "workflows publishes a run stop" pub "launcher.v0.run.$ID.cmd.stop" pr
 expect_ok "workflows publishes an action invoke" pub "workflows.v0.action.github.$ID.cmd.invoke" probe --user workflows --password "$WORKFLOWS_PW"
 expect_ok "github-connector publishes the import command" pub "workitems.v0.item.$ID.cmd.import_external" probe --user github-connector --password "$CONNECTOR_PW"
 
-# The import allow is EXACT: no other workitems verb for the connector, and
-# no foreign publisher on the import subject (the workitems guard's
-# machine-only predicate is the second wall behind this ACL).
+# The connector's confinement is EXACT (ADR-0035 §6, ADR-0036): no other
+# workitems verb, no foreign publisher on the import subject (the
+# workitems guard's machine-only predicate is the second wall behind this
+# ACL) — and, the triage vertical removed, no execution start and no
+# execution-reply subscription at all: the transport denies what the code
+# can no longer attempt.
 expect_denied "github-connector cannot publish another item verb" pub "workitems.v0.item.$ID.cmd.assign" probe --user github-connector --password "$CONNECTOR_PW"
 expect_denied "github-connector cannot publish a project command" pub "workitems.v0.project.$ID.cmd.archive" probe --user github-connector --password "$CONNECTOR_PW"
+expect_denied "github-connector cannot publish an execution start" pub "workflows.v0.execution.$ID.cmd.start" probe --user github-connector --password "$CONNECTOR_PW"
+expect_sub_denied "github-connector cannot subscribe the execution replies" "workflows.v0.execution.*.evt.reply" --user github-connector --password "$CONNECTOR_PW"
 expect_denied "sandbox cannot publish the import command" pub "workitems.v0.item.$ID.cmd.import_external" probe --user sandbox --password "$SANDBOX_PW"
 expect_denied "workflows cannot publish the import command" pub "workitems.v0.item.$ID.cmd.import_external" probe --user workflows --password "$WORKFLOWS_PW"
 
