@@ -1709,18 +1709,38 @@ async fn boot_factory_objects(
     })
 }
 
-/// Locates the github-connector binary, ALWAYS building it first: the
-/// workitems test build does not produce it, and a file on disk is not a
-/// freshness check — a stale pre-fix binary once spawned against the live
-/// GitHub because only the library had been rebuilt. Cargo always
-/// checks/rebuilds the standalone connector, so a stale binary is never
-/// spawned; the committed sqlx cache keeps the build offline-capable.
-/// shortcut: the build relinks when switching between the test dependency
-/// graph and the standalone bin (~60–70 s measured on this Windows host
-/// across cargo test invocations; later spawns within one invocation are
-/// cheap no-ops) — upgrade to a dedicated CARGO_TARGET_DIR only if
-/// profiling justifies the extra disk.
+/// Locates the github-connector binary. The FIRST call of each cargo-test
+/// process always runs a real, freshness-checked cargo build — the workitems
+/// test build does not produce the standalone binary, and a file on disk is
+/// not a freshness check: a stale pre-fix binary once spawned against the
+/// live GitHub because only the library had been rebuilt. Later spawns of
+/// the same process reuse the cached success, so parallel tests never
+/// stampede cargo and a failed build stays retryable by the next spawn; the
+/// committed sqlx cache keeps the build offline-capable.
+/// shortcut: the build relinks when the standalone bin's dependency
+/// fingerprint differs from the test graph's (~60–70 s measured on this
+/// Windows host); `--features aioverload-shared/http` aligns it with the
+/// workitems test graph (the launcher/harness dev-dependencies pull
+/// shared/http), but a shared feature added to that graph later reintroduces
+/// the mismatch — slow, never stale. A dedicated CARGO_TARGET_DIR stays
+/// rejected unless profiling justifies the extra disk.
 fn connector_binary() -> TestResult<std::path::PathBuf> {
+    static BINARY: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    static BUILD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    if let Some(path) = BINARY.get() {
+        return Ok(path.clone());
+    }
+    let _guard = BUILD.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(path) = BINARY.get() {
+        return Ok(path.clone());
+    }
+    let path = build_connector_binary()?;
+    let _ = BINARY.set(path.clone());
+    Ok(path)
+}
+
+/// The one freshness-checked build behind [`connector_binary`]'s cache.
+fn build_connector_binary() -> TestResult<std::path::PathBuf> {
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let name = if cfg!(windows) {
         "github-connector.exe"
@@ -1738,6 +1758,8 @@ fn connector_binary() -> TestResult<std::path::PathBuf> {
             "aioverload-connectors",
             "--bin",
             "github-connector",
+            "--features",
+            "aioverload-shared/http",
         ])
         .env("SQLX_OFFLINE", "true")
         .current_dir(&root)
