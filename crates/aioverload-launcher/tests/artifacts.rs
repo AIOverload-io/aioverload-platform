@@ -73,6 +73,7 @@ async fn seed_run(stack: &Stack, owner_id: Uuid) -> TestResult<Uuid> {
             "seeded for the artifact suite",
             false,
             None,
+            None,
         )
         .await?;
     Ok(run_id)

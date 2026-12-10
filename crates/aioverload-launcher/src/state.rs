@@ -187,15 +187,6 @@ pub struct RunRecord {
     pub step_execution_id: Option<Uuid>,
 }
 
-impl RunRecord {
-    /// The owners of this resource, for the Cedar owner arm (ADR-0012): the
-    /// launching principal.
-    #[must_use]
-    pub fn owners(&self) -> Vec<Uuid> {
-        vec![self.owner_id]
-    }
-}
-
 /// The event taxonomy of a run's output stream — the codex-rs JSONL
 /// vocabulary (`thread/turn/item.*` with usage) every adapter maps onto
 /// (ADR-0011). `data` carries the typed payload of the kind.
@@ -512,6 +503,8 @@ impl Store {
     }
 
     /// Records a run at the start of its pipeline, in [`RunStatus::Launching`].
+    /// `initiator_id` is the human the run is initiated for — resolver-only,
+    /// never surfaced on the public record.
     ///
     /// # Errors
     ///
@@ -526,6 +519,7 @@ impl Store {
         prompt: &str,
         service_owned_env: bool,
         workflow: Option<(Uuid, Uuid, Uuid)>,
+        initiator_id: Option<Uuid>,
     ) -> SharedResult<()> {
         let (job_id, workflow_execution_id, step_execution_id) = match workflow {
             Some((job_id, workflow_execution_id, step_execution_id)) => (
@@ -545,7 +539,8 @@ impl Store {
             service_owned_env as bool,
             job_id as Option<Uuid>,
             workflow_execution_id as Option<Uuid>,
-            step_execution_id as Option<Uuid>
+            step_execution_id as Option<Uuid>,
+            initiator_id as Option<Uuid>
         )
         .execute(&self.pool)
         .await
@@ -1293,7 +1288,10 @@ impl Store {
 
     /// Resolves the owners of one resource kind and id, for the guard's
     /// attribute resolver (ADR-0012): `LauncherRun::<id>` resolves to the
-    /// run's owner; every other kind answers unknown.
+    /// run's owner — the launching principal — and its members — the
+    /// initiator, when the run names one. A NULL initiator (a pre-column
+    /// run) resolves an EMPTY member set — never an omitted attribute — so
+    /// legacy runs deny exactly as before. Every other kind answers unknown.
     ///
     /// # Errors
     ///
@@ -1310,12 +1308,14 @@ impl Store {
         let Ok(id) = Uuid::parse_str(id) else {
             return Ok(None);
         };
-        let Some(run) = self.run(id).await? else {
-            return Ok(None);
-        };
-        Ok(Some(
-            aioverload_iam::resource::ResourceAttributes::owned_by(run.owners()),
-        ))
+        let row = sqlx::query_file!("queries/run_attributes.sql", id as Uuid)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("resolving the attributes of run {id} failed: {e}"))?;
+        Ok(row.map(|row| aioverload_iam::resource::ResourceAttributes {
+            owner: vec![row.owner_id],
+            members: row.initiator_id.into_iter().collect(),
+        }))
     }
 
     /// Records one deployment at composition: the ids of what it composes,

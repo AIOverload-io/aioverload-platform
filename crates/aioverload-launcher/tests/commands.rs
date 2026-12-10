@@ -352,7 +352,7 @@ async fn face_scenario(stack: &Stack) -> TestResult<()> {
         workflow_execution_id: None,
         step_execution_id: None,
     };
-    let hash = create_request_hash(crashed_run, alice.principal_id, &request);
+    let hash = create_request_hash(crashed_run, alice.principal_id, None, &request);
     sqlx::query(
         "INSERT INTO run_commands (command_id, run_id, kind, request_hash, status, lease_until)
          VALUES ($1, $2, 'create', $3, 'in_progress', now() - interval '1 hour')",
@@ -371,6 +371,7 @@ async fn face_scenario(stack: &Stack) -> TestResult<()> {
             "ours",
             "the crashed face launch",
             false,
+            None,
             None,
         )
         .await?;

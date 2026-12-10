@@ -151,6 +151,13 @@
                 "type": "String"
               },
               "required": false
+            },
+            "members": {
+              "type": "Set",
+              "element": {
+                "type": "String"
+              },
+              "required": false
             }
           }
         }

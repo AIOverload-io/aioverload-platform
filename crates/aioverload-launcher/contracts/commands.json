@@ -81,6 +81,14 @@
               "null"
             ],
             "format": "uuid"
+          },
+          "initiator_id": {
+            "description": "The human the run is initiated for: stored on the run row and\nexposed as the resource's `members` by the resolver, so the read\nactions admit them beside the owner. Anti-spoof: a non-null value\nis accepted only from a machine publisher or when it is the\npublisher's own id.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
           }
         },
         "additionalProperties": false,

@@ -384,7 +384,12 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         workflow_execution_id: None,
         step_execution_id: None,
     };
-    let hash = create_request_hash(run_id, alice.principal_id, &request);
+    let hash = create_request_hash(
+        run_id,
+        alice.principal_id,
+        Some(alice.principal_id),
+        &request,
+    );
     seed_crashed_command(stack, run_id, run_id, "create", &hash).await?;
     stack
         .store
@@ -395,6 +400,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             "ours",
             "the crashed launch",
             false,
+            None,
             None,
         )
         .await?;
@@ -440,7 +446,12 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         workflow_execution_id: None,
         step_execution_id: None,
     };
-    let hash = create_request_hash(run_id, alice.principal_id, &request);
+    let hash = create_request_hash(
+        run_id,
+        alice.principal_id,
+        Some(alice.principal_id),
+        &request,
+    );
     seed_crashed_command(stack, run_id, run_id, "create", &hash).await?;
     stack
         .store
@@ -451,6 +462,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             "ours",
             "the adopted launch",
             false,
+            None,
             None,
         )
         .await?;
@@ -485,7 +497,12 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         workflow_execution_id: None,
         step_execution_id: None,
     };
-    let hash = create_request_hash(run_id, alice.principal_id, &request);
+    let hash = create_request_hash(
+        run_id,
+        alice.principal_id,
+        Some(alice.principal_id),
+        &request,
+    );
     seed_crashed_command(stack, run_id, run_id, "create", &hash).await?;
     let (status, body) = launch_with_id(stack, &alice.token, run_id, "the retried launch").await;
     assert_eq!(

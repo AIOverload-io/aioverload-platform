@@ -84,6 +84,7 @@ impl Launcher {
         caller_token: &str,
         caller_id: Uuid,
         request: &LaunchRequest,
+        initiator_id: Option<Uuid>,
     ) -> SharedResult<RunRecord> {
         if request.deployment.is_none() {
             return Err("the launch request carries no deployment spec".into());
@@ -119,6 +120,7 @@ impl Launcher {
                 &request.prompt,
                 false,
                 None,
+                initiator_id,
             )
             .await?;
         self.live.open(run_id);

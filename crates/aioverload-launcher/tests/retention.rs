@@ -112,6 +112,7 @@ async fn seed_run(stack: &Stack, owner: Uuid) -> TestResult<Uuid> {
             "seeded for the retention suite",
             false,
             None,
+            None,
         )
         .await?;
     Ok(run_id)
