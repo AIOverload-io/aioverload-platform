@@ -80,6 +80,37 @@ async fn await_status(stack: &Stack, token: &str, run_id: Uuid, want: &str) -> T
     panic!("the run never reached `{want}`");
 }
 
+/// Reads iam's audit trail until `predicate` holds on its entries, bounded —
+/// the launcher's decisions reach the trail asynchronously (the guard
+/// publishes on the bus, iam's subscriber persists: tens of milliseconds
+/// idle, unbounded under load), so an instant read races the subscriber —
+/// the CI flake this fixes — and a fixed sleep would only hide the race.
+/// The predicate names the exact expected entries, so a real absence still
+/// fails, after the bound, with the same diagnostic.
+async fn await_audit(
+    stack: &Stack,
+    admin: &str,
+    what: &str,
+    predicate: impl Fn(&[Value]) -> bool,
+) -> TestResult<Vec<Value>> {
+    for _ in 0..50 {
+        let response = stack
+            .client()
+            .get(format!("{}/v0/audit?limit=500", stack.iam_base))
+            .bearer_auth(admin)
+            .send()
+            .await?;
+        assert!(response.status().is_success());
+        let audit: Value = response.json().await?;
+        let entries = audit["entries"].as_array().cloned().unwrap_or_default();
+        if predicate(&entries) {
+            return Ok(entries);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    Err(format!("the audit trail never showed {what}").into())
+}
+
 /// The whole guarded launcher against the real iam.
 #[tokio::test]
 async fn the_real_guard_decides_over_real_tokens() -> TestResult<()> {
@@ -485,29 +516,29 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
         reqwest::StatusCode::OK,
         "the org-admin's delegated agent reads the delegator's own run (the owner arm): {body}"
     );
-    let response = stack
-        .client()
-        .get(format!("{}/v0/audit", stack.iam_base))
-        .bearer_auth(&admin)
-        .send()
-        .await?;
-    assert!(response.status().is_success());
-    let audit: Value = response.json().await?;
     let agent_id = admin_agent_id.to_string();
     let attributed_resource = format!("LauncherRun::{delegator_run}");
-    let attributed = audit["entries"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default()
-        .into_iter()
+    let events = await_audit(
+        stack,
+        &admin,
+        "the substituted allow attributed to the agent",
+        |entries| {
+            entries.iter().any(|event| {
+                event["action"].as_str() == Some("launcher.agents.read")
+                    && event["principal_id"].as_str() == Some(agent_id.as_str())
+                    && event["resource"].as_str() == Some(attributed_resource.as_str())
+            })
+        },
+    )
+    .await?;
+    let attributed = events
+        .iter()
         .find(|event| {
             event["action"].as_str() == Some("launcher.agents.read")
                 && event["principal_id"].as_str() == Some(agent_id.as_str())
                 && event["resource"].as_str() == Some(attributed_resource.as_str())
         })
-        .unwrap_or_else(|| {
-            panic!("the substituted allow is attributed to the agent on iam's trail: {audit}")
-        });
+        .expect("the substituted allow is attributed to the agent on iam's trail");
     let delegator_id = delegator.principal_id.to_string();
     assert_eq!(
         attributed["context"]["actor_id"].as_str(),
@@ -685,22 +716,34 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
     assert_eq!(status, reqwest::StatusCode::OK);
 
     // --- the audit trail: iam's own query surface ---------------------
-    let response = stack
-        .client()
-        .get(format!("{}/v0/audit", stack.iam_base))
-        .bearer_auth(&admin)
-        .send()
-        .await?;
-    assert!(response.status().is_success());
-    let audit: Value = response.json().await?;
-    let events = audit["entries"].as_array().cloned().unwrap_or_default();
+    // The launcher's decisions reach the trail asynchronously: poll,
+    // bounded, until the scenario's fail-closed deny has landed — the
+    // instant read this replaces raced iam's audit subscriber (the CI
+    // flake: the newest launcher events were still in flight at read
+    // time).
+    let events = await_audit(
+        stack,
+        &admin,
+        "the launcher's fail-closed deny on the broken chain",
+        |entries| {
+            entries.iter().any(|event| {
+                event["source"].as_str() == Some("launcher-service")
+                    && event["kind"].as_str() == Some("deny")
+                    && event["reason"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("fails closed")
+            })
+        },
+    )
+    .await?;
     let launcher_events: Vec<&Value> = events
         .iter()
         .filter(|event| event["source"].as_str() == Some("launcher-service"))
         .collect();
     assert!(
         !launcher_events.is_empty(),
-        "the launcher's decisions land on the audit trail: {audit}"
+        "the launcher's decisions land on the audit trail: {events:?}"
     );
     assert!(
         launcher_events.iter().any(|event| event["action"].as_str()
