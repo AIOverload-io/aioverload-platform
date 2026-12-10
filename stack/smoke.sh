@@ -50,11 +50,18 @@ STACK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$STACK_DIR"
 COMPOSE=(docker compose -f compose.yml)
 
+# The compose project: COMPOSE_PROJECT_NAME overrides the committed
+# top-level `name:` (confirmed: the environment variable wins), so an
+# isolated acceptance stack (`aioverload-r3-…`) never touches the preserved
+# default volumes. Every container-name assumption below derives from it;
+# unset, the default project is exactly the historical `aioverload-stack`.
+PROJECT_NAME="${COMPOSE_PROJECT_NAME:-aioverload-stack}"
+
 echo "== 1. the twelve permanent containers are healthy =="
 EXPECTED="postgres nats seaweedfs iam sandbox harness launcher workflows workitems github-connector portal gateway"
 PS="$("${COMPOSE[@]}" ps --format '{{.Name}} {{.Status}}')"
 for name in $EXPECTED; do
-    line="$(echo "$PS" | grep "aioverload-stack-$name-" || true)"
+    line="$(echo "$PS" | grep -F "$PROJECT_NAME-$name-" || true)"
     if [ -z "$line" ]; then
         echo "FAIL: $name is not running"
         exit 1
@@ -246,7 +253,7 @@ if [ "$code" = "401" ]; then echo "ok: anonymous /v0/projects via the gateway ->
 # 6.4 the portal container holds no credential, no store and no socket:
 # its env carries no credential-shaped variable and its mounts carry no
 # Docker socket and no secret file
-PORTAL_CONTAINER="$("${COMPOSE[@]}" ps --format '{{.Name}}' | grep 'aioverload-stack-portal-' || true)"
+PORTAL_CONTAINER="$("${COMPOSE[@]}" ps --format '{{.Name}}' | grep -F "$PROJECT_NAME-portal-" || true)"
 if [ -z "$PORTAL_CONTAINER" ]; then echo "FAIL: the portal container is not running"; exit 1; fi
 PORTAL_ENV="$(docker inspect --format '{{json .Config.Env}}' "$PORTAL_CONTAINER")"
 if echo "$PORTAL_ENV" | grep -qE '(PASSWORD|TOKEN|SECRET|_KEY)'; then
@@ -272,11 +279,11 @@ LOGS="$("${COMPOSE[@]}" logs --no-color 2>&1)"
 # written to a throwaway one-shot's log and the scan must flag it. The
 # marker is not a real secret; the real values are never printed.
 SYNTHETIC="synthetic-scan-probe-$(openssl rand -hex 8)"
-docker rm -f aioverload-stack-scan-probe >/dev/null 2>&1 || true
-"${COMPOSE[@]}" run --name aioverload-stack-scan-probe --entrypoint sh smoke-nats \
+docker rm -f "$PROJECT_NAME-scan-probe" >/dev/null 2>&1 || true
+"${COMPOSE[@]}" run --name "$PROJECT_NAME-scan-probe" --entrypoint sh smoke-nats \
     -c "echo $SYNTHETIC" >/dev/null 2>&1 || true
-PROBE_LOGS="$(docker logs aioverload-stack-scan-probe 2>&1 || true)"
-docker rm -f aioverload-stack-scan-probe >/dev/null 2>&1 || true
+PROBE_LOGS="$(docker logs "$PROJECT_NAME-scan-probe" 2>&1 || true)"
+docker rm -f "$PROJECT_NAME-scan-probe" >/dev/null 2>&1 || true
 if echo "$PROBE_LOGS" | grep -qF "$SYNTHETIC"; then
     echo "ok: the scan detects a synthetic marker in a container log"
 else
