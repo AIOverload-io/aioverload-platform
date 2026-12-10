@@ -6,7 +6,9 @@
 //! `failed`, never a false success). The true delivery→item convergence is
 //! proven against the real workitems service in the workitems suite
 //! (`tests/import_ingress.rs`); here the WORKITEMS_CMD stream stands in for
-//! the service's capture, exactly as deployed.
+//! the service's capture, exactly as deployed. The removed triage trigger's
+//! negative proof (ADR-0036 §7 — a labeled delivery is an ordinary ignored
+//! 202) lives here too.
 
 mod support;
 
@@ -17,27 +19,20 @@ use support::*;
 const WEBHOOK_SECRET: &str = "It's a Secret to Everybody";
 /// The configured installation id of the test stack.
 const INSTALLATION: u64 = 42;
-/// The triage definition the trigger starts.
-const DEFINITION: &str = include_str!("../contracts/github/definitions/issue-triage.json");
 
 /// The import wire: the stack, the sim and the connector with the import
 /// catalog (`platform → octo/platform` opted in, `docs → octo/docs` known
-/// but opted out), optionally the WORKITEMS_CMD capture stream and the real
-/// workflows service (the triage coexistence proof).
+/// but opted out), optionally the WORKITEMS_CMD capture stream.
 struct ImportWire {
     stack: Stack,
     _sim: github_sim::GithubSim,
     connector: ConnectorProc,
-    workflows: Option<WorkflowsService>,
-    _launcher: Option<std::sync::Arc<LauncherDouble>>,
-    _read_stub: Option<LauncherReadStub>,
     connector_token: String,
 }
 
 /// Boots the import wire. `with_stream` ensures the WORKITEMS_CMD capture
-/// (the PublishAck needs it); `with_workflows` boots the real workflows
-/// service and publishes the triage definition.
-async fn wire_import(with_stream: bool, with_workflows: bool) -> TestResult<ImportWire> {
+/// (the PublishAck needs it).
+async fn wire_import(with_stream: bool) -> TestResult<ImportWire> {
     let stack = boot_base().await?;
     let (connector_token, _) = stack
         .create_machine("github-connector", &["events.sandbox"])
@@ -65,81 +60,12 @@ async fn wire_import(with_stream: bool, with_workflows: bool) -> TestResult<Impo
     if with_stream {
         ensure_workitems_stream(&stack).await?;
     }
-    let mut workflows = None;
-    let mut launcher = None;
-    let mut read_stub = None;
-    if with_workflows {
-        let (workflows_token, _) = stack
-            .create_machine("workflows-service", &["events.sandbox"])
-            .await?;
-        let stub = LauncherReadStub::spawn(Some("triage text".to_string())).await?;
-        let service = WorkflowsService::boot(&stack, &workflows_token, &stub.base).await?;
-        let double =
-            std::sync::Arc::new(LauncherDouble::new(stack.pool.clone(), stack.bus.clone()));
-        double.spawn(&stack.public_key, &stack.iam_base).await?;
-        let admin_token = stack.admin_token.clone();
-        let admin = MinimalApi::new(&service.base, &admin_token);
-        let definition: Value = serde_json::from_str(DEFINITION)?;
-        let (status, body) = admin
-            .post(
-                "/v0/definitions",
-                &serde_json::json!({ "definition": definition }),
-            )
-            .await?;
-        if !status.is_success() {
-            return Err(format!("the triage definition publish failed: {status} {body}").into());
-        }
-        workflows = Some(service);
-        launcher = Some(double);
-        read_stub = Some(stub);
-    }
     Ok(ImportWire {
         stack,
         _sim: sim,
         connector,
-        workflows,
-        _launcher: launcher,
-        _read_stub: read_stub,
         connector_token,
     })
-}
-
-/// The minimal authenticated client of the workflows assertions.
-struct MinimalApi {
-    base: String,
-    token: String,
-}
-
-impl MinimalApi {
-    fn new(base: &str, token: &str) -> Self {
-        MinimalApi {
-            base: base.to_string(),
-            token: token.to_string(),
-        }
-    }
-
-    async fn get(&self, path: &str) -> TestResult<(reqwest::StatusCode, Value)> {
-        let response = reqwest::Client::new()
-            .get(format!("{}{path}", self.base))
-            .bearer_auth(&self.token)
-            .send()
-            .await?;
-        let status = response.status();
-        let body = response.json::<Value>().await.unwrap_or(Value::Null);
-        Ok((status, body))
-    }
-
-    async fn post(&self, path: &str, body: &Value) -> TestResult<(reqwest::StatusCode, Value)> {
-        let response = reqwest::Client::new()
-            .post(format!("{}{path}", self.base))
-            .bearer_auth(&self.token)
-            .json(body)
-            .send()
-            .await?;
-        let status = response.status();
-        let body = response.json::<Value>().await.unwrap_or(Value::Null);
-        Ok((status, body))
-    }
 }
 
 /// Ensures the WORKITEMS_CMD capture exactly as the workitems service
@@ -262,7 +188,7 @@ fn import_subject(external_id: &str) -> String {
 /// logs or the bus.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_import_boundary_mapping_and_filtering() -> TestResult {
-    let wired = wire_import(true, false).await?;
+    let wired = wire_import(true).await?;
     let base = &wired.connector.base;
 
     // the boundary, unchanged for import deliveries: an invalid signature
@@ -495,7 +421,8 @@ async fn the_import_boundary_mapping_and_filtering() -> TestResult {
 
     // labeled / unlabeled are never import triggers — even on the opted-in
     // repository (a wrong-label labeled delivery and an unlabeled one are
-    // ignored; the triage path itself is proven in the acceptance suite)
+    // ignored; the removed triage trigger's own negative proof is
+    // `a_labeled_delivery_is_ignored_and_never_imports`)
     let labeled = github_sim::labeled_delivery(INSTALLATION, 7, "octo/platform", 42, "not-triage");
     let (status, _) =
         github_sim::deliver(base, WEBHOOK_SECRET, "imp-labeled", "issues", &labeled).await?;
@@ -599,7 +526,7 @@ async fn the_import_boundary_mapping_and_filtering() -> TestResult {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_publish_ack_gates_the_202() -> TestResult {
     // no WORKITEMS_CMD stream yet: the publish cannot be acknowledged
-    let wired = wire_import(false, false).await?;
+    let wired = wire_import(false).await?;
     let base = &wired.connector.base;
     let payload = github_sim::issue_delivery(
         "opened",
@@ -738,67 +665,27 @@ async fn the_publish_ack_gates_the_202() -> TestResult {
     Ok(())
 }
 
-/// IMP-R2-3 — the families coexist on one opted-in repository: a labeled
-/// delivery starts its workflow exactly as before (no import command), an
-/// opened delivery imports (no execution) — the legacy triage path is
-/// byte-equivalent on a repository that imports.
+/// ADR-0036 §7 — the removed triage trigger: a `labeled[triage]` delivery
+/// on the opted-in repository is an ordinary ignored 202 — the ledger row
+/// is `ignored` and no command is published. (The transport-level proof
+/// that the connector identity can no longer publish an execution start at
+/// all is the stack ACL smoke's.)
 #[tokio::test(flavor = "multi_thread")]
-async fn the_triage_path_is_unchanged_on_an_importing_repository() -> TestResult {
-    let wired = wire_import(true, true).await?;
+async fn a_labeled_delivery_is_ignored_and_never_imports() -> TestResult {
+    let wired = wire_import(true).await?;
     let base = &wired.connector.base;
 
-    // the triage trigger on the opted-in repository: the workflow starts
     let payload = github_sim::labeled_delivery(INSTALLATION, 7, "octo/platform", 42, "triage");
     let (status, _) =
-        github_sim::deliver(base, WEBHOOK_SECRET, "co-triage", "issues", &payload).await?;
+        github_sim::deliver(base, WEBHOOK_SECRET, "adr36-labeled", "issues", &payload).await?;
     assert_eq!(status, reqwest::StatusCode::ACCEPTED);
-    let row = ledger(&wired.stack, "co-triage")
+    let row = ledger(&wired.stack, "adr36-labeled")
         .await?
         .expect("the ledger row");
-    assert_eq!(row.0, "started", "the triage path is unchanged");
-    let execution_id = aioverload_connectors::ids::execution_id("co-triage");
-    let workflows = wired.workflows.as_ref().expect("the workflows service");
-    let admin = MinimalApi::new(&workflows.base, &wired.stack.admin_token);
-    let (status, _) = admin.get(&format!("/v0/executions/{execution_id}")).await?;
-    assert_eq!(status, reqwest::StatusCode::OK, "the execution exists");
+    assert_eq!(row.0, "ignored", "the labeled delivery is ignored: {row:?}");
     assert!(
         stream_commands(&wired.stack).await?.is_empty(),
         "a labeled delivery never imports"
-    );
-
-    // the import family on the same repository: the command publishes and
-    // no execution starts
-    let executions_before: (i64,) = sqlx::query_as("SELECT count(*) FROM executions")
-        .fetch_one(&wired.stack.pool)
-        .await?;
-    let payload = github_sim::issue_delivery(
-        "opened",
-        INSTALLATION,
-        7,
-        "octo/platform",
-        12345,
-        42,
-        "The flaky test",
-        Some("It fails one run in five."),
-        &["bug"],
-        "2026-12-10T09:30:00Z",
-    );
-    let (status, _) =
-        github_sim::deliver(base, WEBHOOK_SECRET, "co-import", "issues", &payload).await?;
-    assert_eq!(status, reqwest::StatusCode::ACCEPTED);
-    let row = ledger(&wired.stack, "co-import")
-        .await?
-        .expect("the ledger row");
-    assert_eq!(row.0, "accepted");
-    let commands = stream_commands(&wired.stack).await?;
-    assert_eq!(commands.len(), 1, "exactly the import command");
-    assert_eq!(commands[0].subject, import_subject("12345"));
-    let executions_after: (i64,) = sqlx::query_as("SELECT count(*) FROM executions")
-        .fetch_one(&wired.stack.pool)
-        .await?;
-    assert_eq!(
-        executions_before, executions_after,
-        "an import delivery never starts a workflow"
     );
     wired.stack.teardown().await;
     Ok(())

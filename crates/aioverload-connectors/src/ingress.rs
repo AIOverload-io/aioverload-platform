@@ -53,10 +53,11 @@ fn decode_hex(hex: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// The ingress response vocabulary (ADR-0022 §4): the 2XX goes out within
-/// the vendor's ack window; a start failure is a 502 so the vendor marks the
-/// delivery failed (GitHub does **not** automatically redeliver after a
-/// 502/timeout — re-delivery is manual or a new trigger act).
+/// The ingress response vocabulary (ADR-0022 §4, ADR-0036 §4): the 2XX goes
+/// out within the vendor's ack window; a publish failure is a 502 so the
+/// vendor marks the delivery failed (GitHub does **not** automatically
+/// redeliver after a 502/timeout — re-delivery is manual or a new family
+/// event).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IngressStatus {
     /// A vendor ping — 200.
@@ -65,10 +66,10 @@ pub enum IngressStatus {
     AlreadyHandled,
     /// Filtered out — 202.
     Ignored,
-    /// The workflow started — 202.
-    Started,
-    /// The start failed — 502.
-    StartFailed,
+    /// Durably accepted (the import family's PublishAck arrived) — 202.
+    Accepted,
+    /// The durable publish failed — 502.
+    PublishFailed,
     /// Missing or invalid signature — 401.
     Unauthorized,
     /// Malformed payload after a valid signature — 400.
@@ -83,8 +84,8 @@ impl IngressStatus {
     pub fn code(self) -> u16 {
         match self {
             IngressStatus::Ping | IngressStatus::AlreadyHandled => 200,
-            IngressStatus::Ignored | IngressStatus::Started => 202,
-            IngressStatus::StartFailed => 502,
+            IngressStatus::Ignored | IngressStatus::Accepted => 202,
+            IngressStatus::PublishFailed => 502,
             IngressStatus::Unauthorized => 401,
             IngressStatus::Malformed => 400,
             IngressStatus::TooLarge => 413,
@@ -134,8 +135,8 @@ mod tests {
         assert_eq!(IngressStatus::Ping.code(), 200);
         assert_eq!(IngressStatus::AlreadyHandled.code(), 200);
         assert_eq!(IngressStatus::Ignored.code(), 202);
-        assert_eq!(IngressStatus::Started.code(), 202);
-        assert_eq!(IngressStatus::StartFailed.code(), 502);
+        assert_eq!(IngressStatus::Accepted.code(), 202);
+        assert_eq!(IngressStatus::PublishFailed.code(), 502);
         assert_eq!(IngressStatus::Unauthorized.code(), 401);
         assert_eq!(IngressStatus::Malformed.code(), 400);
         assert_eq!(IngressStatus::TooLarge.code(), 413);

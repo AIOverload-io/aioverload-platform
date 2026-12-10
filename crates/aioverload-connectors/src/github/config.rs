@@ -23,7 +23,7 @@ pub struct GithubConnectorConfig {
     /// Where the connector serves the webhook ingress.
     #[serde(default)]
     pub http: HttpConfig,
-    /// The event backbone: the start commands, the action consumer, the
+    /// The event backbone: the import commands, the action consumer, the
     /// guard's audit trail.
     #[serde(default)]
     pub events: EventsConfig,
@@ -39,9 +39,6 @@ pub struct GithubConnectorConfig {
     /// The GitHub App settings.
     #[serde(default)]
     pub github: GithubConfig,
-    /// The workflow the trigger starts.
-    #[serde(default)]
-    pub workflow: WorkflowConfig,
     /// The connector command journal.
     #[serde(default)]
     pub journal: JournalConfig,
@@ -135,8 +132,8 @@ fn default_iam_timeout() -> u64 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct IamConfig {
-    /// The service token: the trigger's start commands and the action
-    /// consumer's delegation reads mint/present with it. A secret.
+    /// The service token: the import commands and the action consumer's
+    /// delegation reads mint/present with it. A secret.
     #[serde(default)]
     pub service_token: Option<Secret>,
 }
@@ -156,9 +153,6 @@ pub struct GithubConfig {
     /// so this accepts a string or a number and stringifies.
     #[serde(default, deserialize_with = "string_or_number")]
     pub installations: String,
-    /// The label name that arms the one trigger (`issues.labeled`).
-    #[serde(default)]
-    pub triage_label: String,
     /// The API base, e.g. `https://api.github.com` — or the simulated
     /// GitHub of the acceptance suite. A non-HTTPS, non-loopback base logs
     /// a boot warning.
@@ -254,7 +248,6 @@ impl Default for GithubConfig {
         GithubConfig {
             app_id: String::new(),
             installations: String::new(),
-            triage_label: String::new(),
             api_base: default_api_base(),
             private_key: None,
             webhook_secret: None,
@@ -270,7 +263,6 @@ impl std::fmt::Debug for GithubConfig {
         f.debug_struct("GithubConfig")
             .field("app_id", &self.app_id)
             .field("installations", &self.installations)
-            .field("triage_label", &self.triage_label)
             .field("api_base", &self.api_base)
             .field("private_key", &self.private_key)
             .field("webhook_secret", &self.webhook_secret)
@@ -344,35 +336,6 @@ where
         other => Err(serde::de::Error::custom(format!(
             "expected a string or a number, found {other}"
         ))),
-    }
-}
-
-/// The workflow the trigger starts.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WorkflowConfig {
-    /// The definition name.
-    #[serde(default = "default_workflow_name")]
-    pub name: String,
-    /// The definition version to pin.
-    #[serde(default = "default_workflow_version")]
-    pub version: u32,
-}
-
-fn default_workflow_name() -> String {
-    "github-issue-triage".to_string()
-}
-
-fn default_workflow_version() -> u32 {
-    1
-}
-
-impl Default for WorkflowConfig {
-    fn default() -> Self {
-        WorkflowConfig {
-            name: default_workflow_name(),
-            version: default_workflow_version(),
-        }
     }
 }
 
@@ -597,8 +560,8 @@ impl GithubConnectorConfig {
         })
     }
 
-    /// Validates the assembled configuration: the guard, the store, the App
-    /// credentials and the trigger label are not optional.
+    /// Validates the assembled configuration: the guard, the store and the
+    /// App credentials are not optional.
     ///
     /// # Errors
     ///
@@ -626,16 +589,13 @@ impl GithubConnectorConfig {
             );
         }
         if self.iam.service_token.is_none() {
-            return Err("iam.service_token is required: the start commands mint proofs with the connector's own credential".into());
+            return Err("iam.service_token is required: the import commands mint proofs with the connector's own credential".into());
         }
         if self.github.app_id.trim().is_empty() {
             return Err("github.app_id is required: it is the `iss` of the App JWT".into());
         }
         if self.github.installation_ids()?.is_empty() {
             return Err("github.installations is required: at least one installation id".into());
-        }
-        if self.github.triage_label.trim().is_empty() {
-            return Err("github.triage_label is required: it arms the one trigger".into());
         }
         if self.github.private_key.is_none() {
             return Err("github.private_key is required: the App JWT signs with it".into());
@@ -759,7 +719,6 @@ mod tests {
         assert_eq!(config.http.bind, DEFAULT_BIND);
         assert_eq!(config.github.api_base, DEFAULT_API_BASE);
         assert_eq!(config.journal.lease_ms, 45_000);
-        assert_eq!(config.workflow.name, "github-issue-triage");
         assert!(config.github.repositories.is_empty());
         assert!(config.objects.s3.is_none());
         assert_eq!(config.objects.change_set_prefix, "launcher");
@@ -906,7 +865,6 @@ mod tests {
             config.iam.service_token = Some(Secret::new("token"));
             config.github.app_id = "app".to_string();
             config.github.installations = "42".to_string();
-            config.github.triage_label = "triage".to_string();
             config.github.private_key = Some(Secret::new("pem"));
             config.github.webhook_secret = Some(Secret::new("secret"));
             config
@@ -936,7 +894,6 @@ mod tests {
             config.iam.service_token = Some(Secret::new("token"));
             config.github.app_id = "app".to_string();
             config.github.installations = "42".to_string();
-            config.github.triage_label = "triage".to_string();
             config.github.private_key = Some(Secret::new("pem"));
             config.github.webhook_secret = Some(Secret::new("secret"));
             config
@@ -1111,7 +1068,6 @@ mod tests {
             config.iam.service_token = Some(Secret::new("token"));
             config.github.app_id = "app".to_string();
             config.github.installations = "42".to_string();
-            config.github.triage_label = "triage".to_string();
             config.github.private_key = Some(Secret::new("pem"));
             config.github.webhook_secret = Some(Secret::new("secret"));
             config
@@ -1186,7 +1142,6 @@ mod tests {
         config.iam.service_token = Some(Secret::new("token"));
         config.github.app_id = "app".to_string();
         config.github.installations = "42".to_string();
-        config.github.triage_label = "triage".to_string();
         config.github.private_key = Some(Secret::new("pem"));
         config.github.webhook_secret = Some(Secret::new("secret"));
         config

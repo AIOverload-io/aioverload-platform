@@ -1,12 +1,11 @@
-//! The GitHub connector (ADR-0022, ADR-0023, ADR-0026, ADR-0035 §6): the
-//! first vendor — a GitHub App integration over the neutral library. Two
-//! independent trigger families (the triage `issues.labeled` with the
-//! configured triage label, and the per-repository opt-in import family
+//! The GitHub connector (ADR-0022, ADR-0023, ADR-0026, ADR-0035 §6,
+//! ADR-0036): the first vendor — a GitHub App integration over the neutral
+//! library. One trigger family (the per-repository opt-in import family
 //! `issues.opened` / `edited` / `closed` / `reopened`) and three
 //! deterministic actions (`issue.comment`, `github.repo.snapshot`,
 //! `github.pull_request.publish`). It never decides control flow: it maps
-//! verified deliveries to idempotent start or import commands and executes
-//! the actions behind the connector journal.
+//! verified deliveries to idempotent import commands and executes the
+//! actions behind the connector journal.
 //!
 //! - [`manifest`]: the committed ConnectorManifest, validated at boot.
 //! - [`config`]: the `GITHUB_CONNECTOR_`-prefixed configuration, redacted —

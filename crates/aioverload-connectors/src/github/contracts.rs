@@ -147,7 +147,7 @@ pub fn openapi_document() -> serde_json::Value {
         "info": {
             "title": "aioverload github-connector webhook ingress",
             "version": "0.1.0",
-            "description": "The public vendor boundary of the github connector (ADR-0022 §4): exactly one job — verify the HMAC-SHA256 of the raw body against X-Hub-Signature-256, then map the delivery to an idempotent workflow start. Outside the IAM guard; GitHub holds no PASETO. GitHub does not automatically redeliver after a 502/timeout — re-delivery is manual or a new label.",
+            "description": "The public vendor boundary of the github connector (ADR-0022 §4, ADR-0035 §6, ADR-0036): exactly one job — verify the HMAC-SHA256 of the raw body against X-Hub-Signature-256, then map an import-family delivery (issues.opened/edited/closed/reopened on an opted-in catalog repository) to the guarded workitems import command. Every other delivery is ignored. Outside the IAM guard; GitHub holds no PASETO. GitHub does not automatically redeliver after a 502/timeout — re-delivery is manual or a new family event.",
         },
         "paths": {
             "/webhooks/github": {
@@ -162,11 +162,11 @@ pub fn openapi_document() -> serde_json::Value {
                     ],
                     "responses": {
                         "200": { "description": "ping, or a redelivery of a terminally ledgered delivery" },
-                        "202": { "description": "filtered out (ignored) or started" },
+                        "202": { "description": "filtered out (ignored) or durably accepted (the import command's PublishAck arrived — never a business outcome)" },
                         "400": { "description": "malformed JSON after a valid signature, or a missing delivery id" },
                         "401": { "description": "missing or invalid signature" },
                         "413": { "description": "the raw body exceeds 1 MiB" },
-                        "502": { "description": "the workflow start failed; GitHub marks the delivery failed (no automatic redelivery)" },
+                        "502": { "description": "the import publish failed, or the delivery failure could not be ledgered; GitHub marks the delivery failed (no automatic redelivery)" },
                     },
                 },
             },

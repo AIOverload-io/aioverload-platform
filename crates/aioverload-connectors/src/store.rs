@@ -48,12 +48,15 @@ pub async fn migrate(pool: &PgPool) -> SharedResult<()> {
 /// The delivery ledger row as the redelivery fast path reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryRow {
-    /// `pending`, `started`, `ignored`, `failed` or `accepted` (the import
-    /// family's durable-accept terminal state, ADR-0035 §6).
+    /// `pending`, `ignored`, `failed` or `accepted` (the import family's
+    /// durable-accept terminal state, ADR-0035 §6). Rows written before the
+    /// ADR-0036 cleanup may still carry the retired `started` state.
     pub status: String,
-    /// The execution the delivery started, when it did.
+    /// The execution a pre-ADR-0036 triage delivery started — always NULL
+    /// on the import path (the columns stay for the existing ledger).
     pub execution_id: Option<String>,
-    /// The Job the delivery started, when it did.
+    /// The Job a pre-ADR-0036 triage delivery started — always NULL on the
+    /// import path.
     pub job_id: Option<Uuid>,
 }
 
@@ -139,8 +142,9 @@ impl ConnectorStore {
         }))
     }
 
-    /// Marks a delivery's terminal ledger status (`started`, `ignored`,
-    /// `failed` or `accepted`).
+    /// Marks a delivery's terminal ledger status (`ignored`, `failed` or
+    /// `accepted`). The execution/job columns are the retired triage
+    /// vertical's (ADR-0036) — the import path always passes `None`.
     ///
     /// # Errors
     ///
