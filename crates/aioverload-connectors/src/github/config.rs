@@ -193,6 +193,12 @@ pub struct RepositoryEntry {
     /// The branch the snapshot pins and the pull request targets.
     #[serde(default)]
     pub base_branch: String,
+    /// The external work-item import opt-in (ADR-0035 §6): only a repository
+    /// with the flag enabled maps its `issues.opened` / `edited` / `closed`
+    /// / `reopened` deliveries to the guarded import command. Default
+    /// false — adding a repository to the catalog never imports it.
+    #[serde(default)]
+    pub import_issues: bool,
 }
 
 impl RepositoryEntry {
@@ -292,6 +298,24 @@ impl GithubConfig {
             );
         }
         Ok(ids)
+    }
+
+    /// Resolves one webhook delivery's repository against the catalog
+    /// (ADR-0035 §6): the entry whose `owner_repo` AND `installation` both
+    /// match exactly, as `(key, entry)`. The boot validation refuses two
+    /// import-enabled entries on the same coordinates, so an import-enabled
+    /// match is unique; among non-import entries the first key in sorted
+    /// order wins (the map is a `BTreeMap`) — irrelevant to the import,
+    /// which only reads the flag.
+    #[must_use]
+    pub fn catalog_entry(
+        &self,
+        installation_id: u64,
+        owner_repo: &str,
+    ) -> Option<(&String, &RepositoryEntry)> {
+        self.repositories.iter().find(|(_, entry)| {
+            entry.installation == installation_id && entry.owner_repo == owner_repo
+        })
     }
 }
 
@@ -620,6 +644,26 @@ impl GithubConnectorConfig {
                 .validate()
                 .map_err(|e| format!("github.repositories.{key}: {e}"))?;
         }
+        // the import resolves its repository_key from the delivery's
+        // owner_repo + installation (ADR-0035 §6): two import-enabled
+        // entries on the same coordinates would make that resolution
+        // ambiguous, so the boot refuses them — aliasing stays allowed for
+        // entries that do not import (the actions resolve by key)
+        let mut import_coordinates: std::collections::BTreeMap<(u64, &str), &String> =
+            std::collections::BTreeMap::new();
+        for (key, entry) in &self.github.repositories {
+            if !entry.import_issues {
+                continue;
+            }
+            let coordinates = (entry.installation, entry.owner_repo.as_str());
+            if let Some(first) = import_coordinates.insert(coordinates, key) {
+                return Err(format!(
+                    "github.repositories.{first} and github.repositories.{key} both import issues from `{}` on installation {}: the import's repository_key resolution would be ambiguous",
+                    entry.owner_repo, entry.installation
+                )
+                .into());
+            }
+        }
         self.objects.validate()?;
         if self.retention.batch_size <= 0 {
             return Err("retention.batch_size must be positive".into());
@@ -892,6 +936,7 @@ mod tests {
                 owner_repo: "octo/platform".to_string(),
                 installation: 42,
                 base_branch: "main".to_string(),
+                import_issues: false,
             },
         );
         let error = config.validate().unwrap_err().to_string();
@@ -904,6 +949,7 @@ mod tests {
                 owner_repo: "not-a-slug".to_string(),
                 installation: 42,
                 base_branch: "main".to_string(),
+                import_issues: false,
             },
         );
         let error = config.validate().unwrap_err().to_string();
@@ -918,6 +964,7 @@ mod tests {
                 owner_repo: "octo/platform".to_string(),
                 installation: 42,
                 base_branch: "main".to_string(),
+                import_issues: false,
             },
         );
         config.validate().expect("a valid catalog");
@@ -927,6 +974,7 @@ mod tests {
                 owner_repo: bad.to_string(),
                 installation: 42,
                 base_branch: "main".to_string(),
+                import_issues: false,
             };
             assert!(entry.validate().is_err(), "{bad} is not an owner/repo slug");
         }
@@ -934,12 +982,14 @@ mod tests {
             owner_repo: "octo/platform".to_string(),
             installation: 0,
             base_branch: "main".to_string(),
+            import_issues: false,
         };
         assert!(no_installation.validate().is_err());
         let no_branch = RepositoryEntry {
             owner_repo: "octo/platform".to_string(),
             installation: 42,
             base_branch: " ".to_string(),
+            import_issues: false,
         };
         assert!(no_branch.validate().is_err());
 
@@ -959,6 +1009,144 @@ mod tests {
             change_set_prefix: "launcher".to_string(),
         };
         assert!(objects.validate().is_err());
+    }
+
+    /// The import opt-in (ADR-0035 §6): absent means false — adding a
+    /// repository to the catalog never imports it — and the flag loads
+    /// through the env layer exactly like the other catalog fields.
+    #[test]
+    fn the_import_opt_in_defaults_false_and_loads_from_env() -> SharedResult<()> {
+        let entry: RepositoryEntry = serde_json::from_value(serde_json::json!({
+            "owner_repo": "octo/platform",
+            "installation": 42,
+            "base_branch": "main",
+        }))?;
+        assert!(!entry.import_issues, "the opt-in defaults to false");
+
+        let config = aioverload_shared::config::load_with_env::<GithubConnectorConfig, _, _, _>(
+            aioverload_shared::config::ConfigRequest {
+                file: None,
+                env_prefix: "GITHUB_CONNECTOR_",
+                overrides: &[],
+            },
+            [
+                (
+                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__OWNER_REPO",
+                    "octo/platform",
+                ),
+                (
+                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__INSTALLATION",
+                    "42",
+                ),
+                (
+                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__BASE_BRANCH",
+                    "main",
+                ),
+                (
+                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__IMPORT_ISSUES",
+                    "true",
+                ),
+                (
+                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__DOCS__OWNER_REPO",
+                    "octo/docs",
+                ),
+                (
+                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__DOCS__INSTALLATION",
+                    "42",
+                ),
+                (
+                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__DOCS__BASE_BRANCH",
+                    "main",
+                ),
+            ],
+        )?;
+        let platform = config
+            .github
+            .repositories
+            .get("platform")
+            .expect("the platform entry");
+        assert!(platform.import_issues);
+        let docs = config
+            .github
+            .repositories
+            .get("docs")
+            .expect("the docs entry");
+        assert!(!docs.import_issues, "the absent flag stays false");
+        // the catalog resolution: exact owner_repo + installation
+        let (key, entry) = config
+            .github
+            .catalog_entry(42, "octo/platform")
+            .expect("the catalog match");
+        assert_eq!(key, "platform");
+        assert!(entry.import_issues);
+        assert!(config.github.catalog_entry(42, "octo/unknown").is_none());
+        assert!(config.github.catalog_entry(43, "octo/platform").is_none());
+        Ok(())
+    }
+
+    /// Two import-enabled catalog entries on the same owner_repo +
+    /// installation would make the import's repository_key resolution
+    /// ambiguous: the boot refuses them. Aliasing without the opt-in stays
+    /// allowed (the actions resolve by key).
+    #[test]
+    fn ambiguous_import_coordinates_are_refused_at_boot() {
+        let valid = || {
+            let mut config = GithubConnectorConfig::default();
+            config.events.nats_url = Some("nats://127.0.0.1:4222".to_string());
+            config.db.url = "postgres://127.0.0.1/connectors".to_string();
+            config.guard.iam_url = "http://127.0.0.1:8080".to_string();
+            config.guard.token_public_key = "key".to_string();
+            config.iam.service_token = Some(Secret::new("token"));
+            config.github.app_id = "app".to_string();
+            config.github.installations = "42".to_string();
+            config.github.triage_label = "triage".to_string();
+            config.github.private_key = Some(Secret::new("pem"));
+            config.github.webhook_secret = Some(Secret::new("secret"));
+            config
+        };
+        let entry = |import_issues: bool| RepositoryEntry {
+            owner_repo: "octo/platform".to_string(),
+            installation: 42,
+            base_branch: "main".to_string(),
+            import_issues,
+        };
+        let mut config = valid();
+        config
+            .github
+            .repositories
+            .insert("one".to_string(), entry(true));
+        config
+            .github
+            .repositories
+            .insert("two".to_string(), entry(true));
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("one"), "{error}");
+        assert!(error.contains("two"), "{error}");
+
+        // one importer beside a non-importing alias is unambiguous
+        let mut config = valid();
+        config
+            .github
+            .repositories
+            .insert("one".to_string(), entry(true));
+        config
+            .github
+            .repositories
+            .insert("two".to_string(), entry(false));
+        config.validate().expect("a single importer validates");
+
+        // two non-importing aliases are the legacy shape, unchanged
+        let mut config = valid();
+        config
+            .github
+            .repositories
+            .insert("one".to_string(), entry(false));
+        config
+            .github
+            .repositories
+            .insert("two".to_string(), entry(false));
+        config.validate().expect("aliases without import validate");
     }
 
     /// The static NATS identity loads through the env layer, validates as a

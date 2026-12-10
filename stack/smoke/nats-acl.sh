@@ -9,10 +9,13 @@
 # connector's audit-trail proof, asserted by http-audit.sh.
 #
 # The service passwords are read from the mounted secrets, never printed.
+# NATS_ACL_SERVER / NATS_ACL_ENVDIR override the coordinates for an
+# out-of-compose run (a throwaway server rendered from the same template);
+# the compose smoke uses the defaults.
 set -eu
 
-SERVER="nats://nats:4222"
-ENVDIR=/secrets/env
+SERVER="${NATS_ACL_SERVER:-nats://nats:4222}"
+ENVDIR="${NATS_ACL_ENVDIR:-/secrets/env}"
 
 pw() {
     grep "^$2=" "$ENVDIR/$1" | cut -d= -f2-
@@ -113,10 +116,20 @@ expect_denied "workitems cannot publish its own item commands" pub "workitems.v0
 
 # The legitimate cross-service command publishes still work (the denies
 # above must not break the proven path): workitems starts/cancels
-# executions, workflows drives runs and action invokes.
+# executions, workflows drives runs and action invokes, and the connector
+# publishes exactly the import_external workitems command (ADR-0035 §6).
 expect_ok "workitems publishes an execution start" pub "workflows.v0.execution.$ID.cmd.start" probe --user workitems --password "$WORKITEMS_PW"
 expect_ok "workflows publishes a run stop" pub "launcher.v0.run.$ID.cmd.stop" probe --user workflows --password "$WORKFLOWS_PW"
 expect_ok "workflows publishes an action invoke" pub "workflows.v0.action.github.$ID.cmd.invoke" probe --user workflows --password "$WORKFLOWS_PW"
+expect_ok "github-connector publishes the import command" pub "workitems.v0.item.$ID.cmd.import_external" probe --user github-connector --password "$CONNECTOR_PW"
+
+# The import allow is EXACT: no other workitems verb for the connector, and
+# no foreign publisher on the import subject (the workitems guard's
+# machine-only predicate is the second wall behind this ACL).
+expect_denied "github-connector cannot publish another item verb" pub "workitems.v0.item.$ID.cmd.assign" probe --user github-connector --password "$CONNECTOR_PW"
+expect_denied "github-connector cannot publish a project command" pub "workitems.v0.project.$ID.cmd.archive" probe --user github-connector --password "$CONNECTOR_PW"
+expect_denied "sandbox cannot publish the import command" pub "workitems.v0.item.$ID.cmd.import_external" probe --user sandbox --password "$SANDBOX_PW"
+expect_denied "workflows cannot publish the import command" pub "workitems.v0.item.$ID.cmd.import_external" probe --user workflows --password "$WORKFLOWS_PW"
 
 # The forged action command: well-formed envelope, no publisher proof. The
 # workflows identity may publish the subject; the connector's guard must

@@ -10,7 +10,12 @@ credential.
 
 The first vendor is **GitHub**: an issue labeled with the configured triage
 label starts a durable workflow; a bounded agent step runs through the real
-launcher; a comment is published back by the GitHub App bot.
+launcher; a comment is published back by the GitHub App bot. A second,
+independent trigger family (ADR-0035 §6) imports external issues one way:
+on a catalog repository that opts in (`import_issues`, default false), the
+`issues.opened` / `edited` / `closed` / `reopened` events drive the guarded
+workitems `import_external` command after a bounded JetStream PublishAck —
+the 202 means "durably accepted", never "imported".
 
 ## Layout
 
@@ -23,17 +28,21 @@ One crate, no plugin machinery:
   authority), exactly two tables (`migrations/0001`).
 - `src/start.rs` — the idempotent start client: deterministic
   WorkItem/Job/execution/envelope ids, the guarded journaled start command.
+- `src/import.rs` — the durable import client (ADR-0035 §6): the guarded
+  journaled `import_external` command, the bounded PublishAck before the
+  202, never a business-reply wait.
 - `src/consumer.rs` — the guarded action consumer: the hold/lease/ack_wait
   budget, the outcome publish and replay.
 - `src/guard.rs` — the iam/events guard adapters (proof, delegation, Cedar,
   audit, minting).
-- `src/ids.rs` — the deterministic UUIDv5 derivations.
+- `src/ids.rs` — the deterministic UUIDv5 derivations (including the
+  workitems-mirrored external-item id and the import envelope id).
 - `src/config.rs` — the redacted-secret configuration helper.
 - `src/github/` — the GitHub vendor module: the committed ConnectorManifest
   (`contracts/github/manifest.json`), the `GITHUB_CONNECTOR_` configuration,
   the App API client (RS256 App JWT, installation tokens, marker search,
-  comment create), the `issues.labeled[triage_label]` trigger, and the
-  `issue.comment` action.
+  comment create), the `issues.labeled[triage_label]` trigger, the import
+  family's payload mapping, and the `issue.comment` action.
 - `src/bin/github-connector.rs` — the independently deployable binary.
 
 Adding a vendor = one module + one binary + one manifest, with zero
@@ -46,16 +55,26 @@ neutral-library change.
 - HMAC-SHA256 over the raw body, constant-time, 1 MiB cap, GitHub's official
   test vector committed. GitHub does **not** automatically redeliver after a
   502/timeout — re-delivery is manual (UI/API) or a new label = a new Job.
-- Exactly one configurable trigger: `issues.labeled` with `triage_label`.
+- Exactly one workflow-starting trigger: `issues.labeled` with
+  `triage_label`. The import family (ADR-0035 §6) starts no workflow:
+  `issues.opened` / `edited` / `closed` / `reopened` on an opted-in catalog
+  repository map to the guarded workitems import command — `labeled` /
+  `unlabeled` are never import triggers, so a label-only change drifts the
+  imported labels until the next family event (documented, accepted).
 - The delivery ledger is audit and fast path, never a gate; every incomplete
-  redelivery re-drives the idempotent start.
+  redelivery re-drives the idempotent start. The import path adds the
+  `accepted` terminal state (the PublishAck arrived) and one scoped
+  exception to the write-failure rule: an uncatalogued repository's
+  `failed` mark MUST land before its 202 — a ledger-write failure there is
+  a retryable 502, never an unaudited false success.
 - Bounded hold ≤ 30 s, journal lease 45 s, `ack_wait` 60 s; long retry
   belongs to step attempts, never the handler.
 - Invisible-marker comment dedup (`<!-- aioverload:effect:<seid> -->`), the
   300-newest-comments shortcut honestly recorded; body ≤ 65,536.
 - The `ConnectorAction` contract (any verified publisher, deliberate) with
   confinement by exact per-service NATS ACLs and the connector subject
-  segment.
+  segment; the import command's subject is exactly
+  `workitems.v0.item.*.cmd.import_external` in the stack ACLs.
 - Secrets only via connector env/file config (`GITHUB_CONNECTOR_` prefix),
   redacted `Debug`, never in agents, the database, JetStream or logs —
   proven by test.

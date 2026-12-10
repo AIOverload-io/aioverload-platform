@@ -43,6 +43,17 @@
     "action": "labeled",
     "label_config": "github.triage_label"
   },
+  "import_trigger": {
+    "event": "issues",
+    "actions": [
+      "opened",
+      "edited",
+      "closed",
+      "reopened"
+    ],
+    "opt_in": "github.repositories.<key>.import_issues",
+    "command": "workitems.v0.item.<id>.cmd.import_external"
+  },
   "actions": [
     {
       "operation": "issue.comment",

@@ -23,11 +23,15 @@ triage_label = "triage"
 api_base = "https://api.github.com"
 
 # The allowlisted repository catalog (ADR-0026 §4): the only target a Story
-# may name. The private repository of the factory smoke, base main.
+# may name. The private repository of the factory smoke, base main. The
+# import opt-in (ADR-0035 §6) maps its issues.opened/edited/closed/reopened
+# deliveries to the guarded workitems import command — the R3 live proof
+# drives it; adding a repository stays config-only.
 [github.repositories.smoke]
 owner_repo = "AIOverload-io/factory-smoke"
 installation = 190790268
 base_branch = "main"
+import_issues = true
 
 # The snapshot/publish hand-off rides the shared artifacts bucket; the
 # change-set rule reads only under the launcher's prefix.

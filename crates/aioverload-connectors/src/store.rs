@@ -48,7 +48,8 @@ pub async fn migrate(pool: &PgPool) -> SharedResult<()> {
 /// The delivery ledger row as the redelivery fast path reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryRow {
-    /// `pending`, `started`, `ignored` or `failed`.
+    /// `pending`, `started`, `ignored`, `failed` or `accepted` (the import
+    /// family's durable-accept terminal state, ADR-0035 §6).
     pub status: String,
     /// The execution the delivery started, when it did.
     pub execution_id: Option<String>,
@@ -138,8 +139,8 @@ impl ConnectorStore {
         }))
     }
 
-    /// Marks a delivery's terminal ledger status (`started`, `ignored` or
-    /// `failed`).
+    /// Marks a delivery's terminal ledger status (`started`, `ignored`,
+    /// `failed` or `accepted`).
     ///
     /// # Errors
     ///

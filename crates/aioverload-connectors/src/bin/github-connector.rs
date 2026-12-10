@@ -194,14 +194,20 @@ async fn run(args: Args) -> SharedResult<()> {
         .service_token
         .clone()
         .ok_or("iam.service_token is required")?;
+    let minter: Arc<dyn aioverload_events::command::ProofMinter> = Arc::new(IamProofMinter::new(
+        &config.guard.iam_url,
+        service_token.expose(),
+    )?);
     let state = Arc::new(TriggerState {
         store,
         start: StartClient::new(
             bus.clone(),
-            Arc::new(IamProofMinter::new(
-                &config.guard.iam_url,
-                service_token.expose(),
-            )?),
+            minter.clone(),
+            aioverload_connectors::github::SERVICE,
+        ),
+        import: aioverload_connectors::import::ImportClient::new(
+            bus.clone(),
+            minter,
             aioverload_connectors::github::SERVICE,
         ),
         config: Arc::new(config.clone()),
