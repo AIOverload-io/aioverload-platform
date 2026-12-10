@@ -71,16 +71,18 @@ publishes the stack's only host port, loopback-only:
   ledger write — defense in depth. `/webhooks/github/verify` itself is
   never routed publicly (404).
 - **The fixed API prefixes** forward to the daemons:
-  `/v0/tokens/exchange`, `/v0/audit` and `/v0/delegations` to iam,
-  `/v0/items` and `/v0/projects` to workitems, `/v0/agents` to launcher,
-  `/v0/executions` to workflows (`PathRegexp` keeps the segment boundary:
-  `/v0/itemsx` is not `/v0/items` — a plain `PathPrefix` would forward it).
-  The delegation door rides the gateway so the human's assign-to-agent
-  journey never leaves the public ingress; iam's strict-subset rule and
-  Cedar contract stay the only decision. Authorization and the query string
-  ride through untouched: the services' IAM guards stay the only
-  authorization layer, and the gateway holds no credential — the webhook
-  secret never enters its container.
+  `/v0/tokens/exchange`, `/v0/audit`, `/v0/delegations` and
+  `/v0/principals` to iam, `/v0/items` and `/v0/projects` to workitems,
+  `/v0/agents` to launcher, `/v0/executions` to workflows (`PathRegexp`
+  keeps the segment boundary: `/v0/itemsx` is not `/v0/items` — a plain
+  `PathPrefix` would forward it). The delegation door rides the gateway so
+  the human's assign-to-agent journey never leaves the public ingress, and
+  the principals door so the admin's user management rides the same way;
+  iam's strict-subset rule, the org-admin contracts and the Cedar guard
+  stay the only decisions. Authorization and the query string ride through
+  untouched: the services' IAM guards stay the only authorization layer,
+  and the gateway holds no credential — the webhook secret never enters
+  its container.
 - **The Portal routes** (M2): exactly `/` and `/assets/` forward to the
   portal — static bytes behind a strict self-only CSP, no middleware, no
   credential anywhere near it. The browser then calls the API prefixes
@@ -328,17 +330,41 @@ docker compose -f compose.yml exec -T iam \
 A disabled `portal-tester` fails the exchange with a 403 (its tokens die
 with the TTL); enable restores it. Neither command touches the real admin.
 
-## The live stack smoke (M1-live, R3)
+## The live stack smoke (M1-live R3, M3 acceptance)
 
-`crates/aioverload-workitems/tests/stack_live.rs` drives ONE real happy
-path against the running Compose stack — never an in-process stack — with
-every platform call riding the gateway (`http://127.0.0.1:8080`): the admin
-human's exchange, the delegation, the project and the allowlisted
-repository registration, the Epic/Story, the assignment, the real Kimi
-proposal, the human approval, the isolated implementation run, exactly ONE
-pull request on `AIOverload-io/factory-smoke`, the full verification (PR,
-diff, base, parent, artifacts, activity, audit), the manual merge of ONLY
-that PR and the Story `done` — then zero residual environment.
+`crates/aioverload-workitems/tests/stack_live.rs` drives the scoped live
+acceptance against the running Compose stack — never an in-process stack —
+with every platform call riding the gateway (`http://127.0.0.1:8080`). Four
+`#[ignore]`d scenarios, serialized on one in-process lock (they share the
+one allowlisted repository; a concurrent merge would move `main` under
+another scenario's pinned-base assertions):
+
+1. **Happy path + unauthorized denial** — admin exchange via the gateway,
+   the delegation, the project and the allowlisted repository registration,
+   the Epic/Story, the assignment, the real Kimi proposal, the human
+   approval, the isolated implementation run (inspected live), exactly ONE
+   pull request on `AIOverload-io/factory-smoke`, the full verification
+   (PR, diff, base, parent, artifacts, activity, audit), the manual merge
+   of ONLY that PR, the Story `done`. Then, with NO new model run: an
+   outsider human (created by the admin through the gateway's principals
+   door) is refused (403) on the Story's item, execution, run, artifact and
+   output — no effect, the denials audited — while the admin/initiator
+   keeps access (the initiator-visibility members arm plus the org-admin
+   role). Zero residual environment.
+2. **Review feedback, second attempt** — a first PR verified and LEFT OPEN,
+   an empty/whitespace reject refused (HTTP 400) without starting anything,
+   a concrete reject starting a SECOND attempt (new seq, new execution, new
+   deterministic branch), exactly one NEW PR, the first PR byte-untouched,
+   only the second merged, the Story `done`, zero residual environment.
+3. **In-flight cancel** — the story cancelled the moment its exact
+   implement run records its environment: the execution ends `cancelled`,
+   the run stops, the exact environment disappears, NO branch and NO PR
+   ever appear, the chain settles exactly once (`cancel_settled`, no
+   `cancel_failed`), the story never resurrects, zero residual environment.
+4. **Empty change-set** — the intentional no-op: a REAL PR whose head tree
+   equals the base tree (a visible zero-file diff), `main`'s tree unchanged
+   by the merge, the empty change-set artifact read back, only that PR
+   merged, the Story `done`, zero residual environment.
 
 Prerequisites:
 
@@ -354,42 +380,51 @@ Prerequisites:
   `cp /c/Users/<you>/Downloads/<app>.private-key.pem secrets/github-app.pem`,
   then `docker compose -f stack/compose.yml up -d --force-recreate harness github-connector`;
 - the `gh` CLI is authenticated (the verification/merge leg — its token is
-  never read);
+  never read, and no pull request but the scenario's own is ever touched);
 - the local admin is the one `secrets/bootstrap/admin-username` names (the
   bootstrap granted it the delegation scopes — the retired `admin` login is
   not used).
 
-Run it (opt-in, `#[ignore]`d — never in CI):
+Run them (opt-in, `#[ignore]`d — never in CI):
 
 ```sh
+# the whole suite, serialized on the lock
 cargo test -p aioverload-workitems --test stack_live -- --ignored --nocapture
+# or one scenario at a time
+cargo test -p aioverload-workitems --test stack_live -- --ignored --nocapture live_stack_story_to_pull_request
+cargo test -p aioverload-workitems --test stack_live -- --ignored --nocapture live_stack_review_feedback_second_attempt
+cargo test -p aioverload-workitems --test stack_live -- --ignored --nocapture live_stack_cancel_mid_implementation
+cargo test -p aioverload-workitems --test stack_live -- --ignored --nocapture live_stack_empty_change_set
 ```
 
-What it proves, beyond the deployment smoke: the human delegation door
-through the gateway; the assignment/delegation validation; the real model's
-proposal and the human approval; the agent environment's isolation while
-the run is live (no Docker socket, no privilege, an internal network, none
-of the known credentials in its env); exactly one PR on the deterministic
-branch with the pinned base, the parent commit and the exact one-line
-SMOKE.md diff; the run record, the change-set artifact (a Range read
-included) and a few SSE lines through the gateway; the decide/invoke allows
-in the audit trail through the gateway; the merge of ONLY that PR (the
-verified head SHA is the precondition) and the Story `done`; the service
-logs free of every known credential; zero residual environment (the exact
-names are gone, no container carries the run id). A backup cleanup bounds
-any failure to the exact resources the test created (run stop, story
+What the suite proves, beyond the deployment smoke: the human delegation
+door and the admin's principals door through the gateway; the
+assignment/delegation validation; the real model's proposal and the human
+approval; the agent environment's isolation while a run is live (no Docker
+socket, no privilege, an internal network, none of the known credentials in
+its env); exactly one PR per attempt on the deterministic branch with the
+pinned base, the parent commit and the exact diff (one line, or zero files
+for the no-op); the run record, the change-set artifact (a Range read
+included) and the output stream through the gateway; the allows AND the
+outsider's denials in the audit trail through the gateway; the review
+loop's second attempt with the first PR untouched; the in-flight cancel's
+exact teardown; the merge of ONLY the scenario's own PR (the verified head
+SHA is the precondition) and the Story `done`; the service logs free of
+every known credential; zero residual environment after each scenario (the
+exact names are gone, no container carries a run id). A backup cleanup
+bounds any failure to the exact resources the test created (run stop, story
 cancel, the exact environment names) — never a global prune, and nothing on
 GitHub is ever deleted.
 
-Limits (M3, honest): the review-feedback retry, the in-flight cancel, the
-empty change-set and the webhook-triggered journey are NOT covered here —
-they are M3's scoped acceptance, as is the Portal's browser-level
-acceptance (the M2 Portal exists and the deployment smoke proves its
-HTTP surface; driving it in a real browser is a separate recipe). The
-in-process live harness (`tests/live_factory.rs`) already holds the
-review-feedback, cancel and empty-change-set evidence against the real
-GitHub/Kimi; this smoke re-proves the happy path only, on the real
-deployment shape.
+Limits (honest): the webhook-triggered journey (a real GitHub delivery
+tunneled to the loopback) is NOT covered — the deployment smoke's signed
+ping is the webhook proof, and the direct Story path is the only complete
+one (ADR-0032 §7). The Portal's browser-level acceptance is a separate
+recipe (the deployment smoke proves its HTTP surface). The cancel scenario
+uses the admin reporter: the known gap of a non-admin human's direct
+launcher HTTP launch (its teardown token cannot destroy the
+caller-owned environment — the sandbox GC reaps it) is unchanged and not
+exercised here.
 
 ## Limits (honest, M1+M2)
 

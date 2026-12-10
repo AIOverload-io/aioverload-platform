@@ -40,9 +40,11 @@ http:
     # The delegation door rides too (M1-live): the human's assignment
     # journey creates its agent delegation through the gateway like every
     # other guarded call — the strict-subset rule and the Cedar contract
-    # stay iam's, the gateway only forwards.
+    # stay iam's, the gateway only forwards. The principals door rides for
+    # the same reason (M3): the admin's user management (creating the human
+    # a denial scenario needs) is an org-admin-guarded call like any other.
     iam-api:
-      rule: "PathRegexp(`^/v0/(tokens/exchange|audit|delegations)(/|$)`)"
+      rule: "PathRegexp(`^/v0/(tokens/exchange|audit|delegations|principals)(/|$)`)"
       service: iam
       middlewares:
         - api-rate-limit

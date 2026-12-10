@@ -111,19 +111,22 @@ echo "ok: the forbidden and unknown routes -> 404"
 # 5.2b the segment-collision probes: a lookalike prefix is NOT forwarded
 # (the 404 is the gateway's — a forwarded collision would answer the
 # guard's 403)
-for path in /v0/itemsx /v0/auditXYZ /v0/tokens/exchangeFOO /v0/agentsx /v0/projectsx /v0/executionsx /v0/delegationsx; do
+for path in /v0/itemsx /v0/auditXYZ /v0/tokens/exchangeFOO /v0/agentsx /v0/projectsx /v0/executionsx /v0/delegationsx /v0/principalsx; do
     code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' "$GW$path")
     if [ "$code" != "404" ]; then echo "FAIL: GET $path via the gateway -> $code (want 404 — a forwarded collision answers 403)"; exit 1; fi
 done
 echo "ok: the segment-collision probes -> 404 (never forwarded)"
 
-# 5.2c the delegation door is routed AND guarded: an anonymous create dies
-# at iam's authentication (401), never at the gateway (404) — the human's
-# assignment journey rides the gateway like every other guarded call
+# 5.2c the delegation and principals doors are routed AND guarded: an
+# anonymous call dies at iam's authentication (401), never at the gateway
+# (404) — the human's assignment journey and the admin's user management
+# ride the gateway like every other guarded call
 code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' -X POST "$GW/v0/delegations" \
     -H 'content-type: application/json' \
     --data '{"agent_name":"smoke-probe","scopes":["events.agent"]}')
 if [ "$code" = "401" ]; then echo "ok: anonymous POST /v0/delegations via the gateway -> 401"; else echo "FAIL: anonymous POST /v0/delegations via the gateway -> $code (want 401 — 404 means the route is not forwarded)"; exit 1; fi
+code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' "$GW/v0/principals")
+if [ "$code" = "401" ]; then echo "ok: anonymous GET /v0/principals via the gateway -> 401"; else echo "FAIL: anonymous GET /v0/principals via the gateway -> $code (want 401 — 404 means the route is not forwarded)"; exit 1; fi
 
 # 5.3 the admin exchange and an authenticated read ride the gateway (the
 # login name rides a file so a rotated local admin keeps working)
