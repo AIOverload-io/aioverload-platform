@@ -1405,19 +1405,31 @@ impl Ops {
         id: Uuid,
         execution_status: &str,
     ) -> Result<(), OpError> {
+        // the status move and its error activity are ONE commit (the
+        // module's invariant: every state change and its activity row land
+        // in one transaction) — a reader never sees the terminal status
+        // without the activity, and a crash never strands the item moved
+        // but unexplained (a lost first-writer-wins race writes nothing)
+        let mut tx = self.store.pool().begin().await.map_err(internal)?;
         let updated = sqlx::query_file!("queries/item_clear_assignment.sql", id)
-            .execute(self.store.pool())
+            .execute(&mut *tx)
             .await
             .map_err(internal)?
             .rows_affected();
         if updated == 1 {
-            self.record_activity(
+            sqlx::query_file!(
+                "queries/activity_insert.sql",
                 id,
                 "analysis_failed",
-                None,
-                json!({ "execution_status": execution_status }),
+                None::<Uuid>,
+                json!({ "execution_status": execution_status })
             )
-            .await?;
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+        }
+        tx.commit().await.map_err(internal)?;
+        if updated == 1 {
             self.events
                 .item_status_changed(&ItemStatusChanged {
                     work_item_id: id,
@@ -1560,19 +1572,31 @@ impl Ops {
         id: Uuid,
         execution_status: &str,
     ) -> Result<(), OpError> {
+        // the status move and its error activity are ONE commit (the
+        // module's invariant: every state change and its activity row land
+        // in one transaction) — a reader never sees `in_review` without
+        // the activity, and a crash never strands the item moved but
+        // unexplained (a lost first-writer-wins race writes nothing)
+        let mut tx = self.store.pool().begin().await.map_err(internal)?;
         let updated = sqlx::query_file!("queries/item_fail_implementation.sql", id)
-            .execute(self.store.pool())
+            .execute(&mut *tx)
             .await
             .map_err(internal)?
             .rows_affected();
         if updated == 1 {
-            self.record_activity(
+            sqlx::query_file!(
+                "queries/activity_insert.sql",
                 id,
                 "implementation_failed",
-                None,
-                json!({ "execution_status": execution_status }),
+                None::<Uuid>,
+                json!({ "execution_status": execution_status })
             )
-            .await?;
+            .execute(&mut *tx)
+            .await
+            .map_err(internal)?;
+        }
+        tx.commit().await.map_err(internal)?;
+        if updated == 1 {
             self.events
                 .item_status_changed(&ItemStatusChanged {
                     work_item_id: id,
