@@ -27,6 +27,24 @@ bash stack/down.sh    # stops the stack, PRESERVES the volumes (never -v)
 interruption continues where the stack stands; the bootstrap reuses the
 existing principals and API keys instead of duplicating them.
 
+### An isolated project (acceptance runs)
+
+Every driver honors `COMPOSE_PROJECT_NAME` (the environment variable
+overrides the committed top-level `name: aioverload-stack`): export a
+unique project name and the same scripts boot, smoke and stop a fully
+isolated stack — its own containers, network and volumes — without
+touching the default project's preserved volumes:
+
+```sh
+export COMPOSE_PROJECT_NAME=aioverload-r3-$(openssl rand -hex 3)
+bash stack/up.sh && bash stack/smoke.sh
+```
+
+The container-name proofs of the smoke derive from the same variable, so
+the default behavior is byte-identical when it is unset. The one published
+port is unchanged (`127.0.0.1:8080`): run one stack at a time. The
+workitems live suite reads the same variable for its service-log scan.
+
 ## Layout
 
 - `Dockerfile` — one multi-stage build for all nine images (shared build
@@ -337,7 +355,7 @@ with the TTL); enable restores it. Neither command touches the real admin.
 
 `crates/aioverload-workitems/tests/stack_live.rs` drives the scoped live
 acceptance against the running Compose stack — never an in-process stack —
-with every platform call riding the gateway (`http://127.0.0.1:8080`). Four
+with every platform call riding the gateway (`http://127.0.0.1:8080`). Five
 `#[ignore]`d scenarios, serialized on one in-process lock (they share the
 one allowlisted repository; a concurrent merge would move `main` under
 another scenario's pinned-base assertions):
@@ -368,6 +386,22 @@ another scenario's pinned-base assertions):
    equals the base tree (a visible zero-file diff), `main`'s tree unchanged
    by the merge, the empty change-set artifact read back, only that PR
    merged, the Story `done`, zero residual environment.
+5. **External issue import (ADR-0035/ADR-0036 R3)** — a REAL GitHub issue
+   on the allowlisted repository travels the real App webhook delivery
+   (through an operator-run tunnel to the gateway — the signed-ping proof
+   of the deployment smoke is not enough here) and lands as ONE
+   deterministic import Epic + ready Story, the machine reporter, the
+   external reference matching the issue's id/number/url. A disposable
+   NON-ADMIN project member reads it through the project list and the item
+   detail (the members arm), assigns it with their OWN delegation, follows
+   the refinement execution/run as the persisted initiator, approves,
+   follows the implementation run/artifacts/output, gets exactly ONE real
+   Kimi PR (head/base/parent/diff/marker verified), merges ONLY that PR
+   manually and marks the Story done. A real external edit after a safe
+   timestamp margin moves only the imported fields — no internal reset —
+   and the issue stays OPEN (no auto-close), with no second PR and no
+   platform merge. The outsider is denied on every face and audited; the
+   disposable principals are disabled afterwards.
 
 Prerequisites:
 
@@ -386,7 +420,13 @@ Prerequisites:
   never read, and no pull request but the scenario's own is ever touched);
 - the local admin is the one `secrets/bootstrap/admin-username` names (the
   bootstrap granted it the delegation scopes — the retired `admin` login is
-  not used).
+  not used);
+- scenario 5 only: the GitHub App's webhook is ACTIVE and points at a live
+  tunnel to this stack's gateway (an operator gesture — the scenario
+  creates a real issue and waits for the real delivery; without the
+  webhook the import wait times out naming exactly that), and
+  `COMPOSE_PROJECT_NAME` exported when the stack runs as an isolated
+  project (the service-log scan derives its container prefix from it).
 
 Run them (opt-in, `#[ignore]`d — never in CI):
 
@@ -398,6 +438,7 @@ cargo test -p aioverload-workitems --test stack_live -- --ignored --nocapture li
 cargo test -p aioverload-workitems --test stack_live -- --ignored --nocapture live_stack_review_feedback_second_attempt
 cargo test -p aioverload-workitems --test stack_live -- --ignored --nocapture live_stack_cancel_mid_implementation
 cargo test -p aioverload-workitems --test stack_live -- --ignored --nocapture live_stack_empty_change_set
+cargo test -p aioverload-workitems --test stack_live -- --ignored --nocapture live_stack_external_issue_import
 ```
 
 What the suite proves, beyond the deployment smoke: the human delegation
@@ -420,12 +461,15 @@ cancel, the exact environment names) — never a global prune, and nothing on
 GitHub is ever deleted.
 
 Limits (honest): the webhook-triggered journey (a real GitHub delivery
-tunneled to the loopback) is NOT covered — the deployment smoke's signed
-ping is the webhook proof, and the direct Story path is the only complete
-one (ADR-0032 §7). The Portal's browser-level acceptance is a separate
-recipe (the deployment smoke proves its HTTP surface). The cancel scenario
-uses the admin reporter: the known gap of a non-admin human's direct
-launcher HTTP launch (its teardown token cannot destroy the
+tunneled to the loopback) is covered ONLY by scenario 5, and only while an
+operator keeps a tunnel and the App webhook active — the deployment smoke's
+signed ping stays the always-on webhook proof, and scenarios 1–4 drive the
+direct Story path. The Portal's browser-level acceptance is a separate
+recipe (the deployment smoke proves its HTTP surface; scenario 5 asserts
+the external-reference DATA the Portal renders, the rendering itself is
+unit-tested client-side and stays a manual browser recipe). The cancel
+scenario uses the admin reporter: the known gap of a non-admin human's
+direct launcher HTTP launch (its teardown token cannot destroy the
 caller-owned environment — the sandbox GC reaps it) is unchanged and not
 exercised here.
 
