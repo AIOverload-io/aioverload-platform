@@ -258,6 +258,15 @@ impl Ops {
                 causation_id,
             })
             .await;
+        // the acceptance line sits with the started event: the fresh-claim path
+        // is the one that created an execution, and it publishes exactly once
+        tracing::info!(
+            execution_id = %execution_id,
+            definition = %definition.name,
+            version = definition.version,
+            starter = %starter,
+            "the execution was accepted"
+        );
         Ok(StartedExecution {
             execution_id,
             name: definition.name,
@@ -315,7 +324,10 @@ impl Ops {
     /// failed on its own publishes nothing here (its own outcome event is
     /// already the truth), while a real cancel — or its re-drive — reads
     /// back `cancelled` and (re-)publishes the SAME deterministic envelope,
-    /// which subscribers deduplicate. Best-effort, like every lifecycle
+    /// which subscribers deduplicate. The terminal line follows the first
+    /// arrival only: the status is read before the cancel, and an execution
+    /// already `cancelled` re-publishes without logging again — a retry is
+    /// not a new terminal fact. Best-effort, like every lifecycle
     /// event — the interpreter's journaled `emit:outcome` step cannot run
     /// for an interrupted body (a `dbos::step` exists only inside a live
     /// workflow), so the handler-side publish is the only place the fact
@@ -326,10 +338,20 @@ impl Ops {
     ///
     /// # Errors
     ///
-    /// Unknown execution, engine failures, or a failed re-read of the
-    /// engine's record after the cancel.
+    /// Unknown execution, engine failures, or a failed read of the engine's
+    /// record — the status read before the cancel and the re-read after it.
     pub async fn cancel_execution(&self, execution_id: &str) -> Result<(), OpError> {
         self.require_execution(execution_id).await?;
+        // the pre-cancel status is what the terminal line is gated on: a
+        // retried or re-driven cancel re-publishes the same deterministic
+        // envelope, but an execution already `cancelled` has no new terminal
+        // fact to log — one extra engine read, next to the post-cancel one
+        let was_cancelled = self
+            .engine
+            .execution(execution_id)
+            .await
+            .map_err(internal)?
+            .is_some_and(|record| record.status == "cancelled");
         self.engine.cancel(execution_id).await.map_err(internal)?;
         // the engine's cancel is committed; the run stops are best-effort —
         // a stop for a run that never existed is a logged, harmless refusal
@@ -351,7 +373,9 @@ impl Ops {
             .as_ref()
             .is_some_and(|record| record.status == "cancelled")
         {
-            self.publish_cancelled(execution_id).await;
+            // the publish repeats (the envelope is deterministic and the
+            // subscribers deduplicate); the terminal line does not
+            self.publish_cancelled(execution_id, !was_cancelled).await;
         }
         Ok(())
     }
@@ -359,7 +383,18 @@ impl Ops {
     /// Publishes the cancel path's terminal fact (F6): best-effort, with the
     /// correlation chain of the execution's projection row. Called only once
     /// the engine's re-read record shows the raw `cancelled` status.
-    async fn publish_cancelled(&self, execution_id: &str) {
+    ///
+    /// `log` is the caller's honesty flag, not the publish's: the publish is
+    /// deterministic and idempotent, so a retried or re-driven cancel must
+    /// send the same envelope again, but the terminal *line* is a fact of the
+    /// cancel that moved the execution — it is emitted only when this call
+    /// was that cancel.
+    async fn publish_cancelled(&self, execution_id: &str, log: bool) {
+        if log {
+            // the terminal line first: the status is a fact whether or not the
+            // projection row is still readable for the event's causal chain
+            crate::events::log_terminal(execution_id, crate::contracts::OutcomeStatus::Cancelled);
+        }
         let row = match self.store.get_execution(execution_id).await {
             Ok(Some(row)) => row,
             Ok(None) => {

@@ -631,11 +631,21 @@ impl EventBus {
         async {
             let payload = serde_json::to_vec(envelope)
                 .map_err(|e| format!("failed to serialize event for `{subject}`: {e}"))?;
-            Ok(self
-                .client
+            let bytes = payload.len();
+            self.client
                 .publish(subject.to_string(), payload.into())
                 .await
-                .map_err(|e| format!("failed to publish on `{subject}`: {e}"))?)
+                .map_err(|e| format!("failed to publish on `{subject}`: {e}"))?;
+            // per-message detail: meaningful only next to the id and the source,
+            // which the span carries — repeated here so the line stands alone
+            tracing::debug!(
+                subject = %subject,
+                event_id = %envelope.id,
+                source = %envelope.source,
+                bytes = bytes,
+                "the event was sent to the bus"
+            );
+            Ok(())
         }
         .instrument(span)
         .await
@@ -665,6 +675,8 @@ impl EventBus {
                 .subscribe(filter.to_string())
                 .await
                 .map_err(|e| format!("failed to subscribe to `{filter}`: {e}"))?;
+            // once per subscription, not once per delivery
+            tracing::debug!(filter = %filter, "the subscription is open");
             Ok(subscriber.map(move |message| parse_message::<T>(message)))
         }
         .instrument(span)

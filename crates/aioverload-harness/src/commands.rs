@@ -736,6 +736,18 @@ impl CommandHandler {
                 let executed = outcome.was_executed();
                 let record = outcome.into_inner();
                 if executed {
+                    // the command is a second face on the same creation, so it
+                    // logs the same line: `ops::create_session` logs nothing
+                    // (all three paths share it) and the HTTP faces log in
+                    // `http::finish_create`, so this is the one line a
+                    // command-made session gets. A replay stays silent; the
+                    // system prompt is never logged
+                    aioverload_shared::tracing::info!(
+                        session = %record.id,
+                        provider_profile = %record.provider_profile,
+                        model = %record.model,
+                        "the session was created"
+                    );
                     // real effects only: the provider registration, the
                     // taxonomy anchor and the lifecycle publish — a replay
                     // stays silent

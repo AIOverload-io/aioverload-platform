@@ -132,6 +132,8 @@ pub async fn run_turn(
 ) -> SharedResult<TurnOutcome> {
     let session_id = context.session.id;
     let store = context.events.store().clone();
+    // the turn's clock: its line reports how long the whole turn took
+    let started = std::time::Instant::now();
 
     // The user message opens the turn — unless the session's event quota
     // is already spent: the turn aborts before the first model round-trip.
@@ -152,6 +154,18 @@ pub async fn run_turn(
         }
         EventAppend::RefusedQuota(limit) => record_error(&context, &quota_message(limit)).await,
     };
+
+    // per-message detail: the turn ended, how, and how long it took. There is no
+    // turn index; the turn's id is the message that opened it. The line comes
+    // before the exit event is recorded, so a refused exit still closes the
+    // turn in the log — the duration is measured to here
+    aioverload_shared::tracing::debug!(
+        session = %session_id,
+        turn = %message.message_id,
+        outcome = outcome.reason(),
+        duration_ms = started.elapsed().as_secs_f64() * 1000.0,
+        "the turn ended"
+    );
 
     // The exit event closes the turn, whatever happened — its kind is
     // exempt from the count/byte quota, so the ending always records.
@@ -308,6 +322,7 @@ async fn turn_cycle(
             }
 
             // Every tool call is a Cedar decision.
+            let tool_started = std::time::Instant::now();
             let output = match context.registry.catalog().entry(&call.name) {
                 Some(spec) => {
                     let verdict = context
@@ -341,6 +356,15 @@ async fn turn_cycle(
                 }
             };
 
+            // per-step detail: which tool ran, how long, and whether it failed.
+            // The arguments and the output never leave the session store
+            aioverload_shared::tracing::debug!(
+                session = %context.session.id,
+                tool = %call.name,
+                outcome = if output.is_error { "error" } else { "ok" },
+                duration_ms = tool_started.elapsed().as_secs_f64() * 1000.0,
+                "the tool execution ended"
+            );
             let result = context
                 .events
                 .record(SessionEvent::new(SessionEventData::ToolResult(

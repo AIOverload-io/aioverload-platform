@@ -15,29 +15,34 @@ lifecycle of a *unit of work*, and never log without a joinable identifier.
 
 `trace` is not used.
 
+A timed-out or cancelled execution is a designed outcome, not a defect: it is
+`warn`, while `error` is for a failure nobody planned.
+
 A unit of work is a *request*, a *command*, an *event delivery*, a *run*, a
-*w workflow execution*, an *agent session* or a *sandbox environment*. Each gets a
+*workflow execution*, an *agent session* or a *sandbox environment*. Each gets a
 line when it starts (or is created) and a line when it ends, with its outcome.
 
 ## Identifiers
 
 Every line of a unit of work carries the identifier that lets a reader join
-the lines together:
+the lines together. The field keeps the name the emitting code already gives
+that id — the identifier rides the local field name, so nothing is renamed to
+fit this document:
 
 - request: `request_id` (the `x-request-id` value, also `correlation_id` in
   `production-json`)
 - command: `command_id`, `subject`, `action`
 - event: `event_id`, `subject`
-- run: `run_id`
+- run: `run` (the run's `Uuid`)
 - execution: `execution_id`
-- session: `session_id`
-- environment: `environment_id`
+- session: `session` (the session's `Uuid`)
+- environment: `env_id` (the environment's `Uuid`)
 
 A line that cannot be joined to anything is noise: do not add it.
 
 ## Boundaries
 
-- **HTTP** — `aioverload-shared`'s `http` bootstrap emits one completion line
+- **HTTP** — `aioverload-shared`'s `http::instrument_requests` layer — which every served router in this workspace applies — emits one completion line
   per request inside the `http.request` span: `method`, `route`, `status`,
   `duration_ms`, plus `request_id` on the line itself — a filter above `info`
   drops the span, so the id cannot ride the span alone. Health probes

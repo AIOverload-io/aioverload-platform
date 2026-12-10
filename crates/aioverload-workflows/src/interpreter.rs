@@ -318,16 +318,24 @@ async fn emit_completed(
             .map_err(|e| Error::Application(StepFailure(format!("the completion subject: {e}"))))?;
     let bus = deps.bus.clone();
     let completion_id = ids::completion_event_id(&input.execution_id);
+    let status = outcome.status;
+    let execution_id = input.execution_id.clone();
     dbos::step("emit:outcome", move || {
         let bus = bus.clone();
         let payload = payload.clone();
         let subject = subject.clone();
+        let execution_id = execution_id.clone();
         async move {
             let mut envelope = EventEnvelope::new("workflows-service", payload);
             envelope.id = completion_id;
             bus.publish(&subject, &envelope)
                 .await
                 .map_err(|e| StepFailure(format!("the completion event failed: {e}")))?;
+            // the terminal line follows the publish, inside the journaled step:
+            // a recovered workflow replays the recorded result and never repeats
+            // it, and a publish that failed and was retried logged nothing — a
+            // retry is not a new terminal fact
+            crate::events::log_terminal(&execution_id, status);
             Ok(())
         }
     })

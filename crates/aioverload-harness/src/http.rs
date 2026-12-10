@@ -392,10 +392,10 @@ async fn create_session(
     finish_create(&state, stored, provider, true).await
 }
 
-/// The shared tail of a creation: the provider registration, the taxonomy
-/// anchor and the lifecycle publish — only when this call executed the
-/// creation (a replay must not double any of them), with the honest
-/// status code (`201` created, `200` replayed).
+/// The shared tail of a creation: the created line, the provider
+/// registration, the taxonomy anchor and the lifecycle publish — only when
+/// this call executed the creation (a replay must not double any of them),
+/// with the honest status code (`201` created, `200` replayed).
 async fn finish_create(
     state: &Arc<AppState>,
     stored: SessionRecord,
@@ -405,6 +405,17 @@ async fn finish_create(
     if !executed {
         return Ok((StatusCode::OK, Json(stored)));
     }
+    // the session is the harness's unit of work: its creation opens the
+    // lifecycle, the turn lines and the exit close it. `executed` is exactly
+    // "this call created it", so a replay stays silent — and every creation
+    // path (journaled, plain, the NATS command's own tail) lands here or logs
+    // the same line itself. The system prompt is never logged
+    aioverload_shared::tracing::info!(
+        session = %stored.id,
+        provider_profile = %stored.provider_profile,
+        model = %stored.model,
+        "the session was created"
+    );
     state
         .providers
         .lock()
