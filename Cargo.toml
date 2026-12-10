@@ -27,6 +27,12 @@ license = "Apache-2.0"
 [profile.release]
 lto = "thin"
 
+# Dev/test builds keep file+line backtraces (line tables) without full
+# debuginfo: the suites spawn whole service stacks per test and their
+# binaries dominate target/ size. Release is untouched.
+[profile.dev]
+debug = 1
+
 # Authoritative external version table (ADR-0024 §1). Covers every entry the
 # three iam crates inherit (correction 1: versions stay explicit per crate,
 # no version.workspace) plus the entries the other migrated crates declare
