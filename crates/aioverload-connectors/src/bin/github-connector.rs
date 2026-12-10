@@ -222,9 +222,13 @@ async fn run(args: Args) -> SharedResult<()> {
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async {
+        shutdown_signal().await;
+        tracing::info!("the server is draining");
+    })
     .await
     .map_err(|e| format!("the webhook ingress server failed: {e}"))?;
+    tracing::info!("the server stopped");
 
     // stop the retention loop between sweeps, never mid-delete
     retention_loops.shutdown().await;
