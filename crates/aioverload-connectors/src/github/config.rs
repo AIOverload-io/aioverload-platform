@@ -301,21 +301,33 @@ impl GithubConfig {
     }
 
     /// Resolves one webhook delivery's repository against the catalog
-    /// (ADR-0035 §6): the entry whose `owner_repo` AND `installation` both
-    /// match exactly, as `(key, entry)`. The boot validation refuses two
-    /// import-enabled entries on the same coordinates, so an import-enabled
-    /// match is unique; among non-import entries the first key in sorted
-    /// order wins (the map is a `BTreeMap`) — irrelevant to the import,
-    /// which only reads the flag.
+    /// (ADR-0035 §6): the entries whose `owner_repo` AND `installation`
+    /// both match exactly. Among the exact matches the import-enabled
+    /// entry wins — the boot validation refuses two enabled entries on
+    /// the same coordinates, so at most one exists, and a non-importing
+    /// alias must never shadow it (the import's `repository_key` is read
+    /// from the resolved entry). Without an enabled match the first key
+    /// in sorted order wins (the map is a `BTreeMap`) — the opted-out
+    /// determination is then the same for every alias, so the fallback
+    /// changes nothing but the key the ledger names.
     #[must_use]
     pub fn catalog_entry(
         &self,
         installation_id: u64,
         owner_repo: &str,
     ) -> Option<(&String, &RepositoryEntry)> {
-        self.repositories.iter().find(|(_, entry)| {
-            entry.installation == installation_id && entry.owner_repo == owner_repo
-        })
+        let mut first = None;
+        for (key, entry) in &self.repositories {
+            if entry.installation == installation_id && entry.owner_repo == owner_repo {
+                if entry.import_issues {
+                    return Some((key, entry));
+                }
+                if first.is_none() {
+                    first = Some((key, entry));
+                }
+            }
+        }
+        first
     }
 }
 
@@ -1147,6 +1159,86 @@ mod tests {
             .repositories
             .insert("two".to_string(), entry(false));
         config.validate().expect("aliases without import validate");
+    }
+
+    /// The resolution among coordinate aliases (the R2 review's empirical
+    /// case): `{alpha: false, beta: true}` on the same owner_repo +
+    /// installation passes the boot validation (exactly one enabled
+    /// entry), and the resolver must return BETA — the sorted-first
+    /// non-importing alias must never shadow the importer, or the import
+    /// is permanently ignored. Without any enabled alias the legacy
+    /// sorted-first entry stands; the >1-enabled refusal is unchanged.
+    #[test]
+    fn the_catalog_resolution_prefers_the_import_enabled_alias() {
+        let entry = |import_issues: bool| RepositoryEntry {
+            owner_repo: "octo/platform".to_string(),
+            installation: 42,
+            base_branch: "main".to_string(),
+            import_issues,
+        };
+        // the review's exact case: the mixed alias passes the boot
+        // validation, and the importer resolves
+        let mut config = GithubConnectorConfig::default();
+        config.events.nats_url = Some("nats://127.0.0.1:4222".to_string());
+        config.db.url = "postgres://127.0.0.1/connectors".to_string();
+        config.guard.iam_url = "http://127.0.0.1:8080".to_string();
+        config.guard.token_public_key = "key".to_string();
+        config.iam.service_token = Some(Secret::new("token"));
+        config.github.app_id = "app".to_string();
+        config.github.installations = "42".to_string();
+        config.github.triage_label = "triage".to_string();
+        config.github.private_key = Some(Secret::new("pem"));
+        config.github.webhook_secret = Some(Secret::new("secret"));
+        config
+            .github
+            .repositories
+            .insert("alpha".to_string(), entry(false));
+        config
+            .github
+            .repositories
+            .insert("beta".to_string(), entry(true));
+        config
+            .validate()
+            .expect("one enabled entry among aliases validates");
+        let (key, resolved) = config
+            .github
+            .catalog_entry(42, "octo/platform")
+            .expect("the catalog match");
+        assert_eq!(
+            key, "beta",
+            "the import-enabled alias wins, never the sorted-first shadow"
+        );
+        assert!(resolved.import_issues);
+
+        // the importer sorted first resolves identically
+        let mut config = GithubConfig::default();
+        config.repositories.insert("alpha".to_string(), entry(true));
+        config.repositories.insert("beta".to_string(), entry(false));
+        let (key, _) = config
+            .catalog_entry(42, "octo/platform")
+            .expect("the catalog match");
+        assert_eq!(key, "alpha");
+
+        // no enabled alias: the legacy sorted-first fallback stands
+        let mut config = GithubConfig::default();
+        config
+            .repositories
+            .insert("alpha".to_string(), entry(false));
+        config
+            .repositories
+            .insert("gamma".to_string(), entry(false));
+        let (key, resolved) = config
+            .catalog_entry(42, "octo/platform")
+            .expect("the catalog match");
+        assert_eq!(key, "alpha", "the sorted-first fallback is unchanged");
+        assert!(
+            !resolved.import_issues,
+            "the opted-out determination is the alias-independent one"
+        );
+
+        // no coordinate match at all: None
+        assert!(config.catalog_entry(42, "octo/unknown").is_none());
+        assert!(config.catalog_entry(43, "octo/platform").is_none());
     }
 
     /// The static NATS identity loads through the env layer, validates as a
