@@ -286,6 +286,9 @@ async fn create_fresh(
                 .complete_command(content.session_id, &record_json)
                 .await
                 .map_err(internal)?;
+            // no log line here: the creation's line belongs to the caller that
+            // runs the real effects — `http::finish_create` and the NATS
+            // command's own executed arm — so every path logs it exactly once
             Ok(OpOutcome::Executed(stored))
         }
         Err(e) => {

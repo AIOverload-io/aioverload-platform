@@ -545,6 +545,17 @@ impl Store {
         .execute(&self.pool)
         .await
         .map_err(|e| format!("creating the run failed: {e}"))?;
+        // the run's lifecycle starts here. `harness` is the catalog id of the
+        // agent the run will drive; the environment and the delegated agent are
+        // minted later (the sandbox logs the environment), and the prompt is
+        // never logged
+        aioverload_shared::tracing::info!(
+            run = %id,
+            harness = %harness,
+            harness_kind = %harness_kind,
+            owner = %owner_id,
+            "the run was created"
+        );
         Ok(())
     }
 
@@ -674,6 +685,40 @@ impl Store {
         // first-writer-wins: the transition refuses a run already in a
         // terminal state, so `false` names the losing no-op — a stop
         // that raced the monitor, a finalizer that raced the stop
+        if closed.is_some() {
+            // the run's lifecycle ends on the transition that landed, and this
+            // is the one place every writer of a terminal status funnels
+            // through: the monitor's finalize, the explicit stop, a launch-time
+            // failure and the boot reconciler each win at most once
+            //
+            // `duration_ms` is deliberately absent: the run's start time is a
+            // column `run_finish.sql` does not return, so adding it is an extra
+            // RETURNING column plus a `.sqlx` cache refresh — not a new query
+            match status {
+                RunStatus::Succeeded => aioverload_shared::tracing::info!(
+                    run = %id,
+                    status = status.as_str(),
+                    "the run succeeded"
+                ),
+                RunStatus::Failed => aioverload_shared::tracing::error!(
+                    run = %id,
+                    status = status.as_str(),
+                    "the run failed"
+                ),
+                RunStatus::Stopped => aioverload_shared::tracing::warn!(
+                    run = %id,
+                    status = status.as_str(),
+                    "the run was stopped"
+                ),
+                // the transition above is written for terminal statuses only;
+                // this arm never claims an outcome
+                other => aioverload_shared::tracing::debug!(
+                    run = %id,
+                    status = other.as_str(),
+                    "the run changed state"
+                ),
+            }
+        }
         Ok(closed.is_some())
     }
 

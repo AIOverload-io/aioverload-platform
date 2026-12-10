@@ -1419,7 +1419,13 @@ impl Orchestrator {
                 continue;
             }
             match self.destroy_env(env_id).await {
-                Ok(()) => destroyed.push(env_id),
+                Ok(()) => {
+                    // the sweep bypasses `ops::destroy`, so it logs the line
+                    // that helper logs for the other destroy paths: a swept
+                    // environment must not end silently
+                    tracing::info!(env_id = %env_id, "the environment was destroyed");
+                    destroyed.push(env_id);
+                }
                 Err(e) => {
                     tracing::warn!(
                         env_id = %env_id,

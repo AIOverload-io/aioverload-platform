@@ -423,6 +423,9 @@ async fn create_fresh(
                 .complete_create(env_id, &record_json)
                 .await
                 .map_err(internal)?;
+            // the environment is the sandbox's unit of work: its creation opens
+            // the lifecycle, its destroy closes it
+            tracing::info!(%env_id, "the environment was created");
             Ok(record)
         }
         Err(e) => {
@@ -832,6 +835,13 @@ pub async fn copy_out(
     }
 }
 
+/// The destroyed-environment line: one helper for the destroy's two successful
+/// paths (the plain call and the idempotent one), so a destroy that reports
+/// success says so exactly once.
+fn log_destroyed(env_id: Uuid) {
+    tracing::info!(%env_id, "the environment was destroyed");
+}
+
 /// Destroys an environment, exactly once per `command_id`. Without a
 /// command id the destroy is the plain pre-idempotence call (still
 /// cleaning the get-or-create row). `404` means already gone, whichever
@@ -857,6 +867,7 @@ pub async fn destroy(
                 if let Err(e) = store.delete_env(env_id).await {
                     tracing::warn!(%env_id, error = %e, "cleaning the creation row failed");
                 }
+                log_destroyed(env_id);
                 Ok(OpOutcome::Executed(()))
             }
             Err(e) => {
@@ -899,6 +910,7 @@ pub async fn destroy(
                     .await
                     .map_err(internal)?;
                 store.delete_env(env_id).await.map_err(internal)?;
+                log_destroyed(env_id);
                 Ok(OpOutcome::Executed(()))
             }
             Err(e) => {

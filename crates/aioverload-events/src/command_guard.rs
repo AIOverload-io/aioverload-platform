@@ -367,6 +367,8 @@ impl CommandGuard {
         F: Fn(CommandRequest<T>) -> Fut,
         Fut: std::future::Future<Output = SharedResult<R>>,
     {
+        // the command's own clock: its lifecycle line reports the elapsed time
+        let started = Instant::now();
         // 1. the subject parses.
         let subject = match Subject::parse(raw_subject) {
             Ok(subject) => subject,
@@ -379,6 +381,7 @@ impl CommandGuard {
                         None,
                         format!("the command subject does not parse: {error}"),
                         Uuid::nil(),
+                        started,
                     )
                     .await;
             }
@@ -396,6 +399,7 @@ impl CommandGuard {
                         None,
                         format!("the command envelope does not parse: {error}"),
                         Uuid::nil(),
+                        started,
                     )
                     .await;
             }
@@ -413,6 +417,7 @@ impl CommandGuard {
                         None,
                         "the command carries no publisher proof".to_string(),
                         command_id,
+                        started,
                     )
                     .await;
             }
@@ -429,6 +434,7 @@ impl CommandGuard {
                         None,
                         format!("the publisher proof failed verification: {error}"),
                         command_id,
+                        started,
                     )
                     .await;
             }
@@ -445,6 +451,7 @@ impl CommandGuard {
                     None,
                     denial,
                     command_id,
+                    started,
                 )
                 .await;
         }
@@ -464,6 +471,7 @@ impl CommandGuard {
                     None,
                     format!("no action/resource contract is declared for `{raw_subject}`"),
                     command_id,
+                    started,
                 )
                 .await;
         };
@@ -482,6 +490,7 @@ impl CommandGuard {
                         Some(&resource),
                         reason,
                         command_id,
+                        started,
                     )
                     .await;
             }
@@ -494,10 +503,14 @@ impl CommandGuard {
                         Some(&resource),
                         error,
                         command_id,
+                        started,
                     )
                     .await;
             }
         };
+        // the effective principal (the delegator for a verified chain) is what
+        // the executed line reports, and it moves into the request below
+        let principal_id = principal.id;
         // 9. owner- and member-gated contracts resolve the resource's
         // attributes — the owners and the members — from the owning
         // service at decision time, never from client input. A
@@ -524,6 +537,7 @@ impl CommandGuard {
                                     Some(&resource),
                                     "the resource is unknown to the owner resolver".to_string(),
                                     command_id,
+                                    started,
                                 )
                                 .await;
                         }
@@ -536,6 +550,7 @@ impl CommandGuard {
                                     Some(&resource),
                                     format!("the owner attributes could not be resolved: {error}"),
                                     command_id,
+                                    started,
                                 )
                                 .await;
                         }
@@ -565,6 +580,7 @@ impl CommandGuard {
                         Some(&resource),
                         format!("the authorization could not be evaluated: {error}"),
                         command_id,
+                        started,
                     )
                     .await;
             }
@@ -578,6 +594,7 @@ impl CommandGuard {
                     Some(&resource),
                     authorization.reason,
                     command_id,
+                    started,
                 )
                 .await;
         }
@@ -604,6 +621,7 @@ impl CommandGuard {
                     Some(&resource),
                     "the allow could not be audited, so it was withdrawn".to_string(),
                     command_id,
+                    started,
                 )
                 .await;
         }
@@ -623,6 +641,7 @@ impl CommandGuard {
                         Some(&resource),
                         "the command is being processed; retry later".to_string(),
                         command_id,
+                        started,
                     )
                     .await;
             }
@@ -664,6 +683,7 @@ impl CommandGuard {
                         Some(&resource),
                         format!("the idempotence store could not decide: {error}"),
                         command_id,
+                        started,
                     )
                     .await;
             }
@@ -681,10 +701,18 @@ impl CommandGuard {
                     "the command outcome could not be recorded; a redelivery replays or safely re-executes it"
                         .to_string(),
                     command_id,
+                    started,
                 )
                 .await;
         }
         self.jti_learn(&claims.token_id, &outcome);
+        CommandLine {
+            command_id,
+            subject: raw_subject,
+            action: &contract.action,
+            started,
+        }
+        .executed(principal_id);
         CommandFlow::Final(outcome)
     }
 
@@ -860,8 +888,17 @@ impl CommandGuard {
     }
 
     /// Audits an idempotent replay: allowed, and the reason says why no
-    /// handler ran.
+    /// handler ran. The replay's lifecycle line lives here too, so a replay is
+    /// logged exactly once whichever path found it (the jti fast path or the
+    /// store). Its `action` is the replay's own label, the same one its audit
+    /// event carries: the fast path runs before the contract resolves.
     async fn audit_replay(&self, claims: &PublisherClaims, subject: &Subject, command_id: Uuid) {
+        tracing::info!(
+            command_id = %command_id,
+            subject = %subject,
+            action = REPLAY_ACTION,
+            "the command was replayed"
+        );
         let event = with_chain(
             self.event(
                 CommandAuditKind::Allow,
@@ -881,6 +918,10 @@ impl CommandGuard {
 
     /// Audits a denial and returns the final flow carrying the error reply.
     /// An audit failure is logged — the decision was deny either way.
+    // The funnel carries the decision's own inputs (action, subject, claims,
+    // resource, reason, command id) plus the arrival instant its line reports:
+    // grouping them would restructure every call site for a lint.
+    #[allow(clippy::too_many_arguments)]
     async fn deny_final(
         &self,
         action: &str,
@@ -889,6 +930,7 @@ impl CommandGuard {
         resource: Option<&str>,
         reason: String,
         command_id: Uuid,
+        started: Instant,
     ) -> CommandFlow {
         let mut event = self
             .event(CommandAuditKind::Deny, action, raw_subject, resource)
@@ -902,12 +944,23 @@ impl CommandGuard {
         if let Err(error) = self.audit.audit(&event).await {
             tracing::warn!(error = %error, "a command deny could not be audited");
         }
+        CommandLine {
+            command_id,
+            subject: raw_subject,
+            action,
+            started,
+        }
+        .denied(claims.map(|claims| claims.subject), &reason);
         CommandFlow::Final(reply_err(command_id, reason))
     }
 
     /// Builds the error reply bytes for a transient failure and audits the
     /// denial-of-service (a failure to audit it is logged — the safe
     /// outcome already stands: the handler did not run).
+    // The funnel carries the decision's own inputs (action, subject, claims,
+    // resource, reason, command id) plus the arrival instant its line reports:
+    // grouping them would restructure every call site for a lint.
+    #[allow(clippy::too_many_arguments)]
     async fn transient(
         &self,
         action: &str,
@@ -916,6 +969,7 @@ impl CommandGuard {
         resource: Option<&str>,
         reason: String,
         command_id: Uuid,
+        started: Instant,
     ) -> CommandFlow {
         let mut event = self
             .event(CommandAuditKind::Deny, action, raw_subject, resource)
@@ -931,7 +985,85 @@ impl CommandGuard {
         if let Err(error) = self.audit.audit(&event).await {
             tracing::warn!(error = %error, "a transient command failure could not be audited");
         }
+        CommandLine {
+            command_id,
+            subject: raw_subject,
+            action,
+            started,
+        }
+        .transient(&reason);
         CommandFlow::Transient(reply_err(command_id, reason))
+    }
+}
+
+/// The replay's action label, exactly the one its audit event carries
+/// ([`CommandGuard::audit_replay`]): the jti fast path runs before the contract
+/// resolves, so the label cannot be the command's own action.
+const REPLAY_ACTION: &str = "events.command.replay";
+
+/// One command's lifecycle line: its id, the subject it arrived on, the action
+/// and the instant [`CommandGuard::process`] measured. Each terminal path emits
+/// exactly one of these; the publisher proof and the token are never part of it
+/// — no field here could carry one.
+struct CommandLine<'a> {
+    /// The command envelope id (`Uuid::nil()` until the envelope parses).
+    command_id: Uuid,
+    /// The subject the command arrived on, as received.
+    subject: &'a str,
+    /// The declared action, or the guard's own label for a malformed command.
+    action: &'a str,
+    /// When the command reached [`CommandGuard::process`].
+    started: Instant,
+}
+
+impl CommandLine<'_> {
+    /// Executed: the handler ran and the outcome was recorded. `principal` is
+    /// the effective one — the delegator for a verified chain.
+    fn executed(&self, principal: Uuid) {
+        tracing::info!(
+            command_id = %self.command_id,
+            subject = %self.subject,
+            action = %self.action,
+            principal = %principal,
+            duration_ms = self.started.elapsed().as_secs_f64() * 1000.0,
+            "the command was executed"
+        );
+    }
+
+    /// Denied for good, with the publisher principal when the proof verified
+    /// and the reason the decision gives.
+    fn denied(&self, principal: Option<Uuid>, reason: &str) {
+        // the principal is only known once a proof verified: the field is
+        // present when it is, absent otherwise — never a placeholder value
+        match principal {
+            Some(principal) => tracing::warn!(
+                command_id = %self.command_id,
+                subject = %self.subject,
+                action = %self.action,
+                principal = %principal,
+                reason = %reason,
+                "the command was denied"
+            ),
+            None => tracing::warn!(
+                command_id = %self.command_id,
+                subject = %self.subject,
+                action = %self.action,
+                reason = %reason,
+                "the command was denied"
+            ),
+        }
+    }
+
+    /// Transiently failed: a source the decision needed did not answer, so the
+    /// handler never ran and a redelivery may succeed.
+    fn transient(&self, reason: &str) {
+        tracing::warn!(
+            command_id = %self.command_id,
+            subject = %self.subject,
+            action = %self.action,
+            reason = %reason,
+            "the command failed transiently"
+        );
     }
 }
 
@@ -968,6 +1100,7 @@ mod tests {
     use super::*;
     use crate::command::{CommandContract, CommandWho, PublisherKind, command_subject};
     use crate::subject::Version;
+    use tracing_subscriber::layer::SubscriberExt;
 
     /// A registry with one exec contract, for the unit tests below.
     fn registry() -> CommandRegistry {
@@ -1599,5 +1732,302 @@ mod tests {
         );
         assert_eq!(runs, 1, "the handler ran");
         assert_eq!(seen, vec![None], "no attributes on a non-owner contract");
+    }
+
+    // -----------------------------------------------------------------
+    // The command lifecycle line: one line per command, whatever its
+    // terminal path. Captured through a scoped JSON subscriber; the global
+    // one is never installed, so the suites stay independent.
+    // -----------------------------------------------------------------
+
+    /// Appends every emitted byte to a shared buffer.
+    #[derive(Clone, Default)]
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl CaptureWriter {
+        /// The captured output, parsed as one JSON object per line.
+        fn lines(&self) -> Vec<serde_json::Value> {
+            let buffer = self.0.lock().expect("capture buffer is never poisoned");
+            let text = std::str::from_utf8(&buffer).expect("log output is UTF-8");
+            text.lines()
+                .map(|line| serde_json::from_str(line).expect("each line is one JSON object"))
+                .collect()
+        }
+    }
+
+    /// One writer handed out by [`CaptureWriter`] per emission.
+    struct CaptureGuard<'a>(&'a Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CaptureGuard<'_> {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let mut buffer = self.0.lock().expect("capture buffer is never poisoned");
+            buffer.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+        type Writer = CaptureGuard<'a>;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CaptureGuard(&self.0)
+        }
+    }
+
+    /// Runs `run` under a thread-local JSON subscriber and returns its result
+    /// with the captured lines. Scoped on purpose: the global subscriber is
+    /// never installed.
+    fn captured<T>(run: impl FnOnce() -> T) -> (T, Vec<serde_json::Value>) {
+        let writer = CaptureWriter::default();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_ansi(false)
+                .with_writer(writer.clone()),
+        );
+        let dispatch = tracing::Dispatch::new(subscriber);
+        let value = tracing::dispatcher::with_default(&dispatch, run);
+        (value, writer.lines())
+    }
+
+    /// Drives one pipeline to completion on a current-thread runtime: the
+    /// scoped subscriber's dispatch is thread-local, so the pipeline must run
+    /// on the thread that entered it.
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a current-thread runtime")
+            .block_on(future)
+    }
+
+    /// The field names of one captured line, sorted — the line's shape.
+    fn field_names(line: &serde_json::Value) -> Vec<String> {
+        let mut names: Vec<String> = line["fields"]
+            .as_object()
+            .expect("the line carries fields")
+            .keys()
+            .cloned()
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// An executed command emits exactly one info line, carrying its identity,
+    /// the effective principal and the elapsed time — and no proof or token:
+    /// the field set is pinned, so a stray field fails the test.
+    #[test]
+    fn the_executed_command_emits_one_info_line() {
+        let ((flow, _seen, _events, runs), lines) = captured(|| {
+            block_on(drive(Some(Arc::new(MapOwners {
+                owners: Some(vec![Uuid::now_v7()]),
+                fail: false,
+            }))))
+        });
+        assert!(matches!(flow, CommandFlow::Final(_)));
+        assert_eq!(runs, 1, "the handler ran");
+        assert_eq!(lines.len(), 1, "one line per command: {lines:?}");
+        let line = &lines[0];
+        assert_eq!(line["level"], "INFO");
+        let fields = &line["fields"];
+        assert_eq!(fields["message"], "the command was executed");
+        assert_eq!(
+            field_names(line),
+            vec![
+                "action",
+                "command_id",
+                "duration_ms",
+                "message",
+                "principal",
+                "subject"
+            ],
+            "the executed line's fields are exactly these"
+        );
+        assert_eq!(fields["action"], "sandbox.envown.exec");
+        assert!(
+            fields["subject"].as_str().is_some_and(|subject| {
+                subject.starts_with("sandbox.v0.envown.") && subject.ends_with(".cmd.exec")
+            }),
+            "the subject is the one the command arrived on: {fields:?}"
+        );
+        assert!(
+            fields["command_id"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .is_some_and(|id| id != Uuid::nil()),
+            "the command id is the envelope's: {fields:?}"
+        );
+        assert!(
+            fields["principal"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .is_some_and(|id| id != Uuid::nil()),
+            "the effective principal is reported: {fields:?}"
+        );
+        assert!(
+            fields["duration_ms"].as_f64().is_some_and(|ms| ms >= 0.0),
+            "the elapsed time is a number: {fields:?}"
+        );
+    }
+
+    /// A denial after the proof verified is a warn line naming the principal
+    /// and the reason; it is not timed.
+    #[test]
+    fn the_denied_command_emits_one_warn_line() {
+        let ((flow, _seen, _events, runs), lines) = captured(|| {
+            block_on(drive(Some(Arc::new(MapOwners {
+                owners: None,
+                fail: false,
+            }))))
+        });
+        assert!(matches!(flow, CommandFlow::Final(_)));
+        assert_eq!(runs, 0, "the handler never ran");
+        assert_eq!(lines.len(), 1, "one line per command: {lines:?}");
+        let line = &lines[0];
+        assert_eq!(line["level"], "WARN", "a denial is a security fact");
+        let fields = &line["fields"];
+        assert_eq!(fields["message"], "the command was denied");
+        assert_eq!(
+            field_names(line),
+            vec![
+                "action",
+                "command_id",
+                "message",
+                "principal",
+                "reason",
+                "subject"
+            ],
+            "the denied line's fields are exactly these"
+        );
+        assert!(
+            fields["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("unknown to the owner resolver")),
+            "the reason is the decision's: {fields:?}"
+        );
+        assert!(
+            fields["principal"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .is_some_and(|id| id != Uuid::nil()),
+            "the principal is known once the proof verified: {fields:?}"
+        );
+        assert!(
+            fields.get("duration_ms").is_none(),
+            "a denial is not timed: {fields:?}"
+        );
+    }
+
+    /// A denial raised before any proof verified carries no principal field —
+    /// absent, never a placeholder — and names the guard's own action.
+    #[test]
+    fn a_denial_before_the_proof_carries_no_principal() {
+        let guard = CommandGuard::new(
+            registry(),
+            Arc::new(Unreachable),
+            Arc::new(Unreachable),
+            Arc::new(Unreachable),
+            Arc::new(RecordingAudit::default()),
+            Arc::new(Unreachable),
+            "test",
+        );
+        let mut headers = HeaderMap::new();
+        headers.insert(PROOF_HEADER, "test-proof");
+        let (flow, lines) = captured(|| {
+            block_on(guard.process::<serde_json::Value, serde_json::Value, _, _>(
+                "not-a-subject",
+                Some(&headers),
+                b"{}",
+                &|_request| async { Ok(serde_json::json!({ "ok": true })) },
+            ))
+        });
+        assert!(matches!(flow, CommandFlow::Final(_)));
+        assert_eq!(lines.len(), 1, "one line per command: {lines:?}");
+        let fields = &lines[0]["fields"];
+        assert_eq!(lines[0]["level"], "WARN");
+        assert_eq!(fields["message"], "the command was denied");
+        assert_eq!(fields["action"], "events.command.malformed");
+        assert_eq!(
+            fields["command_id"], "00000000-0000-0000-0000-000000000000",
+            "the envelope never parsed, so there is no id"
+        );
+        assert!(
+            fields.get("principal").is_none(),
+            "no proof verified, so no principal: {fields:?}"
+        );
+    }
+
+    /// A transient failure is a warn line with the reason and no principal
+    /// obligation: the decision never got far enough to know one.
+    #[test]
+    fn the_transient_command_emits_one_warn_line() {
+        let ((flow, _seen, _events, runs), lines) = captured(|| {
+            block_on(drive(Some(Arc::new(MapOwners {
+                owners: None,
+                fail: true,
+            }))))
+        });
+        assert!(matches!(flow, CommandFlow::Transient(_)));
+        assert_eq!(runs, 0, "the handler never ran");
+        assert_eq!(lines.len(), 1, "one line per command: {lines:?}");
+        let line = &lines[0];
+        assert_eq!(line["level"], "WARN");
+        let fields = &line["fields"];
+        assert_eq!(fields["message"], "the command failed transiently");
+        assert_eq!(
+            field_names(line),
+            vec!["action", "command_id", "message", "reason", "subject"],
+            "the transient line's fields are exactly these"
+        );
+        assert!(
+            fields["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("could not be resolved")),
+            "the reason names the failing source: {fields:?}"
+        );
+    }
+
+    /// A replay is logged once, from the one funnel both replay paths share,
+    /// and names the replay's own action — the label its audit event carries.
+    #[test]
+    fn the_replayed_command_emits_one_info_line() {
+        let subject = Subject::parse("sandbox.v0.env.abc.cmd.exec").expect("the subject parses");
+        let command_id = Uuid::now_v7();
+        let claims = PublisherClaims {
+            subject: Uuid::now_v7(),
+            kind: PublisherKind::Machine,
+            scopes: Vec::new(),
+            on_behalf_of: None,
+            audience: Some(subject.to_string()),
+            payload_hash: None,
+            token_id: Uuid::now_v7(),
+            expires_at: chrono::Utc::now() + chrono::Duration::seconds(30),
+        };
+        let guard = CommandGuard::new(
+            registry(),
+            Arc::new(Unreachable),
+            Arc::new(Unreachable),
+            Arc::new(Unreachable),
+            Arc::new(RecordingAudit::default()),
+            Arc::new(Unreachable),
+            "test",
+        );
+        let ((), lines) = captured(|| block_on(guard.audit_replay(&claims, &subject, command_id)));
+        assert_eq!(lines.len(), 1, "one line per replay: {lines:?}");
+        let line = &lines[0];
+        assert_eq!(line["level"], "INFO");
+        let fields = &line["fields"];
+        assert_eq!(fields["message"], "the command was replayed");
+        assert_eq!(
+            field_names(line),
+            vec!["action", "command_id", "message", "subject"],
+            "the replayed line's fields are exactly these"
+        );
+        assert_eq!(fields["action"], "events.command.replay");
+        assert_eq!(fields["subject"], "sandbox.v0.env.abc.cmd.exec");
+        assert_eq!(fields["command_id"], command_id.to_string());
     }
 }

@@ -150,6 +150,7 @@ impl JetStream {
         async {
             let payload = serde_json::to_vec(envelope)
                 .map_err(|e| format!("failed to serialize event for `{subject}`: {e}"))?;
+            let bytes = payload.len();
             let ack = self
                 .context
                 .publish(subject.to_string(), payload.into())
@@ -157,6 +158,12 @@ impl JetStream {
                 .map_err(|e| format!("failed to publish on `{subject}`: {e}"))?
                 .await
                 .map_err(|e| format!("no JetStream acknowledgment for `{subject}`: {e}"))?;
+            // per-message detail: the subject and the size the stream stored
+            tracing::debug!(
+                subject = %subject,
+                bytes = bytes,
+                "the event was appended to the stream"
+            );
             Ok(ack)
         }
         .instrument(span)
@@ -190,6 +197,7 @@ impl JetStream {
         async {
             let payload = serde_json::to_vec(envelope)
                 .map_err(|e| format!("failed to serialize event for `{subject}`: {e}"))?;
+            let bytes = payload.len();
             let mut headers = nats::HeaderMap::new();
             headers.insert(nats::header::NATS_MESSAGE_ID, message_id.to_owned());
             let ack = self
@@ -199,6 +207,11 @@ impl JetStream {
                 .map_err(|e| format!("failed to publish on `{subject}`: {e}"))?
                 .await
                 .map_err(|e| format!("no JetStream acknowledgment for `{subject}`: {e}"))?;
+            tracing::debug!(
+                subject = %subject,
+                bytes = bytes,
+                "the event was appended to the stream"
+            );
             Ok(ack)
         }
         .instrument(span)
@@ -224,6 +237,7 @@ impl JetStream {
     ) -> SharedResult<PublishAck> {
         let span = tracing::debug_span!("events.jetstream.publish", subject = %subject);
         async {
+            let bytes = payload.len();
             let ack = self
                 .context
                 .publish_with_headers(subject.to_string(), headers, payload.into())
@@ -231,6 +245,12 @@ impl JetStream {
                 .map_err(|e| format!("failed to publish on `{subject}`: {e}"))?
                 .await
                 .map_err(|e| format!("no JetStream acknowledgment for `{subject}`: {e}"))?;
+            // the size only: the headers carry the proof and the message id
+            tracing::debug!(
+                subject = %subject,
+                bytes = bytes,
+                "the event was appended to the stream"
+            );
             Ok(ack)
         }
         .instrument(span)
@@ -599,7 +619,7 @@ where
             })));
         }
     };
-    let envelope = match serde_json::from_slice(&message.payload) {
+    let envelope: EventEnvelope<T> = match serde_json::from_slice(&message.payload) {
         Ok(envelope) => envelope,
         Err(error) => {
             tracing::warn!(subject = %raw_subject, error = %error, "message with an unparsable envelope");
@@ -610,6 +630,24 @@ where
             })));
         }
     };
+    // the delivery itself: the id makes the line traceable back to the publish,
+    // and `delivered > 1` says the server handed this message out before
+    match message.info() {
+        Ok(info) => tracing::debug!(
+            subject = %raw_subject,
+            event_id = %envelope.id,
+            delivered = info.delivered,
+            redelivered = info.delivered > 1,
+            "a message was delivered"
+        ),
+        // the info travels in a reply the server may not have answered: the
+        // line is emitted either way, the delivery count only when it is known
+        Err(_) => tracing::debug!(
+            subject = %raw_subject,
+            event_id = %envelope.id,
+            "a message was delivered"
+        ),
+    }
     Ok(JetMessage {
         subject,
         envelope,
