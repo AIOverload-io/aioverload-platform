@@ -129,7 +129,7 @@ pub struct AppState {
 /// The full API router: the six guarded routes plus the public health
 /// probe, behind the real guard.
 pub fn router(state: Arc<AppState>, guard: Arc<crate::guard::GuardState>) -> axum::Router {
-    Router::new()
+    let app = Router::new()
         .route("/v0/agents", post(launch_agent))
         .route("/v0/agents/{id}", get(read_run))
         .route("/v0/agents/{id}/output", get(stream_output))
@@ -145,7 +145,9 @@ pub fn router(state: Arc<AppState>, guard: Arc<crate::guard::GuardState>) -> axu
         .layer(axum::middleware::from_fn_with_state(
             guard,
             crate::guard::guard_middleware,
-        ))
+        ));
+    // outside the guard: the span and the request id cover denials too
+    aioverload_shared::http::instrument_requests(app)
 }
 
 /// `GET /healthz`: the daemon answers.

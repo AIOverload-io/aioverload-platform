@@ -8,7 +8,9 @@ license.workspace = true
 
 [dependencies]
 aioverload-events = { workspace = true }
-aioverload-shared = { workspace = true }
+# the http feature: the guard reads the shared request scope's `RequestId`
+# for its denial lines (no serving here)
+aioverload-shared = { workspace = true, features = ["http"] }
 argon2 = { workspace = true }
 axum = { workspace = true }
 base64 = { workspace = true }

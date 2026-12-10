@@ -7,7 +7,7 @@ license = "Apache-2.0"
 description = "Vendor-boundary connectors for the AiOverload platform (ADR-0023): a vendor-neutral library (webhook ingress, delivery ledger, command journal, action consumer) plus vendor modules and independently deployable binaries — the first vendor is GitHub. Connectors never import the orchestrator or its engine; they speak the guarded, journaled NATS action wire of aioverload-events."
 
 [dependencies]
-aioverload-shared = { version = "0.1.0", path = "../aioverload-shared", features = ["objects"] }
+aioverload-shared = { version = "0.1.0", path = "../aioverload-shared", features = ["http", "objects"] }
 aioverload-events = { version = "0.1.0", path = "../aioverload-events" }
 aioverload-iam = { version = "0.1.0", path = "../aioverload-iam" }
 async-nats = "0.50"

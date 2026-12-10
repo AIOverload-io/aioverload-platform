@@ -170,7 +170,8 @@ pub fn router_with_extra(
             aioverload_iam::guard::guard_middleware,
         ))
         .with_state(state);
-    Ok(app)
+    // outside the guard: the span and the request id cover denials too
+    Ok(aioverload_shared::http::instrument_requests(app))
 }
 
 /// Reloads the Cedar policy store from the database. Failed reloads keep the

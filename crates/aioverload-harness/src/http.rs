@@ -258,7 +258,7 @@ pub struct StopResponse {
 /// accepted siblings use: a nested mount would strip the version
 /// prefix before the guard could match its contracts).
 pub fn router(state: Arc<AppState>, guard: Arc<crate::guard::GuardState>) -> axum::Router {
-    Router::new()
+    let app = Router::new()
         .route("/v0/sessions", axum::routing::post(create_session))
         .route("/v0/sessions/{id}", axum::routing::get(read_session))
         .route(
@@ -276,7 +276,9 @@ pub fn router(state: Arc<AppState>, guard: Arc<crate::guard::GuardState>) -> axu
         .layer(axum::middleware::from_fn_with_state(
             guard,
             crate::guard::guard_middleware,
-        ))
+        ));
+    // outside the guard: the span and the request id cover denials too
+    aioverload_shared::http::instrument_requests(app)
 }
 
 /// `GET /healthz`: the daemon answers.

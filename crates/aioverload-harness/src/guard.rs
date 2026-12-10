@@ -583,6 +583,8 @@ pub async fn guard_middleware(
     let method = request.method().to_string();
     let path = request.uri().path().to_string();
     let uri = request.uri().clone();
+    // built once: every denial below reports this request, whatever the reason
+    let denial = DenialContext::of(&request, &method, &path);
     let decision = guard
         .decide(&method, &path, &uri, request.headers(), Some(remote))
         .await;
@@ -608,7 +610,7 @@ pub async fn guard_middleware(
                     .with_action("iam.route.undeclared")
                     .with_resource(format!("{method} {path}"))
                     .with_reason(reason.clone());
-                audit_deny(&guard, event, axum::http::StatusCode::FORBIDDEN, reason).await
+                audit_deny(&denial, &guard, event, axum::http::StatusCode::FORBIDDEN, reason).await
             }
             GuardDecision::NoToken => {
                 let reason = "the request carries no Authorization header".to_string();
@@ -616,7 +618,7 @@ pub async fn guard_middleware(
                     .with_action("iam.route.authentication")
                     .with_resource(format!("{method} {path}"))
                     .with_reason(reason.clone());
-                audit_deny(&guard, event, axum::http::StatusCode::UNAUTHORIZED, reason).await
+                audit_deny(&denial, &guard, event, axum::http::StatusCode::UNAUTHORIZED, reason).await
             }
             GuardDecision::BadToken => {
                 let reason =
@@ -626,7 +628,7 @@ pub async fn guard_middleware(
                     .with_action("iam.route.authentication")
                     .with_resource(format!("{method} {path}"))
                     .with_reason(reason.clone());
-                audit_deny(&guard, event, axum::http::StatusCode::UNAUTHORIZED, reason).await
+                audit_deny(&denial, &guard, event, axum::http::StatusCode::UNAUTHORIZED, reason).await
             }
             GuardDecision::UnknownPrincipal(id) => {
                 let reason = "the token speaks for an unknown principal".to_string();
@@ -635,7 +637,7 @@ pub async fn guard_middleware(
                     .with_action("iam.route.authentication")
                     .with_resource(format!("{method} {path}"))
                     .with_reason(reason.clone());
-                audit_deny(&guard, event, axum::http::StatusCode::UNAUTHORIZED, reason).await
+                audit_deny(&denial, &guard, event, axum::http::StatusCode::UNAUTHORIZED, reason).await
             }
             GuardDecision::SourceError { action, reason } => {
                 let event = base(AuditKind::Deny)
@@ -643,6 +645,7 @@ pub async fn guard_middleware(
                     .with_resource(format!("{method} {path}"))
                     .with_reason(reason.clone());
                 audit_deny(
+                    &denial,
                     &guard,
                     event,
                     axum::http::StatusCode::SERVICE_UNAVAILABLE,
@@ -670,7 +673,7 @@ pub async fn guard_middleware(
                         event = event.with_context("delegation_id", delegation_id.to_string());
                     }
                 }
-                audit_deny(&guard, event, axum::http::StatusCode::FORBIDDEN, reason).await
+                audit_deny(&denial, &guard, event, axum::http::StatusCode::FORBIDDEN, reason).await
             }
             GuardDecision::Allowed {
                 principal,
@@ -699,6 +702,7 @@ pub async fn guard_middleware(
                     // Fail closed: a decision that cannot be audited is
                     // not allowed to stand.
                     return denied(
+                        &denial,
                         axum::http::StatusCode::SERVICE_UNAVAILABLE,
                         format!("the allow could not be audited, so it was withdrawn: {error}"),
                     );
@@ -721,6 +725,7 @@ pub async fn guard_middleware(
 /// Audits a deny and answers with the status; an audit failure is logged —
 /// the decision was deny either way.
 async fn audit_deny(
+    denial: &DenialContext<'_>,
     guard: &GuardState,
     event: AuditEvent,
     status: axum::http::StatusCode,
@@ -729,13 +734,56 @@ async fn audit_deny(
     if let Err(error) = guard.audit.audit(&event).await {
         aioverload_shared::tracing::error!(error = %error, "a deny could not be audited");
     }
-    denied(status, reason)
+    denied(denial, status, reason)
+}
+
+/// The request a denial answers: its id and its route, so the line is joinable
+/// whatever the filter. Built once at middleware entry — the guard's own span
+/// is `debug`, so at a `warn` filter this context is all an operator sees.
+struct DenialContext<'a> {
+    /// The id `instrument_requests` assigned (`aioverload_shared::http`).
+    request_id: String,
+    /// The request method, borrowed from the middleware's own local.
+    method: &'a str,
+    /// The request path, borrowed from the middleware's own local.
+    path: &'a str,
+}
+
+impl<'a> DenialContext<'a> {
+    /// Takes the method and path the middleware already holds, so a request
+    /// costs no second copy of either — the id is the only value read off the
+    /// request, and the only allocation here. The id is empty when the router
+    /// is served without `instrument_requests`.
+    fn of(request: &axum::extract::Request, method: &'a str, path: &'a str) -> Self {
+        DenialContext {
+            request_id: request
+                .extensions()
+                .get::<aioverload_shared::http::RequestId>()
+                .map(|id| id.as_str().to_owned())
+                .unwrap_or_default(),
+            method,
+            path,
+        }
+    }
 }
 
 /// A JSON denial response — iam's shape: `{"error": reason}`.
-fn denied(status: axum::http::StatusCode, reason: String) -> axum::response::Response {
+fn denied(
+    denial: &DenialContext<'_>,
+    status: axum::http::StatusCode,
+    reason: String,
+) -> axum::response::Response {
     use axum::response::IntoResponse;
-    aioverload_shared::tracing::debug!(status = %status, reason = %reason, "the guard denied a request");
+    // warn, not debug: a denial is a fact of security, not detail; the id and
+    // the route make it joinable at any filter
+    aioverload_shared::tracing::warn!(
+        status = %status,
+        reason = %reason,
+        method = %denial.method,
+        path = %denial.path,
+        request_id = %denial.request_id,
+        "the guard denied a request"
+    );
     (status, axum::Json(serde_json::json!({ "error": reason }))).into_response()
 }
 

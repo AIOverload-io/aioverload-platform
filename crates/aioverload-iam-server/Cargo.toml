@@ -9,7 +9,7 @@ license.workspace = true
 [dependencies]
 aioverload-events = { workspace = true }
 aioverload-iam = { workspace = true }
-aioverload-shared = { workspace = true }
+aioverload-shared = { workspace = true, features = ["http"] }
 argon2 = { workspace = true }
 axum = { workspace = true }
 chrono = { workspace = true }
@@ -31,3 +31,6 @@ sha2 = "0.10"
 testcontainers = { workspace = true }
 testcontainers-modules = { workspace = true }
 tokio = { workspace = true }
+# The instrumentation suite captures the denial lines the way
+# aioverload-shared's own tests do (scoped dispatch, in-memory writer).
+tracing-subscriber = { workspace = true }

@@ -162,7 +162,7 @@ async fn security_headers(request: axum::extract::Request, next: Next) -> Respon
 /// a 404 fallback for everything else — including every `/v0` path, which
 /// the gateway never routes here (the API prefixes belong to the daemons).
 pub fn router() -> Router {
-    Router::new()
+    let app = Router::new()
         .route(
             "/",
             get(|| async { asset("text/html; charset=utf-8", INDEX_HTML) }),
@@ -181,5 +181,8 @@ pub fn router() -> Router {
         )
         .route("/healthz", get(healthz))
         .fallback(|| async { (StatusCode::NOT_FOUND, "not found") })
-        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn(security_headers));
+    // outside the security headers: every answer, the 404 fallback included,
+    // carries the request id and lands in the span
+    aioverload_shared::http::instrument_requests(app)
 }

@@ -7,7 +7,7 @@ license = "Apache-2.0"
 description = "Durable workflow orchestration for AiOverload (ADR-0018): versioned WorkflowDefinitions as data, one generic DBOS interpreter, guarded dual-face HTTP + NATS API, approvals on iam, effects via guarded journaled NATS commands."
 
 [dependencies]
-aioverload-shared = { version = "0.1.0", path = "../aioverload-shared" }
+aioverload-shared = { version = "0.1.0", path = "../aioverload-shared", features = ["http"] }
 aioverload-events = { version = "0.1.0", path = "../aioverload-events" }
 aioverload-iam = { version = "0.1.0", path = "../aioverload-iam" }
 async-nats = "0.50"
