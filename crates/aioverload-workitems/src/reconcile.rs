@@ -265,6 +265,7 @@ impl Reconciler {
                             "description": item.description,
                             "acceptance_criteria": item.acceptance_criteria,
                         }),
+                        item.reporter_id,
                     )
                     .await?;
             }
@@ -340,6 +341,10 @@ impl Reconciler {
                     tracing::warn!(%id, %execution_id, "an implementing item carries no attempt row; the re-drive is skipped");
                     return Ok(());
                 };
+                // the initiator is the persisted item's reporter, exactly as
+                // at the decide's start — never a value rebuilt from the
+                // attempt input
+                let item = self.ops.get_item(id).await.map_err(|e| e.to_string())?;
                 self.start
                     .start_workflow(
                         self.implementation_workflow.clone(),
@@ -347,6 +352,7 @@ impl Reconciler {
                         job_id,
                         ids::correlation_id(id),
                         attempt.input,
+                        item.reporter_id,
                     )
                     .await?;
             }

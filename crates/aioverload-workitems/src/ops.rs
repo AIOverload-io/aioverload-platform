@@ -565,6 +565,7 @@ impl Ops {
                     "description": item.description,
                     "acceptance_criteria": item.acceptance_criteria,
                 }),
+                item.reporter_id,
             )
             .await
             .map_err(|e| OpError::Internal(format!("the refinement start failed: {e}")))?;
@@ -965,6 +966,7 @@ impl Ops {
                 job_id,
                 ids::correlation_id(item.id),
                 input,
+                item.reporter_id,
             )
             .await
             .map_err(|e| OpError::Internal(format!("the implementation start failed: {e}")))?;
