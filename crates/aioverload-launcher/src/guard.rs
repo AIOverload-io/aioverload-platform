@@ -811,10 +811,11 @@ fn parse_baseline(text: &str) -> SharedResult<Vec<aioverload_iam::policy::Policy
 }
 
 /// The launcher's resource attribute resolver (ADR-0012): `LauncherRun`
-/// resources resolve to their owner — the launching principal — from this
-/// service's own store, at decision time, never from client input. Every
-/// other kind answers unknown; an unparsable id answers unknown — the
-/// misdeclare-safe, fail-closed posture the ADR pins.
+/// resources resolve to their owner — the launching principal — and their
+/// members — the initiator, when the run names one — from this service's
+/// own store, at decision time, never from client input. Every other kind
+/// answers unknown; an unparsable id answers unknown — the misdeclare-safe,
+/// fail-closed posture the ADR pins.
 pub struct RunAttributeResolver {
     store: crate::state::Store,
 }

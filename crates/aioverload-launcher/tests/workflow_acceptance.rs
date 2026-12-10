@@ -232,6 +232,7 @@ async fn workflow_agent_step_drives_a_real_launcher_run() -> TestResult {
                 job_id: Some(job_id),
                 correlation_id: None,
                 causation_id: None,
+                initiator_id: None,
             },
             stack.admin.principal_id,
         )
@@ -387,6 +388,7 @@ async fn a_completion_missed_while_down_is_reconciled() -> TestResult {
                 job_id: Some(job_id),
                 correlation_id: None,
                 causation_id: None,
+                initiator_id: None,
             },
             stack.admin.principal_id,
         )

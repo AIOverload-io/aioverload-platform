@@ -207,6 +207,7 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
             "alice's task",
             false,
             None,
+            None,
         )
         .await?;
     let admin_run = Uuid::now_v7();
@@ -219,6 +220,7 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
             "ours",
             "admin's task",
             false,
+            None,
             None,
         )
         .await?;
@@ -430,6 +432,7 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
             "ours",
             "the delegator's task",
             false,
+            None,
             None,
         )
         .await?;

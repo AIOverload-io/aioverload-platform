@@ -157,6 +157,13 @@ pub struct CreateRunCommand {
     /// `job_id` and `workflow_execution_id`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_execution_id: Option<Uuid>,
+    /// The human the run is initiated for: stored on the run row and
+    /// exposed as the resource's `members` by the resolver, so the read
+    /// actions admit them beside the owner. Anti-spoof: a non-null value
+    /// is accepted only from a machine publisher or when it is the
+    /// publisher's own id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiator_id: Option<Uuid>,
 }
 
 /// The `stop` command payload: empty — the subject names the run.
@@ -672,7 +679,7 @@ impl CommandHandler {
                 run_id,
                 command_id,
                 request.envelope.payload,
-                request.principal.id,
+                &request.principal,
             )
             .await;
         let reply = match &outcome {
@@ -698,7 +705,7 @@ impl CommandHandler {
         run_id: Uuid,
         command_id: Uuid,
         payload: serde_json::Value,
-        principal: Uuid,
+        principal: &aioverload_events::command::EffectivePrincipal,
     ) -> Result<serde_json::Value, String> {
         let malformed = |verb: &str, e: serde_json::Error| {
             format!("the `{verb}` command payload does not match its contract: {e}")
@@ -707,6 +714,19 @@ impl CommandHandler {
             "create" => {
                 let command: CreateRunCommand =
                     serde_json::from_value(payload).map_err(|e| malformed("create", e))?;
+                // anti-spoof: a non-null initiator is accepted only from a
+                // machine publisher (the owning services, bounded by proofs
+                // and exact ACLs) or when it is the publisher's own id —
+                // anything else is a deterministic refusal before any effect
+                if let Some(initiator) = command.initiator_id
+                    && initiator != principal.id
+                    && principal.kind != aioverload_events::command::PublisherKind::Machine
+                {
+                    return Err(
+                        "the initiator_id must be the publisher's own id (only a machine publisher may name another)"
+                            .to_string(),
+                    );
+                }
                 // the pipeline needs a credential for the delegation mint
                 // and the sandbox leg: the launcher's own service token —
                 // the publisher's credential never crosses the bus
@@ -730,7 +750,7 @@ impl CommandHandler {
                 };
                 let outcome = self
                     .launcher
-                    .launch(&service_token, principal, &request)
+                    .launch(&service_token, principal.id, &request, command.initiator_id)
                     .await
                     .map_err(command_error)?;
                 serde_json::to_value(outcome.into_inner())

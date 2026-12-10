@@ -9,14 +9,14 @@ permit(principal,
 permit(principal,
     action == AiOverload::Action::"launcher.agents.output",
     resource is AiOverload::LauncherRun)
-when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) || resource.members.contains(principal.id) };
 
 // launcher.agents.read
 @id("launcher.agents.read")
 permit(principal,
     action == AiOverload::Action::"launcher.agents.read",
     resource is AiOverload::LauncherRun)
-when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) || resource.members.contains(principal.id) };
 
 // launcher.agents.stop
 @id("launcher.agents.stop")

@@ -28,11 +28,14 @@
 //! owner-gated: the run's owner or an org-admin, resolved by the launcher's
 //! own attribute resolver over its store (ADR-0012) — the first
 //! consumer-side adoption of the ownership resolver alongside the
-//! delegated-chain verification. The artifact read shares `read_run`'s
-//! action and resource byte for byte (ADR-0027 §3): one Cedar decision
-//! covers the run record and its artifact bytes, and the bytes travel over
-//! HTTP — never presigned credentials — per ADR-0013's interactive
-//! download exception.
+//! delegated-chain verification. The read actions (`read`, `output` and
+//! the artifact read) additionally carry the `members` arm: the run's
+//! initiator — the human the run is initiated for — reads beside the
+//! owner, while `stop` stays owner-only. The artifact read shares
+//! `read_run`'s action and resource byte for byte (ADR-0027 §3): one Cedar
+//! decision covers the run record and its artifact bytes, and the bytes
+//! travel over HTTP — never presigned credentials — per ADR-0013's
+//! interactive download exception.
 
 use std::sync::Arc;
 
@@ -267,7 +270,9 @@ async fn launch_agent(
     // covers deployments unchanged
     let outcome = state
         .launcher
-        .launch(&caller_token, principal.id, &request)
+        // the initiator is the caller — set internally, never a public
+        // request field (the body's deny_unknown_fields refuses one)
+        .launch(&caller_token, principal.id, &request, Some(principal.id))
         .await
         .map_err(ApiError::from)?;
     let status = if outcome.was_executed() {
@@ -296,7 +301,8 @@ async fn launch_agent(
             "action": "launcher.agents.read",
             "access": "signed_in",
             "resource": {"kind": "LauncherRun", "selector": {"from": "path_param", "name": "id"}},
-            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+            // the owner, the initiator (the members arm) or an org-admin
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true, "members": true}
         }))
     )
 )]
@@ -344,7 +350,8 @@ async fn read_run(
             "action": "launcher.agents.read",
             "access": "signed_in",
             "resource": {"kind": "LauncherRun", "selector": {"from": "path_param", "name": "id"}},
-            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+            // the owner, the initiator (the members arm) or an org-admin
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true, "members": true}
         }))
     )
 )]
@@ -632,7 +639,8 @@ fn download_filename(uri: &str) -> String {
             "action": "launcher.agents.output",
             "access": "signed_in",
             "resource": {"kind": "LauncherRun", "selector": {"from": "path_param", "name": "id"}},
-            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+            // the owner, the initiator (the members arm) or an org-admin
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true, "members": true}
         }))
     )
 )]

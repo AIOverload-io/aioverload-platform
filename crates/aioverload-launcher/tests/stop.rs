@@ -310,6 +310,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             "the absent session",
             false,
             None,
+            None,
         )
         .await?;
     assert!(
@@ -356,6 +357,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             "ours",
             "the token-less stop",
             false,
+            None,
             None,
         )
         .await?;
@@ -442,6 +444,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             "ours",
             "the guard probe",
             false,
+            None,
             None,
         )
         .await?;
@@ -582,6 +585,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             "the crashed stop",
             false,
             None,
+            None,
         )
         .await?;
     assert!(
@@ -624,6 +628,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             "ours",
             "the crashed run",
             false,
+            None,
             None,
         )
         .await?;

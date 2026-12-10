@@ -178,7 +178,8 @@
               "org-admin"
             ],
             "self_resource": false,
-            "owner": true
+            "owner": true,
+            "members": true
           }
         }
       }
@@ -281,7 +282,8 @@
               "org-admin"
             ],
             "self_resource": false,
-            "owner": true
+            "owner": true,
+            "members": true
           }
         }
       }
@@ -348,7 +350,8 @@
               "org-admin"
             ],
             "self_resource": false,
-            "owner": true
+            "owner": true,
+            "members": true
           }
         }
       }

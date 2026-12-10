@@ -439,7 +439,7 @@ async fn the_workspace_handoff_holds() -> TestResult<()> {
         step_execution_id: None,
     };
     let error = launcher
-        .launch(&alice.token, alice.principal_id, &launch_request)
+        .launch(&alice.token, alice.principal_id, &launch_request, None)
         .await
         .expect_err("the seed without an object store fails");
     assert!(

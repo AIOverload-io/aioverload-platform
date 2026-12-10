@@ -340,15 +340,21 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 /// The canonical hash of a create: the same run id with a different owner,
-/// harness, profile, prompt, workspace, deployment spec or workflow
-/// coordinates is a conflict, and this is what proves it. Public for
-/// reconciliation tooling (and the tests that seed crashed creators).
+/// initiator, harness, profile, prompt, workspace, deployment spec or
+/// workflow coordinates is a conflict, and this is what proves it. Public
+/// for reconciliation tooling (and the tests that seed crashed creators).
 #[must_use]
-pub fn create_request_hash(run_id: Uuid, owner_id: Uuid, request: &LaunchRequest) -> String {
+pub fn create_request_hash(
+    run_id: Uuid,
+    owner_id: Uuid,
+    initiator_id: Option<Uuid>,
+    request: &LaunchRequest,
+) -> String {
     let canonical = serde_json::json!({
         "kind": "create",
         "run_id": run_id,
         "owner_id": owner_id,
+        "initiator_id": initiator_id,
         "harness": request.harness,
         "profile": request.profile.clone().unwrap_or_else(|| request.harness.clone()),
         "prompt": request.prompt,
@@ -1112,6 +1118,11 @@ impl Launcher {
     /// reconciler closes the dangling run), retried when nothing
     /// persisted. Without a `run_id` the launch is a plain creation.
     ///
+    /// `initiator_id` is the human the run is initiated for — set by the
+    /// face (the HTTP caller's own id; the NATS command's validated value),
+    /// never deserialized from a public request. It rides the create hash,
+    /// so a replay naming a different initiator conflicts.
+    ///
     /// # Errors
     ///
     /// [`CommandError::Conflict`] on content mismatch,
@@ -1125,6 +1136,7 @@ impl Launcher {
         caller_token: &str,
         caller_id: Uuid,
         request: &LaunchRequest,
+        initiator_id: Option<Uuid>,
     ) -> Result<OpOutcome<RunRecord>, CommandError> {
         // the workflow coordinates are all-or-none (ADR-0017); an ordinary
         // launch carries none
@@ -1145,12 +1157,18 @@ impl Launcher {
         }
         let Some(run_id) = request.run_id else {
             return self
-                .launch_pipeline(Uuid::now_v7(), caller_token, caller_id, request)
+                .launch_pipeline(
+                    Uuid::now_v7(),
+                    caller_token,
+                    caller_id,
+                    request,
+                    initiator_id,
+                )
                 .await
                 .map(OpOutcome::Executed)
                 .map_err(|e| CommandError::Failed(e.to_string()));
         };
-        let hash = create_request_hash(run_id, caller_id, request);
+        let hash = create_request_hash(run_id, caller_id, initiator_id, request);
         for _ in 0..BEGIN_ATTEMPTS {
             match self
                 .store
@@ -1172,13 +1190,13 @@ impl Launcher {
                         return Err(CommandError::Conflict(error));
                     }
                     return self
-                        .execute_create(run_id, caller_token, caller_id, request)
+                        .execute_create(run_id, caller_token, caller_id, request, initiator_id)
                         .await;
                 }
                 BeginCommand::Replay(_) => {
                     // get-or-create tells the truth: the run's current
-                    // record (the hash already proved same owner, harness,
-                    // profile and prompt)
+                    // record (the hash already proved same owner, initiator,
+                    // harness, profile and prompt)
                     let run = self
                         .store
                         .run(run_id)
@@ -1199,7 +1217,7 @@ impl Launcher {
                 }
                 BeginCommand::Conflict => {
                     return Err(CommandError::Conflict(format!(
-                        "run id {run_id} already exists with a different owner, harness, profile or prompt"
+                        "run id {run_id} already exists with a different owner, initiator, harness, profile or prompt"
                     )));
                 }
                 BeginCommand::Expired => {
@@ -1241,7 +1259,13 @@ impl Launcher {
                             // crashed before the run persisted: nothing
                             // happened, the create retries cleanly
                             return self
-                                .execute_create(run_id, caller_token, caller_id, request)
+                                .execute_create(
+                                    run_id,
+                                    caller_token,
+                                    caller_id,
+                                    request,
+                                    initiator_id,
+                                )
                                 .await;
                         }
                     }
@@ -1263,9 +1287,10 @@ impl Launcher {
         caller_token: &str,
         caller_id: Uuid,
         request: &LaunchRequest,
+        initiator_id: Option<Uuid>,
     ) -> Result<OpOutcome<RunRecord>, CommandError> {
         match self
-            .launch_pipeline(run_id, caller_token, caller_id, request)
+            .launch_pipeline(run_id, caller_token, caller_id, request, initiator_id)
             .await
         {
             Ok(run) => {
@@ -1307,6 +1332,7 @@ impl Launcher {
         caller_token: &str,
         caller_id: Uuid,
         request: &LaunchRequest,
+        initiator_id: Option<Uuid>,
     ) -> SharedResult<RunRecord> {
         // an AgentDeployment composes through the same journaled pipeline
         // (ADR-0019, ADR-0020): the spec branches to the composition, which
@@ -1315,7 +1341,7 @@ impl Launcher {
         // covers it unchanged
         if request.deployment.is_some() {
             return self
-                .compose_deployment(run_id, caller_token, caller_id, request)
+                .compose_deployment(run_id, caller_token, caller_id, request, initiator_id)
                 .await;
         }
         let entry = self.registry.get(&request.harness).ok_or_else(|| {
@@ -1351,6 +1377,7 @@ impl Launcher {
                 &request.prompt,
                 service_driven,
                 workflow,
+                initiator_id,
             )
             .await?;
         self.live.open(run_id);
@@ -2972,13 +2999,13 @@ mod tests {
             change_set_path: Some(".aioverload/changes.json".to_string()),
         });
         assert_ne!(
-            create_request_hash(run_id, owner, &plain),
-            create_request_hash(run_id, owner, &seeded),
+            create_request_hash(run_id, owner, None, &plain),
+            create_request_hash(run_id, owner, None, &seeded),
             "the workspace changes the canonical hash"
         );
         assert_eq!(
-            create_request_hash(run_id, owner, &seeded),
-            create_request_hash(run_id, owner, &seeded.clone()),
+            create_request_hash(run_id, owner, None, &seeded),
+            create_request_hash(run_id, owner, None, &seeded.clone()),
             "the same workspace hashes identically (replay)"
         );
         let mut other_seed = seeded.clone();
@@ -2988,9 +3015,32 @@ mod tests {
             change_set_path: Some(".aioverload/changes.json".to_string()),
         });
         assert_ne!(
-            create_request_hash(run_id, owner, &seeded),
-            create_request_hash(run_id, owner, &other_seed),
+            create_request_hash(run_id, owner, None, &seeded),
+            create_request_hash(run_id, owner, None, &other_seed),
             "two launches differing only in their seed conflict"
+        );
+    }
+
+    #[test]
+    fn the_create_hash_covers_the_initiator() {
+        let run_id = Uuid::now_v7();
+        let owner = Uuid::now_v7();
+        let initiator = Uuid::now_v7();
+        let request = launch_request(None);
+        assert_ne!(
+            create_request_hash(run_id, owner, None, &request),
+            create_request_hash(run_id, owner, Some(initiator), &request),
+            "the initiator changes the canonical hash — a replay naming a different initiator conflicts"
+        );
+        assert_ne!(
+            create_request_hash(run_id, owner, Some(initiator), &request),
+            create_request_hash(run_id, owner, Some(Uuid::now_v7()), &request),
+            "two different initiators conflict"
+        );
+        assert_eq!(
+            create_request_hash(run_id, owner, Some(initiator), &request),
+            create_request_hash(run_id, owner, Some(initiator), &request),
+            "the same initiator hashes identically (replay)"
         );
     }
 
@@ -3154,19 +3204,19 @@ mod tests {
         let ordinary = launch_request(None);
         let coordinated = launch_request(Some(job));
         assert_ne!(
-            create_request_hash(run_id, owner, &ordinary),
-            create_request_hash(run_id, owner, &coordinated),
+            create_request_hash(run_id, owner, None, &ordinary),
+            create_request_hash(run_id, owner, None, &coordinated),
             "the coordinates change the canonical hash"
         );
         assert_eq!(
-            create_request_hash(run_id, owner, &coordinated),
-            create_request_hash(run_id, owner, &coordinated),
+            create_request_hash(run_id, owner, None, &coordinated),
+            create_request_hash(run_id, owner, None, &coordinated),
             "the same coordinates hash identically (replay)"
         );
         let other_job = launch_request(Some(Uuid::now_v7()));
         assert_ne!(
-            create_request_hash(run_id, owner, &coordinated),
-            create_request_hash(run_id, owner, &other_job),
+            create_request_hash(run_id, owner, None, &coordinated),
+            create_request_hash(run_id, owner, None, &other_job),
             "changed coordinates conflict"
         );
     }
