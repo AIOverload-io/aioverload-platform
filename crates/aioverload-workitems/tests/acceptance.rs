@@ -50,7 +50,7 @@ struct VerticalWire {
     workitems_token: String,
 }
 
-async fn wire_vertical() -> TestResult<VerticalWire> {
+async fn wire_vertical(tag: &str) -> TestResult<VerticalWire> {
     let docker = support::docker().await?;
     let model = integrated::FakeModel::start("fake-refinement-model").await?;
     let integrated_model = integrated::IntegratedModel {
@@ -58,7 +58,7 @@ async fn wire_vertical() -> TestResult<VerticalWire> {
         profile_id: "fake-refinement".to_string(),
         model: "fake-refinement-model".to_string(),
     };
-    let stack = integrated::boot_integrated_stack(&docker, &integrated_model).await?;
+    let stack = integrated::boot_integrated_stack(&docker, &integrated_model, tag).await?;
     let workflows_token = stack
         .create_machine("workflows-service", &["events.sandbox"])
         .await?;
@@ -806,7 +806,7 @@ async fn provider_neutral_contract() -> TestResult {
 /// reconciler heals with the same envelope.
 #[tokio::test(flavor = "multi_thread")]
 async fn assignment_idempotence() -> TestResult {
-    let wired = wire_vertical().await?;
+    let wired = wire_vertical("assign").await?;
     let (reporter_token, _) = wired
         .stack
         .create_human("reporter", "reporter-password")
@@ -866,7 +866,7 @@ async fn assignment_idempotence() -> TestResult {
 /// deterministic effect id; the item moves to in_review.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_proposal_per_analysis() -> TestResult {
-    let wired = wire_vertical().await?;
+    let wired = wire_vertical("proposal").await?;
     let (reporter_token, _) = wired
         .stack
         .create_human("reporter", "reporter-password")
@@ -936,7 +936,7 @@ async fn one_proposal_per_analysis() -> TestResult {
 /// the old execution is untouched.
 #[tokio::test(flavor = "multi_thread")]
 async fn reassignment_new_job() -> TestResult {
-    let wired = wire_vertical().await?;
+    let wired = wire_vertical("reassign").await?;
     let (reporter_token, _) = wired
         .stack
         .create_human("reporter", "reporter-password")
@@ -1023,7 +1023,7 @@ async fn assert_mapping_committed_atomically(
 /// and brings the item back to `ready` with an error activity row.
 #[tokio::test(flavor = "multi_thread")]
 async fn failure_downtime_reconciliation() -> TestResult {
-    let mut wired = wire_vertical().await?;
+    let mut wired = wire_vertical("downtime").await?;
     let (reporter_token, _) = wired
         .stack
         .create_human("reporter", "reporter-password")
@@ -1341,7 +1341,7 @@ async fn nats_decide_human_only() -> TestResult {
 /// by the reconciler with THOSE recorded ids and the same envelope.
 #[tokio::test(flavor = "multi_thread")]
 async fn reconciler_crash_heal_redrives_missing_start() -> TestResult {
-    let wired = wire_vertical().await?;
+    let wired = wire_vertical("crashheal").await?;
     let (reporter_token, _) = wired
         .stack
         .create_human("reporter", "reporter-password")
@@ -1411,7 +1411,7 @@ async fn reconciler_crash_heal_redrives_missing_start() -> TestResult {
 /// alone: the reconciler never fabricates ids and never starts a workflow.
 #[tokio::test(flavor = "multi_thread")]
 async fn manual_transition_starts_no_workflow() -> TestResult {
-    let wired = wire_vertical().await?;
+    let wired = wire_vertical("manual").await?;
     let (reporter_token, _) = wired
         .stack
         .create_human("reporter", "reporter-password")
@@ -1463,7 +1463,7 @@ async fn manual_transition_starts_no_workflow() -> TestResult {
 /// role introspects) and a replayed envelope replays the recorded outcome.
 #[tokio::test(flavor = "multi_thread")]
 async fn nats_assign_happy_path_and_replay() -> TestResult {
-    let wired = wire_vertical().await?;
+    let wired = wire_vertical("natsassign").await?;
     let (reporter_token, _) = wired
         .stack
         .create_human("reporter", "reporter-password")
@@ -1668,7 +1668,7 @@ async fn panic_after_run_env(
         profile_id: "fake-panic".to_string(),
         model: "fake-panic-model".to_string(),
     };
-    let stack = integrated::boot_integrated_stack(&docker, &integrated_model).await?;
+    let stack = integrated::boot_integrated_stack(&docker, &integrated_model, "apanic").await?;
     let workitems_token = stack
         .create_machine("workitems-service", &["events.sandbox"])
         .await?;
@@ -2257,7 +2257,7 @@ async fn record_implementation_effect() -> TestResult {
 /// stands, and a cancelled Story is never resurrected.
 #[tokio::test(flavor = "multi_thread")]
 async fn implementation_reconcile_heals_and_maps() -> TestResult {
-    let wired = wire_vertical().await?;
+    let wired = wire_vertical("implheal").await?;
     // publish the story-implementation definition (the real face validates
     // the committed document, workspace field included)
     let workflows_admin = Api::new(&wired.workflows.base, &wired.stack.admin.token);
@@ -2415,7 +2415,7 @@ async fn implementation_reconcile_heals_and_maps() -> TestResult {
 /// reconciler never resurrects the Story.
 #[tokio::test(flavor = "multi_thread")]
 async fn story_cancel_drives_workflows_cancel() -> TestResult {
-    let wired = wire_vertical().await?;
+    let wired = wire_vertical("storycancel").await?;
     let (reporter_token, _) = wired
         .stack
         .create_human("reporter", "reporter-password")
@@ -2580,7 +2580,7 @@ async fn story_cancel_drives_workflows_cancel() -> TestResult {
 /// discipline itself is unit-tested in `ops::tests`.
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_settles_by_absence_and_markers_are_atomic_first_winner() -> TestResult {
-    let wired = wire_vertical().await?;
+    let wired = wire_vertical("cancelsettle").await?;
     let (reporter_token, _) = wired
         .stack
         .create_human("reporter", "reporter-password")

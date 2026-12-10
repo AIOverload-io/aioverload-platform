@@ -5,10 +5,12 @@
 //! through the guarded `import_external` command — one ready Story under
 //! the deterministic import Epic, the machine reporter, the external
 //! reference 1:1. The stack is the established factory support trimmed to
-//! the import path: Postgres + NATS containers, iam in process, the
-//! workitems and github-connector binaries, the simulated GitHub — no
-//! workflows/launcher/harness/sandbox (the import never starts a workflow)
-//! and no object store (the snapshot/publish hand-off is irrelevant here).
+//! the import path: the process-shared Postgres (leased), the per-test
+//! NATS, iam in process, the workitems and github-connector binaries, the
+//! simulated GitHub — no workflows/launcher/harness/sandbox (the import
+//! never starts a workflow) and no per-test object store (the shared
+//! SeaweedFS rides the lease unused — the snapshot/publish hand-off is
+//! irrelevant here).
 
 mod support;
 
@@ -21,11 +23,13 @@ use support::*;
 use uuid::Uuid;
 
 /// The light import stack: the datastores, iam, the workitems service, the
-/// connector and the sim, with a Drop guard removing the containers on
-/// every path (the IntegratedStack pattern, trimmed).
+/// connector and the sim, with a Drop guard removing the per-test NATS on
+/// every path (the IntegratedStack pattern, trimmed); the lease field
+/// releases the shared Postgres/SeaweedFS pair after the Drop body.
 struct ImportStack {
     docker: bollard::Docker,
     containers: Vec<Container>,
+    _lease: integrated::SuiteLease,
     iam: IamParts,
     service: WorkitemsProc,
     connector: FactoryConnector,
@@ -115,11 +119,12 @@ async fn create_machine(iam: &IamParts, name: &str) -> TestResult<(String, Uuid)
 /// Boots the light import stack: datastores, iam, the workitems service
 /// (its workflows URL a dead address — the import never starts one), the
 /// simulated GitHub and the real connector binary with the import catalog
-/// (`platform → octo/platform`, `import_issues = true`).
-async fn wire_import() -> TestResult<ImportStack> {
+/// (`platform → octo/platform`, `import_issues = true`). `tag` uniquely
+/// names the test's seven databases on the process-shared Postgres.
+async fn wire_import(tag: &str) -> TestResult<ImportStack> {
     let docker = support::docker().await?;
     let mut containers = Vec::new();
-    let datastores = integrated::boot_datastores(&docker, &mut containers).await?;
+    let (datastores, lease) = integrated::boot_datastores(&docker, &mut containers, tag).await?;
     let iam = integrated::boot_iam(&datastores, 900).await?;
     let (connector_token, connector_principal) = create_machine(&iam, "github-connector").await?;
     let service = WorkitemsProc::spawn_with(
@@ -163,6 +168,7 @@ async fn wire_import() -> TestResult<ImportStack> {
     Ok(ImportStack {
         docker,
         containers,
+        _lease: lease,
         iam,
         service,
         connector,
@@ -360,7 +366,7 @@ async fn created_events(
 /// throughout, exactly two `item.created` events, no secret anywhere.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_opened_delivery_imports_one_ready_story_end_to_end() -> TestResult {
-    let stack = wire_import().await?;
+    let stack = wire_import("ingress1").await?;
     let project_id = project_fixture(&stack, "Factory", FACTORY_CATALOG_KEY).await?;
     let item_id =
         aioverload_workitems::ids::external_item_id("github", FACTORY_CATALOG_KEY, "12345");
@@ -614,7 +620,7 @@ async fn an_opened_delivery_imports_one_ready_story_end_to_end() -> TestResult {
 /// connector's own durable `failed` + 202 with no command at all.
 #[tokio::test(flavor = "multi_thread")]
 async fn import_failures_are_honest_end_to_end() -> TestResult {
-    let stack = wire_import().await?;
+    let stack = wire_import("ingress2").await?;
     // NO project registers the catalog key: the upsert refuses post-202
     let item_id =
         aioverload_workitems::ids::external_item_id("github", FACTORY_CATALOG_KEY, "12345");

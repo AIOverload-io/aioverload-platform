@@ -301,5 +301,9 @@ path with the `succeeded` ⇒ change-set ordering, the review-feedback
 retry, the envelope replays, the cancel chain (including the
 executed-but-Err'd cancel re-driven with a fresh envelope), the
 collect/publish validation boundaries, the snapshot integrity, the secret
-hygiene and the panic-safe zero residue. The live GitHub App smoke runbook
+hygiene and the panic-safe zero residue. One Postgres and one SeaweedFS
+are booted per test-binary process behind a suite lease (torn down when
+the last test releases it); every test keeps its own seven databases, its
+own bucket and its own NATS container, so parallel tests stay isolated.
+The live GitHub App smoke runbook
 (never executed) lives in the connectors crate's README.

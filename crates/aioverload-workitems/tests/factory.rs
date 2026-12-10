@@ -82,11 +82,13 @@ impl FactoryWire {
 }
 
 /// Boots the whole factory stack and wires the workflows service (both
-/// definitions published) and the workitems service.
-async fn wire_factory() -> TestResult<FactoryWire> {
+/// definitions published) and the workitems service. `tag` is the test's
+/// deterministic unique suite tag: it names the test's seven databases and
+/// its bucket on the process-shared Postgres/SeaweedFS pair.
+async fn wire_factory(tag: &str) -> TestResult<FactoryWire> {
     let docker = support::docker().await?;
     let model = FactoryModel::start("fake-factory-model", integrated::FACTORY_PROPOSAL).await?;
-    let factory = integrated::boot_factory_stack(&docker, &model).await?;
+    let factory = integrated::boot_factory_stack(&docker, &model, tag).await?;
     let workflows_token = factory
         .stack
         .create_machine("workflows-service", &["events.sandbox"])
@@ -414,7 +416,7 @@ async fn wait_envs_gone(factory: &FactoryStack, envs: &[integrated::EnvNames]) {
 /// attempt are exact at every step.
 #[tokio::test(flavor = "multi_thread")]
 async fn f1_happy_path_story_to_pull_request() -> TestResult {
-    let wired = wire_factory().await?;
+    let wired = wire_factory("f1").await?;
     let base_sha = wired.factory.sim.state.seed_repo(
         integrated::FACTORY_REPOSITORY,
         "main",
@@ -620,7 +622,7 @@ async fn f1_happy_path_story_to_pull_request() -> TestResult {
 /// be assigned again.
 #[tokio::test(flavor = "multi_thread")]
 async fn f2_reject_at_in_review_returns_to_ready() -> TestResult {
-    let wired = wire_factory().await?;
+    let wired = wire_factory("f2").await?;
     wired.factory.sim.state.seed_repo(
         integrated::FACTORY_REPOSITORY,
         "main",
@@ -666,7 +668,7 @@ async fn f2_reject_at_in_review_returns_to_ready() -> TestResult {
 /// 422 that starts nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn f3_reject_with_comment_starts_a_new_attempt() -> TestResult {
-    let wired = wire_factory().await?;
+    let wired = wire_factory("f3").await?;
     wired.factory.sim.state.seed_repo(
         integrated::FACTORY_REPOSITORY,
         "main",
@@ -805,7 +807,7 @@ async fn f3_reject_with_comment_starts_a_new_attempt() -> TestResult {
 /// `snapshot_crash_mid_download` and `publish_engine_retry_one_pr`.)
 #[tokio::test(flavor = "multi_thread")]
 async fn f4_duplicated_start_envelopes_dedup() -> TestResult {
-    let wired = wire_factory().await?;
+    let wired = wire_factory("f4").await?;
     wired.factory.sim.state.seed_repo(
         integrated::FACTORY_REPOSITORY,
         "main",
@@ -966,7 +968,7 @@ async fn f4_duplicated_start_envelopes_dedup() -> TestResult {
 /// guard (no replay: a fresh human intention is a new decide).
 #[tokio::test(flavor = "multi_thread")]
 async fn f7_raced_approves_start_one_job() -> TestResult {
-    let wired = wire_factory().await?;
+    let wired = wire_factory("f7a").await?;
     wired.factory.sim.state.seed_repo(
         integrated::FACTORY_REPOSITORY,
         "main",
@@ -1043,7 +1045,7 @@ async fn f7_raced_approves_start_one_job() -> TestResult {
 /// (the PR stays, the story is still cancelled — never `done`).
 #[tokio::test(flavor = "multi_thread")]
 async fn f7_cancel_racing_completion_holds_the_invariants() -> TestResult {
-    let wired = wire_factory().await?;
+    let wired = wire_factory("f7b").await?;
     wired.factory.sim.state.seed_repo(
         integrated::FACTORY_REPOSITORY,
         "main",
@@ -1144,7 +1146,7 @@ async fn f7_cancel_racing_completion_holds_the_invariants() -> TestResult {
 /// journal row, the recorded Ok replayed).
 #[tokio::test(flavor = "multi_thread")]
 async fn f8_cancel_mid_implementation_stops_everything() -> TestResult {
-    let wired = wire_factory().await?;
+    let wired = wire_factory("f8a").await?;
     wired.factory.sim.state.seed_repo(
         integrated::FACTORY_REPOSITORY,
         "main",
@@ -1307,7 +1309,7 @@ async fn f8_cancel_mid_implementation_stops_everything() -> TestResult {
 /// stops, no PR is published. No timeout is counted as an Err anywhere.
 #[tokio::test(flavor = "multi_thread")]
 async fn f8_an_executed_but_errd_cancel_is_redriven_with_a_fresh_envelope() -> TestResult {
-    let wired = wire_factory().await?;
+    let wired = wire_factory("f8b").await?;
     wired.factory.sim.state.seed_repo(
         integrated::FACTORY_REPOSITORY,
         "main",
@@ -1517,7 +1519,7 @@ async fn f8_an_executed_but_errd_cancel_is_redriven_with_a_fresh_envelope() -> T
 /// attempt row is completed honestly.
 #[tokio::test(flavor = "multi_thread")]
 async fn f8_a_committed_publish_before_the_cancel_is_the_orphan_race() -> TestResult {
-    let wired = wire_factory().await?;
+    let wired = wire_factory("f8c").await?;
     wired.factory.sim.state.seed_repo(
         integrated::FACTORY_REPOSITORY,
         "main",
@@ -1613,7 +1615,7 @@ async fn f8_a_committed_publish_before_the_cancel_is_the_orphan_race() -> TestRe
 /// PR is published.
 #[tokio::test(flavor = "multi_thread")]
 async fn f9_collect_failures_fail_the_run() -> TestResult {
-    let wired = wire_factory().await?;
+    let wired = wire_factory("f9a").await?;
     wired.factory.sim.state.seed_repo(
         integrated::FACTORY_REPOSITORY,
         "main",
@@ -1728,7 +1730,7 @@ async fn f9_collect_failures_fail_the_run() -> TestResult {
 /// returns to `in_review` with the error activity, and no PR is published.
 #[tokio::test(flavor = "multi_thread")]
 async fn f9_publish_validation_failures_fail_the_execution() -> TestResult {
-    let wired = wire_factory().await?;
+    let wired = wire_factory("f9b").await?;
     wired.factory.sim.state.seed_repo(
         integrated::FACTORY_REPOSITORY,
         "main",
@@ -1865,7 +1867,7 @@ fn tarball_of(entries: &[(&str, &str)]) -> Vec<u8> {
 /// `in_review` with the error activity, and no PR is published.
 #[tokio::test(flavor = "multi_thread")]
 async fn f10_snapshot_integrity() -> TestResult {
-    let mut wired = wire_factory().await?;
+    let mut wired = wire_factory("f10").await?;
     wired.factory.sim.state.seed_repo(
         integrated::FACTORY_REPOSITORY,
         "main",
@@ -2102,7 +2104,7 @@ async fn f10_snapshot_integrity() -> TestResult {
 #[tokio::test(flavor = "multi_thread")]
 async fn f11_secret_hygiene() -> TestResult {
     use futures::StreamExt;
-    let wired = wire_factory().await?;
+    let wired = wire_factory("f11").await?;
     wired.factory.sim.state.seed_repo(
         integrated::FACTORY_REPOSITORY,
         "main",
@@ -2321,7 +2323,7 @@ async fn f11_secret_hygiene() -> TestResult {
 /// suite's `nats_decide_human_only` and R5-1.)
 #[tokio::test(flavor = "multi_thread")]
 async fn f12_the_nats_decide_drives_the_same_implementation() -> TestResult {
-    let wired = wire_factory().await?;
+    let wired = wire_factory("f12").await?;
     wired.factory.sim.state.seed_repo(
         integrated::FACTORY_REPOSITORY,
         "main",
@@ -2378,7 +2380,7 @@ async fn f12_the_nats_decide_drives_the_same_implementation() -> TestResult {
 /// everywhere; the reporter acquires no stop, cancel or signal.
 #[tokio::test(flavor = "multi_thread")]
 async fn f14_the_reporter_reads_the_run_initiated_for_them() -> TestResult {
-    let wired = wire_factory().await?;
+    let wired = wire_factory("f14").await?;
     wired.factory.sim.state.seed_repo(
         integrated::FACTORY_REPOSITORY,
         "main",
@@ -2603,9 +2605,11 @@ async fn f14_the_reporter_reads_the_run_initiated_for_them() -> TestResult {
 
 /// F13 — the panic path (ADR-0026 §9, the Drop-guard hygiene): a factory
 /// vertical that panics mid-scenario (a run environment open, the model
-/// gated) still leaves zero run environments AND zero infrastructure
-/// containers — the FactoryStack/IntegratedStack Drop guards are the only
-/// cleanup.
+/// gated) still leaves zero run environments AND zero test-owned
+/// infrastructure containers — the per-test NATS (the stack's `containers`)
+/// — while the process-shared Postgres/SeaweedFS pair is never this test's
+/// to assert: the suite lease's last release tears it down, on the panic
+/// path exactly as on the success path.
 #[tokio::test(flavor = "multi_thread")]
 async fn f13_a_panicked_factory_still_leaves_zero_residue() -> TestResult {
     let (tx, rx) = std::sync::mpsc::channel();
@@ -2650,7 +2654,7 @@ async fn f13_a_panicked_factory_still_leaves_zero_residue() -> TestResult {
 async fn factory_panic_after_run_env(
     tx: std::sync::mpsc::Sender<(Vec<integrated::EnvNames>, Vec<String>)>,
 ) -> TestResult<()> {
-    let wired = wire_factory().await?;
+    let wired = wire_factory("f13").await?;
     let fixture = story_fixture(&wired, "f13", "Panic mid-run").await?;
     let story_id = fixture.story_id.clone();
     // arm the model gate NOW: the analysis run's model call is held, so the
