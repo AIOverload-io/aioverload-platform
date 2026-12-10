@@ -481,8 +481,9 @@ async fn a_newer_edit_updates_only_the_imported_fields() -> TestResult {
     assert_eq!(detail["item"]["status"], "in_progress");
     assert_eq!(detail["item"]["assignee_id"], agent_id.to_string());
 
-    // the fresher edit: only the imported fields move
-    let edit = upsert(
+    // the fresher edit: only the imported fields move — title,
+    // description AND the external data (number, url, labels)
+    let mut edit = upsert(
         "github",
         "factory-smoke",
         "12345",
@@ -491,6 +492,9 @@ async fn a_newer_edit_updates_only_the_imported_fields() -> TestResult {
         "Add the smoke file, revised",
         "edited",
     );
+    edit["external_number"] = json!("43");
+    edit["url"] = json!("https://example.test/github/factory-smoke/issues/43-moved");
+    edit["labels"] = json!(["revised", "triaged"]);
     let outcome = import(&wired.stack, &machine_token, edit).await?;
     let item = &outcome["Ok"];
     assert_eq!(item["title"], "Add the smoke file, revised");
@@ -502,6 +506,18 @@ async fn a_newer_edit_updates_only_the_imported_fields() -> TestResult {
         item["external_ref"]["external_updated_at"],
         "2026-12-09T11:00:00Z"
     );
+    // the external data moved too — verified on a fresh read of the
+    // persisted DTO, not only on the command's reply
+    let (status, detail) = owner.get(&format!("/v0/items/{item_id}")).await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{detail}");
+    let reference = &detail["item"]["external_ref"];
+    assert_eq!(reference["external_number"], "43");
+    assert_eq!(
+        reference["url"],
+        "https://example.test/github/factory-smoke/issues/43-moved"
+    );
+    assert_eq!(reference["labels"], json!(["revised", "triaged"]));
+    assert_eq!(reference["external_updated_at"], "2026-12-09T11:00:00Z");
     // the internal state never reset
     assert_eq!(
         item["status"], "in_progress",
@@ -718,20 +734,48 @@ async fn a_missed_open_is_self_healing() -> TestResult {
     Ok(())
 }
 
-/// IMP-7 — the repository-key resolution failures are deterministic and
-/// journaled: an unknown key, an ambiguous registration (even with one
-/// archived) and an archived project each refuse with their own Err, and
-/// a same-envelope replay replays the recorded refusal.
+/// The exact count of audited deny entries of `action` by `principal_id`
+/// (one read — pair with a grace wait when exactness matters).
+async fn audit_deny_count(stack: &Stack, action: &str, principal_id: Uuid) -> TestResult<usize> {
+    let response = reqwest::Client::new()
+        .get(format!("{}/v0/audit", stack.iam_base))
+        .bearer_auth(&stack.admin_token)
+        .query(&[
+            ("action", action.to_string()),
+            ("principal_id", principal_id.to_string()),
+        ])
+        .send()
+        .await?;
+    let body: Value = response.json().await?;
+    Ok(body["entries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .filter(|entry| entry["kind"] == "deny")
+        .count())
+}
+
+/// IMP-7 — the repository-key resolution failures are deterministic,
+/// journaled AND audited (ADR-0033 §6: an unknown repository is a
+/// deterministic, audited failure): an unknown key, an ambiguous
+/// registration (even with one archived) and an archived project each
+/// refuse with their own Err and land their ops-denial audit row. The
+/// audit semantics are the established ops-audit ones: ONE row per actual
+/// evaluation — a same-envelope replay is served from the journal without
+/// re-executing (no new row), a DISTINCT delivery of the same refused
+/// upsert is a new decision and audits again. No item is ever created.
 #[tokio::test(flavor = "multi_thread")]
 async fn unknown_ambiguous_and_archived_repository_keys_fail_deterministically() -> TestResult {
     let wired = wire().await?;
     let (owner_token, _) = wired.stack.create_human("owner", "owner-password").await?;
     let owner = Api::new(&wired.service.base, &owner_token);
     project_fixture(&owner, "Factory", "factory-smoke").await?;
-    let (machine_token, _) = wired.stack.create_machine("github-connector", &[]).await?;
+    let (machine_token, machine_id) = wired.stack.create_machine("github-connector", &[]).await?;
 
-    // unknown key: deterministic Err, journaled — the same envelope
-    // replays the same refusal
+    // unknown key: deterministic Err, journaled, audited — the same
+    // envelope replays the same refusal WITHOUT re-executing (no new
+    // audit row); a distinct envelope is a new decision and audits again
     let payload = upsert(
         "github",
         "unregistered",
@@ -742,7 +786,7 @@ async fn unknown_ambiguous_and_archived_repository_keys_fail_deterministically()
         "opened",
     );
     let item_id = derived_id(&payload);
-    let envelope = aioverload_events::events::EventEnvelope::new("test-client", payload);
+    let envelope = aioverload_events::events::EventEnvelope::new("test-client", payload.clone());
     let first = nats_command_envelope(
         &wired.stack.bus,
         &wired.stack.iam_base,
@@ -759,8 +803,15 @@ async fn unknown_ambiguous_and_archived_repository_keys_fail_deterministically()
             .contains("no project registers the repository key `unregistered`"),
         "the unknown-key refusal: {first}"
     );
+    await_audit_denials(
+        &wired.stack,
+        "workitems.items.import_external",
+        machine_id,
+        1,
+    )
+    .await?;
     // the same envelope replays the journaled refusal (past the stream's
-    // duplicate window)
+    // duplicate window) — served from the journal, nothing re-executes
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     let replay = nats_command_envelope(
         &wired.stack.bus,
@@ -772,10 +823,34 @@ async fn unknown_ambiguous_and_archived_repository_keys_fail_deterministically()
     )
     .await?;
     assert_eq!(replay["Err"], first["Err"], "the refusal is journaled");
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    assert_eq!(
+        audit_deny_count(&wired.stack, "workitems.items.import_external", machine_id).await?,
+        1,
+        "the journal replay re-executes nothing: still one audited denial"
+    );
+    // a DISTINCT envelope of the same refused upsert: a new evaluation,
+    // audited again — the intended semantics, not a multiplied side effect
+    let distinct = import(&wired.stack, &machine_token, payload).await?;
+    assert!(
+        distinct["Err"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("no project registers the repository key `unregistered`"),
+        "the distinct delivery refuses identically: {distinct}"
+    );
+    await_audit_denials(
+        &wired.stack,
+        "workitems.items.import_external",
+        machine_id,
+        2,
+    )
+    .await?;
     assert_eq!(item_count(&wired.stack.pool, item_id).await?, 0);
 
     // ambiguous: a second project registers the same key — even after
-    // one of them archives, the registration stays ambiguous
+    // one of them archives, the registration stays ambiguous; each
+    // delivery is its own audited decision
     let second = project_fixture(&owner, "Factory Two", "factory-smoke").await?;
     let second_id = second["id"].as_str().expect("an id").to_string();
     let payload = upsert(
@@ -796,6 +871,13 @@ async fn unknown_ambiguous_and_archived_repository_keys_fail_deterministically()
             .contains("registered on 2 projects"),
         "the ambiguous refusal: {outcome}"
     );
+    await_audit_denials(
+        &wired.stack,
+        "workitems.items.import_external",
+        machine_id,
+        3,
+    )
+    .await?;
     let (status, body) = owner
         .post(&format!("/v0/projects/{second_id}/archive"), &json!({}))
         .await?;
@@ -808,6 +890,13 @@ async fn unknown_ambiguous_and_archived_repository_keys_fail_deterministically()
             .contains("registered on 2 projects"),
         "an archived twin does not disambiguate: {outcome}"
     );
+    await_audit_denials(
+        &wired.stack,
+        "workitems.items.import_external",
+        machine_id,
+        4,
+    )
+    .await?;
     assert_eq!(item_count(&wired.stack.pool, item_id).await?, 0);
 
     // archived: the ONLY registration's project is archived
@@ -835,6 +924,13 @@ async fn unknown_ambiguous_and_archived_repository_keys_fail_deterministically()
             .contains("is archived"),
         "the archived refusal: {outcome}"
     );
+    await_audit_denials(
+        &wired.stack,
+        "workitems.items.import_external",
+        machine_id,
+        5,
+    )
+    .await?;
     assert_eq!(item_count(&wired.stack.pool, item_id).await?, 0);
     wired.stack.teardown().await;
     Ok(())
