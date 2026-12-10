@@ -135,6 +135,16 @@ expand to `::clap`/`::serde` paths; this crate's re-exports share the API types 
 - Config values: serde defaults < `--config` file (`.toml`/`.json` by extension) < `${PREFIX}__` env
   vars (`__` nests: `MYAPP_DB__URL` -> `db.url`) < `--set key=value` (dots nest: `--set db.url=...`).
 
+`--log-format` picks the output shape: `pretty` (the default console view) and `json` (basic
+`tracing-subscriber` JSON) stay for humans; `production-json` emits one flat JSON object per line
+for a log pipeline. Every line carries `timestamp` (RFC 3339 UTC, milliseconds), `level`,
+`service.name`, `target` and the event's own fields flattened alongside; `message` is there only
+when the event has one, the `span` name only inside a span, the OpenTelemetry `trace_id`/`span_id`
+only when an OpenTelemetry span is active (an OTLP endpoint configured; 32/16 lowercase hex), and a
+`correlation_id` when the nearest enclosing span records `request_id` (the `http.request` span
+does). An event field named like one of those reserved keys is emitted as `field.<name>`, so it
+cannot shadow the value the pipeline reads.
+
 ## Releases
 
 Releases are automated by release-plz (git-only: git tags + GitHub Releases, no crates.io

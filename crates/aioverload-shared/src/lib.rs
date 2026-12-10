@@ -39,7 +39,7 @@ pub fn init(service_name: &str, args: &cli::CommonArgs) -> SharedResult<Observab
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
-    let fmt = logging::fmt_layer(args);
+    let fmt = logging::fmt_layer(args, service_name);
     let filter = logging::env_filter(args)?;
 
     // telemetry is only built when the effective OTLP endpoint resolves
@@ -56,6 +56,9 @@ pub fn init(service_name: &str, args: &cli::CommonArgs) -> SharedResult<Observab
 
     tracing_subscriber::registry()
         .with(fmt)
+        // correlation ids ride on span extensions for every format, unused by pretty/json;
+        // it sits above the boxed fmt layer, which only implements Layer<Registry>
+        .with(logging::CorrelationLayer::default())
         .with(filter)
         .with(otel_layer)
         .try_init()

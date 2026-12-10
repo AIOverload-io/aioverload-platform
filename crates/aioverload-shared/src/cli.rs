@@ -8,8 +8,12 @@ use std::path::PathBuf;
 pub enum LogFormat {
     /// Human-readable console output.
     Pretty,
-    /// One JSON object per line.
+    /// One basic `tracing-subscriber` JSON object per line.
     Json,
+    /// One flat JSON object per line for log pipelines: service name, trace and
+    /// span ids, correlation id, plus the event's fields.
+    #[value(name = "production-json")]
+    ProductionJson,
 }
 
 /// Options shared by all AiOverload apps; flatten into each app's own `Parser`.
