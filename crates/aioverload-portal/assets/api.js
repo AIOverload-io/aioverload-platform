@@ -104,6 +104,32 @@ export function safeHttpsUrl(value) {
   }
 }
 
+/** The display shape of an item's optional external reference (ADR-0035
+ * §7): the provider tag, the external number, a SAFE https URL for it
+ * (`safeHttpsUrl` — null when the stored value is not one, so the UI
+ * renders inert text and never trusts service data blindly), and the
+ * labels as data. Returns null for a platform-native item or garbage —
+ * the UI then renders nothing. */
+export function externalRefView(externalRef) {
+  if (!externalRef || typeof externalRef !== "object") return null;
+  const provider =
+    typeof externalRef.provider === "string" && externalRef.provider ? externalRef.provider : "external";
+  const number =
+    externalRef.external_number === undefined || externalRef.external_number === null
+      ? ""
+      : String(externalRef.external_number);
+  const labels = Array.isArray(externalRef.labels)
+    ? externalRef.labels.filter((label) => typeof label === "string")
+    : [];
+  return {
+    provider,
+    number,
+    text: number ? `${provider} #${number}` : provider,
+    href: safeHttpsUrl(externalRef.url),
+    labels,
+  };
+}
+
 /** The execution view out of a `GET /v0/executions/{id}` response: the
  * route answers the view DIRECTLY (`{execution_id, name, version, status,
  * created_at, …}` — the `/steps` route is the one wrapping it in

@@ -56,7 +56,12 @@ storage, cookies and external references.
   on the provider — the Portal never merges;
 - ticket activity, attempts, executions, run records, artifact downloads
   (`fetch` with the bearer, never a presigned URL) and a bounded poll of
-  the run output.
+  the run output;
+- imported tickets show their external issue reference (ADR-0035 §7) on
+  the project ticket list and the ticket detail: the provider tag, the
+  external number as a safe https link (inert text when the stored URL is
+  not one — `safeHttpsUrl`, never trusted blindly) and the labels as
+  data — presentation only, no import logic, no provider call.
 
 ## Honest limits (local stack, M2)
 
