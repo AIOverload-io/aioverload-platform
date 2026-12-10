@@ -167,6 +167,7 @@ impl Ops {
             request.job_id,
             correlation_id,
             causation_id,
+            request.initiator_id,
         )
         .await
         .map_err(|e| OpError::BadRequest(e.to_string()))?;
@@ -186,6 +187,7 @@ impl Ops {
                 correlation_id,
                 causation_id,
                 input_hash: input_hash.clone(),
+                initiator_id: request.initiator_id,
             })
             .await
             .map_err(|e| {
@@ -206,9 +208,14 @@ impl Ops {
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| internal("the execution row vanished"))?;
+            // the initiator is part of the start's identity: a replay of the
+            // same id naming a different initiator conflicts — never a
+            // silent keep-first that would lend the members arm to whoever
+            // came second
             if row.input_hash != input_hash
                 || row.definition_name != definition.name
                 || row.definition_version != definition.version as i32
+                || row.initiator_id != request.initiator_id
             {
                 return Err(OpError::Conflict(format!(
                     "the execution id `{execution_id}` exists with different content"
@@ -678,6 +685,7 @@ impl Ops {
                     correlation_id: row.correlation_id,
                     causation_id: row.causation_id,
                     input_hash: row.input_hash,
+                    initiator_id: row.initiator_id,
                     created_at: row.created_at,
                 },
                 &engine,

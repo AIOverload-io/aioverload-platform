@@ -423,7 +423,8 @@
               "org-admin"
             ],
             "self_resource": false,
-            "owner": true
+            "owner": true,
+            "members": true
           }
         }
       }
@@ -717,7 +718,8 @@
               "org-admin"
             ],
             "self_resource": false,
-            "owner": true
+            "owner": true,
+            "members": true
           }
         }
       }
@@ -759,6 +761,14 @@
           "harness": {
             "type": "string",
             "description": "The harness catalog id, e.g. `claude-code` or `ours`."
+          },
+          "initiator_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The human the run is initiated for, read from the execution's own\nprojection row — never from the agent step's input. The launcher\nstores it as the run's `members` attribute."
           },
           "job_id": {
             "type": [
@@ -1420,6 +1430,14 @@
               "null"
             ],
             "description": "The execution id — the WorkflowExecution's id, a UUID (ADR-0017), so\nit can ride the launcher run face's `workflow_execution_id`\ncoordinate; generated when absent. Supplying it makes the start\nidempotent: a retry replays the existing execution."
+          },
+          "initiator_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "The human the execution is initiated for (the reporter the owning\nservice starts the work for): stored on the projection row and\nexposed as the resource's `members` by the resolver, so the read\nactions admit them beside the owner. Anti-spoof, per face: the HTTP\nface forces the caller's own id (an explicitly different value is a\n400); the NATS face accepts a non-null value only from a machine\npublisher or when it is the publisher's own id."
           },
           "input": {
             "description": "The input data of the execution."

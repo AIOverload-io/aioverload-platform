@@ -219,6 +219,17 @@ async fn start_execution(
     Authenticated(caller): Authenticated,
     Json(request): Json<StartExecutionRequest>,
 ) -> Result<(StatusCode, Json<StartedExecution>), ApiError> {
+    // anti-spoof: the initiator is the caller — an explicitly different
+    // value is a deterministic 400 before any effect
+    let mut request = request;
+    if let Some(initiator) = request.initiator_id
+        && initiator != caller.id
+    {
+        return Err(ApiError::BadRequest(
+            "the initiator_id must be the caller's own id".to_string(),
+        ));
+    }
+    request.initiator_id = Some(caller.id);
     let started = state
         .ops
         .start_execution(&request, caller.id)
@@ -277,7 +288,8 @@ async fn list_executions(
             "action": "workflows.executions.get",
             "access": "signed_in",
             "resource": {"kind": "WorkflowExecution", "selector": {"from": "path_param", "name": "id"}},
-            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+            // the owner, the initiator (the members arm) or an org-admin
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true, "members": true}
         }))
     )
 )]
@@ -311,7 +323,8 @@ async fn read_execution(
             "action": "workflows.executions.get",
             "access": "signed_in",
             "resource": {"kind": "WorkflowExecution", "selector": {"from": "path_param", "name": "id"}},
-            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+            // the owner, the initiator (the members arm) or an org-admin
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true, "members": true}
         }))
     )
 )]
