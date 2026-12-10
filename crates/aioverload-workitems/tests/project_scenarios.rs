@@ -531,7 +531,7 @@ struct VerticalWire {
     service: WorkitemsProc,
 }
 
-async fn wire_vertical() -> TestResult<VerticalWire> {
+async fn wire_vertical(tag: &str) -> TestResult<VerticalWire> {
     let docker = support::docker().await?;
     let model = integrated::FakeModel::start("fake-refinement-model").await?;
     let integrated_model = integrated::IntegratedModel {
@@ -539,7 +539,7 @@ async fn wire_vertical() -> TestResult<VerticalWire> {
         profile_id: "fake-refinement".to_string(),
         model: "fake-refinement-model".to_string(),
     };
-    let stack = integrated::boot_integrated_stack(&docker, &integrated_model).await?;
+    let stack = integrated::boot_integrated_stack(&docker, &integrated_model, tag).await?;
     let workflows_token = stack
         .create_machine("workflows-service", &["events.sandbox"])
         .await?;
@@ -706,7 +706,7 @@ async fn wait_execution(admin: &Api, execution_id: &str, want: &str) -> TestResu
 /// owner arm and stay open across the removal too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_removed_mid_execution_gates_only_the_future() -> TestResult {
-    let wired = wire_vertical().await?;
+    let wired = wire_vertical("s8").await?;
 
     // the owner owns the project; the MEMBER (not the owner) reports the
     // story and delegates — so the removal below removes someone whose

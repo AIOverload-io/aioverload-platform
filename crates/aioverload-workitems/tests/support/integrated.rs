@@ -154,7 +154,9 @@ pub struct Token {
     pub principal_id: Uuid,
 }
 
-/// The per-service databases and the NATS URL of the integrated stack.
+/// The per-service databases and the NATS URL of the integrated stack —
+/// every database name carries the test's tag on the process-shared
+/// Postgres; NATS stays per test.
 pub struct Datastores {
     /// The iam database URL.
     pub iam_db_url: String,
@@ -181,26 +183,265 @@ impl Datastores {
     }
 }
 
-/// Boots Postgres and NATS and creates the per-service databases.
-pub async fn boot_datastores(
-    docker: &bollard::Docker,
-    started: &mut Vec<Container>,
-) -> TestResult<Datastores> {
+// ---------------------------------------------------------------------------
+// The suite lease: ONE Postgres and ONE SeaweedFS per test-binary process.
+// NATS stays per test — its fixed stream/durable names would cross-deliver
+// between parallel tests. Isolation is unchanged: every test owns seven
+// uniquely-named databases and one uniquely-named bucket, all dying with
+// the shared containers (never a DROP DATABASE raced against live pools).
+// ---------------------------------------------------------------------------
+
+/// Validates the per-test tag suffixing the seven database names and the
+/// bucket: a strict lowercase alphanumeric token (bucket-safe; the SQL
+/// identifiers are quoted regardless).
+fn validate_tag(tag: &str) -> TestResult<()> {
+    let valid = !tag.is_empty()
+        && tag.len() <= 12
+        && tag
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit());
+    if !valid {
+        return Err(format!("the suite tag `{tag}` must be 1-12 lowercase alphanumerics").into());
+    }
+    Ok(())
+}
+
+/// The process-shared suite infrastructure: one Postgres and one SeaweedFS
+/// container for the whole test-binary process, with exact pid+uuid names
+/// (never prefix-pruned).
+struct SharedInfra {
+    /// The shared Postgres container.
+    pg: Container,
+    /// The shared SeaweedFS container.
+    s3: Container,
+    /// The Docker client for the Drop.
+    docker: bollard::Docker,
+}
+
+impl SharedInfra {
+    /// The admin URL of the shared Postgres.
+    fn pg_admin_url(&self) -> String {
+        format!(
+            "postgres://postgres:postgres@127.0.0.1:{}/postgres",
+            self.pg.port
+        )
+    }
+
+    /// The S3 endpoint of the shared SeaweedFS.
+    fn s3_endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}", self.s3.port)
+    }
+}
+
+impl Drop for SharedInfra {
+    fn drop(&mut self) {
+        // Drop cannot await: a dedicated thread runs its own runtime and
+        // this thread joins it (the IntegratedStack pattern). Exactly the
+        // two tracked containers are removed, on success, on a test panic
+        // (the unwind drops the last lease) and on a filtered single-test
+        // run alike; SIGKILL remains the documented exception no
+        // in-process guard survives.
+        let docker = self.docker.clone();
+        let names = [self.pg.name.clone(), self.s3.name.clone()];
+        let done = std::thread::spawn(move || {
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(e) => {
+                    eprintln!("building the cleanup runtime failed: {e}");
+                    return;
+                }
+            };
+            runtime.block_on(async move {
+                for name in &names {
+                    remove_container_by_name(&docker, name).await;
+                }
+            });
+        })
+        .join();
+        if done.is_err() {
+            eprintln!("the cleanup thread panicked");
+        }
+    }
+}
+
+/// The registered shared pair and its live lease count. The fast path and
+/// the last-release check run under the same std mutex, so an acquirer
+/// either clones a live pair or boots a fresh one — never a torn-down one.
+struct SharedSlot {
+    /// The shared pair.
+    infra: Arc<SharedInfra>,
+    /// The live leases on it.
+    leases: usize,
+}
+
+/// The process-wide slot of the shared infrastructure.
+static SHARED_INFRA: std::sync::Mutex<Option<SharedSlot>> = std::sync::Mutex::new(None);
+
+/// Serializes the async boot of the shared pair (never held on the fast
+/// path, so a boot never blocks the other tests' acquires).
+static SHARED_BOOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// One test's lease on the shared Postgres/SeaweedFS. Dropping the last
+/// lease of the process takes the pair out of the slot under the mutex and
+/// its Drop removes exactly the two tracked containers.
+pub struct SuiteLease {
+    /// The shared pair.
+    infra: Arc<SharedInfra>,
+}
+
+impl SuiteLease {
+    /// Acquires the shared pair, booting it on the first acquisition (or
+    /// after the previous pair's teardown).
+    pub async fn acquire(docker: &bollard::Docker) -> TestResult<Self> {
+        {
+            let mut slot = SHARED_INFRA.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(slot) = slot.as_mut() {
+                slot.leases += 1;
+                return Ok(SuiteLease {
+                    infra: slot.infra.clone(),
+                });
+            }
+        }
+        let _boot = SHARED_BOOT.lock().await;
+        {
+            let mut slot = SHARED_INFRA.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(slot) = slot.as_mut() {
+                slot.leases += 1;
+                return Ok(SuiteLease {
+                    infra: slot.infra.clone(),
+                });
+            }
+        }
+        let infra = Arc::new(boot_shared_infra(docker).await?);
+        let mut slot = SHARED_INFRA.lock().unwrap_or_else(|p| p.into_inner());
+        *slot = Some(SharedSlot {
+            infra: infra.clone(),
+            leases: 1,
+        });
+        Ok(SuiteLease { infra })
+    }
+
+    /// The admin URL of the shared Postgres.
+    pub fn pg_admin_url(&self) -> String {
+        self.infra.pg_admin_url()
+    }
+
+    /// The S3 endpoint of the shared SeaweedFS.
+    pub fn s3_endpoint(&self) -> String {
+        self.infra.s3_endpoint()
+    }
+}
+
+impl Drop for SuiteLease {
+    fn drop(&mut self) {
+        let taken = {
+            let mut slot = SHARED_INFRA.lock().unwrap_or_else(|p| p.into_inner());
+            let last = match slot.as_mut() {
+                Some(current) if Arc::ptr_eq(&current.infra, &self.infra) => {
+                    current.leases -= 1;
+                    current.leases == 0
+                }
+                _ => false,
+            };
+            if last { slot.take() } else { None }
+        };
+        // the last release drops the registered Arc outside the mutex; the
+        // SharedInfra Drop on this thread removes the two containers
+        drop(taken);
+    }
+}
+
+/// Polls the shared Postgres until it answers SELECT 1 (the container
+/// answers before it serves).
+async fn wait_pg_ready(admin_url: &str) -> TestResult<()> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match sqlx::PgPool::connect(admin_url).await {
+            Ok(pool) => {
+                if sqlx::query("SELECT 1").execute(&pool).await.is_ok() {
+                    pool.close().await;
+                    return Ok(());
+                }
+            }
+            Err(_) if attempt < 60 => {}
+            Err(e) => return Err(format!("connecting to the test Postgres failed: {e}").into()),
+        }
+        if attempt >= 60 {
+            return Err("the test Postgres never became ready".into());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Boots the shared pair. Postgres gets `max_connections=400` through the
+/// image's command: the parallel suites hold far more than the default 100
+/// (the recorded Docker-Desktop 10054 contention class). On any failure
+/// everything created so far is removed before the error returns.
+async fn boot_shared_infra(docker: &bollard::Docker) -> TestResult<SharedInfra> {
     // the suffix is the uuid's random tail, never its timestamp prefix: two
-    // datastores booting in the same millisecond (parallel tests) must not
-    // collide on the container name
+    // pairs booting in the same millisecond must not collide on the name
     let suffix = Uuid::now_v7().simple().to_string();
     let run = format!("{}-{}", std::process::id(), &suffix[suffix.len() - 12..]);
-    let postgres = start_container(
+    let pg = start_container(
         docker,
         &format!("connectors-itest-pg-{run}"),
         "postgres:16-alpine",
         "5432/tcp",
         vec!["POSTGRES_PASSWORD=postgres".into()],
-        vec![],
+        vec!["postgres".into(), "-c".into(), "max_connections=400".into()],
     )
     .await?;
-    started.push(postgres);
+    let s3 = match start_container(
+        docker,
+        &format!("workitems-factory-s3-{run}"),
+        "chrislusf/seaweedfs:4.54",
+        "8333/tcp",
+        vec![],
+        vec![
+            "server".to_string(),
+            "-dir=/data".to_string(),
+            "-s3".to_string(),
+            "-s3.port=8333".to_string(),
+        ],
+    )
+    .await
+    {
+        Ok(s3) => s3,
+        Err(error) => {
+            remove_container_by_name(docker, &pg.name).await;
+            return Err(error);
+        }
+    };
+    let infra = SharedInfra {
+        pg,
+        s3,
+        docker: docker.clone(),
+    };
+    if let Err(error) = wait_pg_ready(&infra.pg_admin_url()).await {
+        remove_container_by_name(docker, &infra.pg.name).await;
+        remove_container_by_name(docker, &infra.s3.name).await;
+        return Err(error);
+    }
+    Ok(infra)
+}
+
+/// Leases the shared Postgres/SeaweedFS, boots the per-test NATS and
+/// creates the test's seven tagged databases on the shared Postgres.
+/// `started` receives the NATS container only — the shared pair rides the
+/// returned lease, released when the last test of the process lets go.
+pub async fn boot_datastores(
+    docker: &bollard::Docker,
+    started: &mut Vec<Container>,
+    tag: &str,
+) -> TestResult<(Datastores, SuiteLease)> {
+    validate_tag(tag)?;
+    let suffix = Uuid::now_v7().simple().to_string();
+    let run = format!("{}-{}", std::process::id(), &suffix[suffix.len() - 12..]);
+    let lease = SuiteLease::acquire(docker).await?;
     let nats = start_container(
         docker,
         &format!("connectors-itest-nats-{run}"),
@@ -210,33 +451,10 @@ pub async fn boot_datastores(
         vec!["-js".into()],
     )
     .await?;
+    let nats_url = format!("nats://127.0.0.1:{}", nats.port);
     started.push(nats);
-    let pg_port = &started[0].port;
-    let nats_url = format!("nats://127.0.0.1:{}", started[1].port);
 
-    let admin_pool = {
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
-            match sqlx::PgPool::connect(&format!(
-                "postgres://postgres:postgres@127.0.0.1:{pg_port}/postgres"
-            ))
-            .await
-            {
-                Ok(pool) => {
-                    if sqlx::query("SELECT 1").execute(&pool).await.is_ok() {
-                        break pool;
-                    }
-                }
-                Err(_) if attempt < 60 => {}
-                Err(e) => return Err(format!("connecting to the test Postgres failed: {e}").into()),
-            }
-            if attempt >= 60 {
-                return Err("the test Postgres never became ready".into());
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-    };
+    let admin_pool = sqlx::PgPool::connect(&lease.pg_admin_url()).await?;
     for db in [
         "iam",
         "launcher",
@@ -246,30 +464,32 @@ pub async fn boot_datastores(
         "workflows",
         "workitems",
     ] {
-        let statement = match db {
-            "iam" => "CREATE DATABASE iam",
-            "launcher" => "CREATE DATABASE launcher",
-            "harness" => "CREATE DATABASE harness",
-            "sandbox" => "CREATE DATABASE sandbox",
-            "connectors" => "CREATE DATABASE connectors",
-            "workflows" => "CREATE DATABASE workflows",
-            "workitems" => "CREATE DATABASE workitems",
-            _ => unreachable!("the database set is fixed"),
-        };
-        sqlx::query(statement).execute(&admin_pool).await?;
+        // AssertSqlSafe: the tag is validated lowercase-alphanumeric above
+        // (the bridge suite's pattern), the identifier is quoted regardless
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE \"{db}_{tag}\""
+        )))
+        .execute(&admin_pool)
+        .await?;
     }
     admin_pool.close().await;
-    let base = format!("postgres://postgres:postgres@127.0.0.1:{pg_port}");
-    Ok(Datastores {
-        iam_db_url: format!("{base}/iam"),
-        launcher_db_url: format!("{base}/launcher"),
-        harness_db_url: format!("{base}/harness"),
-        sandbox_db_url: format!("{base}/sandbox"),
-        connectors_db_url: format!("{base}/connectors"),
-        workflows_db_url: format!("{base}/workflows"),
-        workitems_db_url: format!("{base}/workitems"),
-        nats_url,
-    })
+    let base = lease
+        .pg_admin_url()
+        .trim_end_matches("/postgres")
+        .to_string();
+    Ok((
+        Datastores {
+            iam_db_url: format!("{base}/iam_{tag}"),
+            launcher_db_url: format!("{base}/launcher_{tag}"),
+            harness_db_url: format!("{base}/harness_{tag}"),
+            sandbox_db_url: format!("{base}/sandbox_{tag}"),
+            connectors_db_url: format!("{base}/connectors_{tag}"),
+            workflows_db_url: format!("{base}/workflows_{tag}"),
+            workitems_db_url: format!("{base}/workitems_{tag}"),
+            nats_url,
+        },
+        lease,
+    ))
 }
 
 /// The iam pieces the integrated stack needs.
@@ -988,8 +1208,13 @@ pub struct IntegratedStack {
     pub harness_base: String,
     /// The Docker client.
     pub docker: bollard::Docker,
-    /// The started containers.
+    /// The started containers — the per-test NATS only; the shared
+    /// Postgres/SeaweedFS pair rides the lease.
     pub containers: Vec<Container>,
+    /// The suite lease on the shared Postgres/SeaweedFS. A field, so it
+    /// releases only after the Drop body: the run-environment cleanup reads
+    /// this stack's launcher database on the shared Postgres.
+    pub lease: SuiteLease,
     /// The launcher store.
     pub launcher_store: aioverload_launcher::state::Store,
     /// The launcher database pool.
@@ -1188,8 +1413,11 @@ impl Drop for IntegratedStack {
         }
         // The cleanup for both ends: the explicit teardown drops the stack, a
         // panic unwinds through it — either way the run environments and the
-        // infrastructure containers are removed here. Drop cannot await, so a
-        // dedicated thread runs its own runtime and this thread joins it.
+        // per-test NATS are removed here, while the shared pair stays up for
+        // the other tests (the lease field releases after this body, so the
+        // launcher-database read below still sees a live Postgres). Drop
+        // cannot await, so a dedicated thread runs its own runtime and this
+        // thread joins it.
         let docker = self.docker.clone();
         let launcher_db_url = self.launcher_db_url.clone();
         let infra_names: Vec<String> = self.containers.iter().map(|c| c.name.clone()).collect();
@@ -1237,13 +1465,15 @@ impl Drop for IntegratedStack {
     }
 }
 
-/// Boots the whole REAL stack for A12.
+/// Boots the whole REAL stack for A12. `tag` uniquely names the test's
+/// seven databases on the process-shared Postgres.
 pub async fn boot_integrated_stack(
     docker: &bollard::Docker,
     model: &IntegratedModel,
+    tag: &str,
 ) -> TestResult<IntegratedStack> {
     let mut started = Vec::new();
-    let datastores = boot_datastores(docker, &mut started).await?;
+    let (datastores, lease) = boot_datastores(docker, &mut started, tag).await?;
     let iam = boot_iam(&datastores, 900).await?;
     let (sandbox, sandbox_command_task) = boot_real_sandbox(&iam, &datastores).await?;
     let profile = fake_model_profile(model);
@@ -1321,6 +1551,7 @@ pub async fn boot_integrated_stack(
         harness_base: harness.base,
         docker: docker.clone(),
         containers: started,
+        lease,
         launcher_store,
         launcher_pool,
         workflows_pool,
@@ -1634,9 +1865,10 @@ async fn factory_sse_response(state: &FactoryModelState, body: &str) -> axum::re
     sse_frames(vec![item_done, terminal])
 }
 
-/// The shared object store of the factory stack: a real SeaweedFS container
-/// (the platform's default backend) with the test bucket created, plus the
-/// client the launcher and the assertions use.
+/// The shared object store of the factory stack: the process-shared
+/// SeaweedFS (the platform's default backend, leased with the datastores)
+/// with THIS test's own bucket created, plus the client the launcher and
+/// the assertions use.
 pub struct FactoryObjects {
     /// The S3 endpoint (`http://127.0.0.1:<port>`).
     pub endpoint: String,
@@ -1646,29 +1878,13 @@ pub struct FactoryObjects {
     pub client: Arc<dyn aioverload_shared::object_store::ObjectStore>,
 }
 
-/// Boots the SeaweedFS container (tracked in `started` for the Drop guard)
-/// and creates the test bucket.
-async fn boot_factory_objects(
-    docker: &bollard::Docker,
-    started: &mut Vec<Container>,
-) -> TestResult<FactoryObjects> {
-    let suffix = Uuid::now_v7().simple().to_string();
-    let container = start_container(
-        docker,
-        &format!("workitems-factory-s3-{}", &suffix[suffix.len() - 12..]),
-        "chrislusf/seaweedfs:4.54",
-        "8333/tcp",
-        vec![],
-        vec![
-            "server".to_string(),
-            "-dir=/data".to_string(),
-            "-s3".to_string(),
-            "-s3.port=8333".to_string(),
-        ],
-    )
-    .await?;
-    let endpoint = format!("http://127.0.0.1:{}", container.port);
-    let bucket = "artifacts".to_string();
+/// Creates the test's bucket on the shared SeaweedFS. The bucket dies with
+/// the shared container at the last lease release — nothing is deleted per
+/// test, so no delete ever races a live pool.
+async fn boot_factory_objects(lease: &SuiteLease, tag: &str) -> TestResult<FactoryObjects> {
+    validate_tag(tag)?;
+    let endpoint = lease.s3_endpoint();
+    let bucket = format!("artifacts-{tag}");
     // the container answers before it serves: poll the bucket creation
     let mut attempt = 0;
     loop {
@@ -1701,7 +1917,6 @@ async fn boot_factory_objects(
         sse_kms_key_id: None,
     };
     let client: Arc<dyn aioverload_shared::object_store::ObjectStore> = Arc::new(config.client()?);
-    started.push(container);
     Ok(FactoryObjects {
         endpoint,
         bucket,
@@ -2049,12 +2264,13 @@ pub async fn respawn_launcher_command_face(
     Ok(command_task)
 }
 
-/// The whole REAL factory stack: the integrated stack (Postgres, NATS, iam,
-/// sandbox, harness, launcher), the real github-connector binary, the
-/// simulated GitHub and the shared SeaweedFS object store.
+/// The whole REAL factory stack: the integrated stack (the leased shared
+/// Postgres/SeaweedFS, the per-test NATS, iam, sandbox, harness, launcher),
+/// the real github-connector binary, the simulated GitHub and the test's
+/// bucket on the shared object store.
 pub struct FactoryStack {
     /// The integrated stack (its Drop guard cleans the environments and the
-    /// infrastructure containers, SeaweedFS included).
+    /// per-test NATS, then releases the lease on the shared pair).
     pub stack: IntegratedStack,
     /// The github-connector process.
     pub connector: FactoryConnector,
@@ -2112,8 +2328,8 @@ impl Drop for FactoryStack {
     fn drop(&mut self) {
         // the command face stops first; the connector process and the sim
         // drop with the struct (the connector's Drop kills the child); the
-        // integrated stack's Drop guard cleans the environments and every
-        // infrastructure container, SeaweedFS included
+        // integrated stack's Drop guard cleans the environments and the
+        // per-test NATS, then releases the lease on the shared pair
         self.launcher_command.abort();
     }
 }
@@ -2257,9 +2473,11 @@ impl LiveFactoryEnv {
 
 /// Boots the whole REAL factory stack against the simulated GitHub and the
 /// scripted fake model (every existing factory test — unchanged behavior).
+/// `tag` uniquely names the test's databases and bucket on the shared pair.
 pub async fn boot_factory_stack(
     docker: &bollard::Docker,
     model: &FactoryModel,
+    tag: &str,
 ) -> TestResult<FactoryStack> {
     let integrated_model = IntegratedModel {
         base_url: model.base.clone(),
@@ -2267,7 +2485,7 @@ pub async fn boot_factory_stack(
         model: model.state.model.clone(),
     };
     let profile = fake_model_profile(&integrated_model);
-    boot_factory_stack_with(docker, &integrated_model, &profile, None).await
+    boot_factory_stack_with(docker, &integrated_model, &profile, None, tag).await
 }
 
 /// Boots the whole REAL factory stack against the LIVE GitHub API and the
@@ -2278,6 +2496,7 @@ pub async fn boot_factory_stack(
 pub async fn boot_live_factory_stack(
     docker: &bollard::Docker,
     live: &LiveFactoryEnv,
+    tag: &str,
 ) -> TestResult<FactoryStack> {
     let integrated_model = IntegratedModel {
         base_url: live.model_base_url.clone(),
@@ -2289,6 +2508,7 @@ pub async fn boot_live_factory_stack(
         &integrated_model,
         &live.model_profile(),
         Some(live.github_config()),
+        tag,
     )
     .await
 }
@@ -2301,13 +2521,14 @@ async fn boot_factory_stack_with(
     model: &IntegratedModel,
     profile: &aioverload_harness::providers::ModelProfile,
     live: Option<ConnectorGithubConfig>,
+    tag: &str,
 ) -> TestResult<FactoryStack> {
     debug_assert_eq!(
         profile.id, model.profile_id,
         "the harness profile and the launcher profiles name the same catalog entry"
     );
     let mut started = Vec::new();
-    let datastores = boot_datastores(docker, &mut started).await?;
+    let (datastores, lease) = boot_datastores(docker, &mut started, tag).await?;
     // the live smoke's real-model run outlives the scripted suites' 900 s
     // tokens and needs more model round-trips than the scripted two
     let live_mode = live.is_some();
@@ -2324,7 +2545,7 @@ async fn boot_factory_stack_with(
     let launcher_pool = aioverload_launcher::state::connect(&datastores.launcher_db_url).await?;
     aioverload_launcher::state::migrate(&launcher_pool).await?;
     let launcher_store = aioverload_launcher::state::Store::new(launcher_pool.clone());
-    let objects = boot_factory_objects(docker, &mut started).await?;
+    let objects = boot_factory_objects(&lease, tag).await?;
 
     let mut launcher_config = test_config(
         &iam.iam_base,
@@ -2391,6 +2612,7 @@ async fn boot_factory_stack_with(
         harness_base: harness.base,
         docker: docker.clone(),
         containers: started,
+        lease,
         launcher_store,
         launcher_pool,
         workflows_pool,

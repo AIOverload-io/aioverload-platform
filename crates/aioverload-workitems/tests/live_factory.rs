@@ -627,14 +627,14 @@ impl LiveWire {
 
 /// The environment guard, the preflight, the real stack and the service
 /// wiring — everything a live scenario needs before driving a story.
-async fn wire_live() -> TestResult<LiveWire> {
+async fn wire_live(tag: &str) -> TestResult<LiveWire> {
     // the environment and the hard guard — before ANY boot
     let live = integrated::LiveFactoryEnv::from_env()?;
     let base_sha = preflight().await?;
 
     // the real factory stack: the live GitHub API, the real model endpoint
     let docker = support::docker().await?;
-    let factory = integrated::boot_live_factory_stack(&docker, &live).await?;
+    let factory = integrated::boot_live_factory_stack(&docker, &live, tag).await?;
 
     // wire workflows and workitems exactly like the simulated factory
     let workflows_token = factory
@@ -1127,7 +1127,7 @@ async fn assert_loop_hygiene(wire: &LiveWire, reporter_id: Uuid) -> TestResult<(
 #[ignore = "live smoke against the real GitHub App and the real Kimi model — run explicitly with the AIOVERLOAD_LIVE_* env and KIMI_API_KEY set (see crates/aioverload-connectors/README.md, the live smoke runbook)"]
 async fn live_story_to_pull_request() -> TestResult {
     let _serial = LIVE_LOCK.lock().await;
-    let wire = wire_live().await?;
+    let wire = wire_live("livehappy").await?;
 
     // the story: a deterministic, tiny, non-empty change (the run-unique
     // line keeps the diff non-empty even after a previous merged smoke)
@@ -1228,7 +1228,7 @@ async fn live_story_to_pull_request() -> TestResult {
 #[ignore = "live smoke against the real GitHub App and the real Kimi model — run explicitly with the AIOVERLOAD_LIVE_* env and KIMI_API_KEY set (see crates/aioverload-connectors/README.md, the live smoke runbook)"]
 async fn live_review_feedback_second_attempt() -> TestResult {
     let _serial = LIVE_LOCK.lock().await;
-    let wire = wire_live().await?;
+    let wire = wire_live("liveretry").await?;
 
     // the first attempt's story; the feedback will request the second,
     // run-unique line
@@ -1428,7 +1428,7 @@ async fn live_review_feedback_second_attempt() -> TestResult {
 #[ignore = "live smoke against the real GitHub App and the real Kimi model — run explicitly with the AIOVERLOAD_LIVE_* env and KIMI_API_KEY set (see crates/aioverload-connectors/README.md, the live smoke runbook)"]
 async fn live_cancel_mid_implementation() -> TestResult {
     let _serial = LIVE_LOCK.lock().await;
-    let wire = wire_live().await?;
+    let wire = wire_live("livecancel").await?;
 
     let smoke_line = format!("AiOverload factory smoke: {}", Uuid::now_v7().simple());
     let story = live_story(
@@ -1556,7 +1556,7 @@ async fn live_cancel_mid_implementation() -> TestResult {
 #[ignore = "live smoke against the real GitHub App and the real Kimi model — run explicitly with the AIOVERLOAD_LIVE_* env and KIMI_API_KEY set (see crates/aioverload-connectors/README.md, the live smoke runbook)"]
 async fn live_empty_change_set() -> TestResult {
     let _serial = LIVE_LOCK.lock().await;
-    let wire = wire_live().await?;
+    let wire = wire_live("liveempty").await?;
 
     let story = live_story(
         &wire,
