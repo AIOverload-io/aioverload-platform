@@ -14,6 +14,7 @@ import {
   createClient,
   decideCommentRequired,
   executionViewOf,
+  externalRefView,
   parseRunEvents,
   safeHttpsUrl,
   uniqueAgentName,
@@ -242,6 +243,57 @@ test("safeHttpsUrl accepts valid https URLs and refuses everything else", () => 
   ]) {
     assert.equal(safeHttpsUrl(bad), null, `${String(bad)} is refused`);
   }
+});
+
+// ---------------------------------------------------------------------------
+// The external issue reference view (ADR-0035 §7): the display shape of an
+// imported ticket's external_ref — provider, number, a SAFE https href
+// (never trusted blindly), labels as data; null for a native item
+// ---------------------------------------------------------------------------
+
+test("externalRefView renders provider, number, safe href and labels", () => {
+  const view = externalRefView({
+    provider: "github",
+    repository_key: "smoke",
+    external_id: "2345678901",
+    external_number: "42",
+    url: "https://github.com/AIOverload-io/factory-smoke/issues/42",
+    labels: ["bug", "imported"],
+    external_updated_at: "2026-12-10T10:00:00Z",
+  });
+  assert.equal(view.provider, "github");
+  assert.equal(view.number, "42");
+  assert.equal(view.text, "github #42");
+  assert.equal(view.href, "https://github.com/AIOverload-io/factory-smoke/issues/42");
+  assert.deepEqual(view.labels, ["bug", "imported"]);
+});
+
+test("externalRefView is null for a platform-native item or garbage", () => {
+  assert.equal(externalRefView(null), null);
+  assert.equal(externalRefView(undefined), null);
+  assert.equal(externalRefView("github"), null);
+  assert.equal(externalRefView(42), null);
+});
+
+test("externalRefView never trusts the URL: a non-https value is inert", () => {
+  for (const bad of ["javascript:alert(1)", "http://github.com/o/r/issues/1", "data:text/html,x", "//github.com/o/r/issues/1", "not a url", "", null, 42]) {
+    const view = externalRefView({ provider: "github", external_number: "7", url: bad, labels: [] });
+    assert.equal(view.href, null, `${String(bad)} never becomes an href`);
+    assert.equal(view.text, "github #7", "the text still renders, inert");
+  }
+});
+
+test("externalRefView tolerates missing fields without inventing data", () => {
+  const bare = externalRefView({ provider: "gitlab" });
+  assert.equal(bare.text, "gitlab");
+  assert.equal(bare.href, null);
+  assert.deepEqual(bare.labels, []);
+  // a non-string label entry is dropped, never rendered
+  const dirty = externalRefView({ provider: "github", external_number: 9, labels: ["bug", 42, null] });
+  assert.equal(dirty.text, "github #9", "a numeric provider number still stringifies");
+  assert.deepEqual(dirty.labels, ["bug"]);
+  // no provider at all falls back to the neutral tag
+  assert.equal(externalRefView({ external_number: "3" }).text, "external #3");
 });
 
 // ---------------------------------------------------------------------------

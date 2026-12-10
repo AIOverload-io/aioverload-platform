@@ -13,6 +13,7 @@ import {
   createClient,
   decideCommentRequired,
   executionViewOf,
+  externalRefView,
   parseRunEvents,
   safeHttpsUrl,
   uniqueAgentName,
@@ -110,6 +111,23 @@ function prLink(value) {
   link.target = "_blank";
   link.rel = "noopener noreferrer";
   return link;
+}
+
+/** The external issue reference of an imported ticket (ADR-0035 §7):
+ * `provider #number` as a safe https link when the stored URL is one,
+ * inert text otherwise — presentation only, never a route, a credential
+ * or an authorization input. Returns null for a platform-native item. */
+function externalRefLink(externalRef) {
+  const view = externalRefView(externalRef);
+  if (!view) return null;
+  const node = view.href ? el("a", null, view.text) : el("span", "muted", view.text);
+  if (view.href) {
+    node.href = view.href;
+    node.target = "_blank";
+    node.rel = "noopener noreferrer";
+  }
+  if (view.labels.length) node.append(el("span", "muted", ` — labels: ${view.labels.join(", ")}`));
+  return node;
 }
 
 function renderIdentity() {
@@ -253,6 +271,12 @@ async function renderProject(id) {
         badge(item.status),
         el("div", "muted", `updated ${fmtTime(item.updated_at)}`),
       );
+      const external = externalRefLink(item.external_ref);
+      if (external) {
+        const row = el("div", null, "external issue: ");
+        row.append(external);
+        li.append(row);
+      }
       itemsList.append(li);
     }
   } catch (error) {
@@ -389,6 +413,13 @@ async function renderItem(id) {
       } else {
         fields.append(el("dd", null, value || "—"));
       }
+    }
+    const external = externalRefLink(item.external_ref);
+    if (external) {
+      fields.append(el("dt", null, "External issue"));
+      const dd = el("dd");
+      dd.append(external);
+      fields.append(dd);
     }
 
     renderItemActions(item);
