@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Mark a delivery's terminal ledger status (accepted, ignored or failed).\nUPDATE webhook_deliveries\nSET status = $2, execution_id = $3, job_id = $4, error = $5, updated_at = now()\nWHERE delivery_id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "4a862ca012c9fb6d6569726ea3b49f8db3ce633ade35758e73ba410d855cb228"
+}
