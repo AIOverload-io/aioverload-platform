@@ -43,10 +43,22 @@ pub struct Container {
 }
 
 impl Container {
-    /// Stops and removes the container.
+    /// Stops and removes the container, its anonymous volumes with it (the
+    /// postgres image declares one per container). Nothing started through
+    /// this module mounts named volumes or binds — `start_container` sets
+    /// only port bindings — so `v` reaches exactly the anonymous ones.
     pub async fn remove(self, docker: &bollard::Docker) {
         let _ = docker.stop_container(&self.name, None).await;
-        let _ = docker.remove_container(&self.name, None).await;
+        let _ = docker
+            .remove_container(
+                &self.name,
+                Some(
+                    bollard::query_parameters::RemoveContainerOptionsBuilder::default()
+                        .v(true)
+                        .build(),
+                ),
+            )
+            .await;
     }
 }
 
