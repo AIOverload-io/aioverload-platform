@@ -215,7 +215,7 @@ jobs:
       - name: Generate the throwaway CI secrets
         run: bash stack/secrets-init.sh
       - name: Run the portal's client-side tests (node:test, no dependency — the runner has Node)
-        run: node --test crates/aioverload-portal/tests-js/
+        run: node --test crates/aioverload-portal/tests-js/api.test.mjs
       - name: Build the stack images (shared stage, GHA cache)
         working-directory: stack
         run: |
