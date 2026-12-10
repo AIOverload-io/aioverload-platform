@@ -85,10 +85,13 @@ impl StartClient {
     /// Starts a workflow for one execution: the guarded, journaled start
     /// command with the deterministic envelope id, awaited within
     /// [`START_BOUND`]. A redelivery re-publishes the *same* envelope, and
-    /// the workflows journal deduplicates it. The `initiator_id` is always
-    /// the persisted item's reporter — read from the item row, never from
-    /// caller input — so the human the work is for can read the execution
-    /// and its runs through the members arm (ADR-0012).
+    /// the workflows journal deduplicates it. The `initiator_id` is the
+    /// item's persisted initiator — the reporter for a human-reported
+    /// item, the authenticated human assigner/decider for an imported one
+    /// (ADR-0035 §5) — derived server-side from the item row and the
+    /// verified actor, never from caller input, so the human the work is
+    /// for can read the execution and its runs through the members arm
+    /// (ADR-0012).
     ///
     /// # Errors
     ///

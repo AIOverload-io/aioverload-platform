@@ -291,6 +291,122 @@
       }
     },
     {
+      "subject_filter": "workitems.v0.item.*.cmd.import_external",
+      "verb": "import_external",
+      "action": "workitems.items.import_external",
+      "resource_kind": "WorkItem",
+      "who": {
+        "roles": [],
+        "owner": false
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "ExternalWorkItemUpsert",
+        "description": "The payload of the NATS-only `import_external` command (ADR-0035 §3):\none external issue to upsert. The reporter is NEVER a payload field —\nit is the authenticated machine proof subject; the project is never a\npayload field either — it resolves from the registered\n`repository_key` (§4). Bounds are enforced at the ops layer (the\nschema documents them); unknown fields are rejected.",
+        "type": "object",
+        "properties": {
+          "provider": {
+            "description": "The provider tag (a non-empty slug without `/` or whitespace).",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "repository_key": {
+            "description": "The opaque repository catalog key the issue belongs to (a non-empty\nslug without `/` or whitespace) — resolves the project.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "external_id": {
+            "description": "The provider's stable id of the issue.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255
+          },
+          "external_number": {
+            "description": "The provider's display number.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "url": {
+            "description": "The issue's display URL (http/https).",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2048
+          },
+          "labels": {
+            "description": "The provider's labels, as data (≤ 50 entries, each 1–100 chars).",
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 50,
+            "default": []
+          },
+          "external_updated_at": {
+            "description": "The provider's last-update timestamp — the freshness authority.",
+            "type": "string",
+            "format": "date-time"
+          },
+          "title": {
+            "description": "The issue title (1–500 chars) — becomes the Story's title.",
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "description": {
+            "description": "The issue body (≤ 64 KiB) — becomes the Story's description.",
+            "type": "string",
+            "maxLength": 65536,
+            "default": ""
+          },
+          "event": {
+            "description": "The provider event this delivery carries.",
+            "$ref": "#/$defs/ExternalWorkItemEvent"
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "provider",
+          "repository_key",
+          "external_id",
+          "external_number",
+          "url",
+          "external_updated_at",
+          "title",
+          "event"
+        ],
+        "$defs": {
+          "ExternalWorkItemEvent": {
+            "description": "The provider event one import upsert carries (ADR-0035 §6): the four\nissue events of the connector's import trigger family. The event names\nthe appended external activity; a first delivery of any kind upserts\n(a missed `opened` is self-healing).",
+            "oneOf": [
+              {
+                "description": "The issue was opened.",
+                "type": "string",
+                "const": "opened"
+              },
+              {
+                "description": "The issue was edited.",
+                "type": "string",
+                "const": "edited"
+              },
+              {
+                "description": "The issue was closed.",
+                "type": "string",
+                "const": "closed"
+              },
+              {
+                "description": "The issue was reopened.",
+                "type": "string",
+                "const": "reopened"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
       "subject_filter": "workitems.v0.project.*.cmd.create",
       "verb": "create",
       "action": "workitems.projects.create",

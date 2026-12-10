@@ -1813,6 +1813,53 @@
           }
         }
       },
+      "ExternalWorkItemRef": {
+        "type": "object",
+        "description": "The provider-neutral external reference of an imported work item\n(ADR-0033 §4, realized by ADR-0035 R1): which external issue the item\nmirrors. Stored 1:1 beside the item; the internal UUID stays\nauthoritative. Labels are data only — stored and displayed, never\nrouted on.",
+        "required": [
+          "provider",
+          "repository_key",
+          "external_id",
+          "external_number",
+          "url",
+          "external_updated_at"
+        ],
+        "properties": {
+          "external_id": {
+            "type": "string",
+            "description": "The provider's stable id of the issue (never reused by the\nprovider — the number is display, this is identity)."
+          },
+          "external_number": {
+            "type": "string",
+            "description": "The provider's display number (e.g. `42`)."
+          },
+          "external_updated_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The provider's last-update timestamp of the issue — the freshness\nauthority of the upsert's atomic guard (never the platform clock)."
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The provider's labels, as data."
+          },
+          "provider": {
+            "type": "string",
+            "description": "The provider tag — the connector segment on the action wire,\nprovider-neutral by contract (ADR-0033 §4)."
+          },
+          "repository_key": {
+            "type": "string",
+            "description": "The opaque repository catalog key — the single join point with the\nconnector's provider catalog (the SAME key space as\n`project_repositories.key`)."
+          },
+          "url": {
+            "type": "string",
+            "description": "The issue's display URL."
+          }
+        },
+        "additionalProperties": false
+      },
       "ImplementationAttempt": {
         "type": "object",
         "description": "One implementation attempt (ADR-0026 §1): inserted at decide time with\nthe canonical start input, completed first-writer-wins by the\nrecord-implementation effect. Visible from decide time, the PR fields\nnull while in flight.",
@@ -2629,6 +2676,17 @@
           "description": {
             "type": "string",
             "description": "The description."
+          },
+          "external_ref": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ExternalWorkItemRef",
+                "description": "The external reference of an imported item (ADR-0035 R1) — `None`\nfor a platform-native item."
+              }
+            ]
           },
           "id": {
             "type": "string",

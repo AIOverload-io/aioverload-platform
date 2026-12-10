@@ -38,6 +38,12 @@ permit(principal,
     resource is AiOverload::WorkItem)
 when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) || resource.members.contains(principal.id) };
 
+// workitems.items.import_external
+@id("workitems.items.import_external")
+permit(principal,
+    action == AiOverload::Action::"workitems.items.import_external",
+    resource is AiOverload::WorkItem);
+
 // workitems.items.transition
 @id("workitems.items.transition")
 permit(principal,

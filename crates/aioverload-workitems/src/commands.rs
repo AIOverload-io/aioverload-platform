@@ -4,8 +4,10 @@
 //! create/get/edit/archive/restore plus membership and repository
 //! references — as guarded, journaled, durable commands on
 //! resource-scoped subjects, with correlated replies and the shared
-//! command journal. The handlers are thin adapters over
-//! [`crate::ops::Ops`].
+//! command journal, plus the one NATS-only command: the external work-item
+//! import (`import_external`, ADR-0035 R1 — the messaging face is for
+//! commands, no HTTP route exists for it). The handlers are thin adapters
+//! over [`crate::ops::Ops`].
 //!
 //! The two kinds ride ONE stream, ONE durable consumer and ONE reply
 //! channel shape (`workitems.v0.<kind>.<id>.evt.reply`); the actions and
@@ -51,9 +53,9 @@ use uuid::Uuid;
 
 use crate::contracts::{
     AddProjectMemberRequest, AddProjectRepositoryRequest, AssignItemRequest, CreateItemRequest,
-    CreateProjectRequest, DecideRequest, EditItemRequest, EditProjectRequest, ProjectMember,
-    ProjectRepository, RemoveProjectMemberRequest, RemoveProjectRepositoryRequest, ReparentRequest,
-    TransitionRequest,
+    CreateProjectRequest, DecideRequest, EditItemRequest, EditProjectRequest,
+    ExternalWorkItemUpsert, ProjectMember, ProjectRepository, RemoveProjectMemberRequest,
+    RemoveProjectRepositoryRequest, ReparentRequest, TransitionRequest,
 };
 use crate::guard::IamDelegationSource;
 use crate::ops::{OpError, Ops};
@@ -182,6 +184,20 @@ pub fn contracts() -> Vec<CommandContract> {
             true,
             true,
         ),
+        // the external import (ADR-0035 §3): NATS-only, signed-in — the
+        // machine-only rule is the audited ops predicate beside the
+        // contract (a Cedar role arm could not fire on this face: proofs
+        // never carry roles); the reporter is the verified proof subject,
+        // never a payload field
+        contract(
+            "item",
+            "import_external",
+            "workitems.items.import_external",
+            "WorkItem",
+            &[],
+            false,
+            false,
+        ),
         // the Project arm (ADR-0029 §8): the human-only create is the
         // ops predicate beside the signed-in contract, never a Cedar
         // arm; get carries owner ∨ members ∨ org-admin
@@ -278,13 +294,53 @@ pub fn registry() -> SharedResult<CommandRegistry> {
     CommandRegistry::new(contracts())
 }
 
+/// The `import_external` command contract mapped into iam's route-contract
+/// shape — the explicit `policy_gen` input ADR-0035 §9 binds: the workitems
+/// Cedar baseline is generated from `openapi::contracts()` +
+/// `action::action_contracts()` (the composition in `guard.rs`'s drift
+/// test), NEVER from the committed `commands.json` — a drift-gated
+/// document, not a generator input. Without this mapping the import action
+/// would be absent from the generated baseline and every import command
+/// would deny. The shape is the action contract's own: method `NATS`, the
+/// command filter as the path, the `WorkItem` subject literal, `SignedIn`,
+/// the contract's `who`.
+#[must_use]
+pub fn import_policy_contract() -> aioverload_iam::guard::RouteContract {
+    let contract = contracts()
+        .into_iter()
+        .find(|contract| contract.verb == "import_external")
+        .expect("the import_external contract is declared");
+    aioverload_iam::guard::RouteContract {
+        method: "NATS".to_string(),
+        path: contract
+            .filter()
+            .expect("the contract filter builds")
+            .to_string(),
+        operation_id: contract.action.clone(),
+        action: contract.action.clone(),
+        resource: aioverload_iam::guard::ResourceSpec {
+            kind: contract.resource_kind.clone(),
+            selector: aioverload_iam::guard::ResourceSelector::Literal {
+                id: "subject".to_string(),
+            },
+        },
+        access: aioverload_iam::guard::Access::SignedIn,
+        who: aioverload_iam::guard::Who {
+            roles: contract.who.roles.clone(),
+            self_resource: false,
+            owner: contract.who.owner,
+            members: contract.who.members,
+        },
+    }
+}
+
 /// The committed contract document: every command with its subject filter,
 /// action, resource kind, `who` and payload JSON Schema.
 #[must_use]
 pub fn contract_document() -> Value {
     // the payload schemas, keyed by (kind, verb) — the two kinds share
     // the create/get/edit verbs with DIFFERENT payloads
-    let schemas: [((&str, &str), schemars::Schema); 16] = [
+    let schemas: [((&str, &str), schemars::Schema); 17] = [
         (("item", "create"), schemars::schema_for!(CreateItemRequest)),
         (("item", "get"), schemars::schema_for!(EmptyCommand)),
         (("item", "edit"), schemars::schema_for!(EditItemRequest)),
@@ -294,6 +350,10 @@ pub fn contract_document() -> Value {
         (
             ("item", "transition"),
             schemars::schema_for!(TransitionRequest),
+        ),
+        (
+            ("item", "import_external"),
+            schemars::schema_for!(ExternalWorkItemUpsert),
         ),
         (
             ("project", "create"),
@@ -1036,6 +1096,28 @@ impl CommandHandler {
                         &command,
                         actor,
                         principal.roles.iter().any(|role| role == "org-admin"),
+                    )
+                    .await
+                    .map_err(op_err)?;
+                serde_json::to_value(item).map_err(|e| e.to_string())
+            }
+            "import_external" => {
+                let command: ExternalWorkItemUpsert =
+                    serde_json::from_value(payload).map_err(|e| malformed("import_external", e))?;
+                // the machine-only rule (ADR-0035 §3) is enforced in the
+                // ops layer, shared with no other route and audited there;
+                // the reporter is the authenticated proof subject — never
+                // a payload field; the ops layer recomputes the
+                // deterministic item id and requires it to equal the
+                // subject's resource id
+                let item = self
+                    .ops
+                    .import_external_item(
+                        id,
+                        &command,
+                        actor,
+                        principal_kind(principal.kind),
+                        principal.on_behalf_of.is_some(),
                     )
                     .await
                     .map_err(op_err)?;

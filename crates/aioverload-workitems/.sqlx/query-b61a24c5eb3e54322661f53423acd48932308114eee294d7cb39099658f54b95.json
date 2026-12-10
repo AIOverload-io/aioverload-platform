@@ -1,0 +1,18 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The atomic freshness guard of the external upsert (ADR-0035 §4): only a\n-- strictly NEWER external_updated_at moves the stored external data — an\n-- equal or older delivery affects zero rows (a stale replay acknowledged,\n-- never applied), so no read-then-write race exists. The item's own\n-- imported fields (title, description) follow in the same transaction.\nUPDATE work_item_external_refs\nSET external_number = $2, url = $3, labels = $4, external_updated_at = $5, updated_at = now()\nWHERE item_id = $1 AND external_updated_at < $5\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b61a24c5eb3e54322661f53423acd48932308114eee294d7cb39099658f54b95"
+}

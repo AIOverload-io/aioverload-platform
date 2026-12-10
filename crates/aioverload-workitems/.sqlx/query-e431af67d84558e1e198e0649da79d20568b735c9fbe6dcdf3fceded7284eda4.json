@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- The items filed under a project, oldest first — the same row shape as\n-- item_get (the provider-neutral reference of the latest completed\n-- implementation attempt included, the filing column carried for M4's\n-- item_detail).\nSELECT i.id, i.type_name, i.parent_id, i.title, i.description, i.acceptance_criteria, i.status, i.reporter_id, i.assignee_id, i.delegation_id, i.assignment_seq, i.current_job_id, i.analysis_execution_id, i.target_repo, i.implementation_seq, i.implementation_job_id, i.implementation_execution_id, i.project_id, i.created_at, i.updated_at,\n       a.pr_provider, a.pr_url, a.pr_ref\nFROM work_items i\nLEFT JOIN LATERAL (\n    SELECT pr_provider, pr_url, pr_ref\n    FROM implementation_attempts\n    WHERE work_item_id = i.id AND run_id IS NOT NULL\n    ORDER BY created_at DESC, id DESC\n    LIMIT 1\n) a ON true\nWHERE i.project_id = $1\nORDER BY i.created_at, i.id\n",
+  "query": "-- The items filed under a project, oldest first — the same row shape as\n-- item_get (the provider-neutral reference of the latest completed\n-- implementation attempt included, the filing column carried for M4's\n-- item_detail, the external reference of an imported item included since\n-- ADR-0035 R1).\nSELECT i.id, i.type_name, i.parent_id, i.title, i.description, i.acceptance_criteria, i.status, i.reporter_id, i.assignee_id, i.delegation_id, i.assignment_seq, i.current_job_id, i.analysis_execution_id, i.target_repo, i.implementation_seq, i.implementation_job_id, i.implementation_execution_id, i.project_id, i.created_at, i.updated_at,\n       a.pr_provider, a.pr_url, a.pr_ref,\n       r.provider AS \"provider?\", r.repository_key AS \"repository_key?\", r.external_id AS \"external_id?\", r.external_number AS \"external_number?\", r.url AS \"url?\", r.labels AS \"labels?\", r.external_updated_at AS \"external_updated_at?\"\nFROM work_items i\nLEFT JOIN LATERAL (\n    SELECT pr_provider, pr_url, pr_ref\n    FROM implementation_attempts\n    WHERE work_item_id = i.id AND run_id IS NOT NULL\n    ORDER BY created_at DESC, id DESC\n    LIMIT 1\n) a ON true\nLEFT JOIN work_item_external_refs r ON r.item_id = i.id\nWHERE i.project_id = $1\nORDER BY i.created_at, i.id\n",
   "describe": {
     "columns": [
       {
@@ -255,6 +255,83 @@
             "name": "pr_ref"
           }
         }
+      },
+      {
+        "ordinal": 23,
+        "name": "provider?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_item_external_refs",
+            "name": "provider"
+          }
+        }
+      },
+      {
+        "ordinal": 24,
+        "name": "repository_key?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_item_external_refs",
+            "name": "repository_key"
+          }
+        }
+      },
+      {
+        "ordinal": 25,
+        "name": "external_id?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_item_external_refs",
+            "name": "external_id"
+          }
+        }
+      },
+      {
+        "ordinal": 26,
+        "name": "external_number?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_item_external_refs",
+            "name": "external_number"
+          }
+        }
+      },
+      {
+        "ordinal": 27,
+        "name": "url?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_item_external_refs",
+            "name": "url"
+          }
+        }
+      },
+      {
+        "ordinal": 28,
+        "name": "labels?",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "work_item_external_refs",
+            "name": "labels"
+          }
+        }
+      },
+      {
+        "ordinal": 29,
+        "name": "external_updated_at?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "work_item_external_refs",
+            "name": "external_updated_at"
+          }
+        }
       }
     ],
     "parameters": {
@@ -285,8 +362,15 @@
       false,
       true,
       true,
-      true
+      true,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
     ]
   },
-  "hash": "8d00402f739c958ab4f17bd9b08464c3aa4f36a39387ba78c9f8c4c475b157b8"
+  "hash": "e431af67d84558e1e198e0649da79d20568b735c9fbe6dcdf3fceded7284eda4"
 }

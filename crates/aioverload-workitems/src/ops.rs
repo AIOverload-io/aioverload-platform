@@ -17,11 +17,12 @@ use uuid::Uuid;
 use crate::contracts::{
     Activity, AddProjectMemberRequest, AddProjectRepositoryRequest, AssignItemRequest,
     CreateItemRequest, CreateProjectRequest, DecideRequest, EditItemRequest, EditProjectRequest,
-    ImplementationAttempt, ItemAssigned, ItemStatusChanged, Project, ProjectCreated, ProjectMember,
-    ProjectMemberAdded, ProjectMemberRemoved, ProjectRepository, ProjectRepositoryRegistered,
-    ProjectRepositoryRemoved, ProjectStatusChanged, Proposal, ProposalRecorded,
-    RecordImplementationParams, RecordProposalParams, RemoveProjectMemberRequest,
-    RemoveProjectRepositoryRequest, ReparentRequest, TransitionRequest, WorkItem,
+    ExternalWorkItemEvent, ExternalWorkItemUpsert, ImplementationAttempt, ItemAssigned,
+    ItemStatusChanged, Project, ProjectCreated, ProjectMember, ProjectMemberAdded,
+    ProjectMemberRemoved, ProjectRepository, ProjectRepositoryRegistered, ProjectRepositoryRemoved,
+    ProjectStatusChanged, Proposal, ProposalRecorded, RecordImplementationParams,
+    RecordProposalParams, RemoveProjectMemberRequest, RemoveProjectRepositoryRequest,
+    ReparentRequest, TransitionRequest, WorkItem,
 };
 use crate::events::Events;
 use crate::guard::IamDelegationSource;
@@ -136,6 +137,87 @@ pub fn human_decision_allowed(is_human: bool, on_behalf_of: bool) -> bool {
 #[must_use]
 pub fn human_project_create_allowed(is_human: bool, on_behalf_of: bool) -> bool {
     is_human && !on_behalf_of
+}
+
+/// The machine-only import rule (ADR-0035 §3), the exact mirror of the
+/// human-only rules: the external import is a machine command — the
+/// verified principal must be a machine acting for itself (no delegation),
+/// so a human, an agent or a delegated caller is refused and audited even
+/// if a transport ACL erred. An ops predicate beside the Cedar signed-in
+/// contract, never a role arm: proofs carry no roles, so a Cedar arm
+/// could not fire on the messaging face (the ADR's honest limitation).
+#[must_use]
+pub fn machine_import_allowed(is_machine: bool, on_behalf_of: bool) -> bool {
+    is_machine && !on_behalf_of
+}
+
+/// The import payload's runtime bounds (ADR-0035 §3 — the committed schema
+/// documents them, this enforces them): the provider and the repository
+/// key are slugs in the connector catalog's key space, the external
+/// identity fields are non-empty and bounded, the URL is an http(s)
+/// display URL, the title is non-empty, the description and the labels
+/// are bounded. A violation is a deterministic BadRequest.
+///
+/// # Errors
+///
+/// Returns the first bound the payload violates.
+pub fn validate_import_upsert(upsert: &ExternalWorkItemUpsert) -> Result<(), OpError> {
+    validate_repository_key(&upsert.provider)
+        .map_err(|e| OpError::BadRequest(format!("the provider is not a valid slug: {e}")))?;
+    validate_repository_key(&upsert.repository_key).map_err(OpError::BadRequest)?;
+    if upsert.external_id.trim().is_empty() || upsert.external_id.chars().count() > 255 {
+        return Err(OpError::BadRequest(
+            "the external_id must be 1–255 characters".to_string(),
+        ));
+    }
+    if upsert.external_number.trim().is_empty() || upsert.external_number.chars().count() > 64 {
+        return Err(OpError::BadRequest(
+            "the external_number must be 1–64 characters".to_string(),
+        ));
+    }
+    if upsert.url.trim().is_empty()
+        || upsert.url.chars().count() > 2048
+        || !(upsert.url.starts_with("https://") || upsert.url.starts_with("http://"))
+    {
+        return Err(OpError::BadRequest(
+            "the url must be an http(s) display URL of at most 2048 characters".to_string(),
+        ));
+    }
+    if upsert.title.trim().is_empty() || upsert.title.chars().count() > 500 {
+        return Err(OpError::BadRequest(
+            "the title must be 1–500 characters".to_string(),
+        ));
+    }
+    if upsert.description.chars().count() > 65536 {
+        return Err(OpError::BadRequest(
+            "the description must be at most 65536 characters".to_string(),
+        ));
+    }
+    if upsert.labels.len() > 50
+        || upsert
+            .labels
+            .iter()
+            .any(|label| label.trim().is_empty() || label.chars().count() > 100)
+    {
+        return Err(OpError::BadRequest(
+            "the labels must be at most 50 entries of 1–100 characters each".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// The activity kind of one external delivery (ADR-0035 §5/§6): the
+/// provider event names the machine's external activity — `external_`
+/// prefixed so the imported facts never blur with the internal `edited`
+/// and friends.
+#[must_use]
+pub fn import_activity_kind(event: &ExternalWorkItemEvent) -> &'static str {
+    match event {
+        ExternalWorkItemEvent::Opened => "external_imported",
+        ExternalWorkItemEvent::Edited => "external_edited",
+        ExternalWorkItemEvent::Closed => "external_closed",
+        ExternalWorkItemEvent::Reopened => "external_reopened",
+    }
 }
 
 /// The project-membership rule of item create and legacy filing (ADR-0029
@@ -531,6 +613,17 @@ impl Ops {
         // fail closed
         self.validate_delegation(request, item.reporter_id, actor, reader_token)
             .await?;
+        // the analysis initiator (ADR-0035 §5): an imported item's
+        // refinement is initiated by the authenticated human assigner —
+        // derived server-side from the actor, never from a payload; a
+        // human-reported item keeps the reporter (including an admin
+        // assignment), exactly as before. Persisted in the assign write,
+        // replayed verbatim by every reconciler re-drive.
+        let analysis_initiator = if item.external_ref.is_some() {
+            actor
+        } else {
+            item.reporter_id
+        };
         let seq = item.assignment_seq + 1;
         let job_id = ids::job_id(id, seq);
         let execution_id = job_id;
@@ -542,7 +635,8 @@ impl Ops {
             seq,
             job_id,
             execution_id,
-            "ready"
+            "ready",
+            analysis_initiator
         )
         .execute(self.store.pool())
         .await
@@ -573,7 +667,7 @@ impl Ops {
                     "description": item.description,
                     "acceptance_criteria": item.acceptance_criteria,
                 }),
-                item.reporter_id,
+                analysis_initiator,
             )
             .await
             .map_err(|e| OpError::Internal(format!("the refinement start failed: {e}")))?;
@@ -921,6 +1015,17 @@ impl Ops {
         let execution_id = ids::implementation_job_id(item.id, seq);
         let job_id = execution_id;
         let effect_id = ids::step_execution_id(execution_id, ids::RECORD_IMPLEMENTATION_STEP);
+        // the implementation initiator (ADR-0035 §5): an imported item's
+        // implementation is initiated by the authenticated human decider —
+        // derived server-side from the actor (the human-only rule above
+        // already proved a human), never from a payload; a human-reported
+        // item keeps the reporter, exactly as before. Persisted in the
+        // decide write, replayed verbatim by every reconciler re-drive.
+        let implementation_initiator = if item.external_ref.is_some() {
+            actor
+        } else {
+            item.reporter_id
+        };
         // the canonical start input — the exact value the start command
         // carries, persisted verbatim in the attempt row
         let proposals = self.store.proposals(item.id).await.map_err(internal)?;
@@ -941,7 +1046,8 @@ impl Ops {
             seq,
             job_id,
             execution_id,
-            item.status.clone()
+            item.status.clone(),
+            implementation_initiator
         )
         .execute(&mut *tx)
         .await
@@ -984,7 +1090,7 @@ impl Ops {
                 job_id,
                 ids::correlation_id(item.id),
                 input,
-                item.reporter_id,
+                implementation_initiator,
             )
             .await
             .map_err(|e| OpError::Internal(format!("the implementation start failed: {e}")))?;
@@ -1480,6 +1586,365 @@ impl Ops {
             .map_err(internal)?;
         Ok(())
     }
+}
+
+/// The external work-item import (ADR-0035 R1, the one-way provider-neutral
+/// intake of ADR-0033 §4–§6): ONE NATS-only guarded command upserts one
+/// external issue as a Story under the deterministic import Epic of its
+/// project/provider/repository-key triple. The reporter is the verified
+/// machine proof subject (never a payload field); the project resolves
+/// from the registered repository key (never a payload field); the
+/// internal UUID derives deterministically from the external coordinates
+/// and the subject id must match it. The upsert is atomic and idempotent:
+/// the Epic ensure, the Story+reference insert and the activity land in
+/// one transaction each, a duplicate converges on the same rows, and the
+/// stored `external_updated_at` is the freshness authority of an atomic
+/// guard — an equal or older delivery is acknowledged, never applied. An
+/// external close NEVER deletes or cancels the internal item and an
+/// external edit NEVER resets the internal state (status, assignee,
+/// delegation, project, target_repo, attempt counters): only the imported
+/// fields move, and only when fresher.
+impl Ops {
+    /// Upserts one external issue (the `import_external` command). The
+    /// caller must be a machine acting for itself — the
+    /// `machine_import_allowed` predicate beside the Cedar signed-in
+    /// contract, audited on refusal (ADR-0035 §3: humans and delegated
+    /// agents are denied even if a transport ACL erred). Replies with the
+    /// imported item (the standing one on a stale/equal redelivery).
+    ///
+    /// # Errors
+    ///
+    /// A non-machine or delegated caller (denied + audited), a payload
+    /// bound violation (422), a subject id that is not the derived id
+    /// (422), an unknown/ambiguous/archived repository key (deterministic,
+    /// journaled), a same-derived-id platform-native item (409), or a
+    /// store failure.
+    pub async fn import_external_item(
+        &self,
+        id: Uuid,
+        upsert: &ExternalWorkItemUpsert,
+        actor: Uuid,
+        kind: aioverload_iam::principal::PrincipalKind,
+        on_behalf_of: bool,
+    ) -> Result<WorkItem, OpError> {
+        if !machine_import_allowed(
+            kind == aioverload_iam::principal::PrincipalKind::Machine,
+            on_behalf_of,
+        ) {
+            let reason = "the external import requires a machine caller acting for itself; a human, an agent or a delegated caller cannot import";
+            self.audit_ops_denial(
+                "workitems.items.import_external",
+                &format!("WorkItem::{id}"),
+                actor,
+                reason,
+            )
+            .await?;
+            return Err(OpError::Denied(reason.to_string()));
+        }
+        validate_import_upsert(upsert)?;
+        // the deterministic identity (ADR-0033 §4): the subject id must BE
+        // the derived id — a mismatch is a deterministic refusal, never a
+        // second item under another id
+        let derived = ids::external_item_id(
+            &upsert.provider,
+            &upsert.repository_key,
+            &upsert.external_id,
+        );
+        if derived != id {
+            return Err(OpError::BadRequest(format!(
+                "the subject id `{id}` is not the deterministic id of the external issue `{}` (provider `{}`, repository key `{}`): expected `{derived}`",
+                upsert.external_id, upsert.provider, upsert.repository_key
+            )));
+        }
+        let project_id = self.resolve_import_project(&upsert.repository_key).await?;
+        let epic_id = self
+            .ensure_import_epic(project_id, &upsert.provider, &upsert.repository_key, actor)
+            .await?;
+        if self
+            .try_create_imported_story(id, epic_id, project_id, upsert, actor)
+            .await?
+        {
+            self.events
+                .item_created(&crate::contracts::ItemCreated {
+                    work_item_id: id,
+                    type_name: "story".to_string(),
+                    reporter_id: actor,
+                })
+                .await;
+            return self.get_item(id).await;
+        }
+        self.apply_external_update(id, upsert, actor).await
+    }
+
+    /// Resolves the project an imported issue files under (ADR-0035 §4):
+    /// the registered `(project, key)` reference joined to the project
+    /// state. Zero rows is the unknown-key refusal (the import never
+    /// auto-registers and never files elsewhere); more than one row —
+    /// archived ones included — is the ambiguous-registration refusal (a
+    /// configuration smell); exactly one archived row is the archived
+    /// refusal; exactly one active row is the association.
+    async fn resolve_import_project(&self, repository_key: &str) -> Result<Uuid, OpError> {
+        let rows = sqlx::query_file!("queries/project_for_repository_key.sql", repository_key)
+            .fetch_all(self.store.pool())
+            .await
+            .map_err(internal)?;
+        match rows.as_slice() {
+            [] => Err(OpError::BadRequest(format!(
+                "no project registers the repository key `{repository_key}`: the import never auto-registers a key and never files elsewhere (ADR-0035 §4)"
+            ))),
+            [row] if row.status == "active" => Ok(row.id),
+            [row] => Err(OpError::BadRequest(format!(
+                "the project `{}` registering the repository key `{repository_key}` is archived: the import is refused (restore the project first; ADR-0035 §4)",
+                row.id
+            ))),
+            rows => Err(OpError::Conflict(format!(
+                "the repository key `{repository_key}` is registered on {} projects: an ambiguous registration is a configuration smell — the import files nowhere until exactly one active project carries the key (ADR-0035 §4)",
+                rows.len()
+            ))),
+        }
+    }
+
+    /// Ensures the one deterministic import Epic of the
+    /// project/provider/repository-key triple (ADR-0035 §2): machine-owned,
+    /// root (parent NULL), display-only title, created lazily by the first
+    /// upsert of the triple — the deterministic id is the import marker,
+    /// no extra table. Idempotent and race-safe: a concurrent ensure
+    /// converges on the winner's row (the primary key is the gate), and
+    /// the creation activity and `item.created` event fire on the real
+    /// effect only.
+    async fn ensure_import_epic(
+        &self,
+        project_id: Uuid,
+        provider: &str,
+        repository_key: &str,
+        machine: Uuid,
+    ) -> Result<Uuid, OpError> {
+        let epic_id = ids::import_epic_id(project_id, provider, repository_key);
+        if self.store.item(epic_id).await.map_err(internal)?.is_some() {
+            return Ok(epic_id);
+        }
+        let title = format!("External issues ({provider}:{repository_key})");
+        let mut tx = self.store.pool().begin().await.map_err(internal)?;
+        let inserted = sqlx::query_file!(
+            "queries/item_insert.sql",
+            epic_id,
+            "epic",
+            None::<Uuid>,
+            title,
+            "",
+            "",
+            status::initial_status("epic"),
+            machine,
+            None::<String>,
+            Some(project_id)
+        )
+        .execute(&mut *tx)
+        .await;
+        match inserted {
+            Ok(_) => {}
+            // a concurrent ensure won the deterministic id between the
+            // read above and this insert: converge on the winner's row —
+            // no second activity, no second event
+            Err(error) if is_unique_violation(&error) => {
+                tx.rollback().await.map_err(internal)?;
+                return Ok(epic_id);
+            }
+            Err(error) => return Err(internal(error)),
+        }
+        sqlx::query_file!(
+            "queries/activity_insert.sql",
+            epic_id,
+            "created",
+            Some(machine),
+            json!({ "type": "epic", "title": title, "import": { "provider": provider, "repository_key": repository_key } })
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        self.events
+            .item_created(&crate::contracts::ItemCreated {
+                work_item_id: epic_id,
+                type_name: "epic".to_string(),
+                reporter_id: machine,
+            })
+            .await;
+        Ok(epic_id)
+    }
+
+    /// The create half of the upsert: the imported Story and its external
+    /// reference land in ONE transaction with the external activity —
+    /// type `story`, parent the import Epic, status `ready`, the machine
+    /// reporter, the project and `target_repo` from the resolved
+    /// coordinates, empty acceptance criteria. `Ok(false)` when the issue
+    /// already stands (a same-id delivery won the race — the primary keys
+    /// are the gate): the caller falls to the freshness-guarded update.
+    async fn try_create_imported_story(
+        &self,
+        id: Uuid,
+        epic_id: Uuid,
+        project_id: Uuid,
+        upsert: &ExternalWorkItemUpsert,
+        machine: Uuid,
+    ) -> Result<bool, OpError> {
+        let labels = serde_json::to_value(&upsert.labels).map_err(internal)?;
+        let mut tx = self.store.pool().begin().await.map_err(internal)?;
+        let inserted = sqlx::query_file!(
+            "queries/item_insert.sql",
+            id,
+            "story",
+            Some(epic_id),
+            upsert.title,
+            upsert.description,
+            "",
+            status::initial_status("story"),
+            machine,
+            Some(upsert.repository_key.clone()),
+            Some(project_id)
+        )
+        .execute(&mut *tx)
+        .await;
+        match inserted {
+            Ok(_) => {}
+            Err(error) if is_unique_violation(&error) => {
+                tx.rollback().await.map_err(internal)?;
+                return Ok(false);
+            }
+            Err(error) => return Err(internal(error)),
+        }
+        let referenced = sqlx::query_file!(
+            "queries/external_ref_insert.sql",
+            id,
+            upsert.provider,
+            upsert.repository_key,
+            upsert.external_id,
+            upsert.external_number,
+            upsert.url,
+            labels,
+            upsert.external_updated_at
+        )
+        .execute(&mut *tx)
+        .await;
+        match referenced {
+            Ok(_) => {}
+            // the external identity already stands under its deterministic
+            // id (the triple's UNIQUE fired): the same convergence
+            Err(error) if is_unique_violation(&error) => {
+                tx.rollback().await.map_err(internal)?;
+                return Ok(false);
+            }
+            Err(error) => return Err(internal(error)),
+        }
+        sqlx::query_file!(
+            "queries/activity_insert.sql",
+            id,
+            import_activity_kind(&upsert.event),
+            Some(machine),
+            import_activity_detail(upsert)
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        Ok(true)
+    }
+
+    /// The update half of the upsert: the atomic freshness guard moves the
+    /// stored external data only on a STRICTLY newer `external_updated_at`
+    /// — an equal or older delivery is acknowledged, never applied (no
+    /// content regression, no TOCTOU read-then-write race) — and the
+    /// item's imported fields (title, description) plus the external
+    /// activity land in the same transaction. The internal state is never
+    /// touched: an external close never deletes or cancels, an external
+    /// edit never resets status, assignee, delegation, project,
+    /// target_repo or the attempt counters; a reopen records its activity
+    /// only. No event fires (the item's status never moves, and
+    /// `item.created` belongs to the actual create alone).
+    async fn apply_external_update(
+        &self,
+        id: Uuid,
+        upsert: &ExternalWorkItemUpsert,
+        machine: Uuid,
+    ) -> Result<WorkItem, OpError> {
+        // an item standing under the derived id WITHOUT a reference row is
+        // a platform-native item occupying it: a deterministic conflict,
+        // never a silent no-op (the race with a concurrent import's commit
+        // answers the same retry-safe conflict)
+        if self
+            .store
+            .external_ref(id)
+            .await
+            .map_err(internal)?
+            .is_none()
+        {
+            return Err(OpError::Conflict(format!(
+                "the work item `{id}` stands under the derived import id but carries no external reference: a platform-native item occupies the id"
+            )));
+        }
+        let labels = serde_json::to_value(&upsert.labels).map_err(internal)?;
+        let mut tx = self.store.pool().begin().await.map_err(internal)?;
+        let fresh = sqlx::query_file!(
+            "queries/external_ref_update.sql",
+            id,
+            upsert.external_number,
+            upsert.url,
+            labels,
+            upsert.external_updated_at
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?
+        .rows_affected();
+        if fresh == 0 {
+            // the guard refused: an equal or older delivery — acknowledged,
+            // never applied
+            tx.rollback().await.map_err(internal)?;
+            return self.get_item(id).await;
+        }
+        sqlx::query_file!(
+            "queries/item_external_update.sql",
+            id,
+            upsert.title,
+            upsert.description
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        sqlx::query_file!(
+            "queries/activity_insert.sql",
+            id,
+            import_activity_kind(&upsert.event),
+            Some(machine),
+            import_activity_detail(upsert)
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        self.get_item(id).await
+    }
+}
+
+/// Whether a database error is a unique violation (the import's
+/// convergence gate — the same shape as [`duplicate_id_conflict`]'s).
+fn is_unique_violation(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .is_some_and(|db| db.is_unique_violation())
+}
+
+/// The structured detail of one external activity row: the external
+/// coordinates and the provider event, verbatim.
+fn import_activity_detail(upsert: &ExternalWorkItemUpsert) -> Value {
+    json!({
+        "provider": upsert.provider,
+        "repository_key": upsert.repository_key,
+        "external_id": upsert.external_id,
+        "external_number": upsert.external_number,
+        "url": upsert.url,
+        "event": upsert.event,
+        "external_updated_at": upsert.external_updated_at,
+    })
 }
 
 /// The activity list of an item, for the faces.

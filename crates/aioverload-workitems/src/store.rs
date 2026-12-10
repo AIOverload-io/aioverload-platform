@@ -16,8 +16,8 @@ use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
 
 use crate::contracts::{
-    Activity, ImplementationAttempt, Project, ProjectMember, ProjectRepository, Proposal, WorkItem,
-    WorkItemType,
+    Activity, ExternalWorkItemRef, ImplementationAttempt, Project, ProjectMember,
+    ProjectRepository, Proposal, WorkItem, WorkItemType,
 };
 
 /// The command journal lease: 45 s (over the action handler's 30 s hold plus
@@ -140,9 +140,60 @@ impl Store {
                 _ => None,
             },
             project_id: row.project_id,
+            external_ref: external_ref_from_row(
+                row.provider,
+                row.repository_key,
+                row.external_id,
+                row.external_number,
+                row.url,
+                row.labels,
+                row.external_updated_at,
+            ),
             created_at: row.created_at,
             updated_at: row.updated_at,
         }))
+    }
+
+    /// The external reference of one item (ADR-0035 R1) — the import
+    /// update path's existence check.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn external_ref(&self, item_id: Uuid) -> SharedResult<Option<ExternalWorkItemRef>> {
+        let row = sqlx::query_file!("queries/external_ref_get.sql", item_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to read the external reference of `{item_id}`: {e}"))?;
+        Ok(row.and_then(|row| {
+            external_ref_from_row(
+                Some(row.provider),
+                Some(row.repository_key),
+                Some(row.external_id),
+                Some(row.external_number),
+                Some(row.url),
+                Some(row.labels),
+                Some(row.external_updated_at),
+            )
+        }))
+    }
+
+    /// The persisted workflow initiators of an item (ADR-0035 §5) — the
+    /// reconciler's re-drives read them verbatim; `None` when the item is
+    /// unknown.
+    ///
+    /// # Errors
+    ///
+    /// Returns the database error.
+    pub async fn item_initiators(
+        &self,
+        id: Uuid,
+    ) -> SharedResult<Option<(Option<Uuid>, Option<Uuid>)>> {
+        let row = sqlx::query_file!("queries/item_initiators.sql", id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to read the initiators of the item `{id}`: {e}"))?;
+        Ok(row.map(|row| (row.analysis_initiator_id, row.implementation_initiator_id)))
     }
 
     /// The proposals of an item.
@@ -355,6 +406,50 @@ pub(crate) struct AttemptRow {
     base_sha: Option<String>,
     branch: Option<String>,
     created_at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Maps the nullable external-reference columns of the item reads (a LEFT
+/// JOIN — every column is NULL for a platform-native item) onto the DTO:
+/// `Some` only when the reference row stands. The labels JSONB parses to
+/// the string list it stores; a malformed value reads as empty (the
+/// column is written by the import alone, always as a string array).
+fn external_ref_from_row(
+    provider: Option<String>,
+    repository_key: Option<String>,
+    external_id: Option<String>,
+    external_number: Option<String>,
+    url: Option<String>,
+    labels: Option<serde_json::Value>,
+    external_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> Option<ExternalWorkItemRef> {
+    match (
+        provider,
+        repository_key,
+        external_id,
+        external_number,
+        url,
+        external_updated_at,
+    ) {
+        (
+            Some(provider),
+            Some(repository_key),
+            Some(external_id),
+            Some(external_number),
+            Some(url),
+            Some(external_updated_at),
+        ) => Some(ExternalWorkItemRef {
+            provider,
+            repository_key,
+            external_id,
+            external_number,
+            url,
+            labels: labels
+                .and_then(|labels| serde_json::from_value(labels).ok())
+                .unwrap_or_default(),
+            external_updated_at,
+        }),
+        _ => None,
+    }
 }
 
 /// Maps one attempt row onto the DTO.
@@ -954,6 +1049,15 @@ impl Store {
                     _ => None,
                 },
                 project_id: row.project_id,
+                external_ref: external_ref_from_row(
+                    row.provider,
+                    row.repository_key,
+                    row.external_id,
+                    row.external_number,
+                    row.url,
+                    row.labels,
+                    row.external_updated_at,
+                ),
                 created_at: row.created_at,
                 updated_at: row.updated_at,
             })

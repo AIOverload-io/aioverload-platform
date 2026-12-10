@@ -457,6 +457,21 @@
             "type": "RequestContext"
           }
         }
+      },
+      "workitems.items.import_external": {
+        "appliesTo": {
+          "principalTypes": [
+            "Human",
+            "Machine",
+            "Agent"
+          ],
+          "resourceTypes": [
+            "WorkItem"
+          ],
+          "context": {
+            "type": "RequestContext"
+          }
+        }
       }
     }
   }

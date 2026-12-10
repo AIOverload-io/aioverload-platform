@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Attach the external reference of an imported item (ADR-0035 R1), in the\n-- same transaction as the item insert: the UNIQUE (provider,\n-- repository_key, external_id) triple is the external identity — a\n-- concurrent same-issue delivery conflicts here (or on the item's primary\n-- key) and falls back to the freshness-guarded update.\nINSERT INTO work_item_external_refs (item_id, provider, repository_key, external_id, external_number, url, labels, external_updated_at)\nVALUES ($1, $2, $3, $4, $5, $6, $7, $8)\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Jsonb",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3c04abd64eb9b38ec24880ffb71aff670196a0190218805c94f90522982063c1"
+}

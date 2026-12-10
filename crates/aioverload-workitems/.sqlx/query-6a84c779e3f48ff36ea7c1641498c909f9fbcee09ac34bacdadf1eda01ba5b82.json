@@ -1,0 +1,136 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Read one item's external reference — the update path's existence check\n-- (an item standing under the derived import id WITHOUT a reference row is\n-- a platform-native item occupying the id: a deterministic conflict, never\n-- a silent no-op).\nSELECT item_id, provider, repository_key, external_id, external_number, url, labels, external_updated_at, created_at, updated_at\nFROM work_item_external_refs\nWHERE item_id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "item_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "work_item_external_refs",
+            "name": "item_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "provider",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_item_external_refs",
+            "name": "provider"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "repository_key",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_item_external_refs",
+            "name": "repository_key"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "external_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_item_external_refs",
+            "name": "external_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "external_number",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_item_external_refs",
+            "name": "external_number"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "url",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "work_item_external_refs",
+            "name": "url"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "labels",
+        "type_info": "Jsonb",
+        "origin": {
+          "Table": {
+            "table": "work_item_external_refs",
+            "name": "labels"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "external_updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "work_item_external_refs",
+            "name": "external_updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "work_item_external_refs",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "work_item_external_refs",
+            "name": "updated_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "6a84c779e3f48ff36ea7c1641498c909f9fbcee09ac34bacdadf1eda01ba5b82"
+}
