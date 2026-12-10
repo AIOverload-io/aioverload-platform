@@ -341,6 +341,32 @@ mod tests {
         ] {
             assert!(find(gated).who.owner, "{gated} gates on the owner");
         }
+        // the Project v1 members amendment (ADR-0029 §4, R0): the filed-item
+        // operational routes admit the filing project's members beside the
+        // reporter and the org-admin; the edit (and the reparent, which
+        // shares its action) stays memberless — members operate filed
+        // items, they do not reshape them. The create stays armless (the
+        // ops membership predicate gates it, the B1 precedent).
+        for members_gated in [
+            "workitems.items.get",
+            "workitems.items.assign",
+            "workitems.items.decide",
+            "workitems.items.transition",
+        ] {
+            let who = &find(members_gated).who;
+            assert!(who.members, "{members_gated} gates on the members");
+            assert_eq!(
+                who.roles,
+                vec!["org-admin".to_string()],
+                "{members_gated} keeps the org-admin arm"
+            );
+        }
+        let edit = &find("workitems.items.edit").who;
+        assert!(
+            !edit.members,
+            "workitems.items.edit carries no members arm — members do not reshape items"
+        );
+        assert_eq!(edit.roles, vec!["org-admin".to_string()]);
         // the project routes (ADR-0029 §8): the create/list collections
         // stay armless (signed-in; the list scopes rows in SQL), the
         // per-project reads gate on owner ∨ members ∨ org-admin, the

@@ -9,7 +9,7 @@ permit(principal,
 permit(principal,
     action == AiOverload::Action::"workitems.items.assign",
     resource is AiOverload::WorkItem)
-when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) || resource.members.contains(principal.id) };
 
 // workitems.items.create
 @id("workitems.items.create")
@@ -22,7 +22,7 @@ permit(principal,
 permit(principal,
     action == AiOverload::Action::"workitems.items.decide",
     resource is AiOverload::WorkItem)
-when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) || resource.members.contains(principal.id) };
 
 // workitems.items.edit
 @id("workitems.items.edit")
@@ -36,14 +36,14 @@ when { principal.roles.contains("org-admin") || resource.owner.contains(principa
 permit(principal,
     action == AiOverload::Action::"workitems.items.get",
     resource is AiOverload::WorkItem)
-when { resource.owner.contains(principal.id) };
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) || resource.members.contains(principal.id) };
 
 // workitems.items.transition
 @id("workitems.items.transition")
 permit(principal,
     action == AiOverload::Action::"workitems.items.transition",
     resource is AiOverload::WorkItem)
-when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) || resource.members.contains(principal.id) };
 
 // workitems.projects.archive
 @id("workitems.projects.archive")
