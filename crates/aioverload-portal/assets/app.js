@@ -12,6 +12,7 @@ import {
   availableActions,
   createClient,
   decideCommentRequired,
+  executionViewOf,
   parseRunEvents,
   safeHttpsUrl,
   uniqueAgentName,
@@ -663,7 +664,7 @@ async function renderExecutions(item) {
     box.append(card);
     try {
       const detail = await client.readExecution(id);
-      const view = detail.view || {};
+      const view = executionViewOf(detail);
       clear(card);
       const head = el("p");
       head.append(el("strong", null, `${label}: ${view.name || "?"} v${view.version ?? "?"}`), " ", badge(view.status || "unknown"));

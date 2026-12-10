@@ -13,6 +13,7 @@ import {
   availableActions,
   createClient,
   decideCommentRequired,
+  executionViewOf,
   parseRunEvents,
   safeHttpsUrl,
   uniqueAgentName,
@@ -304,4 +305,33 @@ test("readRun and readExecution address the real routes", async () => {
   await client.readExecution("e-1");
   assert.equal(calls[0].url, "/v0/agents/r-1");
   assert.equal(calls[1].url, "/v0/executions/e-1");
+});
+
+// ---------------------------------------------------------------------------
+// The execution view extraction: GET /v0/executions/{id} answers the view
+// DIRECTLY (the /steps route is the enveloped one) — the shape the browser
+// recipe proved live (`analysis: ? v? unknown` before this fix)
+// ---------------------------------------------------------------------------
+
+test("executionViewOf reads the direct execution shape name/version/status", () => {
+  // the real route shape: flat ExecutionView, no `view` envelope
+  const direct = {
+    execution_id: "ef469081-8679-5c8e-b6de-5b268cf2ce50",
+    name: "story-refinement",
+    version: 1,
+    status: "completed",
+    engine_status: "SUCCESS",
+    created_at: "2026-12-10T10:00:00Z",
+  };
+  const view = executionViewOf(direct);
+  assert.equal(view.name, "story-refinement");
+  assert.equal(view.version, 1);
+  assert.equal(view.status, "completed");
+  assert.equal(view.created_at, "2026-12-10T10:00:00Z");
+  // the enveloped /steps shape stays tolerated
+  assert.equal(executionViewOf({ view: direct, steps: [], children: [] }).name, "story-refinement");
+  // garbage reads as an empty view, never a throw
+  assert.deepEqual(executionViewOf(null), {});
+  assert.deepEqual(executionViewOf(undefined), {});
+  assert.deepEqual(executionViewOf("x"), {});
 });
