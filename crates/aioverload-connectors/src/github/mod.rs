@@ -1,10 +1,12 @@
-//! The GitHub connector (ADR-0022, ADR-0023, ADR-0026): the first vendor —
-//! a GitHub App integration over the neutral library. Exactly one
-//! configurable trigger (`issues.labeled` with the configured triage label)
-//! and three deterministic actions (`issue.comment`,
-//! `github.repo.snapshot`, `github.pull_request.publish`). It never decides
-//! control flow: it maps verified deliveries to idempotent start commands
-//! and executes the actions behind the connector journal.
+//! The GitHub connector (ADR-0022, ADR-0023, ADR-0026, ADR-0035 §6): the
+//! first vendor — a GitHub App integration over the neutral library. Two
+//! independent trigger families (the triage `issues.labeled` with the
+//! configured triage label, and the per-repository opt-in import family
+//! `issues.opened` / `edited` / `closed` / `reopened`) and three
+//! deterministic actions (`issue.comment`, `github.repo.snapshot`,
+//! `github.pull_request.publish`). It never decides control flow: it maps
+//! verified deliveries to idempotent start or import commands and executes
+//! the actions behind the connector journal.
 //!
 //! - [`manifest`]: the committed ConnectorManifest, validated at boot.
 //! - [`config`]: the `GITHUB_CONNECTOR_`-prefixed configuration, redacted —
@@ -13,6 +15,7 @@
 //!   tokens, the issue-comment and Git Data calls) — reqwest only, no SDK,
 //!   no PAT.
 //! - [`trigger`]: the webhook ingress handler (the vendor half).
+//! - [`import`]: the import trigger family's payload mapping (ADR-0035 §6).
 //! - [`actions`]: the action dispatch and the guarded consumer wiring.
 //! - [`comment`]: the `issue.comment` action handler.
 //! - [`snapshot`]: the `github.repo.snapshot` action handler (ADR-0026 §3).
@@ -27,6 +30,7 @@ pub mod client;
 pub mod comment;
 pub mod config;
 pub mod contracts;
+pub mod import;
 pub mod manifest;
 pub mod publish;
 pub mod retention;

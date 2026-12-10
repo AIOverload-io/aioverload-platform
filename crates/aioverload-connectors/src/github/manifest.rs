@@ -1,7 +1,8 @@
 //! The ConnectorManifest as committed data (ADR-0022 §10, ADR-0023 §5,
-//! ADR-0026 §4): the github connector declares its id, version, roles,
-//! configuration, credential *references* (env names, never values), its
-//! one trigger and its three actions. The committed document lives at
+//! ADR-0026 §4, ADR-0035 §6): the github connector declares its id,
+//! version, roles, configuration, credential *references* (env names,
+//! never values), its one triage trigger, its import trigger family and
+//! its three actions. The committed document lives at
 //! `contracts/github/manifest.json` and is validated at boot — the manifest
 //! is data, not code.
 
@@ -48,6 +49,23 @@ pub struct TriggerDecl {
     pub label_config: String,
 }
 
+/// The import trigger family (ADR-0035 §6): the four issue events mapped to
+/// the guarded workitems import command, per catalog repository that opts
+/// in. Declared as data beside the triage trigger — the families are
+/// independent mappings of disjoint event actions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ImportTriggerDecl {
+    /// The webhook event, `issues`.
+    pub event: String,
+    /// The event actions of the family.
+    pub actions: Vec<String>,
+    /// The per-repository configuration flag that opts in (default false).
+    pub opt_in: String,
+    /// The guarded command subject the family drives (the item id is the
+    /// deterministic external-item derivation).
+    pub command: String,
+}
+
 /// One action the connector ships.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ActionDecl {
@@ -72,6 +90,8 @@ pub struct ConnectorManifest {
     pub credentials: Vec<CredentialRef>,
     /// The one trigger.
     pub trigger: TriggerDecl,
+    /// The import trigger family (ADR-0035 §6).
+    pub import_trigger: ImportTriggerDecl,
     /// The actions the connector ships.
     pub actions: Vec<ActionDecl>,
 }
@@ -123,6 +143,15 @@ impl ConnectorManifest {
                 action: "labeled".to_string(),
                 label_config: "github.triage_label".to_string(),
             },
+            import_trigger: ImportTriggerDecl {
+                event: "issues".to_string(),
+                actions: crate::github::import::IMPORT_ACTIONS
+                    .iter()
+                    .map(|action| action.to_string())
+                    .collect(),
+                opt_in: "github.repositories.<key>.import_issues".to_string(),
+                command: "workitems.v0.item.<id>.cmd.import_external".to_string(),
+            },
             actions: vec![
                 ActionDecl {
                     operation: crate::github::ACTION_ISSUE_COMMENT.to_string(),
@@ -146,7 +175,8 @@ impl ConnectorManifest {
 
     /// Validates the manifest at boot: the id is the connector's subject
     /// segment, the roles are exactly trigger and action, the actions are
-    /// exactly the shipped three, and every credential env name carries the
+    /// exactly the shipped three, the import trigger family is exactly the
+    /// shipped four events, and every credential env name carries the
     /// connector prefix.
     ///
     /// # Errors
@@ -163,6 +193,18 @@ impl ConnectorManifest {
         }
         if self.roles != [ConnectorRole::Trigger, ConnectorRole::Action] {
             return Err("the manifest roles are exactly [trigger, action] — no agent-tool".into());
+        }
+        if self.import_trigger.event != "issues"
+            || self.import_trigger.actions
+                != crate::github::import::IMPORT_ACTIONS
+                    .iter()
+                    .map(|action| action.to_string())
+                    .collect::<Vec<_>>()
+        {
+            return Err(
+                "the manifest import trigger family is exactly issues.opened/edited/closed/reopened"
+                    .into(),
+            );
         }
         let operations: Vec<&str> = self
             .actions

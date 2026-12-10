@@ -13,7 +13,9 @@
 #   workflows -> launcher.v0.run.*.cmd.> (the agent step's run create and
 #   the cancel chain's run stop), workitems and the github connector ->
 #   workflows.v0.execution.*.cmd.> (start/cancel), the action outcomes ->
-#   workflows.v0.action.<connector>.*.evt.completed;
+#   workflows.v0.action.<connector>.*.evt.completed, and the github
+#   connector -> workitems.v0.item.*.cmd.import_external ONLY (the
+#   ADR-0035 §6 external work-item import — no other workitems verb);
 # - reply waits: workitems and the connector subscribe
 #   workflows.v0.execution.*.evt.reply; workflows subscribes
 #   run.v0.completed (the agent step's completion);
@@ -170,12 +172,14 @@ authorization {
           ] },
         subscribe: ["_INBOX.>", "workflows.v0.execution.*.evt.reply"] } },
 
-    # github-connector: the action outcomes and the trigger's execution
-    # starts; CONNECTOR_GITHUB_CMD.
+    # github-connector: the action outcomes, the trigger's execution
+    # starts, and exactly the import_external workitems command (ADR-0035
+    # §6 — no other workitems verb); CONNECTOR_GITHUB_CMD.
     { user: github-connector, password: "__GITHUB_CONNECTOR_NATS_PASSWORD__", permissions: {
         publish: [
           "workflows.v0.action.github.*.evt.completed",
           "workflows.v0.execution.*.cmd.>",
+          "workitems.v0.item.*.cmd.import_external",
           "iam.v0.audit.>",
           "$JS.API.STREAM.INFO.CONNECTOR_GITHUB_CMD",
           "$JS.API.STREAM.CREATE.CONNECTOR_GITHUB_CMD",

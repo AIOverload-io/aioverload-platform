@@ -16,6 +16,9 @@
 //!   and the connector command journal (its own idempotence authority).
 //! - [`start`]: the idempotent start client — deterministic ids, the
 //!   guarded journaled start command, the bounded reply wait.
+//! - [`import`]: the durable external work-item import client (ADR-0035
+//!   §6) — the guarded journaled import command, the bounded PublishAck
+//!   before the 202, never a business-reply wait.
 //! - [`consumer`]: the guarded action consumer — the hold/lease/ack_wait
 //!   budget, the short-retry rule, the outcome publish and replay.
 //! - [`ids`]: the deterministic UUIDv5 derivations.
@@ -29,6 +32,7 @@ pub mod consumer;
 pub mod github;
 pub mod guard;
 pub mod ids;
+pub mod import;
 pub mod ingress;
 pub mod start;
 pub mod store;
