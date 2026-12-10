@@ -1,30 +1,41 @@
-//! The M1 live stack smoke (ADR-0032 §8, R3): ONE happy path driven against
-//! the REAL standalone Compose stack (`stack/up.sh`) through its API gateway
-//! — never an in-process stack. The admin human authenticates through the
-//! gateway, creates the project, registers the allowlisted private
-//! repository, files an Epic/Story, delegates to an agent, approves the real
-//! Kimi proposal, and the factory implements the change in an isolated
-//! environment and publishes EXACTLY ONE pull request on
-//! `AIOverload-io/factory-smoke`. The test then verifies the PR on the real
-//! GitHub (branch, diff, base, parent), the run record, the artifacts (one
-//! Range read, a few SSE lines), the activity and the audit trail through
-//! the gateway, merges ONLY that PR (the verified head SHA is the merge
-//! precondition), attests the Story `done`, and proves zero residual
-//! environment.
+//! The M3 live stack acceptance (ADR-0032 §8): the scoped recipe of the
+//! standalone Compose stack, driven through its API gateway — never an
+//! in-process stack. Four `#[ignore]`d live scenarios, serialized on one
+//! in-process lock (they share the one allowlisted repository, and a
+//! concurrent merge would move `main` under another scenario's pinned-base
+//! assertions):
+//!
+//! 1. `live_stack_story_to_pull_request` — the happy path plus the
+//!    unauthorized denial: an outsider human (created by the admin through
+//!    the gateway) is refused on the Story's item, execution, run, artifact
+//!    and output, with no effect and audited denials, while the
+//!    admin/initiator keeps access;
+//! 2. `live_stack_review_feedback_second_attempt` — a verified first PR
+//!    left OPEN and untouched, an empty reject refused without starting
+//!    anything, a concrete reject starting a SECOND attempt on a new
+//!    deterministic branch, exactly one NEW PR, only the second merged;
+//! 3. `live_stack_cancel_mid_implementation` — the in-flight cancel: the
+//!    exact environment recorded, the story cancelled, the execution
+//!    cancelled, the run stopped, the environment destroyed, no branch and
+//!    no PR, the chain settled exactly once, never resurrected;
+//! 4. `live_stack_empty_change_set` — the intentional no-op: a REAL PR
+//!    whose head tree equals the base tree (a visible zero-file diff),
+//!    `main` untouched, only that PR merged.
 //!
 //! Hard rules (the same discipline as the in-process live smoke):
 //!
-//! - the live test is `#[ignore]`d: it runs only when invoked explicitly,
-//!   against a stack booted by `stack/up.sh` whose secrets carry the real
-//!   KIMI_API_KEY and GitHub App PEM (see `stack/README.md`, "The live
-//!   stack smoke");
-//! - it touches ONLY the allowlisted repository `AIOverload-io/factory-smoke`:
+//! - the live tests are `#[ignore]`d: they run only when invoked
+//!   explicitly, against a stack booted by `stack/up.sh` whose secrets
+//!   carry the real KIMI_API_KEY and GitHub App PEM (see
+//!   `stack/README.md`, "The live stack smoke");
+//! - they touch ONLY the allowlisted repository `AIOverload-io/factory-smoke`:
 //!   the guard refuses anything else before any effect, and the preflight
 //!   re-proves the target through the GitHub API;
 //! - every platform call rides the gateway (`http://127.0.0.1:8080`): the
-//!   IAM exchange, the delegation, workitems, workflows, the launcher run
-//!   record, the artifact reads and the audit trail. `gh` is the
-//!   verification/merge leg only — its token is never read;
+//!   IAM exchange, the principals/delegations doors, workitems, workflows,
+//!   the launcher run record, the artifact reads and the audit trail. `gh`
+//!   is the verification/merge leg only — its token is never read, and no
+//!   pull request but the scenario's own is ever touched;
 //! - no secret is ever printed: the admin password, the Kimi key, the App
 //!   PEM, the database/NATS/S3 credentials and the service tokens are read
 //!   from `stack/secrets` (git-ignored), used, and hunted BY VALUE in the
@@ -34,7 +45,7 @@
 //!   (the run stop, the story cancel, the exact environment names) — never
 //!   a global prune; nothing on GitHub is ever deleted.
 //!
-//! Run it — the stack up and the secrets restored:
+//! Run them — the stack up and the secrets restored:
 //!
 //! ```sh
 //! cargo test -p aioverload-workitems --test stack_live -- --ignored --nocapture
@@ -51,8 +62,13 @@ use uuid::Uuid;
 
 /// The gateway's loopback entrypoint (the stack's only published port).
 const GATEWAY_DEFAULT: &str = "http://127.0.0.1:8080";
-/// The acceptance criteria of the smoke story.
+/// The acceptance criteria of the smoke stories.
 const SMOKE_ACCEPTANCE: &str = "SMOKE.md exists at the workspace root and holds exactly the requested line; no other file was created, modified or deleted.";
+
+/// Serializes the live scenarios: they share the one allowlisted
+/// repository, and a concurrent merge would move `main` under the other
+/// scenario's pinned-base assertions.
+static LIVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// The hard guard is exact: only `AIOverload-io/factory-smoke` passes; every
 /// look-alike is refused before anything happens. This test needs no
@@ -207,8 +223,8 @@ fn load_secrets() -> TestResult<StackSecrets> {
 // re-exchanged once per call (the local TTL is 12h — a belt, not a brace).
 // ---------------------------------------------------------------------------
 
-/// Exchanges the admin credentials for a fresh token through the gateway.
-/// The failure names the status only — never the credentials.
+/// Exchanges credentials for a fresh token through the gateway. The failure
+/// names the status only — never the credentials.
 async fn exchange(base: &str, username: &str, password: &str) -> TestResult<(String, Uuid)> {
     let response = reqwest::Client::new()
         .post(format!("{base}/v0/tokens/exchange"))
@@ -216,7 +232,7 @@ async fn exchange(base: &str, username: &str, password: &str) -> TestResult<(Str
         .send()
         .await?;
     if !response.status().is_success() {
-        return Err(format!("the admin exchange failed: {}", response.status()).into());
+        return Err(format!("the exchange failed: {}", response.status()).into());
     }
     let body: Value = response.json().await?;
     Ok((
@@ -321,8 +337,29 @@ async fn gh_api(path: &str) -> TestResult<Value> {
     Ok(serde_json::from_str(&gh(&["api", path]).await?)?)
 }
 
+/// One `gh api` read that expects absence: `None` on a 404, the parsed
+/// body otherwise (any other failure is an error).
+async fn gh_api_absent(path: &str) -> TestResult<Option<Value>> {
+    let output = tokio::process::Command::new("gh")
+        .args(["api", path])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .map_err(|e| {
+            format!("the gh CLI is not runnable ({e}) — install it and `gh auth login`")
+        })?;
+    if output.status.success() {
+        return Ok(Some(serde_json::from_slice(&output.stdout)?));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("HTTP 404") {
+        return Ok(None);
+    }
+    Err(format!("`gh api {path}` failed: {stderr}").into())
+}
+
 // ---------------------------------------------------------------------------
-// The preflight, the waits and the bounded reads.
+// The preflight and the bounded waits.
 // ---------------------------------------------------------------------------
 
 /// The preflight, before ANY effect: the gh CLI is authenticated, the
@@ -432,6 +469,110 @@ async fn wait_run_env(admin: &Admin, run_id: Uuid, budget: Duration) -> TestResu
         }
         if std::time::Instant::now() > deadline {
             return Err(format!("the run {run_id} never recorded its environment: {body}").into());
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// Polls the authoritative workflows execution read through the gateway
+/// until the status matches. A DIFFERENT terminal status fails immediately —
+/// for the cancel scenario that is the proof the in-flight window was
+/// missed.
+async fn wait_execution_status(admin: &Admin, execution_id: Uuid, want: &str) -> TestResult<()> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let (status, body) = admin.get(&format!("/v0/executions/{execution_id}")).await?;
+        let current = body["status"].as_str().unwrap_or_default();
+        if status.is_success() && current == want {
+            return Ok(());
+        }
+        if status.is_success()
+            && matches!(
+                current,
+                "completed" | "failed" | "rejected" | "timed_out" | "cancelled"
+            )
+        {
+            return Err(format!(
+                "the execution reached `{current}` instead of `{want}` — the cancel missed the in-flight window"
+            )
+            .into());
+        }
+        if attempt > 150 {
+            return Err(format!("the execution never reached `{want}`: {body}").into());
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+}
+
+/// Polls the launcher run record through the gateway until the run reaches
+/// `stopped` (the cancelled run's terminal word). A `succeeded`/`failed`
+/// run fails immediately — the cancel missed the in-flight window.
+async fn wait_run_stopped(admin: &Admin, run_id: Uuid) -> TestResult<()> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let (status, body) = admin.get(&format!("/v0/agents/{run_id}")).await?;
+        let current = body["status"].as_str().unwrap_or_default();
+        if status.is_success() && current == "stopped" {
+            return Ok(());
+        }
+        if status.is_success() && matches!(current, "succeeded" | "failed") {
+            return Err(format!(
+                "the run ended `{current}` — the cancel missed the in-flight window"
+            )
+            .into());
+        }
+        if attempt > 450 {
+            return Err(format!("the run never stopped: {body}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Waits until every named environment resource is gone from the engine,
+/// then proves it strictly (all four exact names answer 404).
+async fn wait_envs_gone(docker: &bollard::Docker, envs: &[EnvNames]) -> TestResult<()> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let mut gone = true;
+        for env in envs {
+            if docker.inspect_container(&env.container, None).await.is_ok()
+                || docker.inspect_network(&env.network, None).await.is_ok()
+                || docker.inspect_volume(&env.volume).await.is_ok()
+            {
+                gone = false;
+            }
+        }
+        if gone {
+            break;
+        }
+        if attempt > 300 {
+            return Err("the run environment was never destroyed".into());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    integrated::assert_envs_gone(docker, envs).await;
+    Ok(())
+}
+
+/// Polls the item detail through the gateway until the cancel chain marks
+/// the story settled (a `cancel_settled` activity row).
+async fn wait_cancel_settled(admin: &Admin, story_id: &str) -> TestResult<()> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let (status, body) = admin.get(&format!("/v0/items/{story_id}")).await?;
+        if status.is_success()
+            && body["activity"]
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["kind"] == "cancel_settled"))
+        {
+            return Ok(());
+        }
+        if attempt > 150 {
+            return Err(format!("the cancel chain never settled: {body}").into());
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -592,23 +733,25 @@ async fn inspect_agent_env(
 struct VerifiedPr {
     /// The PR number.
     number: u64,
-    /// The verified head commit SHA (the merge precondition).
+    /// The verified head commit SHA (the merge precondition and the
+    /// untouched-comparison anchor).
     head_sha: String,
+    /// The PR body (the untouched-comparison anchor of the review-feedback
+    /// scenario).
+    body: String,
 }
 
-/// The REAL-GitHub verification (the runbook §9 shape): exactly one open PR
-/// on the deterministic branch, base `main`, the head matching the item's
-/// reference, the effect marker in the body, the head commit parenting the
-/// pinned base SHA, and the diff EXACTLY the requested one-line SMOKE.md
-/// change — anything else the model touched fails the run here, before any
-/// merge.
-async fn verify_pr_on_github(
+/// The shared envelope of every published-PR verification: exactly one open
+/// PR on the deterministic branch, base `main`, the head matching the
+/// item's reference, the effect marker in the body, and the head commit
+/// parenting the pinned base SHA. Returns the PR number, the verified head
+/// SHA and the PR body.
+async fn verify_pr_envelope(
     branch: &str,
     pr_ref: &str,
     pr_url: &str,
     publish_seid: Uuid,
     base_sha: &str,
-    smoke_line: &str,
 ) -> TestResult<VerifiedPr> {
     // exactly one open PR on the deterministic branch, base main, the
     // effect marker in the body
@@ -659,11 +802,31 @@ async fn verify_pr_on_github(
         parents[0]["sha"], base_sha,
         "the commit parents the pinned base SHA"
     );
+    Ok(VerifiedPr {
+        number,
+        head_sha,
+        body,
+    })
+}
+
+/// The REAL-GitHub verification of one published PR: the shared envelope,
+/// and the diff EXACTLY the requested one-line SMOKE.md change — anything
+/// else the model touched fails the run here, before any merge.
+async fn verify_pr_on_github(
+    branch: &str,
+    pr_ref: &str,
+    pr_url: &str,
+    publish_seid: Uuid,
+    base_sha: &str,
+    smoke_line: &str,
+) -> TestResult<VerifiedPr> {
+    let verified = verify_pr_envelope(branch, pr_ref, pr_url, publish_seid, base_sha).await?;
 
     // the diff is EXACTLY the requested tiny change
     let files = gh_api(&format!(
         "repos/{}/pulls/{number}/files",
-        integrated::LIVE_REPOSITORY
+        integrated::LIVE_REPOSITORY,
+        number = verified.number
     ))
     .await?;
     let files = files.as_array().expect("the PR files");
@@ -677,7 +840,8 @@ async fn verify_pr_on_github(
         "api",
         &format!(
             "repos/{}/contents/SMOKE.md?ref={head_sha}",
-            integrated::LIVE_REPOSITORY
+            integrated::LIVE_REPOSITORY,
+            head_sha = verified.head_sha
         ),
         "-H",
         "Accept: application/vnd.github.raw+json",
@@ -693,7 +857,58 @@ async fn verify_pr_on_github(
         smoke_line,
         "SMOKE.md holds exactly the requested line"
     );
-    Ok(VerifiedPr { number, head_sha })
+    Ok(verified)
+}
+
+/// The REAL-GitHub verification of one published EMPTY PR: the shared
+/// envelope, the head commit's tree EXACTLY the base commit's tree, and a
+/// zero-file diff — the empty change-set is visible on GitHub, never a
+/// silent no-op. Returns the verified PR and the base tree SHA (`main` must
+/// keep it after the merge).
+async fn verify_empty_pr_on_github(
+    branch: &str,
+    pr_ref: &str,
+    pr_url: &str,
+    publish_seid: Uuid,
+    base_sha: &str,
+) -> TestResult<(VerifiedPr, String)> {
+    let verified = verify_pr_envelope(branch, pr_ref, pr_url, publish_seid, base_sha).await?;
+
+    // the head tree IS the base tree: the commit changed nothing
+    let head_commit = gh_api(&format!(
+        "repos/{}/git/commits/{head_sha}",
+        integrated::LIVE_REPOSITORY,
+        head_sha = verified.head_sha
+    ))
+    .await?;
+    let head_tree = head_commit["tree"]["sha"]
+        .as_str()
+        .expect("the head tree")
+        .to_string();
+    let base_commit = gh_api(&format!(
+        "repos/{}/git/commits/{base_sha}",
+        integrated::LIVE_REPOSITORY
+    ))
+    .await?;
+    let base_tree = base_commit["tree"]["sha"]
+        .as_str()
+        .expect("the base tree")
+        .to_string();
+    assert_eq!(head_tree, base_tree, "the head tree equals the base tree");
+
+    // the diff is EMPTY: zero files — no SMOKE.md, nothing
+    let files = gh_api(&format!(
+        "repos/{}/pulls/{number}/files",
+        integrated::LIVE_REPOSITORY,
+        number = verified.number
+    ))
+    .await?;
+    assert_eq!(
+        files.as_array().expect("the PR files").len(),
+        0,
+        "an empty change-set publishes a zero-file diff: {files:?}"
+    );
+    Ok((verified, base_tree))
 }
 
 /// Merges exactly this PR — `sha` is GitHub's optimistic-concurrency
@@ -715,7 +930,7 @@ async fn merge_pr(number: u64, head_sha: &str) -> TestResult<String> {
 }
 
 // ---------------------------------------------------------------------------
-// The audit read and the service-log hygiene, through the gateway and the
+// The audit reads and the service-log hygiene, through the gateway and the
 // engine respectively.
 // ---------------------------------------------------------------------------
 
@@ -745,6 +960,56 @@ async fn audit_allows(
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+/// Polls iam's audit trail THROUGH THE GATEWAY until the DENY entries of
+/// one principal cover every expected action.
+async fn audit_denies_cover(
+    admin: &Admin,
+    principal_id: Uuid,
+    expected: &[&str],
+) -> TestResult<Vec<Value>> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let (status, body) = admin
+            .get(&format!("/v0/audit?kind=deny&principal_id={principal_id}"))
+            .await?;
+        if status.is_success() {
+            let entries = body["entries"].as_array().cloned().unwrap_or_default();
+            let covered = expected.iter().all(|action| {
+                entries
+                    .iter()
+                    .any(|entry| entry["action"].as_str() == Some(*action))
+            });
+            if covered {
+                return Ok(entries);
+            }
+        }
+        if attempt > 75 {
+            return Err(format!("the denials of {principal_id} never covered {expected:?}").into());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The audit and secret hygiene shared by every publishing scenario: the
+/// loop's allows are readable in iam's trail, and no secret leaked into any
+/// reachable corpus.
+async fn assert_loop_audit(admin: &Admin) -> TestResult<()> {
+    let decides = audit_allows(
+        admin,
+        "workitems.items.decide",
+        Some(admin.principal_id().await),
+    )
+    .await?;
+    assert!(!decides.is_empty(), "the admin's decide allow is audited");
+    let invokes = audit_allows(admin, "workflows.action.invoke", None).await?;
+    assert!(
+        !invokes.is_empty(),
+        "the workflow action invokes are audited"
+    );
+    Ok(())
 }
 
 /// Collects one container's logs (stdout + stderr) as text.
@@ -993,37 +1258,38 @@ impl Drop for CleanupGuard {
 }
 
 // ---------------------------------------------------------------------------
-// The live happy path (ADR-0032 §8, R3): ONE Story → PR run against the
-// real Compose stack through its gateway, verified on the real GitHub,
-// merged by hand, attested done, with zero residual environment.
+// The shared scenario steps — the wiring, the story fixture and the
+// verification every live scenario drives. Factored from the happy path;
+// not a scenario framework.
 // ---------------------------------------------------------------------------
 
-/// The happy path, end to end: admin exchange via the gateway → delegation
-/// → project + allowlisted repository registration → Epic/Story → assign →
-/// the real Kimi proposal → approve → the isolated implementation run
-/// (inspected live: no socket, no privilege, no credential) → exactly one
-/// PR on the allowlisted repository → the full verification (PR, diff,
-/// base, parent, artifacts, activity, audit — the reads via the gateway) →
-/// the manual merge of ONLY that PR (the verified SHA is the precondition)
-/// → Story done → zero residual environment.
-#[tokio::test(flavor = "multi_thread")]
-#[ignore = "live smoke against the real Compose stack, the real GitHub App and the real Kimi model — boot the stack (stack/up.sh), restore the secrets, then run explicitly (see stack/README.md, \"The live stack smoke\")"]
-async fn live_stack_story_to_pull_request() -> TestResult {
-    // the environment, the hard guard and the preflight — before ANY effect
-    let gateway = gateway_base();
-    integrated::require_live_repository(integrated::LIVE_REPOSITORY)?;
-    let secrets = load_secrets()?;
-    let base_sha = preflight(&gateway).await?;
-    let docker = support::docker().await?;
-    let guard = CleanupGuard::new(&gateway, &docker);
+/// A live story fixture: the story and the delegated agent.
+struct LiveStory {
+    /// The story id.
+    story_id: String,
+    /// The delegated agent's id.
+    agent_id: Uuid,
+    /// The delegation id.
+    delegation_id: Uuid,
+}
 
-    // the admin human, authenticated through the gateway
-    let admin = Admin::login(&gateway, &secrets.admin_username, &secrets.admin_password).await?;
+/// The story description asking for exactly one marker line in SMOKE.md.
+fn description_with_line(smoke_line: &str) -> String {
+    format!(
+        "Create the file SMOKE.md at the workspace root (or update it, if it already exists) so that it contains exactly this one line:\n\n{smoke_line}\n\nDo not create, modify or delete any other file."
+    )
+}
 
-    // the delegation: the human's assign-to-agent journey rides the gateway
-    // (iam's strict-subset rule and Cedar contract decide, the gateway only
-    // forwards)
-    let marker = Uuid::now_v7().simple().to_string();
+/// The wiring every scenario shares: the delegation (the human's
+/// assign-to-agent journey rides the gateway), the project, the allowlisted
+/// repository registration, the epic and the story.
+async fn live_story(
+    admin: &Admin,
+    marker: &str,
+    title: &str,
+    description: &str,
+    acceptance: &str,
+) -> TestResult<LiveStory> {
     let (status, delegation) = admin
         .post(
             "/v0/delegations",
@@ -1046,10 +1312,7 @@ async fn live_stack_story_to_pull_request() -> TestResult {
         .expect("a delegation id")
         .parse()?;
 
-    // the project, the allowlisted repository registration, the epic, the
-    // story (the run-unique marker keeps the diff non-empty even after a
-    // previous merged smoke)
-    let api = Api::new(&gateway, &admin.token().await);
+    let api = Api::new(&admin.base, &admin.token().await);
     let (status, project) = api
         .post("/v0/projects", &json!({ "name": "Factory smoke" }))
         .await?;
@@ -1068,35 +1331,41 @@ async fn live_stack_story_to_pull_request() -> TestResult {
     }
     let epic = integrated::create_epic(&api, &project_id, "Factory smoke").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let smoke_line = format!("AiOverload factory smoke: {marker}");
     let story = integrated::create_story(
         &api,
         &project_id,
         &epic_id,
-        "Factory smoke: write SMOKE.md",
-        &format!(
-            "Create the file SMOKE.md at the workspace root (or update it, if it already exists) so that it contains exactly this one line:\n\n{smoke_line}\n\nDo not create, modify or delete any other file."
-        ),
-        SMOKE_ACCEPTANCE,
+        title,
+        description,
+        acceptance,
         integrated::LIVE_CATALOG_KEY,
     )
     .await?;
     let story_id = story["id"].as_str().expect("an id").to_string();
-    guard.story(&story_id);
+    Ok(LiveStory {
+        story_id,
+        agent_id,
+        delegation_id,
+    })
+}
 
-    // assign → the real model's analysis lands a proposal
+/// Assigns the story to the agent and waits for the real model's analysis:
+/// exactly one proposal with a non-empty body (its text is free-form —
+/// only its presence is asserted, never scripted content). Returns the
+/// refinement run id.
+async fn assign_and_propose(admin: &Admin, story: &LiveStory) -> TestResult<Uuid> {
     let (status, body) = admin
         .post(
-            &format!("/v0/items/{story_id}/assign"),
-            &json!({ "assignee_id": agent_id, "delegation_id": delegation_id }),
+            &format!("/v0/items/{}/assign", story.story_id),
+            &json!({ "assignee_id": story.agent_id, "delegation_id": story.delegation_id }),
         )
         .await?;
     if !status.is_success() {
         return Err(format!("the assignment failed: {status} {body}").into());
     }
     let in_review = wait_item(
-        &admin,
-        &story_id,
+        admin,
+        &story.story_id,
         "in_review",
         &["ready", "cancelled"],
         Duration::from_secs(15 * 60),
@@ -1110,14 +1379,15 @@ async fn live_stack_story_to_pull_request() -> TestResult {
             .is_some_and(|body| !body.trim().is_empty()),
         "a non-empty proposal body"
     );
-    let refinement_run_id: Uuid = proposals[0]["run_id"]
+    Ok(proposals[0]["run_id"]
         .as_str()
         .expect("the refinement run id")
-        .parse()?;
-    guard.run(refinement_run_id);
+        .parse()?)
+}
 
-    // approve → the implementation starts (snapshot → the real model edits
-    // the seeded workspace → the connector publishes)
+/// Approves the story over the gateway and returns the implementation
+/// execution id the decide started.
+async fn approve_implementation(admin: &Admin, story_id: &str) -> TestResult<Uuid> {
     let (status, body) = admin
         .post(
             &format!("/v0/items/{story_id}/decide"),
@@ -1126,76 +1396,89 @@ async fn live_stack_story_to_pull_request() -> TestResult {
         .await?;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
     assert_eq!(body["status"], "implementing");
-    let execution_id: Uuid = body["implementation_execution_id"]
+    Ok(body["implementation_execution_id"]
         .as_str()
         .expect("the execution id")
-        .parse()?;
+        .parse()?)
+}
+
+/// Waits for `pr_review` and asserts the attempt shape: the provider
+/// reference, exactly `expected_attempts` attempt rows, and the LAST
+/// attempt carrying the pinned base, this execution's deterministic branch
+/// and its run id. Returns the detail.
+async fn wait_pr_review(
+    admin: &Admin,
+    story_id: &str,
+    execution_id: Uuid,
+    base_sha: &str,
+    expected_attempts: usize,
+) -> TestResult<Value> {
     let run_id = integrated::implement_run_id(execution_id);
-    let publish_seid = integrated::publish_seid(execution_id);
-    let branch = format!("aioverload/change-{publish_seid}");
-    guard.run(run_id);
-
-    // the run is live: its environment exists — inspect it while the model
-    // turn is still open (no socket, no privilege, no credential, an
-    // internal network)
-    let (env_id, _) = wait_run_env(&admin, run_id, Duration::from_secs(10 * 60)).await?;
-    let env = EnvNames::of(run_id, env_id);
-    guard.env(env.clone());
-    inspect_agent_env(&docker, &env, &secrets).await?;
-
-    // the publish lands the story at pr_review
+    let branch = format!(
+        "aioverload/change-{}",
+        integrated::publish_seid(execution_id)
+    );
     let pr_review = wait_item(
-        &admin,
-        &story_id,
+        admin,
+        story_id,
         "pr_review",
         &["in_review", "cancelled"],
         Duration::from_secs(60 * 60),
     )
     .await?;
-    assert_eq!(
-        integrated::activity_kinds(&pr_review),
-        vec![
-            "created",
-            "assigned",
-            "proposal_recorded",
-            "decided",
-            "implementation_recorded"
-        ],
-        "the activity at pr_review"
-    );
     assert_eq!(pr_review["item"]["current_pr"]["provider"], "github");
     let attempts = pr_review["attempts"].as_array().expect("attempts");
-    assert_eq!(attempts.len(), 1, "the attempt rows");
+    assert_eq!(attempts.len(), expected_attempts, "the attempt rows");
+    let attempt = &attempts[expected_attempts - 1];
     assert_eq!(
-        attempts[0]["base_sha"], base_sha,
-        "the snapshot pinned the preflight main"
+        attempt["base_sha"], base_sha,
+        "the snapshot pinned the base"
     );
-    assert_eq!(attempts[0]["branch"], branch, "the deterministic branch");
-    assert_eq!(attempts[0]["run_id"], run_id.to_string());
-    let pr_ref = pr_review["item"]["current_pr"]["ref"]
-        .as_str()
-        .expect("the PR ref")
-        .to_string();
-    let pr_url = pr_review["item"]["current_pr"]["url"]
-        .as_str()
-        .expect("the PR url")
-        .to_string();
+    assert_eq!(attempt["branch"], branch, "the deterministic branch");
+    assert_eq!(attempt["run_id"], run_id.to_string());
+    Ok(pr_review)
+}
 
-    // the REAL-GitHub verification: exactly one PR, the branch, the base,
-    // the parent, the effect marker, the exact one-line diff
-    let verified = verify_pr_on_github(
-        &branch,
-        &pr_ref,
-        &pr_url,
-        publish_seid,
-        &base_sha,
-        &smoke_line,
-    )
-    .await?;
+/// The item's PR coordinates (the ref and the url).
+fn pr_coordinates(detail: &Value) -> TestResult<(String, String)> {
+    Ok((
+        detail["item"]["current_pr"]["ref"]
+            .as_str()
+            .expect("the PR ref")
+            .to_string(),
+        detail["item"]["current_pr"]["url"]
+            .as_str()
+            .expect("the PR url")
+            .to_string(),
+    ))
+}
 
-    // the run record and its artifacts through the gateway: the run
-    // succeeded, the change-set artifact reads (a small Range read, then
-    // the full bytes — exactly the requested file)
+/// The human attestation: approve at `pr_review` → `done`.
+async fn attest_done(admin: &Admin, story_id: &str, comment: String) -> TestResult<()> {
+    let (status, body) = admin
+        .post(
+            &format!("/v0/items/{story_id}/decide"),
+            &json!({ "approved": true, "comment": comment }),
+        )
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(
+        body["status"], "done",
+        "the human attestation closes the story"
+    );
+    Ok(())
+}
+
+/// The run record and its change-set artifact through the gateway: the run
+/// succeeded, the change-set reads (a small Range read, then the full
+/// bytes) and carries EXACTLY the expected changed paths and no deletion.
+/// Returns the change-set artifact id and the full bytes (the hygiene scan
+/// reads them).
+async fn assert_run_change_set(
+    admin: &Admin,
+    run_id: Uuid,
+    expected_paths: &[&str],
+) -> TestResult<(String, Vec<u8>)> {
     let (status, record) = admin.get(&format!("/v0/agents/{run_id}")).await?;
     assert_eq!(status, reqwest::StatusCode::OK, "{record}");
     assert_eq!(record["status"], "succeeded", "the implement run: {record}");
@@ -1205,8 +1488,11 @@ async fn live_stack_story_to_pull_request() -> TestResult {
         .iter()
         .find(|artifact| artifact["kind"] == "change-set")
         .expect("the change-set artifact");
-    let change_set_id = change_set_artifact["id"].as_str().expect("an artifact id");
-    let (status, head) = read_artifact(&admin, run_id, change_set_id, Some("bytes=0-15")).await?;
+    let change_set_id = change_set_artifact["id"]
+        .as_str()
+        .expect("an artifact id")
+        .to_string();
+    let (status, head) = read_artifact(admin, run_id, &change_set_id, Some("bytes=0-15")).await?;
     assert_eq!(
         status,
         reqwest::StatusCode::PARTIAL_CONTENT,
@@ -1217,25 +1503,33 @@ async fn live_stack_story_to_pull_request() -> TestResult {
         "the Range read is bounded: {} bytes",
         head.len()
     );
-    let (status, change_set_bytes) = read_artifact(&admin, run_id, change_set_id, None).await?;
+    let (status, change_set_bytes) = read_artifact(admin, run_id, &change_set_id, None).await?;
     assert_eq!(status, reqwest::StatusCode::OK, "the full artifact read");
     let change_set: aioverload_events::action::ChangeSet =
         serde_json::from_slice(&change_set_bytes)?;
+    let mut paths: Vec<&str> = change_set
+        .files
+        .iter()
+        .map(|file| file.path.as_str())
+        .collect();
+    paths.sort_unstable();
+    let mut expected = expected_paths.to_vec();
+    expected.sort_unstable();
     assert_eq!(
-        change_set.files.len(),
-        1,
-        "the change-set carries exactly one file: {change_set:?}"
+        paths, expected,
+        "the change-set carries exactly the expected files"
     );
-    assert_eq!(change_set.files[0].path, "SMOKE.md");
     assert!(
         change_set.deletions.is_empty(),
         "no deletion: {change_set:?}"
     );
+    Ok((change_set_id, change_set_bytes))
+}
 
-    // a few events of the run's output stream through the gateway (the run
-    // is terminal: the durable replay ends by itself — no indefinite wait).
-    // The route frames one JSON run event per blank-line-separated chunk.
-    let output = read_output_head(&admin, run_id, 64 * 1024).await?;
+/// A few events of the run's output stream through the gateway (the run is
+/// terminal: the durable replay ends by itself — no indefinite wait).
+async fn assert_output_stream(admin: &Admin, run_id: Uuid) -> TestResult<()> {
+    let output = read_output_head(admin, run_id, 64 * 1024).await?;
     let output_text = String::from_utf8_lossy(&output);
     let frames: Vec<&str> = output_text
         .split("\n\n")
@@ -1251,84 +1545,724 @@ async fn live_stack_story_to_pull_request() -> TestResult {
         first["seq"].as_i64().is_some(),
         "a sequenced run event: {first}"
     );
+    Ok(())
+}
 
-    // the audit trail through the gateway: the human's decides and the
-    // workflow's action invokes are persisted as allows
-    let decides = audit_allows(
-        &admin,
-        "workitems.items.decide",
-        Some(admin.principal_id().await),
+/// Zero residual environment: every named run's exact engine names are
+/// gone (the launcher's finalize destroyed them), and no container carries
+/// any of the run ids.
+async fn assert_envs_gone_for_runs(
+    admin: &Admin,
+    docker: &bollard::Docker,
+    run_ids: &[Uuid],
+) -> TestResult<()> {
+    let mut envs = Vec::new();
+    for run_id in run_ids {
+        let (status, record) = admin.get(&format!("/v0/agents/{run_id}")).await?;
+        assert_eq!(status, reqwest::StatusCode::OK, "{record}");
+        if let Some(env_id) = record["env_id"].as_str().and_then(|id| id.parse().ok()) {
+            envs.push(EnvNames::of(*run_id, env_id));
+        }
+    }
+    integrated::assert_envs_gone(docker, &envs).await;
+    for run_id in run_ids {
+        let leftover = docker
+            .list_containers(Some(
+                bollard::query_parameters::ListContainersOptionsBuilder::default()
+                    .all(true)
+                    .filters(&std::collections::HashMap::from([(
+                        "name".to_string(),
+                        vec![run_id.to_string()],
+                    )]))
+                    .build(),
+            ))
+            .await?;
+        assert!(
+            leftover.is_empty(),
+            "no container carries the run id {run_id} after the finalize: {leftover:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The shared opening of every scenario: the lock, the guard, the secrets,
+/// the preflight, the engine client, the cleanup guard and the admin.
+struct LiveCtx {
+    /// The gateway base URL.
+    gateway: String,
+    /// The pinned base SHA (main's head at the preflight).
+    base_sha: String,
+    /// The secrets and the scan set.
+    secrets: StackSecrets,
+    /// The Docker client.
+    docker: bollard::Docker,
+    /// The admin client.
+    admin: Admin,
+    /// The backup cleanup guard.
+    guard: CleanupGuard,
+}
+
+impl LiveCtx {
+    /// Boots the shared context — before ANY effect.
+    async fn open() -> TestResult<LiveCtx> {
+        let gateway = gateway_base();
+        integrated::require_live_repository(integrated::LIVE_REPOSITORY)?;
+        let secrets = load_secrets()?;
+        let base_sha = preflight(&gateway).await?;
+        let docker = support::docker().await?;
+        let guard = CleanupGuard::new(&gateway, &docker);
+        let admin =
+            Admin::login(&gateway, &secrets.admin_username, &secrets.admin_password).await?;
+        Ok(LiveCtx {
+            gateway,
+            base_sha,
+            secrets,
+            docker,
+            admin,
+            guard,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 1 — the happy path plus the unauthorized denial.
+// ---------------------------------------------------------------------------
+
+/// The happy path, end to end: admin exchange via the gateway → delegation
+/// → project + allowlisted repository registration → Epic/Story → assign →
+/// the real Kimi proposal → approve → the isolated implementation run
+/// (inspected live) → exactly one PR on the allowlisted repository → the
+/// full verification → the manual merge of ONLY that PR → Story done. Then
+/// the unauthorized denial, with NO new model run: an outsider human
+/// (created by the admin through the gateway) is refused on the Story's
+/// item, execution, run, artifact and output — no effect, audited denials —
+/// while the admin/initiator keeps access. Zero residual environment.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live smoke against the real Compose stack, the real GitHub App and the real Kimi model — boot the stack (stack/up.sh), restore the secrets, then run explicitly (see stack/README.md, \"The live stack smoke\")"]
+async fn live_stack_story_to_pull_request() -> TestResult {
+    let _serial = LIVE_LOCK.lock().await;
+    let ctx = LiveCtx::open().await?;
+    let admin = &ctx.admin;
+
+    // the story: a deterministic, tiny, non-empty change (the run-unique
+    // line keeps the diff non-empty even after a previous merged smoke)
+    let marker = Uuid::now_v7().simple().to_string();
+    let smoke_line = format!("AiOverload factory smoke: {marker}");
+    let story = live_story(
+        admin,
+        &marker,
+        "Factory smoke: write SMOKE.md",
+        &description_with_line(&smoke_line),
+        SMOKE_ACCEPTANCE,
     )
     .await?;
-    assert!(!decides.is_empty(), "the admin's decide allow is audited");
-    let invokes = audit_allows(&admin, "workflows.action.invoke", None).await?;
-    assert!(
-        !invokes.is_empty(),
-        "the workflow action invokes are audited"
+    ctx.guard.story(&story.story_id);
+
+    // assign → the real model's analysis lands a proposal
+    let refinement_run_id = assign_and_propose(admin, &story).await?;
+    ctx.guard.run(refinement_run_id);
+
+    // approve → the implementation starts (snapshot → the real model edits
+    // the seeded workspace → the connector publishes)
+    let execution_id = approve_implementation(admin, &story.story_id).await?;
+    let run_id = integrated::implement_run_id(execution_id);
+    let publish_seid = integrated::publish_seid(execution_id);
+    let branch = format!("aioverload/change-{publish_seid}");
+    ctx.guard.run(run_id);
+
+    // the run is live: its environment exists — inspect it while the model
+    // turn is still open (no socket, no privilege, no credential, an
+    // internal network)
+    let (env_id, _) = wait_run_env(admin, run_id, Duration::from_secs(10 * 60)).await?;
+    let env = EnvNames::of(run_id, env_id);
+    ctx.guard.env(env.clone());
+    inspect_agent_env(&ctx.docker, &env, &ctx.secrets).await?;
+
+    // the publish lands the story at pr_review
+    let pr_review = wait_pr_review(admin, &story.story_id, execution_id, &ctx.base_sha, 1).await?;
+    assert_eq!(
+        integrated::activity_kinds(&pr_review),
+        vec![
+            "created",
+            "assigned",
+            "proposal_recorded",
+            "decided",
+            "implementation_recorded"
+        ],
+        "the activity at pr_review"
     );
+    let (pr_ref, pr_url) = pr_coordinates(&pr_review)?;
+
+    // the REAL-GitHub verification: exactly one PR, the branch, the base,
+    // the parent, the effect marker, the exact one-line diff
+    let verified = verify_pr_on_github(
+        &branch,
+        &pr_ref,
+        &pr_url,
+        publish_seid,
+        &ctx.base_sha,
+        &smoke_line,
+    )
+    .await?;
+
+    // the run record, the change-set artifact and the output stream,
+    // through the gateway
+    let (change_set_id, change_set_bytes) =
+        assert_run_change_set(admin, run_id, &["SMOKE.md"]).await?;
+    assert_output_stream(admin, run_id).await?;
+    assert_loop_audit(admin).await?;
 
     // merge ONLY this PR — the verified head SHA is the merge precondition
     // — then the human attestation closes the story
     let merge_sha = merge_pr(verified.number, &verified.head_sha).await?;
-    let (status, body) = admin
+    attest_done(
+        admin,
+        &story.story_id,
+        format!("merged on GitHub: {pr_url}"),
+    )
+    .await?;
+
+    // the unauthorized denial, with NO new model run: an outsider human,
+    // created by the admin through the gateway, is refused on every face of
+    // this Story — no effect, audited denials
+    let outsider_name = format!("outsider-{marker}");
+    let outsider_password = format!("outsider-{}-password", Uuid::now_v7().simple());
+    let (status, created) = admin
         .post(
-            &format!("/v0/items/{story_id}/decide"),
-            &json!({ "approved": true, "comment": format!("merged on GitHub: {pr_url}") }),
+            "/v0/principals",
+            &json!({ "kind": "human", "name": outsider_name, "password": outsider_password }),
         )
         .await?;
-    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
-    assert_eq!(
-        body["status"], "done",
-        "the human attestation closes the story"
-    );
-
-    // zero residual environment: both runs' exact engine names are gone
-    // (the launcher's finalize destroyed them), and no container carries
-    // this run's id
-    let mut envs = vec![env.clone()];
-    let (status, refinement_record) = admin
-        .get(&format!("/v0/agents/{refinement_run_id}"))
-        .await?;
-    assert_eq!(status, reqwest::StatusCode::OK, "{refinement_record}");
-    if let Some(refinement_env_id) = refinement_record["env_id"]
-        .as_str()
-        .and_then(|id| id.parse().ok())
-    {
-        envs.push(EnvNames::of(refinement_run_id, refinement_env_id));
+    if !status.is_success() {
+        return Err(format!("the outsider creation failed: {status} {created}").into());
     }
-    integrated::assert_envs_gone(&docker, &envs).await;
-    let leftover = docker
-        .list_containers(Some(
-            bollard::query_parameters::ListContainersOptionsBuilder::default()
-                .all(true)
-                .filters(&std::collections::HashMap::from([(
-                    "name".to_string(),
-                    vec![run_id.to_string()],
-                )]))
-                .build(),
-        ))
-        .await?;
-    assert!(
-        leftover.is_empty(),
-        "no container carries the run id after the finalize: {leftover:?}"
+    let outsider_id: Uuid = created["id"].as_str().expect("an id").parse()?;
+    let (outsider_token, _) = exchange(&ctx.gateway, &outsider_name, &outsider_password).await?;
+    let outsider = Api::new(&ctx.gateway, &outsider_token);
+    for (face, path) in [
+        ("item", format!("/v0/items/{}", story.story_id)),
+        ("execution", format!("/v0/executions/{execution_id}")),
+        ("run", format!("/v0/agents/{run_id}")),
+        (
+            "artifact",
+            format!("/v0/agents/{run_id}/artifacts/{change_set_id}"),
+        ),
+        ("output", format!("/v0/agents/{run_id}/output")),
+    ] {
+        let (status, _) = outsider.get(&path).await?;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::FORBIDDEN,
+            "the outsider's {face} read is denied"
+        );
+    }
+    // no effect: the story stands done, its activity unchanged
+    let (status, detail) = admin.get(&format!("/v0/items/{}", story.story_id)).await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{detail}");
+    assert_eq!(
+        detail["item"]["status"], "done",
+        "the outsider changed nothing"
+    );
+    assert_eq!(
+        integrated::activity_kinds(&detail),
+        vec![
+            "created",
+            "assigned",
+            "proposal_recorded",
+            "decided",
+            "implementation_recorded",
+            "decided"
+        ],
+        "the activity after the outsider's denials"
+    );
+    // the denials are audited, one per face
+    let denies = audit_denies_cover(
+        admin,
+        outsider_id,
+        &[
+            "workitems.items.get",
+            "workflows.executions.get",
+            "launcher.agents.read",
+            "launcher.agents.output",
+        ],
+    )
+    .await?;
+    assert!(!denies.is_empty(), "the outsider's denials are audited");
+    // the admin/initiator keeps access (the members arm of the initiator
+    // visibility, and the org-admin role)
+    let (status, _) = admin.get(&format!("/v0/executions/{execution_id}")).await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "the initiator reads the execution"
+    );
+    let (status, _) = admin.get(&format!("/v0/agents/{run_id}")).await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "the initiator reads the run"
     );
 
-    // the run's secret hygiene: no known credential in the service logs or
-    // the downloaded artifact bytes (kinds only, never values)
-    assert_service_logs_clean(&docker, &secrets, &change_set_bytes).await?;
+    // zero residual environment, then the run's secret hygiene
+    assert_envs_gone_for_runs(admin, &ctx.docker, &[refinement_run_id, run_id]).await?;
+    assert_service_logs_clean(&ctx.docker, &ctx.secrets, &change_set_bytes).await?;
 
     // the evidence — non-secret only (the merged PR stays on the
     // repository as the run's artifact; nothing on GitHub is deleted)
-    eprintln!("=== live stack smoke evidence ===");
-    eprintln!("story: {story_id}");
+    eprintln!("=== live stack smoke evidence (happy path + denial) ===");
+    eprintln!("story: {}", story.story_id);
     eprintln!("execution: {execution_id}");
     eprintln!("refinement run: {refinement_run_id}");
     eprintln!("implement run: {run_id}");
     eprintln!("branch: {branch}");
-    eprintln!("base sha: {base_sha}");
+    eprintln!("base sha: {}", ctx.base_sha);
+    eprintln!("pull request: #{} {pr_url}", verified.number);
+    eprintln!("merge commit: {merge_sha}");
+    eprintln!("outsider (denied, audited): {outsider_id}");
+
+    ctx.guard.disarm();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 2 — the review-feedback second attempt.
+// ---------------------------------------------------------------------------
+
+/// A story driven to `pr_review`, an empty/whitespace reject refused (the
+/// house 422) without starting anything, then a reject WITH a concrete
+/// comment requesting new content — a SECOND implementation starts (seq 2,
+/// a new execution, a new deterministic branch), exactly one NEW PR
+/// appears, the first PR stays open and byte-untouched, the second PR
+/// passes the full verification, ONLY the second is merged, and the human
+/// attestation closes the story. The first PR stays open on the repository
+/// as the run's evidence.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live smoke against the real Compose stack, the real GitHub App and the real Kimi model — boot the stack (stack/up.sh), restore the secrets, then run explicitly (see stack/README.md, \"The live stack smoke\")"]
+async fn live_stack_review_feedback_second_attempt() -> TestResult {
+    let _serial = LIVE_LOCK.lock().await;
+    let ctx = LiveCtx::open().await?;
+    let admin = &ctx.admin;
+
+    // the first attempt's story; the feedback will request the second,
+    // run-unique line
+    let first_line = format!(
+        "AiOverload factory smoke: {} (first attempt)",
+        Uuid::now_v7().simple()
+    );
+    let second_line = format!(
+        "AiOverload factory smoke: {} (second attempt)",
+        Uuid::now_v7().simple()
+    );
+    let marker = Uuid::now_v7().simple().to_string();
+    let story = live_story(
+        admin,
+        &marker,
+        "Factory smoke: revise SMOKE.md",
+        &description_with_line(&first_line),
+        SMOKE_ACCEPTANCE,
+    )
+    .await?;
+    ctx.guard.story(&story.story_id);
+    let refinement_run_id = assign_and_propose(admin, &story).await?;
+    ctx.guard.run(refinement_run_id);
+
+    // the first implementation lands its PR, fully verified — and LEFT OPEN
+    let first_execution = approve_implementation(admin, &story.story_id).await?;
+    let first_run_id = integrated::implement_run_id(first_execution);
+    let first_seid = integrated::publish_seid(first_execution);
+    let first_branch = format!("aioverload/change-{first_seid}");
+    ctx.guard.run(first_run_id);
+    let (env_id, _) = wait_run_env(admin, first_run_id, Duration::from_secs(10 * 60)).await?;
+    let env = EnvNames::of(first_run_id, env_id);
+    ctx.guard.env(env.clone());
+    inspect_agent_env(&ctx.docker, &env, &ctx.secrets).await?;
+    let first_review =
+        wait_pr_review(admin, &story.story_id, first_execution, &ctx.base_sha, 1).await?;
+    let (first_ref, first_url) = pr_coordinates(&first_review)?;
+    let first = verify_pr_on_github(
+        &first_branch,
+        &first_ref,
+        &first_url,
+        first_seid,
+        &ctx.base_sha,
+        &first_line,
+    )
+    .await?;
+
+    // an empty or whitespace-only reject is the house 422 (HTTP 400) and
+    // starts nothing
+    for comment in ["", "   "] {
+        let (status, body) = admin
+            .post(
+                &format!("/v0/items/{}/decide", story.story_id),
+                &json!({ "approved": false, "comment": comment }),
+            )
+            .await?;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::BAD_REQUEST,
+            "an empty/whitespace reject is a 422: {body}"
+        );
+    }
+    let (_, detail) = admin.get(&format!("/v0/items/{}", story.story_id)).await?;
+    assert_eq!(detail["item"]["status"], "pr_review", "nothing committed");
+    assert_eq!(detail["item"]["implementation_seq"], 1, "no new execution");
+    assert_eq!(
+        detail["attempts"].as_array().expect("attempts").len(),
+        1,
+        "no new attempt"
+    );
+
+    // reject with the concrete feedback → a SECOND attempt starts
+    let feedback = format!(
+        "The SMOKE.md content is wrong. Update SMOKE.md to contain exactly this one line instead:\n\n{second_line}\n\nDo not create, modify or delete any other file."
+    );
+    let (status, body) = admin
+        .post(
+            &format!("/v0/items/{}/decide", story.story_id),
+            &json!({ "approved": false, "comment": feedback }),
+        )
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "implementing");
+    assert_eq!(body["implementation_seq"], 2, "a new seq");
+    let second_execution: Uuid = body["implementation_execution_id"]
+        .as_str()
+        .expect("the execution id")
+        .parse()?;
+    assert_ne!(first_execution, second_execution, "a new execution id");
+    let second_run_id = integrated::implement_run_id(second_execution);
+    let second_seid = integrated::publish_seid(second_execution);
+    let second_branch = format!("aioverload/change-{second_seid}");
+    ctx.guard.run(second_run_id);
+    let (env_id, _) = wait_run_env(admin, second_run_id, Duration::from_secs(10 * 60)).await?;
+    ctx.guard.env(EnvNames::of(second_run_id, env_id));
+
+    // the second implementation lands a SECOND PR on the NEW branch
+    let second_review =
+        wait_pr_review(admin, &story.story_id, second_execution, &ctx.base_sha, 2).await?;
+    assert_eq!(
+        second_review["item"]["implementation_seq"], 2,
+        "the detail carries the new seq"
+    );
+    let attempts = second_review["attempts"].as_array().expect("attempts");
+    assert_eq!(
+        attempts[1]["input"]["review_feedback"], feedback,
+        "the comment is the new attempt's feedback"
+    );
+    assert_eq!(
+        attempts[0]["branch"], first_branch,
+        "the first attempt's row is untouched"
+    );
+    assert_ne!(first_branch, second_branch, "a new deterministic branch");
+    let (second_ref, second_url) = pr_coordinates(&second_review)?;
+
+    // the FIRST PR is untouched: still open, same head, same body
+    let first_now = gh_api(&format!(
+        "repos/{}/pulls/{}",
+        integrated::LIVE_REPOSITORY,
+        first.number
+    ))
+    .await?;
+    assert_eq!(first_now["state"], "open", "the first PR stays open");
+    assert_eq!(
+        first_now["head"]["sha"], first.head_sha,
+        "the first PR's head is unchanged"
+    );
+    assert_eq!(
+        first_now["body"].as_str().unwrap_or_default(),
+        first.body,
+        "the first PR's body is unchanged"
+    );
+
+    // the SECOND PR passes the full verification (exactly one open PR on
+    // the new branch, base, parent, marker, exact diff)
+    assert_ne!(first.number.to_string(), second_ref, "a NEW PR");
+    let second = verify_pr_on_github(
+        &second_branch,
+        &second_ref,
+        &second_url,
+        second_seid,
+        &ctx.base_sha,
+        &second_line,
+    )
+    .await?;
+
+    // merge ONLY the second PR; the first stays open as the evidence
+    let merge_sha = merge_pr(second.number, &second.head_sha).await?;
+    attest_done(
+        admin,
+        &story.story_id,
+        format!("merged on GitHub: {second_url}"),
+    )
+    .await?;
+
+    // the loop hygiene and zero residual environment (three runs)
+    assert_loop_audit(admin).await?;
+    let (_, change_set_bytes) = assert_run_change_set(admin, second_run_id, &["SMOKE.md"]).await?;
+    assert_envs_gone_for_runs(
+        admin,
+        &ctx.docker,
+        &[refinement_run_id, first_run_id, second_run_id],
+    )
+    .await?;
+    assert_service_logs_clean(&ctx.docker, &ctx.secrets, &change_set_bytes).await?;
+
+    // the evidence — non-secret only (both PRs stay on the repository:
+    // the second merged, the first open and untouched)
+    eprintln!("=== live stack smoke evidence (review feedback) ===");
+    eprintln!("story: {}", story.story_id);
+    eprintln!("first execution: {first_execution}");
+    eprintln!(
+        "first pull request (left open): #{} {first_url}",
+        first.number
+    );
+    eprintln!("second execution: {second_execution}");
+    eprintln!("second implement run: {second_run_id}");
+    eprintln!("second branch: {second_branch}");
+    eprintln!("base sha: {}", ctx.base_sha);
+    eprintln!("merged pull request: #{} {second_url}", second.number);
+    eprintln!("merge commit: {merge_sha}");
+
+    ctx.guard.disarm();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 3 — the in-flight cancel.
+// ---------------------------------------------------------------------------
+
+/// A story approved into implementation is cancelled the moment its EXACT
+/// implement run records its environment — the run is provably live, its
+/// model turn still open — so the cancel chain is exercised for real: the
+/// story commits `cancelled`, the authoritative execution ends `cancelled`,
+/// the launcher run stops, the exact environment disappears, NO branch and
+/// NO PR ever appear for the deterministic publish branch, and the chain
+/// settles exactly once without ever resurrecting the story. A run that
+/// reached the publish first fails the stopped/no-branch/no-PR assertions —
+/// the scenario never silently accepts the orphan race.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live smoke against the real Compose stack, the real GitHub App and the real Kimi model — boot the stack (stack/up.sh), restore the secrets, then run explicitly (see stack/README.md, \"The live stack smoke\")"]
+async fn live_stack_cancel_mid_implementation() -> TestResult {
+    let _serial = LIVE_LOCK.lock().await;
+    let ctx = LiveCtx::open().await?;
+    let admin = &ctx.admin;
+
+    let marker = Uuid::now_v7().simple().to_string();
+    let smoke_line = format!("AiOverload factory smoke: {marker}");
+    let story = live_story(
+        admin,
+        &marker,
+        "Factory smoke: cancel me mid-run",
+        &description_with_line(&smoke_line),
+        SMOKE_ACCEPTANCE,
+    )
+    .await?;
+    ctx.guard.story(&story.story_id);
+    let refinement_run_id = assign_and_propose(admin, &story).await?;
+    ctx.guard.run(refinement_run_id);
+
+    // approve → the implementation starts
+    let execution_id = approve_implementation(admin, &story.story_id).await?;
+    let run_id = integrated::implement_run_id(execution_id);
+    let publish_seid = integrated::publish_seid(execution_id);
+    let branch = format!("aioverload/change-{publish_seid}");
+    ctx.guard.run(run_id);
+
+    // the EXACT implement run's environment is recorded — the run is live,
+    // its model turn still open
+    let (env_id, _) = wait_run_env(admin, run_id, Duration::from_secs(10 * 60)).await?;
+    let env = EnvNames::of(run_id, env_id);
+    ctx.guard.env(env.clone());
+
+    // cancel immediately: the story commits `cancelled`
+    let (status, body) = admin
+        .post(
+            &format!("/v0/items/{}/transition", story.story_id),
+            &json!({ "to": "cancelled" }),
+        )
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    assert_eq!(
+        body["status"], "cancelled",
+        "the story committed the cancel"
+    );
+
+    // the authoritative execution ends `cancelled`, the run stops, the
+    // exact environment disappears (each wait fails fast if the run
+    // finished first — the missed window is a failure, never the orphan
+    // race)
+    wait_execution_status(admin, execution_id, "cancelled").await?;
+    wait_run_stopped(admin, run_id).await?;
+    wait_envs_gone(&ctx.docker, std::slice::from_ref(&env)).await?;
+
+    // no publish ever ran: no change branch, no PR
+    let owner = integrated::LIVE_REPOSITORY
+        .split('/')
+        .next()
+        .expect("the owner");
+    let reference = gh_api_absent(&format!(
+        "repos/{}/git/ref/heads/{branch}",
+        integrated::LIVE_REPOSITORY
+    ))
+    .await?;
+    assert!(
+        reference.is_none(),
+        "no change branch for a cancelled implementation: {reference:?}"
+    );
+    let prs = gh_api(&format!(
+        "repos/{}/pulls?state=all&head={owner}:{branch}",
+        integrated::LIVE_REPOSITORY
+    ))
+    .await?;
+    assert_eq!(
+        prs.as_array().expect("the PR list").len(),
+        0,
+        "no PR for a cancelled implementation"
+    );
+
+    // the chain settles (`cancel_settled` in the activity); after two
+    // reconciler sweeps (the stack's interval is 15 s) the story must still
+    // be cancelled, with exactly one settle row and no failure row
+    wait_cancel_settled(admin, &story.story_id).await?;
+    tokio::time::sleep(Duration::from_secs(35)).await;
+    let (_, detail) = admin.get(&format!("/v0/items/{}", story.story_id)).await?;
+    assert_eq!(detail["item"]["status"], "cancelled", "never resurrected");
+    let activity = detail["activity"].as_array().expect("activity");
+    assert!(
+        !activity.iter().any(|row| row["kind"] == "cancel_failed"),
+        "the cancel chain answered Ok: {activity:?}"
+    );
+    assert_eq!(
+        activity
+            .iter()
+            .filter(|row| row["kind"] == "cancel_settled")
+            .count(),
+        1,
+        "the chain settled exactly once: {activity:?}"
+    );
+
+    // the cancel is audited; a cancelled run owes no change-set artifact,
+    // so the publishing scenarios' artifact assertion does not apply here
+    let transitions = audit_allows(
+        admin,
+        "workitems.items.transition",
+        Some(admin.principal_id().await),
+    )
+    .await?;
+    assert!(!transitions.is_empty(), "the cancel transition is audited");
+    assert_service_logs_clean(&ctx.docker, &ctx.secrets, b"").await?;
+
+    // the evidence — non-secret only (nothing was published; the cancelled
+    // story is the whole trace)
+    eprintln!("=== live stack smoke evidence (cancel) ===");
+    eprintln!("story: {}", story.story_id);
+    eprintln!("execution: {execution_id} (cancelled)");
+    eprintln!("implement run: {run_id} (stopped)");
+    eprintln!("branch never published: {branch}");
+
+    ctx.guard.disarm();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Scenario 4 — the empty change-set.
+// ---------------------------------------------------------------------------
+
+/// The story asks the model to change NOTHING and still write the manifest
+/// with empty lists — the run succeeds with an honest empty change-set, the
+/// publish opens a REAL PR whose commit tree equals the base tree (a
+/// visible zero-file diff, never a silent no-op), ONLY that PR is merged,
+/// `main`'s tree is unchanged by the merge, and the human attestation
+/// closes the story.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live smoke against the real Compose stack, the real GitHub App and the real Kimi model — boot the stack (stack/up.sh), restore the secrets, then run explicitly (see stack/README.md, \"The live stack smoke\")"]
+async fn live_stack_empty_change_set() -> TestResult {
+    let _serial = LIVE_LOCK.lock().await;
+    let ctx = LiveCtx::open().await?;
+    let admin = &ctx.admin;
+
+    let marker = Uuid::now_v7().simple().to_string();
+    let story = live_story(
+        admin,
+        &marker,
+        "Factory smoke: an intentional no-op",
+        "This is an intentional no-op change: do NOT create, modify or delete any file in the workspace. Only write the change-set manifest at .aioverload/changes.json containing exactly {\"changed\": [], \"deleted\": []} (both lists empty), then finish.",
+        "No file was created, modified or deleted; the change-set manifest lists empty changed and deleted lists.",
+    )
+    .await?;
+    ctx.guard.story(&story.story_id);
+    let refinement_run_id = assign_and_propose(admin, &story).await?;
+    ctx.guard.run(refinement_run_id);
+
+    // approve → the implementation runs and publishes the empty change-set
+    let execution_id = approve_implementation(admin, &story.story_id).await?;
+    let run_id = integrated::implement_run_id(execution_id);
+    let publish_seid = integrated::publish_seid(execution_id);
+    let branch = format!("aioverload/change-{publish_seid}");
+    ctx.guard.run(run_id);
+    let (env_id, _) = wait_run_env(admin, run_id, Duration::from_secs(10 * 60)).await?;
+    let env = EnvNames::of(run_id, env_id);
+    ctx.guard.env(env.clone());
+    inspect_agent_env(&ctx.docker, &env, &ctx.secrets).await?;
+    let pr_review = wait_pr_review(admin, &story.story_id, execution_id, &ctx.base_sha, 1).await?;
+    let (pr_ref, pr_url) = pr_coordinates(&pr_review)?;
+
+    // the change-set artifact exists and is EXACTLY the empty set
+    let (_, change_set_bytes) = assert_run_change_set(admin, run_id, &[]).await?;
+
+    // the REAL-GitHub verification: the envelope, the tree equality, the
+    // zero-file diff
+    let (verified, base_tree) =
+        verify_empty_pr_on_github(&branch, &pr_ref, &pr_url, publish_seid, &ctx.base_sha).await?;
+
+    // merge ONLY this PR; the empty merge leaves main's tree unchanged
+    let merge_sha = merge_pr(verified.number, &verified.head_sha).await?;
+    let main = gh_api(&format!(
+        "repos/{}/git/ref/heads/main",
+        integrated::LIVE_REPOSITORY
+    ))
+    .await?;
+    let main_head = main["object"]["sha"]
+        .as_str()
+        .expect("the main head")
+        .to_string();
+    let main_commit = gh_api(&format!(
+        "repos/{}/git/commits/{main_head}",
+        integrated::LIVE_REPOSITORY
+    ))
+    .await?;
+    assert_eq!(
+        main_commit["tree"]["sha"].as_str().expect("the main tree"),
+        base_tree,
+        "the empty merge left main's tree unchanged"
+    );
+
+    // the human attestation — the empty PR is visible and accepted, never
+    // a silent no-op
+    attest_done(
+        admin,
+        &story.story_id,
+        format!("merged on GitHub (empty change-set, zero-file diff): {pr_url}"),
+    )
+    .await?;
+
+    // the loop hygiene and zero residual environment
+    assert_loop_audit(admin).await?;
+    assert_envs_gone_for_runs(admin, &ctx.docker, &[refinement_run_id, run_id]).await?;
+    assert_service_logs_clean(&ctx.docker, &ctx.secrets, &change_set_bytes).await?;
+
+    // the evidence — non-secret only
+    eprintln!("=== live stack smoke evidence (empty change-set) ===");
+    eprintln!("story: {}", story.story_id);
+    eprintln!("execution: {execution_id}");
+    eprintln!("implement run: {run_id}");
+    eprintln!("branch: {branch}");
+    eprintln!("base sha: {}", ctx.base_sha);
+    eprintln!("base tree (unchanged): {base_tree}");
     eprintln!("pull request: #{} {pr_url}", verified.number);
     eprintln!("merge commit: {merge_sha}");
 
-    guard.disarm();
+    ctx.guard.disarm();
     Ok(())
 }
