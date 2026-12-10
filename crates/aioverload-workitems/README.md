@@ -140,6 +140,63 @@ expires it — assignment is delegation-gated (`delegator == reporter` or
 the caller, through iam introspection); the guard's members arm admits
 the member to the route, the delegation check is what arms the agent.
 
+## The external work-item import (ADR-0035 R1)
+
+One NATS-only guarded command, `workitems.v0.item.<id>.cmd.import_external`
+(payload `ExternalWorkItemUpsert`, contracts committed in
+`contracts/commands.json`), upserts one external issue as a `ready` Story —
+the one-way, provider-neutral intake of ADR-0033 §4–§6:
+
+- **Machine-only, reporter = the proof subject.** The Cedar contract is
+  signed-in; the machine-only rule is an audited ops predicate (a Cedar
+  role arm could not fire on the messaging face — proofs carry no roles),
+  so a human, an agent or a delegated caller is denied and audited even if
+  a transport ACL erred. The reporter is the authenticated machine
+  principal, never a payload field.
+- **Deterministic identity.** The item id is UUIDv5 over
+  `<provider>/<repository_key>/<external_id>`
+  (`ids::external_item_id` — the R2 connector mirrors the pinned vector);
+  the command recomputes it and refuses a subject id that does not match.
+  GitHub and GitLab can both have a `#42` without collision; the internal
+  UUID stays authoritative.
+- **One deterministic import Epic per triple.** Stories file under the
+  machine-owned, root Epic `External issues (<provider>:<key>)` whose id
+  derives from `<project_id>/<provider>/<repository_key>`
+  (`ids::import_epic_id`) — created lazily, no extra table. The project
+  resolves from the registered `repository_key` joined to the project
+  state: zero registrations, an ambiguous one (even with an archived
+  twin) or an archived project each fail deterministically and journaled;
+  the import never auto-registers and never files elsewhere.
+- **Atomic, idempotent, freshness-guarded.** The Epic ensure, the
+  Story+reference insert and the activity land transactionally; a
+  duplicate or raced delivery converges on the same rows (the primary
+  keys are the gate). The stored `external_updated_at` is the ordering
+  authority of an atomic guard (`UPDATE … WHERE external_updated_at <
+  $new`): an equal or older delivery is acknowledged, never applied. A
+  fresher delivery moves ONLY the imported fields (title, description,
+  labels, url) and appends the machine's external activity
+  (`external_imported`/`external_edited`/`external_closed`/
+  `external_reopened`) — an external close never deletes or cancels, an
+  external edit never resets the internal state (status, assignee,
+  delegation, project, target_repo, attempt counters), a reopen records
+  its activity only. A missed `opened` is self-healing: the first
+  delivery of any kind upserts. `item.created` fires on the actual create
+  alone — never on a replay or an update.
+- **The imported item's human chain (ADR-0035 §5).** The refinement
+  initiator is the authenticated human assigner, the implementation
+  initiator the authenticated human decider — derived server-side from
+  the verified actor on both faces, persisted on the item
+  (`analysis_initiator_id` / `implementation_initiator_id`), and replayed
+  verbatim by every reconciler re-drive (a NULL legacy row falls back to
+  the reporter). A human-reported item keeps the reporter as initiator,
+  including an org-admin assignment — exactly as before.
+
+The reference rides the reads: `WorkItem.external_ref` is populated on the
+item detail and the project items list (both faces) and `null` on a
+platform-native item. Labels are data only — stored and displayed, never
+routed on. No HTTP import route exists, and no Portal work rides this
+round.
+
 ## Faces (ADR-0013)
 
 - **HTTP** (`src/http.rs`): the item routes `POST /v0/items`,
@@ -154,7 +211,8 @@ the member to the route, the delegation check is what arms the agent.
   the item arm on `workitems.v0.item.<id>.cmd.>`, the project arm on
   `workitems.v0.project.<id>.cmd.>` (`create`, `get`, `edit`, `archive`,
   `restore`, `add_member`, `remove_member`, `add_repository`,
-  `remove_repository`), replies on `workitems.v0.<kind>.<id>.evt.reply`,
+  `remove_repository`), plus the NATS-only `import_external` (ADR-0035
+  §3), replies on `workitems.v0.<kind>.<id>.evt.reply`,
   contracts committed in `contracts/commands.json`.
 - **Action consumer** (`src/action.rs`): the terminal steps of both
   workflows on `workflows.v0.action.workitems.<seid>.cmd.invoke`, resource
@@ -181,7 +239,11 @@ cancelled Story for good and bound the cancel activities to one row.
 Migration `0004` (ADR-0029 §2): `projects`, `project_members`,
 `project_repositories` and the nullable `work_items.project_id` (the §11
 transition — existing rows stay unfiled until an operator files them),
-plus the membership and filing indexes.
+plus the membership and filing indexes. Migration `0005` (ADR-0035 R1):
+`work_item_external_refs` — the 1:1 external reference of an imported
+item, UNIQUE `(provider, repository_key, external_id)` — and the nullable
+`work_items.analysis_initiator_id` / `implementation_initiator_id` (the
+imported item's persisted human chain).
 Queries live in `queries/*.sql`, compile-time checked by sqlx, the
 offline cache committed under `.sqlx/`.
 
@@ -218,6 +280,18 @@ and `tests/project_scenarios.rs` (the M5 close-out of ADR-0029 §10 — the
 nine-scenario map in its header, with the disabled-owner and the
 member-removed-mid-execution behaviors and the deletion-does-not-exist
 posture pinned on the real stack).
+
+The import suite (`tests/import_external.rs`, ADR-0035 R1) drives the
+NATS-only `import_external` command on the real stack: the create under
+the deterministic Epic, the same-envelope replay and the equal/stale
+no-ops, the freshness-guarded edit that never resets the internal state,
+the close/reopen activity-only discipline, the self-healing missed-open,
+the unknown/ambiguous/archived key refusals (journaled), the human and
+delegated-agent denials (audited), the subject-id mismatch refusal, the
+two-providers `#42` pair, the create race converging on one Epic and one
+Story, the persisted human initiators carried into the real workflows
+executions and replayed verbatim by the reconciler's re-drives, and the
+external reference on the detail and list reads.
 
 The factory suite (`tests/factory.rs`, ADR-0026 §9 F1–F13) extends the
 stack with the REAL github-connector binary, the simulated GitHub (shared

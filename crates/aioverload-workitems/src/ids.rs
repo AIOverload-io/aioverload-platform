@@ -32,6 +32,18 @@ const NS_CANCEL_ENVELOPE: Uuid = Uuid::from_u128(0x6f708192_a3b4_4f1a_b1dc_f1a2b
 /// record-implementation effect id is derivable at decide time (ADR-0026
 /// §1). The acceptance suite proves the pair agrees.
 const NS_STEP_EXECUTION: Uuid = Uuid::from_u128(0x1a2b3c4d_5e6f_5a6b_8c9d_aabbccddeeff);
+/// Namespace for the imported item id (ADR-0033 §4, ADR-0035 R1): v5 over
+/// `<provider>/<repository_key>/<external_id>`. The R2 connector mirrors
+/// this EXACT derivation to address its upsert commands — the pinned test
+/// vector below is the contract. `provider` and `repository_key` are
+/// slash-free slugs (the import validates them), so the encoding is
+/// unambiguous; the provider-defined `external_id` is the last segment.
+const NS_EXTERNAL_ITEM: Uuid = Uuid::from_u128(0x8a9b0c1d_2e3f_4a5b_6c7d_8e9f0a1b2c3d);
+/// Namespace for the shared import Epic's id (ADR-0035 §2): v5 over
+/// `<project_id>/<provider>/<repository_key>` — one deterministic
+/// container per project/provider/repository-key triple, so a duplicate
+/// or replayed upsert converges on the same Epic.
+const NS_IMPORT_EPIC: Uuid = Uuid::from_u128(0x9b0c1d2e_3f4a_5b6c_7d8e_9f0a1b2c3d4e);
 
 /// The step id of the implementation workflow's terminal record step — the
 /// committed definition's data (`contracts/workflows/story-implementation.json`),
@@ -104,6 +116,32 @@ pub fn outcome_event_id(step_execution_id: Uuid) -> Uuid {
     Uuid::new_v5(&NS_OUTCOME, step_execution_id.as_bytes())
 }
 
+/// The internal id of an imported external issue (ADR-0033 §4): v5 over
+/// `<provider>/<repository_key>/<external_id>` — GitHub and GitLab can
+/// both have a `#42` without collision, and the internal UUID stays
+/// authoritative. The import command recomputes it and refuses a subject
+/// id that does not match; the R2 connector derives the same id to
+/// address its upserts.
+#[must_use]
+pub fn external_item_id(provider: &str, repository_key: &str, external_id: &str) -> Uuid {
+    Uuid::new_v5(
+        &NS_EXTERNAL_ITEM,
+        format!("{provider}/{repository_key}/{external_id}").as_bytes(),
+    )
+}
+
+/// The id of the one shared import Epic of a project/provider/
+/// repository-key triple (ADR-0035 §2): v5 over
+/// `<project_id>/<provider>/<repository_key>` — created lazily by the
+/// first upsert of the triple, converged on by every later one.
+#[must_use]
+pub fn import_epic_id(project_id: Uuid, provider: &str, repository_key: &str) -> Uuid {
+    Uuid::new_v5(
+        &NS_IMPORT_EPIC,
+        format!("{project_id}/{provider}/{repository_key}").as_bytes(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,6 +185,64 @@ mod tests {
         assert_ne!(
             cancel_envelope_id(execution),
             cancel_envelope_id(Uuid::now_v7())
+        );
+    }
+
+    #[test]
+    fn the_external_item_id_is_pinned() {
+        // the exact vector the R2 connector mirrors — a drift on either
+        // side breaks this test, never silently the import
+        assert_eq!(
+            external_item_id("github", "factory-smoke", "12345"),
+            Uuid::parse_str("e6fab3fc-4542-591e-a653-0b4fd05d9558").expect("a uuid")
+        );
+        assert_eq!(
+            external_item_id("github", "factory-smoke", "12345"),
+            external_item_id("github", "factory-smoke", "12345"),
+            "the derivation is stable"
+        );
+        // the same external id under another provider or another
+        // repository is another item (ADR-0033 §6: no #42 collision)
+        assert_ne!(
+            external_item_id("github", "factory-smoke", "12345"),
+            external_item_id("gitlab", "factory-smoke", "12345")
+        );
+        assert_ne!(
+            external_item_id("github", "factory-smoke", "12345"),
+            external_item_id("github", "factory-smoke", "12346")
+        );
+        assert_ne!(
+            external_item_id("github", "factory-smoke", "12345"),
+            external_item_id("github", "factory-mono", "12345")
+        );
+    }
+
+    #[test]
+    fn the_import_epic_id_is_pinned_and_never_collides() {
+        let project = Uuid::parse_str("3f6b8f2a-7c1d-4e5b-9a0c-2d4e6f8a0b1c").expect("a uuid");
+        assert_eq!(
+            import_epic_id(project, "github", "factory-smoke"),
+            Uuid::parse_str("18b653f0-e852-5ba2-a251-d72ee7e92f87").expect("a uuid")
+        );
+        assert_eq!(
+            import_epic_id(project, "github", "factory-smoke"),
+            import_epic_id(project, "github", "factory-smoke"),
+            "the derivation is stable"
+        );
+        assert_ne!(
+            import_epic_id(project, "github", "factory-smoke"),
+            import_epic_id(Uuid::now_v7(), "github", "factory-smoke"),
+            "another project, another container"
+        );
+        assert_ne!(
+            import_epic_id(project, "github", "factory-smoke"),
+            import_epic_id(project, "gitlab", "factory-smoke"),
+            "another provider, another container"
+        );
+        assert_ne!(
+            import_epic_id(project, "github", "factory-smoke"),
+            external_item_id("github", "factory-smoke", "x"),
+            "the container and the items derive in distinct namespaces"
         );
     }
 

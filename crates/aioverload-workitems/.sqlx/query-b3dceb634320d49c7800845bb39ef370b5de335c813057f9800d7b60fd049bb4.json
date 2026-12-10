@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Start one implementation attempt (the decide commit of ADR-0026 §1): the\n-- `implementing` status, the incremented seq and the derived Job/execution\n-- ids — atomic first-writer-wins on the expected current status. The\n-- implementation initiator is persisted in the same write (ADR-0035 §5):\n-- the authenticated human decider for an imported item, the reporter for a\n-- human-reported one — every reconciler re-drive replays it verbatim.\nUPDATE work_items\nSET status = 'implementing', implementation_seq = $2,\n    implementation_job_id = $3, implementation_execution_id = $4,\n    implementation_initiator_id = $6, updated_at = now()\nWHERE id = $1 AND status = $5\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b3dceb634320d49c7800845bb39ef370b5de335c813057f9800d7b60fd049bb4"
+}

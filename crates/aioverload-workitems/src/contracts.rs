@@ -69,10 +69,103 @@ pub struct WorkItem {
     /// a legacy unfiled item (the §11 transition) — every item created
     /// since M4 carries one, and a filed item never moves projects.
     pub project_id: Option<Uuid>,
+    /// The external reference of an imported item (ADR-0035 R1) — `None`
+    /// for a platform-native item.
+    #[serde(default)]
+    pub external_ref: Option<ExternalWorkItemRef>,
     /// When the item was created.
     pub created_at: DateTime<Utc>,
     /// When the item was last updated.
     pub updated_at: DateTime<Utc>,
+}
+
+/// The provider-neutral external reference of an imported work item
+/// (ADR-0033 §4, realized by ADR-0035 R1): which external issue the item
+/// mirrors. Stored 1:1 beside the item; the internal UUID stays
+/// authoritative. Labels are data only — stored and displayed, never
+/// routed on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalWorkItemRef {
+    /// The provider tag — the connector segment on the action wire,
+    /// provider-neutral by contract (ADR-0033 §4).
+    pub provider: String,
+    /// The opaque repository catalog key — the single join point with the
+    /// connector's provider catalog (the SAME key space as
+    /// `project_repositories.key`).
+    pub repository_key: String,
+    /// The provider's stable id of the issue (never reused by the
+    /// provider — the number is display, this is identity).
+    pub external_id: String,
+    /// The provider's display number (e.g. `42`).
+    pub external_number: String,
+    /// The issue's display URL.
+    pub url: String,
+    /// The provider's labels, as data.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// The provider's last-update timestamp of the issue — the freshness
+    /// authority of the upsert's atomic guard (never the platform clock).
+    pub external_updated_at: DateTime<Utc>,
+}
+
+/// The provider event one import upsert carries (ADR-0035 §6): the four
+/// issue events of the connector's import trigger family. The event names
+/// the appended external activity; a first delivery of any kind upserts
+/// (a missed `opened` is self-healing).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum ExternalWorkItemEvent {
+    /// The issue was opened.
+    Opened,
+    /// The issue was edited.
+    Edited,
+    /// The issue was closed.
+    Closed,
+    /// The issue was reopened.
+    Reopened,
+}
+
+/// The payload of the NATS-only `import_external` command (ADR-0035 §3):
+/// one external issue to upsert. The reporter is NEVER a payload field —
+/// it is the authenticated machine proof subject; the project is never a
+/// payload field either — it resolves from the registered
+/// `repository_key` (§4). Bounds are enforced at the ops layer (the
+/// schema documents them); unknown fields are rejected.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ExternalWorkItemUpsert {
+    /// The provider tag (a non-empty slug without `/` or whitespace).
+    #[schemars(length(min = 1, max = 255))]
+    pub provider: String,
+    /// The opaque repository catalog key the issue belongs to (a non-empty
+    /// slug without `/` or whitespace) — resolves the project.
+    #[schemars(length(min = 1, max = 255))]
+    pub repository_key: String,
+    /// The provider's stable id of the issue.
+    #[schemars(length(min = 1, max = 255))]
+    pub external_id: String,
+    /// The provider's display number.
+    #[schemars(length(min = 1, max = 64))]
+    pub external_number: String,
+    /// The issue's display URL (http/https).
+    #[schemars(length(min = 1, max = 2048))]
+    pub url: String,
+    /// The provider's labels, as data (≤ 50 entries, each 1–100 chars).
+    #[serde(default)]
+    #[schemars(length(max = 50))]
+    pub labels: Vec<String>,
+    /// The provider's last-update timestamp — the freshness authority.
+    pub external_updated_at: DateTime<Utc>,
+    /// The issue title (1–500 chars) — becomes the Story's title.
+    #[schemars(length(min = 1, max = 500))]
+    pub title: String,
+    /// The issue body (≤ 64 KiB) — becomes the Story's description.
+    #[serde(default)]
+    #[schemars(length(max = 65536))]
+    pub description: String,
+    /// The provider event this delivery carries.
+    pub event: ExternalWorkItemEvent,
 }
 
 /// The provider-neutral pull-request reference of a completed

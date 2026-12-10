@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The imported fields of an externally edited item (ADR-0035 §4): ONLY the\n-- title and the description follow the external source — the internal\n-- state (status, assignee, delegation, project, target_repo, the attempt\n-- counters, the acceptance criteria) is never reset by an external edit.\n-- Runs in the freshness guard's transaction, only when the guard won.\nUPDATE work_items SET title = $2, description = $3, updated_at = now()\nWHERE id = $1\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fd7922dacc9195af11827fd7c6ab579042b42ad10414b96be9da1753a12ee2fe"
+}

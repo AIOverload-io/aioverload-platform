@@ -1174,6 +1174,11 @@ mod cedar_tests {
                 },
             }
         }));
+        // the import_external command contract, mapped explicitly (ADR-0035
+        // §9): the committed commands.json is a drift-gated document, NOT a
+        // policy_gen input — without this the import action would be absent
+        // from the baseline and every import command would deny
+        contracts.push(crate::commands::import_policy_contract());
         let generated = aioverload_iam::policy_gen::generate(&contracts)?;
         if std::env::var("UPDATE_CONTRACTS").is_ok() {
             std::fs::create_dir_all(root.join("contracts/cedar"))?;

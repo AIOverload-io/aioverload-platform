@@ -253,6 +253,18 @@ impl Reconciler {
                     return Ok(());
                 };
                 let item = self.ops.get_item(id).await.map_err(|e| e.to_string())?;
+                // the initiator is the persisted analysis initiator read
+                // verbatim (ADR-0035 §5) — the authenticated human assigner
+                // of an imported item, the reporter of a human-reported
+                // one; a NULL (a pre-0005 row) falls back to the reporter,
+                // so the re-drive never diverges from the original start
+                let initiator = self
+                    .ops
+                    .store
+                    .item_initiators(id)
+                    .await?
+                    .and_then(|(analysis, _)| analysis)
+                    .unwrap_or(item.reporter_id);
                 self.start
                     .start_workflow(
                         self.story_workflow.clone(),
@@ -265,7 +277,7 @@ impl Reconciler {
                             "description": item.description,
                             "acceptance_criteria": item.acceptance_criteria,
                         }),
-                        item.reporter_id,
+                        initiator,
                     )
                     .await?;
             }
@@ -341,10 +353,21 @@ impl Reconciler {
                     tracing::warn!(%id, %execution_id, "an implementing item carries no attempt row; the re-drive is skipped");
                     return Ok(());
                 };
-                // the initiator is the persisted item's reporter, exactly as
-                // at the decide's start — never a value rebuilt from the
-                // attempt input
+                // the initiator is the persisted implementation initiator
+                // read verbatim (ADR-0035 §5) — the authenticated human
+                // decider of an imported item, the reporter of a
+                // human-reported one; a NULL (a pre-0005 row) falls back to
+                // the reporter — never a value rebuilt from the attempt
+                // input, so the re-drive never diverges from the original
+                // start
                 let item = self.ops.get_item(id).await.map_err(|e| e.to_string())?;
+                let initiator = self
+                    .ops
+                    .store
+                    .item_initiators(id)
+                    .await?
+                    .and_then(|(_, implementation)| implementation)
+                    .unwrap_or(item.reporter_id);
                 self.start
                     .start_workflow(
                         self.implementation_workflow.clone(),
@@ -352,7 +375,7 @@ impl Reconciler {
                         job_id,
                         ids::correlation_id(id),
                         attempt.input,
-                        item.reporter_id,
+                        initiator,
                     )
                     .await?;
             }
