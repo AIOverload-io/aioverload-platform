@@ -64,6 +64,9 @@ pub struct ExecutionRow {
     pub causation_id: Uuid,
     /// The hash of the start input, for idempotent-replay comparison.
     pub input_hash: String,
+    /// The human the execution is initiated for, when given at start —
+    /// the resolver's `members` attribute.
+    pub initiator_id: Option<Uuid>,
     /// When the execution was started.
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
@@ -87,6 +90,8 @@ pub struct ExecutionInsert {
     pub causation_id: Uuid,
     /// The hash of the start input, for idempotent-replay comparison.
     pub input_hash: String,
+    /// The human the execution is initiated for, when given at start.
+    pub initiator_id: Option<Uuid>,
 }
 
 /// The idempotence store and the own-state store: one pool.
@@ -254,7 +259,8 @@ impl Store {
             insert.job_id,
             insert.correlation_id,
             insert.causation_id,
-            insert.input_hash
+            insert.input_hash,
+            insert.initiator_id
         )
         .fetch_optional(&self.pool)
         .await
@@ -285,6 +291,7 @@ impl Store {
             correlation_id: row.correlation_id,
             causation_id: row.causation_id,
             input_hash: row.input_hash,
+            initiator_id: row.initiator_id,
             created_at: row.created_at,
         }))
     }

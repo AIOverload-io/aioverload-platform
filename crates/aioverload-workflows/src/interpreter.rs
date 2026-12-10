@@ -87,6 +87,11 @@ pub struct InterpretInput {
     /// The Job this execution belongs to (ADR-0017), when given.
     #[serde(default)]
     pub job_id: Option<Uuid>,
+    /// The human the execution is initiated for, pinned at start from the
+    /// face-validated request and inherited by every child sub-execution —
+    /// the agent step reads it here, never from the step's own input.
+    #[serde(default)]
+    pub initiator_id: Option<Uuid>,
     /// The initial input data.
     #[serde(default)]
     pub input: Value,
@@ -507,6 +512,7 @@ async fn run_steps(
                         correlation_id: input.correlation_id,
                         causation_id: parallel_seid,
                         job_id: input.job_id,
+                        initiator_id: input.initiator_id,
                         input: view(input, ctx),
                     };
                     let handle = reference
@@ -582,6 +588,7 @@ async fn run_steps(
                     correlation_id: input.correlation_id,
                     causation_id: ids::step_execution_id(&input.execution_id, &step.id),
                     job_id: input.job_id,
+                    initiator_id: input.initiator_id,
                     input: subworkflow.input.clone(),
                 };
                 let handle = reference
@@ -719,6 +726,7 @@ async fn run_agent_step(
     let workflow_execution_id = input.workflow_execution_id;
     let job_id = input.job_id;
     let correlation_id = input.correlation_id;
+    let initiator_id = input.initiator_id;
     let prompt_view = view(input, ctx);
     let record = dbos::step_with(
         &format!("step:{step_id}"),
@@ -780,6 +788,7 @@ async fn run_agent_step(
                     &step_id,
                     correlation_id,
                     timeout,
+                    initiator_id,
                 )
                 .await
                 .map_err(|e| StepFailure(format!("the agent run failed: {e}")))?;
@@ -896,6 +905,7 @@ fn finish_effect_step(
 /// # Errors
 ///
 /// Returns the first unresolvable reference.
+#[allow(clippy::too_many_arguments)]
 pub async fn pin_input(
     store: &crate::store::Store,
     execution_id: &str,
@@ -904,6 +914,7 @@ pub async fn pin_input(
     job_id: Option<Uuid>,
     correlation_id: Uuid,
     causation_id: Uuid,
+    initiator_id: Option<Uuid>,
 ) -> SharedResult<InterpretInput> {
     let mut resolved = BTreeMap::new();
     let mut queue: Vec<String> = definition.subworkflow_refs();
@@ -933,6 +944,7 @@ pub async fn pin_input(
         correlation_id,
         causation_id,
         job_id,
+        initiator_id,
         input,
     })
 }

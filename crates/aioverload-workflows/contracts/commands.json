@@ -546,6 +546,15 @@
             ],
             "format": "uuid",
             "default": null
+          },
+          "initiator_id": {
+            "description": "The human the execution is initiated for (the reporter the owning\nservice starts the work for): stored on the projection row and\nexposed as the resource's `members` by the resolver, so the read\nactions admit them beside the owner. Anti-spoof, per face: the HTTP\nface forces the caller's own id (an explicitly different value is a\n400); the NATS face accepts a non-null value only from a machine\npublisher or when it is the publisher's own id.",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "default": null
           }
         },
         "required": [
@@ -613,7 +622,8 @@
         "roles": [
           "org-admin"
         ],
-        "owner": true
+        "owner": true,
+        "members": true
       },
       "payload_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",

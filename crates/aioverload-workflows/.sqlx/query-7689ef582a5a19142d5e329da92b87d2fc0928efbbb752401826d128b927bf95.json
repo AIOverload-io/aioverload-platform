@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- List every execution projection row, newest first.\nSELECT execution_id, definition_name, definition_version, owner_id, job_id, correlation_id, causation_id, input_hash, created_at\nFROM executions ORDER BY created_at DESC\n",
+  "query": "-- List every execution projection row, newest first.\nSELECT execution_id, definition_name, definition_version, owner_id, job_id, correlation_id, causation_id, input_hash, initiator_id, created_at\nFROM executions ORDER BY created_at DESC\n",
   "describe": {
     "columns": [
       {
@@ -93,6 +93,17 @@
       },
       {
         "ordinal": 8,
+        "name": "initiator_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "executions",
+            "name": "initiator_id"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -115,8 +126,9 @@
       false,
       false,
       false,
+      true,
       false
     ]
   },
-  "hash": "5b7cc942fff2f8ae706d59bfe68555fd04cdecf32021715f218140f4efa6fd8a"
+  "hash": "7689ef582a5a19142d5e329da92b87d2fc0928efbbb752401826d128b927bf95"
 }

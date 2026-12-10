@@ -72,6 +72,15 @@ pub struct StartExecutionRequest {
     /// What caused this execution; defaults to the correlation root.
     #[serde(default)]
     pub causation_id: Option<Uuid>,
+    /// The human the execution is initiated for (the reporter the owning
+    /// service starts the work for): stored on the projection row and
+    /// exposed as the resource's `members` by the resolver, so the read
+    /// actions admit them beside the owner. Anti-spoof, per face: the HTTP
+    /// face forces the caller's own id (an explicitly different value is a
+    /// 400); the NATS face accepts a non-null value only from a machine
+    /// publisher or when it is the publisher's own id.
+    #[serde(default)]
+    pub initiator_id: Option<Uuid>,
 }
 
 /// The start acknowledgement.
@@ -388,4 +397,9 @@ pub struct AgentRunCommand {
     pub workflow_execution_id: Uuid,
     /// The agent step's execution id.
     pub step_execution_id: Uuid,
+    /// The human the run is initiated for, read from the execution's own
+    /// projection row — never from the agent step's input. The launcher
+    /// stores it as the run's `members` attribute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initiator_id: Option<Uuid>,
 }

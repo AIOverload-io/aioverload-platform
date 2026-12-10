@@ -72,6 +72,7 @@ pub async fn run_agent(
     step_id: &str,
     correlation_id: Uuid,
     timeout: Duration,
+    initiator_id: Option<Uuid>,
 ) -> SharedResult<AgentOutcome> {
     let step_execution_id = ids::step_execution_id(execution_id, step_id);
     let run_id = step_execution_id;
@@ -84,6 +85,7 @@ pub async fn run_agent(
         job_id,
         workflow_execution_id,
         step_execution_id,
+        initiator_id,
     };
     let mut envelope = EventEnvelope::new("workflows-service", payload);
     envelope.id = ids::envelope_id(step_execution_id);

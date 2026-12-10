@@ -10,7 +10,7 @@
 //! | `workflows.v0.execution.<id>.cmd.start` | `start` | `workflows.executions.start` | any verified publisher |
 //! | `workflows.v0.execution.<id>.cmd.signal` | `signal` | `workflows.executions.signal` | owner |
 //! | `workflows.v0.execution.<id>.cmd.cancel` | `cancel` | `workflows.executions.cancel` | owner |
-//! | `workflows.v0.execution.<id>.cmd.get` | `get` | `workflows.executions.get` | owner |
+//! | `workflows.v0.execution.<id>.cmd.get` | `get` | `workflows.executions.get` | owner or member |
 //! | `workflows.v0.approval.<id>.cmd.decide` | `decide` | `workflows.approvals.decide` | the assigned approver |
 //!
 //! Responses travel on `workflows.v0.<kind>.<id>.evt.reply` — a dedicated
@@ -96,7 +96,7 @@ pub fn contracts() -> Vec<CommandContract> {
                 },
             }
         };
-    vec![
+    let mut contracts = vec![
         contract(
             "definition",
             "publish",
@@ -145,7 +145,16 @@ pub fn contracts() -> Vec<CommandContract> {
             &[],
             true,
         ),
-    ]
+    ];
+    // the read action alone widens to the initiator (the members arm); no
+    // cancel/signal contract is widened
+    contracts
+        .iter_mut()
+        .find(|contract| contract.verb == "get")
+        .expect("the get contract")
+        .who
+        .members = true;
+    contracts
 }
 
 /// The registry over [`contracts`].
@@ -535,7 +544,8 @@ impl IdempotencyStore for FaceIdempotency {
 
 /// The production owner resolver: the execution's owner from the projection
 /// and the approval's assigned approver from the approval tasks, fresh at
-/// decision time — never the payload.
+/// decision time — never the payload. The execution's initiator rides as
+/// the members arm (an empty set for a pre-column NULL row).
 pub struct WorkflowOwners {
     /// The store.
     store: Store,
@@ -556,26 +566,28 @@ impl OwnerResolver for WorkflowOwners {
         id: &'a str,
     ) -> command::BoxFuture<'a, SharedResult<Option<OwnerAttributes>>> {
         Box::pin(async move {
-            let owner = match kind {
-                "WorkflowExecution" => self
-                    .store
-                    .get_execution(id)
-                    .await?
-                    .map(|row| vec![row.owner_id]),
+            let attributes = match kind {
+                "WorkflowExecution" => self.store.get_execution(id).await?.map(|row| {
+                    (
+                        vec![row.owner_id],
+                        // the initiator is the members arm; a NULL initiator
+                        // (a pre-column row) resolves an EMPTY set — never an
+                        // omitted attribute — so legacy rows deny exactly as
+                        // before
+                        row.initiator_id.into_iter().collect::<Vec<_>>(),
+                    )
+                }),
                 "Approval" => {
                     let approvers = self.store.assigned_approvers(id).await?;
                     if approvers.is_empty() {
                         None
                     } else {
-                        Some(approvers)
+                        Some((approvers, Vec::new()))
                     }
                 }
                 _ => None,
             };
-            Ok(owner.map(|owner| OwnerAttributes {
-                owner,
-                members: Vec::new(),
-            }))
+            Ok(attributes.map(|(owner, members)| OwnerAttributes { owner, members }))
         })
     }
 }
@@ -594,28 +606,26 @@ impl aioverload_iam::resource::AttributeResolver for WorkflowOwners {
         let kind = kind.to_string();
         let id = id.to_string();
         Box::pin(async move {
-            let owner = match kind.as_str() {
-                "WorkflowExecution" => self
-                    .store
-                    .get_execution(&id)
-                    .await?
-                    .map(|row| vec![row.owner_id]),
+            let attributes = match kind.as_str() {
+                "WorkflowExecution" => self.store.get_execution(&id).await?.map(|row| {
+                    (
+                        vec![row.owner_id],
+                        row.initiator_id.into_iter().collect::<Vec<_>>(),
+                    )
+                }),
                 "Approval" => {
                     let approvers = self.store.assigned_approvers(&id).await?;
                     if approvers.is_empty() {
                         None
                     } else {
-                        Some(approvers)
+                        Some((approvers, Vec::new()))
                     }
                 }
                 _ => None,
             };
-            Ok(
-                owner.map(|owner| aioverload_iam::resource::ResourceAttributes {
-                    owner,
-                    ..aioverload_iam::resource::ResourceAttributes::default()
-                }),
-            )
+            Ok(attributes.map(
+                |(owner, members)| aioverload_iam::resource::ResourceAttributes { owner, members },
+            ))
         })
     }
 }
@@ -746,7 +756,7 @@ impl CommandHandler {
                 &request.resource_id,
                 command_id,
                 request.envelope.payload,
-                request.principal.id,
+                &request.principal,
             )
             .await;
         let reply = match &outcome {
@@ -771,7 +781,7 @@ impl CommandHandler {
         resource_id: &str,
         command_id: Uuid,
         payload: serde_json::Value,
-        principal: Uuid,
+        principal: &aioverload_events::command::EffectivePrincipal,
     ) -> Result<serde_json::Value, String> {
         let malformed = |verb: &str, e: serde_json::Error| {
             format!("the `{verb}` command payload does not match its contract: {e}")
@@ -788,7 +798,7 @@ impl CommandHandler {
                 }
                 let published = self
                     .ops
-                    .publish_definition(&command.definition, principal)
+                    .publish_definition(&command.definition, principal.id)
                     .await
                     .map_err(|e| e.to_string())?;
                 serde_json::to_value(published).map_err(|e| e.to_string())
@@ -803,10 +813,23 @@ impl CommandHandler {
                         "the subject names `{resource_id}` but the payload starts `{execution_id}`"
                     ));
                 }
+                // anti-spoof: a non-null initiator is accepted only from a
+                // machine publisher (the owning services, bounded by proofs
+                // and exact ACLs) or when it is the publisher's own id —
+                // anything else is a deterministic refusal before any effect
+                if let Some(initiator) = command.initiator_id
+                    && initiator != principal.id
+                    && principal.kind != aioverload_events::command::PublisherKind::Machine
+                {
+                    return Err(
+                        "the initiator_id must be the publisher's own id (only a machine publisher may name another)"
+                            .to_string(),
+                    );
+                }
                 command.execution_id = Some(resource_id.to_string());
                 let started = self
                     .ops
-                    .start_execution(&command, principal)
+                    .start_execution(&command, principal.id)
                     .await
                     .map_err(|e| e.to_string())?;
                 serde_json::to_value(started).map_err(|e| e.to_string())
@@ -851,7 +874,7 @@ impl CommandHandler {
                             approved: command.approved,
                             comment: command.comment,
                         },
-                        principal,
+                        principal.id,
                         Some(command_id.to_string()),
                     )
                     .await
@@ -1023,14 +1046,29 @@ mod tests {
     }
 
     /// The who matches the HTTP routes: publish is administrative, start
-    /// stays open to any verified publisher, the rest gate on the owner.
+    /// stays open to any verified publisher, the rest gate on the owner —
+    /// and only the read action widens to the initiator (the members arm).
     #[test]
     fn the_who_matches_the_http_routes() {
         for contract in contracts() {
             match contract.verb.as_str() {
                 "publish" => assert_eq!(contract.who.roles, vec!["org-admin".to_string()]),
                 "start" => assert_eq!(contract.who, CommandWho::default()),
-                _ => assert!(contract.who.owner, "{} is owner-gated", contract.verb),
+                "get" => {
+                    assert!(contract.who.owner, "get is owner-gated");
+                    assert!(
+                        contract.who.members,
+                        "get alone widens to the initiator (the members arm)"
+                    );
+                }
+                _ => {
+                    assert!(contract.who.owner, "{} is owner-gated", contract.verb);
+                    assert!(
+                        !contract.who.members,
+                        "{} never widens to the members arm",
+                        contract.verb
+                    );
+                }
             }
         }
     }

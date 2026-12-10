@@ -38,7 +38,7 @@ when { principal.roles.contains("org-admin") || resource.owner.contains(principa
 permit(principal,
     action == AiOverload::Action::"workflows.executions.get",
     resource is AiOverload::WorkflowExecution)
-when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) };
+when { principal.roles.contains("org-admin") || resource.owner.contains(principal.id) || resource.members.contains(principal.id) };
 
 // workflows.executions.list
 @id("workflows.executions.list")

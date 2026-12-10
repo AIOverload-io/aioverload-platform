@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- Load the execution projection row.\nSELECT definition_name, definition_version, owner_id, job_id, correlation_id, causation_id, input_hash, created_at\nFROM executions WHERE execution_id = $1\n",
+  "query": "-- Load the execution projection row.\nSELECT definition_name, definition_version, owner_id, job_id, correlation_id, causation_id, input_hash, initiator_id, created_at\nFROM executions WHERE execution_id = $1\n",
   "describe": {
     "columns": [
       {
@@ -82,6 +82,17 @@
       },
       {
         "ordinal": 7,
+        "name": "initiator_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "executions",
+            "name": "initiator_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
         "name": "created_at",
         "type_info": "Timestamptz",
         "origin": {
@@ -105,8 +116,9 @@
       false,
       false,
       false,
+      true,
       false
     ]
   },
-  "hash": "8ea07caed8995a0859bd85eedb68175a60077a43e7709075da37ca7b8d23501d"
+  "hash": "fef051a8e250d87ce3d34fb0d647bc6d3ce411717cd616a41446a1210f5eefc2"
 }
