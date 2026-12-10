@@ -24,8 +24,8 @@ pub const ADMIN_PASSWORD: &str = "connectors-itest-admin";
 /// The environment variable the fake model profile reads its (dummy)
 /// credential from.
 pub const MODEL_KEY_ENV: &str = "CONNECTORS_ITEST_MODEL_KEY";
-/// The fake model's final text answer — the triage comment the agent step
-/// captures and the comment step posts.
+/// The fake model's final text answer — the refinement proposal the agent
+/// step captures and the record-proposal step files.
 pub const ANSWER_TEXT: &str = "the flaky test is a timing race in the retry loop";
 
 /// The exact engine names of one launcher run environment: the toolset and
@@ -1033,11 +1033,6 @@ pub fn test_config(
     let mut profile = aioverload_launcher::config::HarnessProfile::default();
     profile.manifest.toolsets = vec!["shell".to_string()];
     config.profiles.insert("ours".to_string(), profile);
-    // the triage definition's agent step names the tool-less `github-triage`
-    // profile (the design's dedicated triage profile)
-    let mut triage = aioverload_launcher::config::HarnessProfile::default();
-    triage.manifest.toolsets = vec!["shell".to_string()];
-    config.profiles.insert("github-triage".to_string(), triage);
     // the story-refinement definition's agent step names the tool-less
     // `story-analyst` profile
     let mut analyst = aioverload_launcher::config::HarnessProfile::default();
@@ -1061,7 +1056,7 @@ pub struct FakeModelState {
 }
 
 /// The local OpenAI-compatible endpoint: speaks the Responses API as
-/// streamed SSE, answering every call with the triage text.
+/// streamed SSE, answering every call with the proposal text.
 pub struct FakeModel {
     /// The base URL.
     pub base: String,
@@ -1149,7 +1144,7 @@ fn sse_frames(chunks: Vec<String>) -> axum::response::Response {
         .into_response()
 }
 
-/// The Responses-API SSE answer: the triage text, every call.
+/// The Responses-API SSE answer: the proposal text, every call.
 async fn sse_response(state: &FakeModelState, body: &str) -> axum::response::Response {
     let request: Value = serde_json::from_str(body).unwrap_or(Value::Null);
     state.requests.lock().expect("the requests").push(request);
@@ -1511,16 +1506,6 @@ pub async fn boot_integrated_stack(
     ours.model = Some(model.model.clone());
     ours.tools = vec!["exec".to_string()];
     ours.manifest.toolsets = vec!["shell".to_string()];
-    // the triage profile drives the same fake model, tool-less (the design's
-    // dedicated triage profile)
-    let triage = launcher_config
-        .profiles
-        .get_mut("github-triage")
-        .expect("the github-triage profile");
-    triage.provider_profile = Some(model.profile_id.clone());
-    triage.model = Some(model.model.clone());
-    triage.tools = vec![];
-    triage.manifest.toolsets = vec!["shell".to_string()];
     let analyst = launcher_config
         .profiles
         .get_mut("story-analyst")
@@ -2085,7 +2070,6 @@ impl FactoryConnector {
                 "GITHUB_CONNECTOR_GITHUB__INSTALLATIONS",
                 github.installation.to_string(),
             )
-            .env("GITHUB_CONNECTOR_GITHUB__TRIAGE_LABEL", "triage")
             .env("GITHUB_CONNECTOR_GITHUB__API_BASE", &github.api_base)
             .env("GITHUB_CONNECTOR_GITHUB__PRIVATE_KEY", &github.private_key)
             .env(
@@ -2556,7 +2540,7 @@ async fn boot_factory_stack_with(
         &datastores.launcher_db_url,
     );
     launcher_config.sandbox.service_token = Some(iam.admin.token.clone());
-    for name in ["ours", "github-triage", "story-analyst"] {
+    for name in ["ours", "story-analyst"] {
         let profile = launcher_config.profiles.get_mut(name).expect("the profile");
         profile.provider_profile = Some(model.profile_id.clone());
         profile.model = Some(model.model.clone());
