@@ -225,9 +225,13 @@ async fn run(args: Args) -> SharedResult<()> {
         listener,
         router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
+    .with_graceful_shutdown(async {
+        shutdown_signal().await;
+        tracing::info!("the server is draining");
+    })
     .await
     .map_err(|e| format!("the environment API server failed: {e}"))?;
+    tracing::info!("the server stopped");
 
     // stop the command face: an interrupted command stays reserved until
     // its lease and is then reconciled honestly by the store — aborting
