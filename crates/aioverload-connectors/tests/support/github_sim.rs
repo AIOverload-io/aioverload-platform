@@ -814,6 +814,39 @@ pub fn labeled_delivery(
     })
 }
 
+/// An import-family issues delivery payload (ADR-0035 §6): one action of
+/// `opened` / `edited` / `closed` / `reopened`, with the issue's stable
+/// provider id, its labels and its freshness timestamp — the coordinates
+/// the connector's mapping consumes.
+#[allow(clippy::too_many_arguments)]
+pub fn issue_delivery(
+    action: &str,
+    installation_id: u64,
+    repository_id: u64,
+    repository: &str,
+    issue_id: u64,
+    issue_number: u64,
+    title: &str,
+    body: Option<&str>,
+    labels: &[&str],
+    updated_at: &str,
+) -> Value {
+    json!({
+        "action": action,
+        "installation": { "id": installation_id },
+        "repository": { "id": repository_id, "full_name": repository },
+        "issue": {
+            "id": issue_id,
+            "number": issue_number,
+            "title": title,
+            "body": body,
+            "html_url": format!("https://sim.invalid/{repository}/issues/{issue_number}"),
+            "updated_at": updated_at,
+            "labels": labels.iter().map(|name| json!({ "name": name })).collect::<Vec<_>>(),
+        },
+    })
+}
+
 // ---------------------------------------------------------------------------
 // The ADR-0026 git-data endpoints: refs, commits, trees, pulls and the
 // tarball/codeload legs. Shas are deterministic — content-addressed like

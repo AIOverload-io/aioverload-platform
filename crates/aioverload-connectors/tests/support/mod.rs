@@ -1158,6 +1158,7 @@ impl ConnectorProc {
             installations,
             journal_lease_ms,
             None,
+            false,
         )
         .await
     }
@@ -1166,6 +1167,9 @@ impl ConnectorProc {
     /// stack has its own datastores). `objects` wires the snapshot/publish
     /// hand-off: the S3 endpoint and bucket of the test's object store, plus
     /// the allowlisted repository catalog entry `platform → octo/platform`.
+    /// `import_issues` opts the catalog into the ADR-0035 §6 import family
+    /// and adds a second, non-importing entry (`docs → octo/docs`) so the
+    /// opted-out case has a known repository.
     #[allow(clippy::too_many_arguments)]
     pub async fn spawn_with(
         db_url: &str,
@@ -1178,6 +1182,7 @@ impl ConnectorProc {
         installations: &str,
         journal_lease_ms: u64,
         objects: Option<(&str, &str)>,
+        import_issues: bool,
     ) -> TestResult<Self> {
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let port = probe.local_addr()?.port();
@@ -1222,6 +1227,25 @@ impl ConnectorProc {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        if import_issues {
+            command
+                .env(
+                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__IMPORT_ISSUES",
+                    "true",
+                )
+                .env(
+                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__DOCS__OWNER_REPO",
+                    "octo/docs",
+                )
+                .env(
+                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__DOCS__INSTALLATION",
+                    installations,
+                )
+                .env(
+                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__DOCS__BASE_BRANCH",
+                    "main",
+                );
+        }
         if let Some((endpoint, bucket)) = objects {
             command
                 .env("GITHUB_CONNECTOR_OBJECTS__S3__ENDPOINT", endpoint)
