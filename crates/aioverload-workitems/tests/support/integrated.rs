@@ -1777,6 +1777,9 @@ pub struct ConnectorGithubConfig {
     pub owner_repo: String,
     /// The branch the snapshot pins and the pull request targets.
     pub base_branch: String,
+    /// The ADR-0035 §6 import opt-in of the catalog entry (the import
+    /// ingress suite sets it; the factory verticals never do).
+    pub import_issues: bool,
 }
 
 impl ConnectorGithubConfig {
@@ -1792,6 +1795,7 @@ impl ConnectorGithubConfig {
             catalog_key: FACTORY_CATALOG_KEY.to_string(),
             owner_repo: FACTORY_REPOSITORY.to_string(),
             base_branch: "main".to_string(),
+            import_issues: false,
         }
     }
 }
@@ -1811,14 +1815,15 @@ impl FactoryConnector {
     /// Spawns the connector against the factory stack and waits for its
     /// health probe: the configured vendor API (the sim or the real
     /// GitHub), the configured catalog entry, the shared SeaweedFS as the
-    /// object store.
-    async fn spawn(
+    /// object store when one is provided (the import ingress suite boots
+    /// none — the snapshot/publish hand-off is irrelevant to it).
+    pub async fn spawn(
         datastores: &Datastores,
         iam_base: &str,
         signing_public: &str,
         github: &ConnectorGithubConfig,
         service_token: &str,
-        objects: &FactoryObjects,
+        objects: Option<&FactoryObjects>,
     ) -> TestResult<Self> {
         let binary = connector_binary()?;
         let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -1829,7 +1834,8 @@ impl FactoryConnector {
             "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__{}",
             github.catalog_key.to_ascii_uppercase()
         );
-        let mut child = tokio::process::Command::new(binary)
+        let mut command = tokio::process::Command::new(binary);
+        command
             .arg("--log-level")
             .arg("debug")
             .env("GITHUB_CONNECTOR_DB__URL", &datastores.connectors_db_url)
@@ -1858,21 +1864,28 @@ impl FactoryConnector {
                 format!("{catalog_prefix}__BASE_BRANCH"),
                 &github.base_branch,
             )
-            .env("GITHUB_CONNECTOR_JOURNAL__LEASE_MS", "45000")
-            .env("GITHUB_CONNECTOR_OBJECTS__S3__ENDPOINT", &objects.endpoint)
-            .env("GITHUB_CONNECTOR_OBJECTS__S3__BUCKET", &objects.bucket)
-            .env("GITHUB_CONNECTOR_OBJECTS__S3__ACCESS_KEY_ID", "test-key-id")
             .env(
-                "GITHUB_CONNECTOR_OBJECTS__S3__SECRET_ACCESS_KEY",
-                FACTORY_S3_SECRET,
+                format!("{catalog_prefix}__IMPORT_ISSUES"),
+                github.import_issues.to_string(),
             )
-            .env("GITHUB_CONNECTOR_OBJECTS__S3__ALLOW_HTTP", "true")
+            .env("GITHUB_CONNECTOR_JOURNAL__LEASE_MS", "45000")
             .env("GITHUB_CONNECTOR_HTTP__BIND", &bind)
             .env("RUST_LOG", "info")
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
+            .stderr(std::process::Stdio::piped());
+        if let Some(objects) = objects {
+            command
+                .env("GITHUB_CONNECTOR_OBJECTS__S3__ENDPOINT", &objects.endpoint)
+                .env("GITHUB_CONNECTOR_OBJECTS__S3__BUCKET", &objects.bucket)
+                .env("GITHUB_CONNECTOR_OBJECTS__S3__ACCESS_KEY_ID", "test-key-id")
+                .env(
+                    "GITHUB_CONNECTOR_OBJECTS__S3__SECRET_ACCESS_KEY",
+                    FACTORY_S3_SECRET,
+                )
+                .env("GITHUB_CONNECTOR_OBJECTS__S3__ALLOW_HTTP", "true");
+        }
+        let mut child = command.spawn()?;
         let stderr_pipe = child.stderr.take().expect("stderr is piped");
         let stdout_pipe = child.stdout.take().expect("stdout is piped");
         let stderr = Arc::new(std::sync::Mutex::new(String::new()));
@@ -2215,6 +2228,7 @@ impl LiveFactoryEnv {
             catalog_key: LIVE_CATALOG_KEY.to_string(),
             owner_repo: LIVE_REPOSITORY.to_string(),
             base_branch: "main".to_string(),
+            import_issues: false,
         }
     }
 }
@@ -2386,7 +2400,7 @@ async fn boot_factory_stack_with(
         &stack.signing_public,
         &github,
         &connector_token,
-        &objects,
+        Some(&objects),
     )
     .await?;
     Ok(FactoryStack {

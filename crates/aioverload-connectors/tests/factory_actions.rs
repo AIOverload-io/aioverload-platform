@@ -91,6 +91,7 @@ async fn wire_factory(journal_lease_ms: u64) -> TestResult<FactoryWired> {
         &INSTALLATION.to_string(),
         journal_lease_ms,
         Some((&objects.endpoint, &objects.bucket)),
+        false,
     )
     .await?;
     Ok(FactoryWired {
@@ -651,6 +652,7 @@ async fn snapshot_crash_mid_download() -> TestResult {
         &INSTALLATION.to_string(),
         2_000,
         Some((&wired.objects.endpoint, &wired.objects.bucket)),
+        false,
     )
     .await?;
     wired.connector = connector;
@@ -1051,6 +1053,7 @@ async fn publish_crash_before_pr_create() -> TestResult {
         &INSTALLATION.to_string(),
         2_000,
         Some((&wired.objects.endpoint, &wired.objects.bucket)),
+        false,
     )
     .await?;
     wired.connector = connector;
@@ -1125,6 +1128,7 @@ async fn publish_crash_after_pr_create_with_search_miss() -> TestResult {
         &INSTALLATION.to_string(),
         2_000,
         Some((&wired.objects.endpoint, &wired.objects.bucket)),
+        false,
     )
     .await?;
     wired.connector = connector;
@@ -1210,6 +1214,7 @@ async fn publish_crash_after_ref_create() -> TestResult {
         &INSTALLATION.to_string(),
         2_000,
         Some((&wired.objects.endpoint, &wired.objects.bucket)),
+        false,
     )
     .await?;
     wired.connector = connector;
