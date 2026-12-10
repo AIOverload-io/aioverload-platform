@@ -187,9 +187,12 @@ the one-way, provider-neutral intake of ADR-0033 §4–§6:
   initiator the authenticated human decider — derived server-side from
   the verified actor on both faces, persisted on the item
   (`analysis_initiator_id` / `implementation_initiator_id`), and replayed
-  verbatim by every reconciler re-drive (a NULL legacy row falls back to
-  the reporter). A human-reported item keeps the reporter as initiator,
-  including an org-admin assignment — exactly as before.
+  verbatim by every reconciler re-drive. Since ADR-0036 §5 (migration
+  0006) an execution id with a NULL initiator is unrepresentable — the
+  CHECK constraints reject it and the reconciler warns and skips such a
+  row rather than fabricating an initiator. A human-reported item keeps
+  the reporter as initiator, including an org-admin assignment — exactly
+  as before.
 
 The reference rides the reads: `WorkItem.external_ref` is populated on the
 item detail and the project items list (both faces) and `null` on a

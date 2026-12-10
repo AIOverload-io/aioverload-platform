@@ -1436,9 +1436,10 @@ async fn create_story(
 /// IMP-13 — the reconciler's NotFound re-drives read the persisted
 /// initiators VERBATIM (ADR-0035 §5): a staged missing analysis start
 /// re-drives with the imported item's human assigner, a staged missing
-/// implementation start with its human decider, and a pre-0005-shaped
-/// NULL initiator falls back to the reporter — no divergent replay, no
-/// fabricated initiator.
+/// implementation start with its human decider — and since ADR-0036 §5 an
+/// execution id with a NULL initiator is unrepresentable: the
+/// migration-0006 CHECK refuses the write itself, no runtime fallback
+/// fabricates one.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_reconciler_redrives_with_the_persisted_initiators() -> TestResult {
     let wired = flow_wire().await?;
@@ -1545,12 +1546,297 @@ async fn the_reconciler_redrives_with_the_persisted_initiators() -> TestResult {
         "the implementation re-drive carried the persisted human decider"
     );
 
-    // the NULL fallback: a pre-0005-shaped human-reported item (no
-    // persisted initiator) re-drives with the reporter, exactly as before
+    // the ADR-0036 §5 invariant replaces the retired NULL→reporter
+    // fallback: an execution id with a NULL initiator is unrepresentable —
+    // the migration-0006 CHECK refuses the staging write itself
     let epic = create_epic(&owner, &project_id, "Platform work").await?;
     let epic_id = epic["id"].as_str().expect("an id").to_string();
-    let story = create_story(&owner, &project_id, &epic_id, "A legacy-shaped story").await?;
+    let story = create_story(&owner, &project_id, &epic_id, "An invariant story").await?;
     let story_id: Uuid = story["id"].as_str().expect("an id").parse()?;
+    let recorded_id = aioverload_workitems::ids::job_id(story_id, 1);
+    let refused = sqlx::query(
+        "UPDATE work_items SET status = 'in_progress', assignee_id = $2, delegation_id = $3, \
+         assignment_seq = 1, current_job_id = $4, analysis_execution_id = $5, \
+         analysis_initiator_id = NULL WHERE id = $1",
+    )
+    .bind(story_id)
+    .bind(agent_id)
+    .bind(delegation_id)
+    .bind(recorded_id)
+    .bind(recorded_id)
+    .execute(&wired.stack.pool)
+    .await;
+    let violation = refused.expect_err("the CHECK refuses an execution id without its initiator");
+    let database_error = violation.as_database_error().expect("a database error");
+    assert_eq!(
+        database_error.code().as_deref(),
+        Some("23514"),
+        "a CHECK violation: {database_error}"
+    );
+    assert!(
+        database_error
+            .message()
+            .contains("work_items_analysis_initiator_check"),
+        "the initiator invariant is the refusing constraint: {database_error}"
+    );
+    // a NULL execution id with a NULL initiator stays a valid shape
+    let (execution, initiator): (Option<Uuid>, Option<Uuid>) = sqlx::query_as(
+        "SELECT analysis_execution_id, analysis_initiator_id FROM work_items WHERE id = $1",
+    )
+    .bind(story_id)
+    .fetch_one(&wired.stack.pool)
+    .await?;
+    assert_eq!(
+        (execution, initiator),
+        (None, None),
+        "the refused write changed nothing: the NULL execution + NULL initiator shape stays valid"
+    );
+    wired.stack.teardown().await;
+    Ok(())
+}
+
+/// The record-implementation step id (the attempt's effect derivation).
+fn ids_record_step() -> &'static str {
+    aioverload_workitems::ids::RECORD_IMPLEMENTATION_STEP
+}
+
+/// IMP-15 — the migration-0006 backfill on a pre-0005-shaped schema
+/// (ADR-0036 §5/§7): a row carrying an execution id with a NULL initiator
+/// takes its reporter, a row whose initiator is already persisted keeps
+/// it, a NULL execution + NULL initiator row stays untouched — and the new
+/// CHECKs then refuse a violating write while the NULL/NULL shape stays
+/// writable. The proof replays the real migration files 0001–0005 on a
+/// scratch database of a throwaway Postgres, seeds the pre-0005 shapes,
+/// then applies the real 0006 file.
+#[tokio::test(flavor = "multi_thread")]
+async fn migration_0006_backfills_then_enforces_the_initiator_invariant() -> TestResult {
+    let docker = docker().await?;
+    let suffix = Uuid::now_v7().simple().to_string();
+    let postgres = start_container(
+        &docker,
+        &format!("workitems-migration-pg-{}", &suffix[suffix.len() - 12..]),
+        "postgres:16-alpine",
+        "5432/tcp",
+        vec!["POSTGRES_PASSWORD=postgres".to_string()],
+        vec![],
+    )
+    .await?;
+    let result = migration_0006_proof(&postgres).await;
+    postgres.remove(&docker).await;
+    result
+}
+
+/// The IMP-15 body, split so the container is removed on every path.
+async fn migration_0006_proof(postgres: &Container) -> TestResult {
+    let admin_url = format!(
+        "postgres://postgres:postgres@127.0.0.1:{}/postgres",
+        postgres.port
+    );
+    let admin_pool = {
+        let mut attempt = 0;
+        loop {
+            attempt += 1;
+            match sqlx::PgPool::connect(&admin_url).await {
+                Ok(pool) => {
+                    if sqlx::query("SELECT 1").execute(&pool).await.is_ok() {
+                        break pool;
+                    }
+                }
+                Err(_) if attempt < 60 => {}
+                Err(e) => {
+                    return Err(format!("connecting to the scratch Postgres failed: {e}").into());
+                }
+            }
+            if attempt >= 60 {
+                return Err("the scratch Postgres never became ready".into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+    };
+    sqlx::query("CREATE DATABASE workitems_migration_0006")
+        .execute(&admin_pool)
+        .await?;
+    admin_pool.close().await;
+    let base = admin_url
+        .strip_suffix("/postgres")
+        .expect("the admin url ends with the maintenance database");
+    let pool = sqlx::PgPool::connect(&format!("{base}/workitems_migration_0006")).await?;
+
+    // the real migration files 0001–0005, in order
+    let migrations = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"));
+    let mut files: Vec<String> = std::fs::read_dir(migrations)?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".sql"))
+        .collect();
+    files.sort();
+    for file in files.iter().filter(|name| name.as_str() < "0006") {
+        let sql = std::fs::read_to_string(migrations.join(file))?;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&pool)
+            .await?;
+    }
+
+    // the pre-0005 shapes: an analysis execution without its initiator, an
+    // implementation execution without its initiator, an already-persisted
+    // initiator, and the NULL/NULL control
+    let (reporter_a, reporter_b, reporter_c, reporter_d, decider) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    let (item_a, item_b, item_c, item_d) = (
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+        Uuid::now_v7(),
+    );
+    sqlx::query(
+        "INSERT INTO work_items (id, type_name, title, status, reporter_id, analysis_execution_id) \
+         VALUES ($1, 'story', 'a', 'in_progress', $2, $3)",
+    )
+    .bind(item_a)
+    .bind(reporter_a)
+    .bind(Uuid::now_v7())
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO work_items (id, type_name, title, status, reporter_id, implementation_execution_id) \
+         VALUES ($1, 'story', 'b', 'implementing', $2, $3)",
+    )
+    .bind(item_b)
+    .bind(reporter_b)
+    .bind(Uuid::now_v7())
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO work_items (id, type_name, title, status, reporter_id) \
+         VALUES ($1, 'story', 'c', 'ready', $2)",
+    )
+    .bind(item_c)
+    .bind(reporter_c)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO work_items (id, type_name, title, status, reporter_id, analysis_execution_id, analysis_initiator_id) \
+         VALUES ($1, 'story', 'd', 'in_progress', $2, $3, $4)",
+    )
+    .bind(item_d)
+    .bind(reporter_d)
+    .bind(Uuid::now_v7())
+    .bind(decider)
+    .execute(&pool)
+    .await?;
+
+    // the real 0006 file: backfill first, then the CHECKs
+    let sql = std::fs::read_to_string(migrations.join("0006_initiator_invariant.sql"))?;
+    sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+        .execute(&pool)
+        .await?;
+
+    let initiators = |id: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (Option<Uuid>, Option<Uuid>)>(
+                "SELECT analysis_initiator_id, implementation_initiator_id FROM work_items WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+        }
+    };
+    assert_eq!(
+        initiators(item_a).await?,
+        (Some(reporter_a), None),
+        "the analysis backfill sets the reporter exactly where the execution id had no initiator"
+    );
+    assert_eq!(
+        initiators(item_b).await?,
+        (None, Some(reporter_b)),
+        "the implementation backfill sets the reporter exactly where the execution id had no initiator"
+    );
+    assert_eq!(
+        initiators(item_c).await?,
+        (None, None),
+        "the NULL execution + NULL initiator row is untouched"
+    );
+    assert_eq!(
+        initiators(item_d).await?,
+        (Some(decider), None),
+        "an already-persisted initiator is never rewritten"
+    );
+
+    // the CHECKs now refuse a violating write on either track...
+    for (column, constraint) in [
+        (
+            "analysis_execution_id = $2, analysis_initiator_id = NULL",
+            "work_items_analysis_initiator_check",
+        ),
+        (
+            "implementation_execution_id = $2, implementation_initiator_id = NULL",
+            "work_items_implementation_initiator_check",
+        ),
+    ] {
+        let refused = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE work_items SET {column} WHERE id = $1"
+        )))
+        .bind(item_c)
+        .bind(Uuid::now_v7())
+        .execute(&pool)
+        .await;
+        let violation =
+            refused.expect_err("the CHECK refuses an execution id without its initiator");
+        let database_error = violation.as_database_error().expect("a database error");
+        assert_eq!(
+            database_error.code().as_deref(),
+            Some("23514"),
+            "a CHECK violation: {database_error}"
+        );
+        assert!(
+            database_error.message().contains(constraint),
+            "the refusing constraint is {constraint}: {database_error}"
+        );
+    }
+    // ...while the NULL/NULL shape stays writable
+    sqlx::query(
+        "UPDATE work_items SET analysis_execution_id = NULL, analysis_initiator_id = NULL, \
+         implementation_execution_id = NULL, implementation_initiator_id = NULL WHERE id = $1",
+    )
+    .bind(item_c)
+    .execute(&pool)
+    .await?;
+    pool.close().await;
+    Ok(())
+}
+
+/// IMP-16 — the reconciler never fabricates an initiator (ADR-0036 §5/§7):
+/// an inconsistent row — an execution id with a NULL initiator, staged by
+/// dropping the migration-0006 CHECK in this test's own database, the only
+/// way such a row can exist — is warned about and skipped: no re-drive, no
+/// execution, no fabricated initiator, across several sweeps.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reconciler_skips_an_item_whose_initiator_is_missing() -> TestResult {
+    let wired = flow_wire().await?;
+    let (owner_token, _owner_id) = wired.stack.create_human("owner", "owner-password").await?;
+    let owner = Api::new(&wired.service.base, &owner_token);
+    let project = project_fixture(&owner, "Factory", "factory-smoke").await?;
+    let project_id = project["id"].as_str().expect("an id").to_string();
+    let epic = create_epic(&owner, &project_id, "Platform work").await?;
+    let epic_id = epic["id"].as_str().expect("an id").to_string();
+    let story = create_story(&owner, &project_id, &epic_id, "An inconsistent story").await?;
+    let story_id: Uuid = story["id"].as_str().expect("an id").parse()?;
+    let (_agent_token, agent_id, delegation_id) = wired
+        .stack
+        .create_agent_with_delegation("analyst", &owner_token, &["events.agent"])
+        .await?;
+
+    // stage the inconsistent row: the CHECK is dropped in this test's own
+    // database — since migration 0006 no guarded write can produce it
+    sqlx::query("ALTER TABLE work_items DROP CONSTRAINT work_items_analysis_initiator_check")
+        .execute(&wired.stack.pool)
+        .await?;
     let recorded_id = aioverload_workitems::ids::job_id(story_id, 1);
     sqlx::query(
         "UPDATE work_items SET status = 'in_progress', assignee_id = $2, delegation_id = $3, \
@@ -1564,19 +1850,28 @@ async fn the_reconciler_redrives_with_the_persisted_initiators() -> TestResult {
     .bind(recorded_id)
     .execute(&wired.stack.pool)
     .await?;
-    let initiator = wait_execution_initiator(&wired, recorded_id).await?;
+
+    // several reconciler sweeps pass: the row is skipped — nothing is
+    // re-driven, nothing is fabricated
+    tokio::time::sleep(std::time::Duration::from_secs(7)).await;
+    let executions: (i64,) =
+        sqlx::query_as("SELECT count(*) FROM executions WHERE execution_id = $1")
+            .bind(recorded_id.to_string())
+            .fetch_one(&wired.workflows_pool)
+            .await?;
     assert_eq!(
-        initiator,
-        Some(owner_id),
-        "the NULL legacy initiator falls back to the reporter"
+        executions.0, 0,
+        "the inconsistent row is never re-driven with a fabricated initiator"
     );
+    let (status, initiator): (String, Option<Uuid>) =
+        sqlx::query_as("SELECT status, analysis_initiator_id FROM work_items WHERE id = $1")
+            .bind(story_id)
+            .fetch_one(&wired.stack.pool)
+            .await?;
+    assert_eq!(status, "in_progress", "the item is left where it stands");
+    assert_eq!(initiator, None, "no initiator was fabricated");
     wired.stack.teardown().await;
     Ok(())
-}
-
-/// The record-implementation step id (the attempt's effect derivation).
-fn ids_record_step() -> &'static str {
-    aioverload_workitems::ids::RECORD_IMPLEMENTATION_STEP
 }
 
 /// Polls the workflows database until the execution stands and returns

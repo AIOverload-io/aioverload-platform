@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "-- The persisted workflow initiators of an item (ADR-0035 §5): the\n-- reconciler's NotFound re-drives read them verbatim — the authenticated\n-- human assigner/decider for an imported item, the reporter for a\n-- human-reported one; a NULL (a pre-0005 row) falls back to the reporter,\n-- so a re-drive never diverges from the original start.\nSELECT analysis_initiator_id, implementation_initiator_id FROM work_items\nWHERE id = $1\n",
+  "query": "-- The persisted workflow initiators of an item (ADR-0035 §5): the\n-- reconciler's NotFound re-drives read them verbatim — the authenticated\n-- human assigner/decider for an imported item, the reporter for a\n-- human-reported one; an execution id with a NULL initiator is\n-- unrepresentable since migration 0006 (the CHECK constraints), and the\n-- reconciler warns and skips such a row rather than fabricating one.\nSELECT analysis_initiator_id, implementation_initiator_id FROM work_items\nWHERE id = $1\n",
   "describe": {
     "columns": [
       {
@@ -36,5 +36,5 @@
       true
     ]
   },
-  "hash": "857523a3a47ed9d059019c78b2ef684e12f8c2c4351a1be7de173a7908cd391d"
+  "hash": "8463d7a9b6196d3085291bbbda5490c89b690a2ec4a2fec0d1367ea8f3654672"
 }
