@@ -536,6 +536,32 @@ async fn next_delivery(
     }
 }
 
+/// A server-side subscription barrier for the cross-connection proofs: core
+/// NATS orders commands only PER connection, so this client's SUB and another
+/// connection's PUBLISH are processed independently and a loaded server can
+/// run the PUBLISH first — the at-most-once message is then silently dropped
+/// and only the bounded wait expires (the main-CI flake of run 48536009710:
+/// both clients `[Connected]`, no server error, nothing delivered). `flush`
+/// cannot order them either — verified against the async-nats 0.50 source,
+/// its observer completes when the write buffer reaches the socket (a
+/// client-side write barrier, no PING/PONG round-trip). What does order them
+/// is this connection's own command stream: the server processes it in
+/// order, so publishing a sentinel on THIS connection and receiving it back
+/// proves every command sent before it — the subscriptions under test — is
+/// registered server-side (the probe pattern publisher_identity.rs and
+/// command_guard.rs already use). Only then may the other connection publish.
+async fn subscription_barrier(
+    client: &nats::Client,
+    own_subscription: &mut nats::Subscriber,
+    logs: &[(&str, &EventLog)],
+) -> TestResult {
+    client.publish("spike.v0.barrier", "barrier".into()).await?;
+    flush_publisher(client, "the barrier publisher", logs).await?;
+    let sentinel = next_delivery("the subscription barrier", own_subscription, logs).await;
+    assert_eq!(sentinel.payload.as_ref(), b"barrier");
+    Ok(())
+}
+
 /// Polls a condition until it holds or the timeout elapses.
 async fn wait_for(
     what: &str,
@@ -598,7 +624,12 @@ fn render_credentials_file(jwt: &str, seed: &str) -> String {
 /// clients carry event logs, every publish is flushed and every delivery
 /// wait prints the recorded client events on failure — the CI-incident
 /// hardening, so a never-arriving publish surfaces the clients'
-/// connection history instead of a bare `Elapsed(())` bound.
+/// connection history instead of a bare `Elapsed(())` bound. Every
+/// cross-connection publish is preceded by a [`subscription_barrier`] on the
+/// receiving client: flush alone cannot prove the server registered the SUB
+/// before the other connection's PUBLISH, and a loaded server that runs the
+/// PUBLISH first silently drops the at-most-once message (the recurring
+/// main-CI flake this barrier removes structurally).
 #[tokio::test]
 async fn a_signing_key_signed_user_jwt_authenticates_and_allow_lists_are_enforced() -> TestResult {
     let fixture = OperatorNats::start().await?;
@@ -636,11 +667,13 @@ async fn a_signing_key_signed_user_jwt_authenticates_and_allow_lists_are_enforce
     let logs = [("scoped", &scoped_log), ("monitor", &monitor_log)];
 
     let mut monitor_allowed = monitor_client.subscribe("spike.v0.>").await?;
-    // SUB is fire-and-forget: flush so the server has the subscription
-    // before the publish under test fires (core NATS is at-most-once).
-    monitor_client.flush().await?;
     let mut monitor_forbidden = monitor_client.subscribe("audit.v0.>").await?;
-    monitor_client.flush().await?;
+    // SUB is fire-and-forget and flush only drains the client write buffer:
+    // neither proves the server registered these subscriptions before the
+    // scoped PUBLISH below. The barrier does — the monitor receives its own
+    // sentinel only once the server has processed both SUBs (one connection's
+    // commands are processed in order).
+    subscription_barrier(&monitor_client, &mut monitor_allowed, &logs).await?;
 
     // Allowed: the scoped user publishes under spike.v0.>.
     scoped_client
@@ -669,9 +702,19 @@ async fn a_signing_key_signed_user_jwt_authenticates_and_allow_lists_are_enforce
         "a publish outside the JWT allow list must never arrive"
     );
 
-    // Forbidden subscribe, same proof in the other direction.
+    // Forbidden subscribe, same proof in the other direction. The scoped-side
+    // barrier makes the negative proof strict: the server has answered the
+    // scoped SUB (registered it or refused it) before the monitor publishes,
+    // so a wrongly-registered subscription would deterministically deliver
+    // instead of escaping through a processing race.
     let mut scoped_forbidden = scoped_client.subscribe("audit.v0.>").await?;
-    scoped_client.flush().await?;
+    let mut scoped_allowed = scoped_client.subscribe("spike.v0.>").await?;
+    subscription_barrier(&scoped_client, &mut scoped_allowed, &logs).await?;
+    // The scoped barrier's sentinel also matches monitor_allowed's wildcard:
+    // drain that echo so the final delivery assertion reads exactly its own
+    // message.
+    let echo = next_delivery("the scoped barrier's echo", &mut monitor_allowed, &logs).await;
+    assert_eq!(echo.payload.as_ref(), b"barrier");
     monitor_client
         .publish("audit.v0.trail", "monitor-only".into())
         .await?;
