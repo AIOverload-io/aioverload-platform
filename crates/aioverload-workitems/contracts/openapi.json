@@ -87,7 +87,7 @@
         "tags": [
           "items"
         ],
-        "summary": "Reads one item with its proposals and activity.",
+        "summary": "Reads one item with its proposals and activity. Since the Project v1\nmembers amendment (ADR-0029 §4, R0) the read admits the reporter\n(owner), the filing project's members and the org-admin — a filed item\nis readable by everyone who may work on it; an unfiled legacy item\nresolves an empty member set, so only the reporter and the org-admin\nread it (the members arm can only deny there).",
         "operationId": "read_item",
         "parameters": [
           {
@@ -144,9 +144,12 @@
             }
           },
           "who": {
-            "roles": [],
+            "roles": [
+              "org-admin"
+            ],
             "self_resource": false,
-            "owner": true
+            "owner": true,
+            "members": true
           }
         }
       }
@@ -156,7 +159,7 @@
         "tags": [
           "items"
         ],
-        "summary": "Assigns an item to an agent.",
+        "summary": "Assigns an item to an agent. The guard admits the reporter (owner), the\nfiling project's members and the org-admin (ADR-0029 §4, R0); the\ndelegation validation then requires the delegation's delegator to be the\nreporter OR the caller themselves — a member assigns with their OWN\ndelegation, the reporter's delegation stays valid for the reporter and\nthe org-admin (the legacy path), and nobody can ride a third party's\ndelegation (the introspection read fails closed for a non-party caller,\nand the delegator check refuses the rest).",
         "operationId": "assign_item",
         "parameters": [
           {
@@ -247,7 +250,8 @@
               "org-admin"
             ],
             "self_resource": false,
-            "owner": true
+            "owner": true,
+            "members": true
           }
         }
       }
@@ -257,7 +261,7 @@
         "tags": [
           "items"
         ],
-        "summary": "Decides a proposal (ADR-0026 §1): at `in_review`, approve starts the\nimplementation and reject returns to `ready`; at `pr_review`, approve\nmarks the Story `done` and reject — with the required review comment —\nstarts a new implementation attempt. The caller must be a **human** AND\nthe reporter owner or org-admin (ADR-0025 §7) — a machine reporter, a\nmachine admin and the assigned agent are all refused.",
+        "summary": "Decides a proposal (ADR-0026 §1): at `in_review`, approve starts the\nimplementation and reject returns to `ready`; at `pr_review`, approve\nmarks the Story `done` and reject — with the required review comment —\nstarts a new implementation attempt. The guard admits the reporter\n(owner), the filing project's members and the org-admin (ADR-0029 §4,\nR0); the caller must additionally be a **human** acting for themselves\n(ADR-0025 §7) — a machine reporter, a machine admin and a delegated\nagent are all refused, so a member decides only in person.",
         "operationId": "decide_item",
         "parameters": [
           {
@@ -348,7 +352,8 @@
               "org-admin"
             ],
             "self_resource": false,
-            "owner": true
+            "owner": true,
+            "members": true
           }
         }
       }
@@ -540,7 +545,7 @@
         "tags": [
           "items"
         ],
-        "summary": "A manual status transition.",
+        "summary": "A manual status transition. The guard admits the reporter (owner), the\nfiling project's members and the org-admin (ADR-0029 §4, R0); the ops\nlayer then narrows: a caller who is neither the reporter nor a\nguard-verified org-admin reached the route through the members arm and\nmay transition ONLY to `cancelled` — every other target is denied and\naudited. The reporter and the org-admin keep the full manual machine.",
         "operationId": "transition_item",
         "parameters": [
           {
@@ -576,7 +581,7 @@
             }
           },
           "403": {
-            "description": "Denied by the guard",
+            "description": "Denied by the guard, or a member attempted a non-cancel transition (audited)",
             "content": {
               "application/json": {
                 "schema": {
@@ -621,7 +626,8 @@
               "org-admin"
             ],
             "self_resource": false,
-            "owner": true
+            "owner": true,
+            "members": true
           }
         }
       }
@@ -1601,7 +1607,7 @@
           "delegation_id": {
             "type": "string",
             "format": "uuid",
-            "description": "The delegation reference — validated through iam introspection\n(active, `agent_id == assignee`, `delegator == reporter`), never a\nbearer."
+            "description": "The delegation reference — validated through iam introspection\n(active, `agent_id == assignee`, `delegator == reporter` or the\ncaller themselves — a project member assigns with their own\ndelegation, ADR-0029 §4 R0), never a bearer."
           }
         }
       },

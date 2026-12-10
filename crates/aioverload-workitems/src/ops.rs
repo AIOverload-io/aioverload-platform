@@ -144,8 +144,9 @@ pub fn human_project_create_allowed(is_human: bool, on_behalf_of: bool) -> bool 
 /// contract, shared by the HTTP and NATS faces exactly like the human-only
 /// rules above — the B1 precedent: a to-be-created item has no resolvable
 /// id, so no attribute arm could fire (item create keeps its
-/// `who { roles: [], owner: false }` contract; the WorkItem resolver stays
-/// members-empty). The owner is NOT duplicated among the members (§2).
+/// `who { roles: [], owner: false }` contract — the members arm the other
+/// item routes carry since the R0 amendment cannot apply to a collection
+/// route). The owner is NOT duplicated among the members (§2).
 /// The `admin` flag is narrowed from the guard-verified roles on the HTTP
 /// face and honestly false on the NATS face (proofs never carry roles) —
 /// the `edit_project` precedent.
@@ -482,13 +483,19 @@ impl Ops {
     /// a new assignment creates a new Job at seq+1. Since ADR-0029 §5 (M4)
     /// an archived project refuses the assignment on its items (422, the
     /// reason in an activity row); a legacy unfiled item has no project, so
-    /// no gate.
+    /// no gate. Since the Project v1 members amendment (R0) the guard
+    /// admits the filing project's members beside the reporter and the
+    /// org-admin, and the delegation's delegator may be the reporter OR the
+    /// caller — a member assigns with their own delegation (membership
+    /// never substitutes for a delegation: the delegation is still
+    /// validated, fail closed).
     ///
     /// The delegation introspection rides `reader_token` — the caller's own
     /// credential, which iam's owner-gated introspection route admits (the
-    /// reporter is the delegation's delegator). The HTTP face passes the
-    /// caller's bearer; the NATS face passes the service token, which iam
-    /// refuses unless the service is privileged — fail-closed there.
+    /// delegator reads their own delegation; the org-admin reads any). The
+    /// HTTP face passes the caller's bearer; the NATS face passes the
+    /// service token, whose `delegation-reader` role iam's introspection
+    /// route admits (ADR-0025 amendment).
     ///
     /// # Errors
     ///
@@ -520,8 +527,9 @@ impl Ops {
         // refusal lands its reason in an activity row
         self.refuse_if_archived(&item, "assignment", actor).await?;
         // validate the delegation through iam introspection: active,
-        // agent_id == assignee, delegator == reporter — fail closed
-        self.validate_delegation(request, item.reporter_id, reader_token)
+        // agent_id == assignee, delegator == reporter or the caller —
+        // fail closed
+        self.validate_delegation(request, item.reporter_id, actor, reader_token)
             .await?;
         let seq = item.assignment_seq + 1;
         let job_id = ids::job_id(id, seq);
@@ -583,11 +591,19 @@ impl Ops {
     /// Validates the assignment's delegation through iam introspection,
     /// reading with the caller's own credential (`reader_token`): iam's
     /// introspection route admits the delegator, the delegated agent or an
-    /// org admin — never an arbitrary service.
+    /// org admin — never an arbitrary service. The delegation's delegator
+    /// must be the item's reporter OR the authenticated caller themselves
+    /// (ADR-0029 §4, R0): a project member assigns with their OWN
+    /// delegation, the reporter's delegation stays valid for the reporter
+    /// and the org-admin (the legacy path), and a third party's delegation
+    /// is refused — on the HTTP face the introspection read itself fails
+    /// closed for a non-party caller, on the NATS face the delegator check
+    /// refuses it. The active/agent/expiry checks are unchanged.
     async fn validate_delegation(
         &self,
         request: &AssignItemRequest,
         reporter: Uuid,
+        actor: Uuid,
         reader_token: &str,
     ) -> Result<(), OpError> {
         let detail = self
@@ -607,9 +623,9 @@ impl Ops {
                 "the delegation's agent is not the assignee".to_string(),
             ));
         }
-        if detail.delegator_id != reporter {
+        if detail.delegator_id != reporter && detail.delegator_id != actor {
             return Err(OpError::Denied(
-                "the delegation's delegator is not the reporter".to_string(),
+                "the delegation's delegator is neither the reporter nor the caller".to_string(),
             ));
         }
         Ok(())
@@ -670,7 +686,7 @@ impl Ops {
             return Ok(());
         }
         let reason = "the caller is not the project's owner, a member or an org-admin: item creation and filing are membership-gated (ADR-0029 §4)";
-        self.audit_project_denial(action, resource, caller, reason)
+        self.audit_ops_denial(action, resource, caller, reason)
             .await?;
         Err(OpError::Denied(reason.to_string()))
     }
@@ -730,14 +746,16 @@ impl Ops {
     /// start) and reject returns to `ready`; at `pr_review`, approve marks
     /// the Story `done` and reject — with the required review comment —
     /// starts a new implementation attempt. The guard has already
-    /// established the caller is the reporter owner or org-admin; the
-    /// human-only rule (ADR-0025 §7) is enforced here, on the verified
-    /// principal both faces thread through — a machine (org admin or not)
-    /// and a delegated agent are refused, and the refusal is audited.
-    /// Since ADR-0029 §5 (M4) the two Job-starting paths also run the
-    /// project gates — an archived project refuses (422 + activity row),
-    /// an unregistered `target_repo` refuses (422); the verdict-only paths
-    /// stay open on an archived project.
+    /// established the caller is the reporter owner, a member of the
+    /// filing project or an org-admin (ADR-0029 §4, R0); the human-only
+    /// rule (ADR-0025 §7) is enforced here, on the verified principal both
+    /// faces thread through — a machine (org admin or not) and a delegated
+    /// agent are refused, and the refusal is audited, so a member decides
+    /// only in person and an agent gains no decision right through its
+    /// delegator's membership. Since ADR-0029 §5 (M4) the two Job-starting
+    /// paths also run the project gates — an archived project refuses
+    /// (422 + activity row), an unregistered `target_repo` refuses (422);
+    /// the verdict-only paths stay open on an archived project.
     ///
     /// # Errors
     ///
@@ -981,24 +999,47 @@ impl Ops {
     }
 
     /// A manual status transition (the service-internal transitions are not
-    /// reachable here). A transition to `cancelled` on a Story with a live
-    /// execution (the analysis one at `in_progress`, the implementation one
-    /// at `implementing`) commits the status, then drives the workflows
-    /// cancel inline (ADR-0026 §7): the deterministic envelope, bounded 5 s,
-    /// a fresh service proof. A publish failure or an Err reply leaves the
-    /// status committed — the reconciler's cancelled sweep carries the same
-    /// discipline.
+    /// reachable here). The guard admits the reporter (owner), the filing
+    /// project's members and the org-admin (ADR-0029 §4, R0); this layer
+    /// narrows the members arm: a caller who is neither the item's reporter
+    /// nor a guard-verified org-admin may transition ONLY to `cancelled` —
+    /// every other target is denied and audited, on both faces (the `admin`
+    /// flag is narrowed from the guard-verified roles on HTTP and honestly
+    /// false on NATS, where proofs carry no roles). The reporter and the
+    /// org-admin keep the full manual machine. A transition to `cancelled`
+    /// on a Story with a live execution (the analysis one at `in_progress`,
+    /// the implementation one at `implementing`) commits the status, then
+    /// drives the workflows cancel inline (ADR-0026 §7): the deterministic
+    /// envelope, bounded 5 s, a fresh service proof. A publish failure or
+    /// an Err reply leaves the status committed — the reconciler's
+    /// cancelled sweep carries the same discipline.
     ///
     /// # Errors
     ///
-    /// Not found, an illegal transition, or a store failure.
+    /// Not found, a member's non-cancel target (denied + audited), an
+    /// illegal transition, or a store failure.
     pub async fn transition_item(
         &self,
         id: Uuid,
         request: &TransitionRequest,
         actor: Uuid,
+        admin: bool,
     ) -> Result<WorkItem, OpError> {
         let item = self.get_item(id).await?;
+        // the members-arm narrowing (ADR-0029 §4, R0): a caller who is
+        // neither the reporter nor a guard-verified org-admin reached the
+        // route through the members arm — cancellation only
+        if actor != item.reporter_id && !admin && request.to != "cancelled" {
+            let reason = "a project member may only cancel a filed item; every other manual transition is the reporter's or the org-admin's";
+            self.audit_ops_denial(
+                "workitems.items.transition",
+                &format!("WorkItem::{id}"),
+                actor,
+                reason,
+            )
+            .await?;
+            return Err(OpError::Denied(reason.to_string()));
+        }
         if !status::manual_transition_allowed(&item.type_name, &item.status, &request.to) {
             return Err(OpError::Conflict(format!(
                 "the transition `{}` → `{}` is not allowed for a `{}`",
@@ -1480,9 +1521,10 @@ impl Ops {
 /// identically on the two faces.
 impl Ops {
     /// Audits one ops-layer denial (the human-only create refusal, the
-    /// owner-transfer refusal) — the same trail the guard's own denials
+    /// owner-transfer refusal, the membership gate, the members-arm
+    /// transition narrowing) — the same trail the guard's own denials
     /// land on.
-    async fn audit_project_denial(
+    async fn audit_ops_denial(
         &self,
         action: &str,
         resource: &str,
@@ -1553,7 +1595,7 @@ impl Ops {
         ) {
             let reason = "the project create requires a human caller acting for themselves; a machine, an agent or a delegated caller cannot create a project";
             let id = request.id.unwrap_or_else(Uuid::now_v7);
-            self.audit_project_denial(
+            self.audit_ops_denial(
                 "workitems.projects.create",
                 &format!("Project::{id}"),
                 actor,
@@ -1669,7 +1711,7 @@ impl Ops {
             .is_some_and(|owner| owner != project.owner_id);
         if transferring && !admin {
             let reason = "the ownership transfer is an org-admin-only change; the owner edits the metadata but cannot hand the project over";
-            self.audit_project_denial(
+            self.audit_ops_denial(
                 "workitems.projects.edit",
                 &format!("Project::{id}"),
                 actor,

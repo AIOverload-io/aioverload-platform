@@ -14,9 +14,12 @@
 //! (ADR-0013: the messaging face is for commands). One deliberate
 //! asymmetry, the proof format's own: proofs never carry roles, so the
 //! org-admin arm — declared for vocabulary parity — stays inert on this
-//! face; the owner arm (and the members arm on `get`) resolves fresh from
-//! the store. The org-admin-only ownership transfer therefore refuses
-//! here, audited — it rides the HTTP face.
+//! face; the owner arm (and the members arm, on `get` since M3 and on the
+//! item read/assign/decide/transition since the Project v1 members
+//! amendment) resolves fresh from the store. The org-admin-only ownership
+//! transfer therefore refuses here, audited — it rides the HTTP face, and
+//! an org-admin who is neither the item's reporter nor a project member is
+//! denied here exactly like any outsider.
 //!
 //! The stream's subject filter extends additively from the item-only
 //! `workitems.v0.item.*.cmd.>` to BOTH kinds (ADR-0029 §8, "a NATS stream
@@ -81,9 +84,13 @@ pub const SERVICE: &str = "workitems-service";
 /// The declared command contracts — the data the registry resolves, the
 /// policy generator consumes, and the committed document serializes. The
 /// actions, kinds and `who` repeat the HTTP routes': one vocabulary, one
-/// baseline, both faces. The project `get` carries the members arm — the
-/// first committed `who.members = true`; the WorkItem arm stays
-/// members-empty (ADR-0029 §4 as amended).
+/// baseline, both faces. The project `get` carries the members arm (M3);
+/// since the Project v1 members amendment (ADR-0029 §4, R0) the item
+/// `get`/`assign`/`decide`/`transition` carry it too — the WorkItem
+/// resolver now returns the filing project's members beside the reporter
+/// (empty for a legacy unfiled item, so the arm can only deny there). The
+/// item `edit`/`reparent` and the create stay memberless: members operate
+/// filed items, they do not reshape them.
 #[must_use]
 pub fn contracts() -> Vec<CommandContract> {
     let contract = |kind: &str,
@@ -118,14 +125,17 @@ pub fn contracts() -> Vec<CommandContract> {
             false,
             false,
         ),
+        // the item read admits the reporter, the filing project's members
+        // and the org-admin — the admin arm is inert on this face (proofs
+        // never carry roles), exactly the HTTP contract's vocabulary
         contract(
             "item",
             "get",
             "workitems.items.get",
             "WorkItem",
-            &[],
+            &["org-admin"],
             true,
-            false,
+            true,
         ),
         contract(
             "item",
@@ -152,7 +162,7 @@ pub fn contracts() -> Vec<CommandContract> {
             "WorkItem",
             &["org-admin"],
             true,
-            false,
+            true,
         ),
         contract(
             "item",
@@ -161,7 +171,7 @@ pub fn contracts() -> Vec<CommandContract> {
             "WorkItem",
             &["org-admin"],
             true,
-            false,
+            true,
         ),
         contract(
             "item",
@@ -170,7 +180,7 @@ pub fn contracts() -> Vec<CommandContract> {
             "WorkItem",
             &["org-admin"],
             true,
-            false,
+            true,
         ),
         // the Project arm (ADR-0029 §8): the human-only create is the
         // ops predicate beside the signed-in contract, never a Cedar
@@ -647,13 +657,14 @@ impl IdempotencyStore for FaceIdempotency {
 /// workflows' `WorkflowOwners` (one resolver, every kind the service
 /// owns); unknown kinds resolve `None` — the guard denies.
 ///
-/// The WorkItem arm stays members-empty in v1 (ADR-0029 §4 **as amended
-/// by the M1 review**: a resolver may return members only for a kind
-/// whose generated schema declares the attribute — no WorkItem contract
-/// carries `who.members`, so an undeclared non-empty members set would
-/// be a Cedar conformance error denying the whole decision). The arm
-/// starts carrying the item's project members only if a future item
-/// contract declares the members arm.
+/// The WorkItem arm returns the reporter as the owner and, since the
+/// Project v1 members amendment (R0), the filing project's members beside
+/// it — the item contracts (`get`/`assign`/`decide`/`transition`) declare
+/// `who.members`, so the generated schema declares the attribute and the
+/// non-empty set is Cedar-conformant. A legacy unfiled item resolves an
+/// EMPTY member set: the arm can only deny there, and the unfiled
+/// behavior is exactly the pre-amendment one (reporter and org-admin
+/// only). The Project arm stays owner + members as M3 shipped it.
 pub struct WorkitemsOwners {
     /// The store.
     store: Store,
@@ -665,6 +676,34 @@ impl WorkitemsOwners {
     pub fn new(store: Store) -> Self {
         WorkitemsOwners { store }
     }
+
+    /// The WorkItem authorization facts: the reporter (the owner arm) and,
+    /// for a filed item, the filing project's members (the members arm) —
+    /// the existing `members_for_project` read, empty for a legacy unfiled
+    /// item. `None` when the item is unknown (the guard denies fail-closed).
+    async fn item_attributes(&self, id: &str) -> SharedResult<Option<(Vec<Uuid>, Vec<Uuid>)>> {
+        let Some(item) = self
+            .store
+            .item(
+                Uuid::parse_str(id)
+                    .map_err(|e| format!("the item id `{id}` is not a UUID: {e}"))?,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let members = match item.project_id {
+            Some(project_id) => self
+                .store
+                .members(project_id)
+                .await?
+                .into_iter()
+                .map(|member| member.principal_id)
+                .collect(),
+            None => Vec::new(),
+        };
+        Ok(Some((vec![item.reporter_id], members)))
+    }
 }
 
 impl aioverload_events::command::OwnerResolver for WorkitemsOwners {
@@ -675,16 +714,9 @@ impl aioverload_events::command::OwnerResolver for WorkitemsOwners {
     ) -> BoxFuture<'a, SharedResult<Option<aioverload_events::command::OwnerAttributes>>> {
         Box::pin(async move {
             let attributes = match kind {
-                // the item's owners are its reporter; members stay empty
-                // (the M1 amendment above)
-                "WorkItem" => self
-                    .store
-                    .item(
-                        Uuid::parse_str(id)
-                            .map_err(|e| format!("the item id `{id}` is not a UUID: {e}"))?,
-                    )
-                    .await?
-                    .map(|item| (vec![item.reporter_id], Vec::new())),
+                // the item's owners are its reporter; the members are the
+                // filing project's (empty for a legacy unfiled item)
+                "WorkItem" => self.item_attributes(id).await?,
                 // the project's owner arm is its owner, the members arm its
                 // member rows (the owner is never duplicated among them)
                 "Project" => self
@@ -719,16 +751,9 @@ impl aioverload_iam::resource::AttributeResolver for WorkitemsOwners {
         let id = id.to_string();
         Box::pin(async move {
             let attributes = match kind.as_str() {
-                // the item's owners are its reporter; members stay empty
-                // (the M1 amendment on the struct's doc)
-                "WorkItem" => self
-                    .store
-                    .item(
-                        Uuid::parse_str(&id)
-                            .map_err(|e| format!("the item id `{id}` is not a UUID: {e}"))?,
-                    )
-                    .await?
-                    .map(|item| (vec![item.reporter_id], Vec::new())),
+                // the item's owners are its reporter; the members are the
+                // filing project's (empty for a legacy unfiled item)
+                "WorkItem" => self.item_attributes(&id).await?,
                 // the project's owner arm is its owner, the members arm its
                 // member rows (the owner is never duplicated among them)
                 "Project" => self
@@ -1000,9 +1025,18 @@ impl CommandHandler {
             "transition" => {
                 let command: TransitionRequest =
                     serde_json::from_value(payload).map_err(|e| malformed("transition", e))?;
+                // the members-arm narrowing (cancel only) narrows on the
+                // proof's roles — honestly false here (proofs never carry
+                // roles), so a non-reporter caller is a member and may only
+                // cancel; the ops layer's denial is audited
                 let item = self
                     .ops
-                    .transition_item(id, &command, actor)
+                    .transition_item(
+                        id,
+                        &command,
+                        actor,
+                        principal.roles.iter().any(|role| role == "org-admin"),
+                    )
                     .await
                     .map_err(op_err)?;
                 serde_json::to_value(item).map_err(|e| e.to_string())

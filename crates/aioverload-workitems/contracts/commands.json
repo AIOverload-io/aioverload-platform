@@ -97,8 +97,11 @@
       "action": "workitems.items.get",
       "resource_kind": "WorkItem",
       "who": {
-        "roles": [],
-        "owner": true
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true,
+        "members": true
       },
       "payload_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -200,7 +203,8 @@
         "roles": [
           "org-admin"
         ],
-        "owner": true
+        "owner": true,
+        "members": true
       },
       "payload_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -214,7 +218,7 @@
             "format": "uuid"
           },
           "delegation_id": {
-            "description": "The delegation reference — validated through iam introspection\n(active, `agent_id == assignee`, `delegator == reporter`), never a\nbearer.",
+            "description": "The delegation reference — validated through iam introspection\n(active, `agent_id == assignee`, `delegator == reporter` or the\ncaller themselves — a project member assigns with their own\ndelegation, ADR-0029 §4 R0), never a bearer.",
             "type": "string",
             "format": "uuid"
           }
@@ -234,7 +238,8 @@
         "roles": [
           "org-admin"
         ],
-        "owner": true
+        "owner": true,
+        "members": true
       },
       "payload_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -266,7 +271,8 @@
         "roles": [
           "org-admin"
         ],
-        "owner": true
+        "owner": true,
+        "members": true
       },
       "payload_schema": {
         "$schema": "https://json-schema.org/draft/2020-12/schema",

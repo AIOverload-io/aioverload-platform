@@ -559,11 +559,13 @@ async fn filed_items_list_by_project_and_unfiled_items_stay_readable() -> TestRe
 /// M2-5 — the attribute resolver (ADR-0029 §4): the Project arm maps to
 /// `{owner: [owner_id], members: [...]}` — the owner never among the
 /// members, an empty member list on a memberless project — and the
-/// WorkItem arm stays owner-only with members empty (the M1 amendment:
-/// no WorkItem contract declares the members arm). Unknown projects,
-/// unknown items and unknown kinds resolve `None` (fail closed); a
-/// malformed id errors. Both faces' twins are pinned — iam's
-/// `AttributeResolver` and the events command face's `OwnerResolver`.
+/// WorkItem arm maps to `{owner: [reporter], members: [the filing
+/// project's members]}` since the members amendment (ADR-0035 §1, R0 —
+/// the item contracts now declare the members arm), an unfiled legacy
+/// item resolving an empty member set. Unknown projects, unknown items
+/// and unknown kinds resolve `None` (fail closed); a malformed id errors.
+/// Both faces' twins are pinned — iam's `AttributeResolver` and the
+/// events command face's `OwnerResolver`.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_resolver_maps_project_and_item_attributes() -> TestResult {
     let (docker, postgres, store) = boot_store().await?;
@@ -613,7 +615,8 @@ async fn the_resolver_maps_project_and_item_attributes() -> TestResult {
         }
     );
 
-    // the WorkItem arm stays owner-only, members empty (the M1 amendment)
+    // the WorkItem arm on an UNFILED item: owner-only, members empty —
+    // the empty set can only deny, so the legacy behavior is unchanged
     let resolved = aioverload_iam::resource::AttributeResolver::resolve(
         &owners,
         "WorkItem",
@@ -624,7 +627,7 @@ async fn the_resolver_maps_project_and_item_attributes() -> TestResult {
     assert_eq!(resolved.owner, vec![reporter]);
     assert!(
         resolved.members.is_empty(),
-        "the WorkItem resolver stays members-empty in v1"
+        "an unfiled item resolves an empty member set"
     );
     let resolved =
         aioverload_events::command::OwnerResolver::resolve(&owners, "WorkItem", &item.to_string())
@@ -632,6 +635,29 @@ async fn the_resolver_maps_project_and_item_attributes() -> TestResult {
             .expect("the item resolves");
     assert_eq!(resolved.owner, vec![reporter]);
     assert!(resolved.members.is_empty());
+
+    // the WorkItem arm on a FILED item (ADR-0035 §1, R0): the reporter
+    // plus the filing project's members, on both faces' twins
+    let filed = insert_item(&store, Some(project), "epic", None, "Filed epic", reporter).await?;
+    let resolved = aioverload_iam::resource::AttributeResolver::resolve(
+        &owners,
+        "WorkItem",
+        &filed.to_string(),
+    )
+    .await?
+    .expect("the filed item resolves");
+    assert_eq!(resolved.owner, vec![reporter]);
+    assert_eq!(
+        resolved.members,
+        vec![member_one, member_two],
+        "the filed item resolves the filing project's members"
+    );
+    let resolved =
+        aioverload_events::command::OwnerResolver::resolve(&owners, "WorkItem", &filed.to_string())
+            .await?
+            .expect("the filed item resolves");
+    assert_eq!(resolved.owner, vec![reporter]);
+    assert_eq!(resolved.members, vec![member_one, member_two]);
 
     // a memberless project resolves with an empty members list — the
     // owner arm is unaffected (the conformance-safe shape)

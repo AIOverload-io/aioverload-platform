@@ -175,7 +175,12 @@ async fn create_item(
     Ok((StatusCode::CREATED, Json(item)))
 }
 
-/// Reads one item with its proposals and activity.
+/// Reads one item with its proposals and activity. Since the Project v1
+/// members amendment (ADR-0029 §4, R0) the read admits the reporter
+/// (owner), the filing project's members and the org-admin — a filed item
+/// is readable by everyone who may work on it; an unfiled legacy item
+/// resolves an empty member set, so only the reporter and the org-admin
+/// read it (the members arm can only deny there).
 #[utoipa::path(
     get,
     path = "/v0/items/{id}",
@@ -192,7 +197,7 @@ async fn create_item(
             "action": "workitems.items.get",
             "access": "signed_in",
             "resource": {"kind": "WorkItem", "selector": {"from": "path_param", "name": "id"}},
-            "who": {"roles": [], "self_resource": false, "owner": true}
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true, "members": true}
         }))
     )
 )]
@@ -290,7 +295,14 @@ async fn reparent_item(
     Ok(Json(item))
 }
 
-/// Assigns an item to an agent.
+/// Assigns an item to an agent. The guard admits the reporter (owner), the
+/// filing project's members and the org-admin (ADR-0029 §4, R0); the
+/// delegation validation then requires the delegation's delegator to be the
+/// reporter OR the caller themselves — a member assigns with their OWN
+/// delegation, the reporter's delegation stays valid for the reporter and
+/// the org-admin (the legacy path), and nobody can ride a third party's
+/// delegation (the introspection read fails closed for a non-party caller,
+/// and the delegator check refuses the rest).
 #[utoipa::path(
     post,
     path = "/v0/items/{id}/assign",
@@ -310,7 +322,7 @@ async fn reparent_item(
             "action": "workitems.items.assign",
             "access": "signed_in",
             "resource": {"kind": "WorkItem", "selector": {"from": "path_param", "name": "id"}},
-            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true, "members": true}
         }))
     )
 )]
@@ -341,9 +353,11 @@ async fn assign_item(
 /// Decides a proposal (ADR-0026 §1): at `in_review`, approve starts the
 /// implementation and reject returns to `ready`; at `pr_review`, approve
 /// marks the Story `done` and reject — with the required review comment —
-/// starts a new implementation attempt. The caller must be a **human** AND
-/// the reporter owner or org-admin (ADR-0025 §7) — a machine reporter, a
-/// machine admin and the assigned agent are all refused.
+/// starts a new implementation attempt. The guard admits the reporter
+/// (owner), the filing project's members and the org-admin (ADR-0029 §4,
+/// R0); the caller must additionally be a **human** acting for themselves
+/// (ADR-0025 §7) — a machine reporter, a machine admin and a delegated
+/// agent are all refused, so a member decides only in person.
 #[utoipa::path(
     post,
     path = "/v0/items/{id}/decide",
@@ -363,7 +377,7 @@ async fn assign_item(
             "action": "workitems.items.decide",
             "access": "signed_in",
             "resource": {"kind": "WorkItem", "selector": {"from": "path_param", "name": "id"}},
-            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true, "members": true}
         }))
     )
 )]
@@ -390,7 +404,12 @@ async fn decide_item(
     Ok(Json(item))
 }
 
-/// A manual status transition.
+/// A manual status transition. The guard admits the reporter (owner), the
+/// filing project's members and the org-admin (ADR-0029 §4, R0); the ops
+/// layer then narrows: a caller who is neither the reporter nor a
+/// guard-verified org-admin reached the route through the members arm and
+/// may transition ONLY to `cancelled` — every other target is denied and
+/// audited. The reporter and the org-admin keep the full manual machine.
 #[utoipa::path(
     post,
     path = "/v0/items/{id}/transition",
@@ -400,7 +419,7 @@ async fn decide_item(
     request_body = TransitionRequest,
     responses(
         (status = 200, description = "The transition was recorded", body = WorkItem),
-        (status = 403, description = "Denied by the guard", body = ErrorDto),
+        (status = 403, description = "Denied by the guard, or a member attempted a non-cancel transition (audited)", body = ErrorDto),
         (status = 404, description = "No such item", body = ErrorDto),
         (status = 409, description = "The transition is not allowed, or the item changed concurrently", body = ErrorDto),
     ),
@@ -409,7 +428,7 @@ async fn decide_item(
             "action": "workitems.items.transition",
             "access": "signed_in",
             "resource": {"kind": "WorkItem", "selector": {"from": "path_param", "name": "id"}},
-            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true}
+            "who": {"roles": ["org-admin"], "self_resource": false, "owner": true, "members": true}
         }))
     )
 )]
@@ -419,9 +438,11 @@ async fn transition_item(
     Path(id): Path<Uuid>,
     Json(request): Json<TransitionRequest>,
 ) -> Result<Json<WorkItem>, ApiError> {
+    // the members-arm narrowing (cancel only) reads the guard-verified
+    // roles, in the ops layer — audited denial, identical on both faces
     let item = state
         .ops
-        .transition_item(id, &request, caller.id)
+        .transition_item(id, &request, caller.id, caller.roles.contains("org-admin"))
         .await
         .map_err(ApiError::from)?;
     Ok(Json(item))

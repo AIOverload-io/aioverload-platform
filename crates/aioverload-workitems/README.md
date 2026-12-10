@@ -25,9 +25,11 @@ ready → in_progress → in_review → implementing → pr_review → done
 ```
 
 - `assign` validates the delegation through iam introspection (active,
-  `agent == assignee`, `delegator == reporter` — fail closed, audited) and
-  starts the `story-refinement` workflow: one Job per assignment,
-  deterministic UUIDv5 ids, the workflows journal deduplicating replays.
+  `agent == assignee`, `delegator == reporter` OR the caller themselves —
+  a project member assigns with their own delegation — fail closed,
+  audited) and starts the `story-refinement` workflow: one Job per
+  assignment, deterministic UUIDv5 ids, the workflows journal
+  deduplicating replays.
 - The terminal `record-proposal` action effect lands the agent's analysis
   and moves the Story to `in_review` (service-internal).
 - `decide` is **human-only** (ADR-0025 §7): at `in_review`, approve starts
@@ -89,6 +91,22 @@ events (`workitems.v0.project.created`, `status_changed`,
 `removed`, `correlation_id` = the project id) publish on the real
 effect only — never on replays, never authoritative.
 
+The WorkItem kind carries the same two arms since the members amendment
+(R0): a filed item resolves `owner` = its reporter and `members` = the
+filing project's members (a legacy unfiled item resolves an empty member
+set, so the arm can only deny there). `get`, `assign`, `decide` and
+`transition` admit reporter ∨ member ∨ org-admin; `edit`/`reparent` stay
+reporter ∨ org-admin — members operate filed items, they do not reshape
+them. Two ops-layer narrowings ride beside the Cedar arms, audited on
+both faces: a member may only `transition → cancelled` (every other
+manual target is the reporter's or the org-admin's), and the assignment's
+delegation must be the reporter's or the caller's own. The decide's
+human-only rule is unchanged — a member decides in person, a delegated
+agent never does. On the NATS face proofs carry no roles, so the
+org-admin arm stays inert there (declared for vocabulary parity): an
+org-admin who is neither reporter nor member is denied on that face,
+exactly like any outsider.
+
 The WorkItem integration (ADR-0029 §5): `create` requires a
 `project_id` (absent, unknown or archived project → 400, the house
 realization of the ADR's 422 language) and the caller must be the
@@ -118,9 +136,9 @@ surface and can transfer the ownership away; no cleanup cascade exists.
 And membership removal revokes nothing: an in-flight execution of the
 removed member runs to terminal, and their still-valid delegation keeps
 answering for re-assignment of their items until Core revokes or
-expires it — assignment is delegation-gated (`delegator == reporter`
-through iam introspection), not membership-gated; the membership gates
-are item create and legacy filing.
+expires it — assignment is delegation-gated (`delegator == reporter` or
+the caller, through iam introspection); the guard's members arm admits
+the member to the route, the delegation check is what arms the agent.
 
 ## Faces (ADR-0013)
 

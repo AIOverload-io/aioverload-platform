@@ -231,8 +231,9 @@ pub struct AssignItemRequest {
     /// The agent principal to assign.
     pub assignee_id: Uuid,
     /// The delegation reference — validated through iam introspection
-    /// (active, `agent_id == assignee`, `delegator == reporter`), never a
-    /// bearer.
+    /// (active, `agent_id == assignee`, `delegator == reporter` or the
+    /// caller themselves — a project member assigns with their own
+    /// delegation, ADR-0029 §4 R0), never a bearer.
     pub delegation_id: Uuid,
 }
 
