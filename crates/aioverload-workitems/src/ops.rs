@@ -165,6 +165,18 @@ pub fn validate_import_upsert(upsert: &ExternalWorkItemUpsert) -> Result<(), OpE
     validate_repository_key(&upsert.provider)
         .map_err(|e| OpError::BadRequest(format!("the provider is not a valid slug: {e}")))?;
     validate_repository_key(&upsert.repository_key).map_err(OpError::BadRequest)?;
+    // the committed schema's 255-char maximum on both slugs (the runtime
+    // check matches it exactly — the slug rule alone carries no length)
+    if upsert.provider.chars().count() > 255 {
+        return Err(OpError::BadRequest(
+            "the provider must be at most 255 characters".to_string(),
+        ));
+    }
+    if upsert.repository_key.chars().count() > 255 {
+        return Err(OpError::BadRequest(
+            "the repository_key must be at most 255 characters".to_string(),
+        ));
+    }
     if upsert.external_id.trim().is_empty() || upsert.external_id.chars().count() > 255 {
         return Err(OpError::BadRequest(
             "the external_id must be 1–255 characters".to_string(),
@@ -1617,8 +1629,8 @@ impl Ops {
     /// A non-machine or delegated caller (denied + audited), a payload
     /// bound violation (422), a subject id that is not the derived id
     /// (422), an unknown/ambiguous/archived repository key (deterministic,
-    /// journaled), a same-derived-id platform-native item (409), or a
-    /// store failure.
+    /// journaled AND audited — ADR-0033 §6), a same-derived-id
+    /// platform-native item (409), or a store failure.
     pub async fn import_external_item(
         &self,
         id: Uuid,
@@ -1656,7 +1668,9 @@ impl Ops {
                 upsert.external_id, upsert.provider, upsert.repository_key
             )));
         }
-        let project_id = self.resolve_import_project(&upsert.repository_key).await?;
+        let project_id = self
+            .resolve_import_project(&upsert.repository_key, actor, id)
+            .await?;
         let epic_id = self
             .ensure_import_epic(project_id, &upsert.provider, &upsert.repository_key, actor)
             .await?;
@@ -1682,26 +1696,47 @@ impl Ops {
     /// auto-registers and never files elsewhere); more than one row —
     /// archived ones included — is the ambiguous-registration refusal (a
     /// configuration smell); exactly one archived row is the archived
-    /// refusal; exactly one active row is the association.
-    async fn resolve_import_project(&self, repository_key: &str) -> Result<Uuid, OpError> {
+    /// refusal; exactly one active row is the association. The three
+    /// target refusals are DETERMINISTIC AND AUDITED (ADR-0033 §6: an
+    /// unknown repository is a deterministic, audited failure) — the
+    /// house ops-denial audit, one row per actual evaluation: a
+    /// same-envelope replay is served from the journal without
+    /// re-executing (no new row), a distinct delivery of the same refused
+    /// upsert is a new decision and audits again. These are target
+    /// refusals, not payload malformation — the validation and id-mismatch
+    /// errors above stay unaudited BadRequests.
+    async fn resolve_import_project(
+        &self,
+        repository_key: &str,
+        actor: Uuid,
+        id: Uuid,
+    ) -> Result<Uuid, OpError> {
         let rows = sqlx::query_file!("queries/project_for_repository_key.sql", repository_key)
             .fetch_all(self.store.pool())
             .await
             .map_err(internal)?;
-        match rows.as_slice() {
-            [] => Err(OpError::BadRequest(format!(
+        let refusal = match rows.as_slice() {
+            [] => OpError::BadRequest(format!(
                 "no project registers the repository key `{repository_key}`: the import never auto-registers a key and never files elsewhere (ADR-0035 §4)"
-            ))),
-            [row] if row.status == "active" => Ok(row.id),
-            [row] => Err(OpError::BadRequest(format!(
+            )),
+            [row] if row.status == "active" => return Ok(row.id),
+            [row] => OpError::BadRequest(format!(
                 "the project `{}` registering the repository key `{repository_key}` is archived: the import is refused (restore the project first; ADR-0035 §4)",
                 row.id
-            ))),
-            rows => Err(OpError::Conflict(format!(
+            )),
+            rows => OpError::Conflict(format!(
                 "the repository key `{repository_key}` is registered on {} projects: an ambiguous registration is a configuration smell — the import files nowhere until exactly one active project carries the key (ADR-0035 §4)",
                 rows.len()
-            ))),
-        }
+            )),
+        };
+        self.audit_ops_denial(
+            "workitems.items.import_external",
+            &format!("WorkItem::{id}"),
+            actor,
+            &refusal.to_string(),
+        )
+        .await?;
+        Err(refusal)
     }
 
     /// Ensures the one deterministic import Epic of the
@@ -2520,6 +2555,59 @@ mod tests {
         assert!(project_member_allowed(owner, &[], owner, false));
         assert!(!project_member_allowed(owner, &[], member, false));
         assert!(project_member_allowed(owner, &[], foreigner, true));
+    }
+
+    /// The runtime bounds of the import payload match the committed
+    /// schema exactly (NIT-1): the provider and the repository key accept
+    /// 255 characters and refuse 256 deterministically — the slug rule
+    /// alone carries no length, the schema's `max = 255` does.
+    #[test]
+    fn the_import_upsert_bounds_match_the_committed_schema() {
+        let base = ExternalWorkItemUpsert {
+            provider: "github".to_string(),
+            repository_key: "factory-smoke".to_string(),
+            external_id: "12345".to_string(),
+            external_number: "42".to_string(),
+            url: "https://example.test/issue/42".to_string(),
+            labels: vec!["factory".to_string()],
+            external_updated_at: chrono::Utc::now(),
+            title: "a title".to_string(),
+            description: String::new(),
+            event: ExternalWorkItemEvent::Opened,
+        };
+        assert!(validate_import_upsert(&base).is_ok());
+        // 255 accepted, 256 refused — the provider
+        let mut at_max = base.clone();
+        at_max.provider = "p".repeat(255);
+        assert!(
+            validate_import_upsert(&at_max).is_ok(),
+            "a 255-char provider passes"
+        );
+        let mut over = base.clone();
+        over.provider = "p".repeat(256);
+        let error = validate_import_upsert(&over).expect_err("a 256-char provider refuses");
+        assert!(
+            error
+                .to_string()
+                .contains("the provider must be at most 255"),
+            "the refusal names the bound: {error}"
+        );
+        // 255 accepted, 256 refused — the repository key
+        let mut at_max = base.clone();
+        at_max.repository_key = "k".repeat(255);
+        assert!(
+            validate_import_upsert(&at_max).is_ok(),
+            "a 255-char repository key passes"
+        );
+        let mut over = base.clone();
+        over.repository_key = "k".repeat(256);
+        let error = validate_import_upsert(&over).expect_err("a 256-char repository key refuses");
+        assert!(
+            error
+                .to_string()
+                .contains("the repository_key must be at most 255"),
+            "the refusal names the bound: {error}"
+        );
     }
 
     #[test]
