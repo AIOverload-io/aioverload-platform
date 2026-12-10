@@ -254,17 +254,21 @@ impl Reconciler {
                 };
                 let item = self.ops.get_item(id).await.map_err(|e| e.to_string())?;
                 // the initiator is the persisted analysis initiator read
-                // verbatim (ADR-0035 §5) — the authenticated human assigner
-                // of an imported item, the reporter of a human-reported
-                // one; a NULL (a pre-0005 row) falls back to the reporter,
-                // so the re-drive never diverges from the original start
-                let initiator = self
+                // verbatim (ADR-0035 §5, ADR-0036 §5) — the authenticated
+                // human assigner of an imported item, the reporter of a
+                // human-reported one; an execution id with a NULL initiator
+                // is inconsistent (unrepresentable since migration 0006) —
+                // warn and skip, never fabricate one
+                let Some(initiator) = self
                     .ops
                     .store
                     .item_initiators(id)
                     .await?
                     .and_then(|(analysis, _)| analysis)
-                    .unwrap_or(item.reporter_id);
+                else {
+                    tracing::warn!(%id, %execution_id, "an in_progress item carries an analysis execution id but no persisted initiator; the re-drive is skipped");
+                    return Ok(());
+                };
                 self.start
                     .start_workflow(
                         self.story_workflow.clone(),
@@ -354,20 +358,22 @@ impl Reconciler {
                     return Ok(());
                 };
                 // the initiator is the persisted implementation initiator
-                // read verbatim (ADR-0035 §5) — the authenticated human
-                // decider of an imported item, the reporter of a
-                // human-reported one; a NULL (a pre-0005 row) falls back to
-                // the reporter — never a value rebuilt from the attempt
-                // input, so the re-drive never diverges from the original
-                // start
-                let item = self.ops.get_item(id).await.map_err(|e| e.to_string())?;
-                let initiator = self
+                // read verbatim (ADR-0035 §5, ADR-0036 §5) — the
+                // authenticated human decider of an imported item, the
+                // reporter of a human-reported one; an execution id with a
+                // NULL initiator is inconsistent (unrepresentable since
+                // migration 0006) — warn and skip, never fabricate one (and
+                // never a value rebuilt from the attempt input either)
+                let Some(initiator) = self
                     .ops
                     .store
                     .item_initiators(id)
                     .await?
                     .and_then(|(_, implementation)| implementation)
-                    .unwrap_or(item.reporter_id);
+                else {
+                    tracing::warn!(%id, %execution_id, "an implementing item carries an implementation execution id but no persisted initiator; the re-drive is skipped");
+                    return Ok(());
+                };
                 self.start
                     .start_workflow(
                         self.implementation_workflow.clone(),

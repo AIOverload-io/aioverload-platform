@@ -1359,11 +1359,13 @@ async fn reconciler_crash_heal_redrives_missing_start() -> TestResult {
         .await?;
 
     // simulate the crash: the item transaction committed (in_progress, the
-    // deterministic ids) but the start command never reached workflows
+    // deterministic ids, the reporter persisted as the analysis initiator)
+    // but the start command never reached workflows
     let recorded_id = aioverload_workitems::ids::job_id(story_id, 1);
     sqlx::query(
         "UPDATE work_items SET status = 'in_progress', assignee_id = $2, delegation_id = $3, \
-         assignment_seq = 1, current_job_id = $4, analysis_execution_id = $5 WHERE id = $1",
+         assignment_seq = 1, current_job_id = $4, analysis_execution_id = $5, \
+         analysis_initiator_id = reporter_id WHERE id = $1",
     )
     .bind(story_id)
     .bind(agent_id)
@@ -1994,7 +1996,8 @@ async fn force_implementing(
     });
     sqlx::query(
         "UPDATE work_items SET status = 'implementing', target_repo = $2, implementation_seq = 1, \
-         implementation_job_id = $3, implementation_execution_id = $3 WHERE id = $1",
+         implementation_job_id = $3, implementation_execution_id = $3, \
+         implementation_initiator_id = reporter_id WHERE id = $1",
     )
     .bind(story_id)
     .bind(target_repo)
@@ -2597,12 +2600,14 @@ async fn cancel_settles_by_absence_and_markers_are_atomic_first_winner() -> Test
         .create_agent_with_delegation("analyst", &reporter_token, &["events.agent"])
         .await?;
 
-    // the item transaction committed (in_progress, the deterministic ids)
-    // but the start never reached workflows — the execution does not exist
+    // the item transaction committed (in_progress, the deterministic ids,
+    // the reporter persisted as the analysis initiator) but the start never
+    // reached workflows — the execution does not exist
     let recorded_id = aioverload_workitems::ids::job_id(story_id, 1);
     sqlx::query(
         "UPDATE work_items SET status = 'in_progress', assignee_id = $2, delegation_id = $3, \
-         assignment_seq = 1, current_job_id = $4, analysis_execution_id = $5 WHERE id = $1",
+         assignment_seq = 1, current_job_id = $4, analysis_execution_id = $5, \
+         analysis_initiator_id = reporter_id WHERE id = $1",
     )
     .bind(story_id)
     .bind(agent_id)
