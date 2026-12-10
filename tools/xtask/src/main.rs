@@ -9,6 +9,10 @@
 //!     Prints the affected-crate set for `git diff <base>...HEAD` as JSON.
 //!     `json`   -> {"all":bool,"reason":"...","affected":["aioverload-..."]}
 //!     `matrix` -> GitHub Actions matrix {"include":[{crate,features,...}]}
+//!     A crate whose changed files are ALL isolated test files (its tests/
+//!     or tests-js/ tree) expands through dev and non-Cargo edges only —
+//!     its production dependents' builds are untouched; every other change
+//!     expands through the full reverse closure.
 //!     Failure of any mapping step (cargo metadata error, git error,
 //!     unknown path) fails toward running EVERYTHING, never toward skipping.
 
@@ -287,12 +291,21 @@ struct Member {
     dir: String, // relative to workspace root, '/'-separated
 }
 
+/// The kind of one resolved dependency edge, as cargo reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EdgeKind {
+    Normal,
+    Build,
+    Dev,
+}
+
 #[derive(Debug)]
 struct Workspace {
     members: Vec<Member>,
-    /// (dependent, dependency) pairs among workspace members; normal, build
-    /// and dev edges, exactly as cargo's resolve graph reports them.
-    edges: Vec<(String, String)>,
+    /// (dependent, dependency, kind) — one entry per declared kind, so a
+    /// dependency declared both normal and dev appears twice; exactly as
+    /// cargo's resolve graph reports them.
+    edges: Vec<(String, String, EdgeKind)>,
 }
 
 fn norm_path(p: &str) -> String {
@@ -362,12 +375,32 @@ fn parse_metadata(text: &str) -> Result<Workspace, String> {
             for dep in node.get("deps").and_then(Json::as_arr).unwrap_or(&[]) {
                 let dep_id = dep.get("pkg").and_then(Json::as_str).unwrap_or("");
                 if let Some(to) = id_to_name.get(dep_id) {
-                    edges.push((from.clone(), to.clone()));
+                    match dep.get("dep_kinds").and_then(Json::as_arr) {
+                        Some(kinds) if !kinds.is_empty() => {
+                            for kind in kinds {
+                                edges.push((from.clone(), to.clone(), edge_kind(kind)));
+                            }
+                        }
+                        // no dep_kinds reported: assume a normal edge (the
+                        // wider expansion — the safe direction)
+                        _ => edges.push((from.clone(), to.clone(), EdgeKind::Normal)),
+                    }
                 }
             }
         }
     }
     Ok(Workspace { members, edges })
+}
+
+/// One dep_kinds entry: a null kind is a normal edge, "build"/"dev" the
+/// build/dev edges; anything unexpected degrades to normal (the wider,
+/// safe expansion).
+fn edge_kind(kind: &Json) -> EdgeKind {
+    match kind.get("kind") {
+        Some(Json::Str(s)) if s == "dev" => EdgeKind::Dev,
+        Some(Json::Str(s)) if s == "build" => EdgeKind::Build,
+        _ => EdgeKind::Normal,
+    }
 }
 
 /// Committed non-Cargo edges (tools/xtask/non-cargo-edges.txt):
@@ -418,7 +451,11 @@ fn compute_affected(
     let crate_names: BTreeSet<&str> = crates.iter().map(|m| m.name.as_str()).collect();
     let member_names: BTreeSet<&str> = ws.members.iter().map(|m| m.name.as_str()).collect();
 
-    let mut affected: BTreeSet<String> = BTreeSet::new();
+    // Seed classification: a crate whose changed files are ALL isolated
+    // test files (its tests/ or tests-js/ tree) is a test-only seed; any
+    // other file (src, contracts, migrations, manifests) is a full seed.
+    let mut full_seeds: BTreeSet<String> = BTreeSet::new();
+    let mut test_seeds: BTreeSet<String> = BTreeSet::new();
     for file in changed {
         let f = norm_path(file);
         match f.strip_prefix("crates/") {
@@ -427,7 +464,12 @@ fn compute_affected(
                 let dir = format!("crates/{seg}");
                 match crates.iter().find(|m| m.dir == dir) {
                     Some(m) => {
-                        affected.insert(m.name.clone());
+                        let inner = rest[seg.len()..].strip_prefix('/').unwrap_or("");
+                        if inner.starts_with("tests/") || inner.starts_with("tests-js/") {
+                            test_seeds.insert(m.name.clone());
+                        } else {
+                            full_seeds.insert(m.name.clone());
+                        }
                     }
                     None => return all_crates(ws, &format!("unknown crate path: {f}")),
                 }
@@ -435,26 +477,38 @@ fn compute_affected(
             None => return all_crates(ws, &format!("root/non-crate path: {f}")),
         }
     }
+    // A crate with both test and non-test changes is a full seed.
+    for name in &full_seeds {
+        test_seeds.remove(name);
+    }
 
-    // Transitive dependents: cargo edges plus the committed non-Cargo edges.
-    let mut edges: Vec<(String, String)> = ws.edges.clone();
-    for (a, b) in non_cargo_edges {
-        if member_names.contains(a.as_str()) && member_names.contains(b.as_str()) {
-            edges.push((a.clone(), b.clone()));
-        }
-    }
-    loop {
-        let mut grew = false;
-        for (dependent, dependency) in &edges {
-            if affected.contains(dependency) && !affected.contains(dependent) {
-                affected.insert(dependent.clone());
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
-    }
+    // Transitive dependents over the cargo edges plus the committed
+    // non-Cargo edges. Full seeds expand over every edge kind; test-only
+    // seeds expand over dev and non-Cargo edges only — a tests/ change
+    // never reaches a production dependent's build. The two closures run
+    // from their own seeds: a crate pulled in through a dev edge must not
+    // go on to pull its own production dependents.
+    let non_cargo: Vec<(String, String)> = non_cargo_edges
+        .iter()
+        .filter(|(a, b)| member_names.contains(a.as_str()) && member_names.contains(b.as_str()))
+        .cloned()
+        .collect();
+    let all_edges: Vec<(String, String)> = ws
+        .edges
+        .iter()
+        .map(|(a, b, _)| (a.clone(), b.clone()))
+        .chain(non_cargo.iter().cloned())
+        .collect();
+    let dev_edges: Vec<(String, String)> = ws
+        .edges
+        .iter()
+        .filter(|(_, _, kind)| *kind == EdgeKind::Dev)
+        .map(|(a, b, _)| (a.clone(), b.clone()))
+        .chain(non_cargo.iter().cloned())
+        .collect();
+
+    let mut affected = expand(full_seeds, &all_edges);
+    affected.extend(expand(test_seeds, &dev_edges));
 
     Affected {
         all: false,
@@ -463,6 +517,23 @@ fn compute_affected(
             .into_iter()
             .filter(|n| crate_names.contains(n.as_str()))
             .collect(),
+    }
+}
+
+/// The reverse-closure fixpoint: a dependent joins when its dependency is
+/// affected.
+fn expand(mut affected: BTreeSet<String>, edges: &[(String, String)]) -> BTreeSet<String> {
+    loop {
+        let mut grew = false;
+        for (dependent, dependency) in edges {
+            if affected.contains(dependency) && !affected.contains(dependent) {
+                affected.insert(dependent.clone());
+                grew = true;
+            }
+        }
+        if !grew {
+            return affected;
+        }
     }
 }
 
@@ -762,8 +833,9 @@ fn main() -> ExitCode {
 
 // ---------------------------------------------------------------------------
 // Tests: the synthetic proofs (leaf->leaf, shared->all, root->all,
-// metadata failure->all, non-Cargo edges) run against fixture graphs, so
-// they hold no matter which crates have migrated so far.
+// metadata failure->all, non-Cargo edges, the test-only expansion) run
+// against fixture graphs, so they hold no matter which crates have migrated
+// so far.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
@@ -816,13 +888,47 @@ mod tests {
       ]}
     }"#;
 
+    /// One crate consumed through a NORMAL edge (app) and a DEV edge
+    /// (consumer) — the two expansions of the test-only rule.
+    const DEV_FIXTURE: &str = r#"{
+      "workspace_root": "/ws",
+      "workspace_members": ["id-core", "id-app", "id-consumer"],
+      "packages": [
+        {"id": "id-core", "name": "aioverload-core", "manifest_path": "/ws/crates/aioverload-core/Cargo.toml"},
+        {"id": "id-app", "name": "aioverload-app", "manifest_path": "/ws/crates/aioverload-app/Cargo.toml"},
+        {"id": "id-consumer", "name": "aioverload-consumer", "manifest_path": "/ws/crates/aioverload-consumer/Cargo.toml"}
+      ],
+      "resolve": {"nodes": [
+        {"id": "id-core", "deps": []},
+        {"id": "id-app", "deps": [{"pkg": "id-core", "dep_kinds": [{"kind": null, "target": null}]}]},
+        {"id": "id-consumer", "deps": [{"pkg": "id-core", "dep_kinds": [{"kind": "dev", "target": null}]}]}
+      ]}
+    }"#;
+
+    /// Two crates with NO cargo edge between them — the #[path] test-support
+    /// coupling the non-Cargo edge list carries.
+    const PATH_FIXTURE: &str = r#"{
+      "workspace_root": "/ws",
+      "workspace_members": ["id-connectors", "id-workitems"],
+      "packages": [
+        {"id": "id-connectors", "name": "aioverload-connectors", "manifest_path": "/ws/crates/aioverload-connectors/Cargo.toml"},
+        {"id": "id-workitems", "name": "aioverload-workitems", "manifest_path": "/ws/crates/aioverload-workitems/Cargo.toml"}
+      ],
+      "resolve": {"nodes": [
+        {"id": "id-connectors", "deps": []},
+        {"id": "id-workitems", "deps": []}
+      ]}
+    }"#;
+
     /// The reviewed couplings, in the file's `<dependent> -> <dependency>`
     /// direction: launcher's acceptance tests build the bridge image from
     /// local bridge source; sandbox's and workflows' OpenAPI tests read
-    /// iam's committed contract.
+    /// iam's committed contract; workitems' test support includes the
+    /// connectors' simulated GitHub by path.
     const REVIEWED_EDGES: &str = "aioverload-launcher -> aioverload-bridge\n\
                                   aioverload-sandbox -> aioverload-iam\n\
-                                  aioverload-workflows -> aioverload-iam\n";
+                                  aioverload-workflows -> aioverload-iam\n\
+                                  aioverload-workitems -> aioverload-connectors\n";
 
     fn changed(paths: &[&str]) -> Vec<String> {
         paths.iter().map(|s| s.to_string()).collect()
@@ -851,16 +957,18 @@ mod tests {
                 "xtask"
             ]
         );
-        assert!(
-            ws.edges
-                .contains(&("aioverload-events".into(), "aioverload-shared".into()))
-        );
-        assert!(
-            ws.edges
-                .contains(&("aioverload-iam".into(), "aioverload-shared".into()))
-        );
+        assert!(ws.edges.contains(&(
+            "aioverload-events".into(),
+            "aioverload-shared".into(),
+            EdgeKind::Normal
+        )));
+        assert!(ws.edges.contains(&(
+            "aioverload-iam".into(),
+            "aioverload-shared".into(),
+            EdgeKind::Normal
+        )));
         // external deps (serde) are not member edges
-        assert!(!ws.edges.iter().any(|(_, b)| b == "serde"));
+        assert!(!ws.edges.iter().any(|(_, b, _)| b == "serde"));
     }
 
     #[test]
@@ -971,6 +1079,80 @@ mod tests {
     }
 
     #[test]
+    fn test_only_change_excludes_production_dependents() {
+        let ws = parse_metadata(DEV_FIXTURE).unwrap();
+        let a = compute_affected(&ws, &changed(&["crates/aioverload-core/tests/it.rs"]), &[]);
+        assert_eq!(a.crates, ["aioverload-consumer", "aioverload-core"]);
+        assert!(!a.all);
+    }
+
+    #[test]
+    fn test_only_change_includes_dev_dependents() {
+        let ws = parse_metadata(DEV_FIXTURE).unwrap();
+        // tests-js/ is the portal's client-test tree — the same rule.
+        for path in [
+            "crates/aioverload-core/tests/it.rs",
+            "crates/aioverload-core/tests/support/helper.rs",
+            "crates/aioverload-core/tests-js/api.test.mjs",
+        ] {
+            let a = compute_affected(&ws, &changed(&[path]), &[]);
+            assert!(
+                a.crates.contains(&"aioverload-consumer".to_string()),
+                "{path} must reach the dev-dependent"
+            );
+        }
+    }
+
+    #[test]
+    fn test_only_change_reaches_non_cargo_test_consumer() {
+        // The connectors' simulated GitHub is compiled into the workitems
+        // suite by #[path]; with no cargo edge at all, the committed
+        // non-Cargo edge still selects workitems on a test-only change.
+        let ws = parse_metadata(PATH_FIXTURE).unwrap();
+        let edges = parse_non_cargo_edges(REVIEWED_EDGES);
+        let a = compute_affected(
+            &ws,
+            &changed(&["crates/aioverload-connectors/tests/support/github_sim.rs"]),
+            &edges,
+        );
+        assert_eq!(a.crates, ["aioverload-connectors", "aioverload-workitems"]);
+    }
+
+    #[test]
+    fn src_change_keeps_the_full_reverse_closure() {
+        let ws = parse_metadata(DEV_FIXTURE).unwrap();
+        let a = compute_affected(&ws, &changed(&["crates/aioverload-core/src/lib.rs"]), &[]);
+        assert_eq!(
+            a.crates,
+            ["aioverload-app", "aioverload-consumer", "aioverload-core"]
+        );
+    }
+
+    #[test]
+    fn mixed_test_and_src_changes_keep_the_full_closure() {
+        let ws = parse_metadata(DEV_FIXTURE).unwrap();
+        let a = compute_affected(
+            &ws,
+            &changed(&[
+                "crates/aioverload-core/tests/it.rs",
+                "crates/aioverload-core/src/lib.rs",
+            ]),
+            &[],
+        );
+        assert_eq!(
+            a.crates,
+            ["aioverload-app", "aioverload-consumer", "aioverload-core"]
+        );
+    }
+
+    #[test]
+    fn test_only_file_of_an_unknown_crate_still_fails_toward_all() {
+        let ws = parse_metadata(DEV_FIXTURE).unwrap();
+        let a = compute_affected(&ws, &changed(&["crates/aioverload-ghost/tests/it.rs"]), &[]);
+        assert!(a.all);
+    }
+
+    #[test]
     fn committed_edge_list_is_the_reviewed_set() {
         // Pin the real committed file, not only inline fixtures: the Round A
         // review blocker was a wrong direction in this file.
@@ -991,6 +1173,10 @@ mod tests {
                 (
                     "aioverload-workflows".to_string(),
                     "aioverload-iam".to_string()
+                ),
+                (
+                    "aioverload-workitems".to_string(),
+                    "aioverload-connectors".to_string()
                 ),
             ]
         );

@@ -47,7 +47,10 @@ deleted, never rewritten. Nothing new is committed there.
 - PRs run the **affected set**: `cargo xtask affected --base <ref>` maps
   the diff through the cargo-metadata DAG plus the committed non-Cargo
   edges (`tools/xtask/non-cargo-edges.txt`); root/unknown changes and any
-  mapping failure fail toward running everything.
+  mapping failure fail toward running everything. A crate whose changed
+  files are all isolated test files (`tests/`, `tests-js/`) expands only
+  through dev and non-Cargo edges — its production dependents rerun on
+  any non-test change.
 - Pushes to `main` run the **full workspace** — `main` stays the truth.
 - Per-crate extras live in `tools/ci-extras.json` (feature configurations,
   test args like workflows' `--test-threads=2`, harness's doc pre-clean,

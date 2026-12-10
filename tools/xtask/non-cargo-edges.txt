@@ -16,3 +16,9 @@ aioverload-launcher -> aioverload-bridge
 # (../aioverload-iam/contracts/openapi.json), so an iam change affects both:
 aioverload-sandbox -> aioverload-iam
 aioverload-workflows -> aioverload-iam
+# workitems' factory test support includes the connectors' simulated GitHub
+# by path (crates/aioverload-workitems/tests/support/mod.rs:
+# #[path = "../../../aioverload-connectors/tests/support/github_sim.rs"]),
+# so a connectors test-support change affects workitems even if the Cargo
+# dev edge between them ever disappears:
+aioverload-workitems -> aioverload-connectors
