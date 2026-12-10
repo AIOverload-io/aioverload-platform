@@ -403,6 +403,13 @@ another scenario's pinned-base assertions):
    platform merge. The outsider is denied on every face and audited; the
    disposable principals are disabled afterwards.
 
+> **Ordering note (scenario 5).** The import intentionally refuses an
+> ambiguous repository-key mapping (ADR-0035 §4): run
+> `live_stack_external_issue_import` on a FRESH stack — before scenarios
+> 1–4, which each register the `smoke` key on a new project — or after
+> removing the extra `smoke` registrations, so exactly one active project
+> carries the key when the issue is created.
+
 Prerequisites:
 
 - the stack is up and the deployment smoke is green (`bash stack/up.sh &&
