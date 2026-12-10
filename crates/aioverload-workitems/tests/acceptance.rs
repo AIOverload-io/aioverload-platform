@@ -990,6 +990,33 @@ async fn reassignment_new_job() -> TestResult {
     Ok(())
 }
 
+/// The terminal-mapping atomicity proof (the R1 CI failure's regression
+/// cover — f10's third leg read `in_review` with no `implementation_failed`
+/// row): the mapping's status move and its error activity committed in ONE
+/// transaction iff their row versions carry the same `xmin`. Deterministic
+/// — no sampling, no timing assumption: two autocommitted statements (the
+/// pre-fix shape) always carry distinct, consecutive transaction ids.
+async fn assert_mapping_committed_atomically(
+    pool: &sqlx::PgPool,
+    item_id: Uuid,
+    activity_kind: &str,
+) -> TestResult<()> {
+    let (same_tx,): (bool,) = sqlx::query_as(
+        "SELECT (SELECT xmin FROM work_items WHERE id = $1) = \
+         (SELECT xmin FROM activity WHERE work_item_id = $1 AND kind = $2 \
+         ORDER BY id DESC LIMIT 1)",
+    )
+    .bind(item_id)
+    .bind(activity_kind)
+    .fetch_one(pool)
+    .await?;
+    assert!(
+        same_tx,
+        "the `{activity_kind}` mapping's status move and its activity row committed in one transaction"
+    );
+    Ok(())
+}
+
 /// A6 — failure/downtime reconciliation: the service is stopped while its
 /// execution is cancelled (a terminal state that emits no completion event);
 /// after the restart the reconciler reads the authoritative execution state
@@ -1094,6 +1121,12 @@ async fn failure_downtime_reconciliation() -> TestResult {
             && row["detail"]["execution_status"] == "Cancelled"),
         "the error activity row is recorded: {activity:?}"
     );
+    assert_mapping_committed_atomically(
+        &wired.stack.workitems_pool,
+        story_id.parse()?,
+        "analysis_failed",
+    )
+    .await?;
     wired.stack.teardown_asserting_no_envs().await?;
     Ok(())
 }
@@ -2361,6 +2394,12 @@ async fn implementation_reconcile_heals_and_maps() -> TestResult {
                 && row["detail"]["execution_status"] == "Cancelled"),
         "the error activity row is recorded: {activity:?}"
     );
+    assert_mapping_committed_atomically(
+        &wired.stack.workitems_pool,
+        story_id,
+        "implementation_failed",
+    )
+    .await?;
     // and the Story stays put — never resurrected to implementing
     tokio::time::sleep(std::time::Duration::from_secs(5)).await;
     let (_, detail) = reporter.get(&format!("/v0/items/{story_id}")).await?;
