@@ -85,7 +85,10 @@ impl StartClient {
     /// Starts a workflow for one execution: the guarded, journaled start
     /// command with the deterministic envelope id, awaited within
     /// [`START_BOUND`]. A redelivery re-publishes the *same* envelope, and
-    /// the workflows journal deduplicates it.
+    /// the workflows journal deduplicates it. The `initiator_id` is always
+    /// the persisted item's reporter — read from the item row, never from
+    /// caller input — so the human the work is for can read the execution
+    /// and its runs through the members arm (ADR-0012).
     ///
     /// # Errors
     ///
@@ -98,6 +101,7 @@ impl StartClient {
         job_id: Uuid,
         correlation_id: Uuid,
         input: Value,
+        initiator_id: Uuid,
     ) -> SharedResult<Uuid> {
         let (name, version) = workflow;
         let subject = command_subject(
@@ -115,6 +119,7 @@ impl StartClient {
             "job_id": job_id,
             "correlation_id": correlation_id,
             "causation_id": correlation_id,
+            "initiator_id": initiator_id,
         });
         let mut envelope = EventEnvelope::new("workitems-service", payload);
         envelope.id = ids::start_envelope_id(execution_id);

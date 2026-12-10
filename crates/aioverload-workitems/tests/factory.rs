@@ -38,6 +38,11 @@
 //!   domain suite's R5-1/`nats_decide_human_only`/`foreign_denial`.
 //! - **F13** `f13_a_panicked_factory_still_leaves_zero_residue` plus the
 //!   regression suites run with this round.
+//! - **F14** `f14_the_reporter_reads_the_run_initiated_for_them` — the
+//!   initiator visibility: the non-admin reporter reads their own
+//!   execution/run/artifact/output through the real guarded faces (the
+//!   members arm), another human is refused, and the reporter acquires no
+//!   stop/cancel/signal.
 
 mod support;
 
@@ -140,6 +145,9 @@ async fn wire_factory() -> TestResult<FactoryWire> {
 struct StoryFixture {
     reporter: Api,
     reporter_token: String,
+    /// The reporter's principal id — the initiator the whole chain must
+    /// carry (the F14 visibility proofs).
+    reporter_id: Uuid,
     /// The fixture's project (M4, ADR-0029 §5): the reporter-owned filing
     /// home with the factory catalog key registered on it.
     project_id: String,
@@ -156,7 +164,7 @@ impl StoryFixture {
 }
 
 async fn story_fixture(wired: &FactoryWire, tag: &str, title: &str) -> TestResult<StoryFixture> {
-    let (reporter_token, _) = wired
+    let (reporter_token, reporter_id) = wired
         .factory
         .stack
         .create_human(&format!("reporter-{tag}"), "reporter-password")
@@ -206,6 +214,7 @@ async fn story_fixture(wired: &FactoryWire, tag: &str, title: &str) -> TestResul
     Ok(StoryFixture {
         reporter,
         reporter_token,
+        reporter_id,
         project_id,
         story_id,
         agent_id,
@@ -2356,6 +2365,237 @@ async fn f12_the_nats_decide_drives_the_same_implementation() -> TestResult {
             .len(),
         1,
         "exactly one PR"
+    );
+    wired.factory.teardown_asserting_no_envs().await?;
+    Ok(())
+}
+
+/// F14 — the initiator visibility (the members arm): the non-admin reporter
+/// the work is for reads their own execution (detail and steps), run
+/// record, artifact bytes (a 206 range) and output (the SSE stream) through
+/// the real guarded faces — the chain carried their id from the item's
+/// reporter to the execution row to the run row. Another human is refused
+/// everywhere; the reporter acquires no stop, cancel or signal.
+#[tokio::test(flavor = "multi_thread")]
+async fn f14_the_reporter_reads_the_run_initiated_for_them() -> TestResult {
+    let wired = wire_factory().await?;
+    wired.factory.sim.state.seed_repo(
+        integrated::FACTORY_REPOSITORY,
+        "main",
+        &[("src/main.rs", "fn main() {}\n")],
+    );
+    wired.model.push_script(ImplementScript::change_set(
+        &[("src/main.rs", "fn main() { /* visible */ }\n")],
+        &[],
+    ));
+    let fixture = story_fixture(&wired, "f14", "Visible to the reporter").await?;
+    let story_id = fixture.story_id.clone();
+    let in_review = assign_and_wait_in_review(&fixture, &story_id).await?;
+    let analysis_execution: Uuid = in_review["item"]["analysis_execution_id"]
+        .as_str()
+        .expect("the analysis execution")
+        .parse()?;
+    let (status, body) = fixture
+        .reporter
+        .post(
+            &format!("/v0/items/{story_id}/decide"),
+            &json!({ "approved": true }),
+        )
+        .await?;
+    assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let execution_id: Uuid = body["implementation_execution_id"]
+        .as_str()
+        .expect("the execution id")
+        .parse()?;
+    let run_id = implement_run_id(execution_id);
+    wait_item(&fixture.reporter, &story_id, "pr_review").await?;
+
+    // the chain carried the reporter as the initiator, on both stores —
+    // read from the item, never from any caller input
+    let (execution_initiator,): (Option<Uuid>,) =
+        sqlx::query_as("SELECT initiator_id FROM executions WHERE execution_id = $1")
+            .bind(execution_id.to_string())
+            .fetch_one(&wired.factory.stack.workflows_pool)
+            .await?;
+    assert_eq!(
+        execution_initiator,
+        Some(fixture.reporter_id),
+        "the implementation execution names the reporter as its initiator"
+    );
+    let (analysis_initiator,): (Option<Uuid>,) =
+        sqlx::query_as("SELECT initiator_id FROM executions WHERE execution_id = $1")
+            .bind(analysis_execution.to_string())
+            .fetch_one(&wired.factory.stack.workflows_pool)
+            .await?;
+    assert_eq!(
+        analysis_initiator,
+        Some(fixture.reporter_id),
+        "the analysis execution names the reporter as its initiator"
+    );
+    let (run_initiator,): (Option<Uuid>,) =
+        sqlx::query_as("SELECT initiator_id FROM runs WHERE id = $1")
+            .bind(run_id)
+            .fetch_one(&wired.factory.stack.launcher_pool)
+            .await?;
+    assert_eq!(
+        run_initiator,
+        Some(fixture.reporter_id),
+        "the run names the reporter as its initiator"
+    );
+
+    // the reporter (a non-admin human) reads the execution, detail and steps
+    let workflows_reporter = Api::new(&wired.workflows.base, &fixture.reporter_token);
+    let (status, view) = workflows_reporter
+        .get(&format!("/v0/executions/{execution_id}"))
+        .await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "the reporter reads the execution: {view}"
+    );
+    let (status, detail) = workflows_reporter
+        .get(&format!("/v0/executions/{execution_id}/steps"))
+        .await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "the reporter reads the steps: {detail}"
+    );
+    let (status, _) = workflows_reporter
+        .get(&format!("/v0/executions/{analysis_execution}"))
+        .await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "the reporter reads the analysis execution"
+    );
+
+    // the run record, the change-set artifact bytes (a 206 range) and the
+    // output stream
+    let launcher_reporter = Api::new(&wired.factory.stack.launcher_base, &fixture.reporter_token);
+    let (status, run) = launcher_reporter
+        .get(&format!("/v0/agents/{run_id}"))
+        .await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::OK,
+        "the reporter reads the run: {run}"
+    );
+    assert!(
+        run.get("initiator_id").is_none(),
+        "the public run record never carries the initiator: {run}"
+    );
+    let artifact_id = run["artifacts"]
+        .as_array()
+        .expect("artifacts")
+        .iter()
+        .find(|artifact| artifact["kind"] == "change-set")
+        .and_then(|artifact| artifact["id"].as_str())
+        .expect("the change-set artifact")
+        .to_string();
+    let http = reqwest::Client::new();
+    let response = http
+        .get(format!(
+            "{}/v0/agents/{run_id}/artifacts/{artifact_id}",
+            wired.factory.stack.launcher_base
+        ))
+        .bearer_auth(&fixture.reporter_token)
+        .header(reqwest::header::RANGE, "bytes=0-9")
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::PARTIAL_CONTENT,
+        "the reporter reads a byte range of the change-set artifact"
+    );
+    assert_eq!(response.bytes().await?.len(), 10, "the range is honored");
+    let response = http
+        .get(format!(
+            "{}/v0/agents/{run_id}/output",
+            wired.factory.stack.launcher_base
+        ))
+        .bearer_auth(&fixture.reporter_token)
+        .send()
+        .await?;
+    assert_eq!(
+        response.status(),
+        reqwest::StatusCode::OK,
+        "the reporter reads the output"
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("text/event-stream"),
+        "the output is the SSE stream"
+    );
+    let body = response.text().await?;
+    assert!(
+        body.contains("\"seq\":1"),
+        "the first frame replays from the store: {body}"
+    );
+
+    // another human is refused on every one of those reads
+    let (outsider_token, _) = wired
+        .factory
+        .stack
+        .create_human("outsider-f14", "outsider-password")
+        .await?;
+    let workflows_outsider = Api::new(&wired.workflows.base, &outsider_token);
+    let launcher_outsider = Api::new(&wired.factory.stack.launcher_base, &outsider_token);
+    for (api, path) in [
+        (
+            &workflows_outsider,
+            format!("/v0/executions/{execution_id}"),
+        ),
+        (
+            &workflows_outsider,
+            format!("/v0/executions/{execution_id}/steps"),
+        ),
+        (&launcher_outsider, format!("/v0/agents/{run_id}")),
+        (
+            &launcher_outsider,
+            format!("/v0/agents/{run_id}/artifacts/{artifact_id}"),
+        ),
+        (&launcher_outsider, format!("/v0/agents/{run_id}/output")),
+    ] {
+        let (status, body) = api.get(&path).await?;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::FORBIDDEN,
+            "another human is refused on {path}: {body}"
+        );
+    }
+
+    // the reporter acquires no stop, cancel or signal — the members arm
+    // widens the read actions only
+    let (status, body) = launcher_reporter
+        .post(&format!("/v0/agents/{run_id}/stop"), &json!({}))
+        .await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "the reporter cannot stop the run: {body}"
+    );
+    let (status, body) = workflows_reporter
+        .post(&format!("/v0/executions/{execution_id}/cancel"), &json!({}))
+        .await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "the reporter cannot cancel the execution: {body}"
+    );
+    let (status, body) = workflows_reporter
+        .post(
+            &format!("/v0/executions/{execution_id}/signals"),
+            &json!({ "topic": "never", "payload": {} }),
+        )
+        .await?;
+    assert_eq!(
+        status,
+        reqwest::StatusCode::FORBIDDEN,
+        "the reporter cannot signal the execution: {body}"
     );
     wired.factory.teardown_asserting_no_envs().await?;
     Ok(())
