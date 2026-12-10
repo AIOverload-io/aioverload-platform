@@ -104,6 +104,17 @@ export function safeHttpsUrl(value) {
   }
 }
 
+/** The execution view out of a `GET /v0/executions/{id}` response: the
+ * route answers the view DIRECTLY (`{execution_id, name, version, status,
+ * created_at, …}` — the `/steps` route is the one wrapping it in
+ * `{children, steps, view}`). Tolerates both shapes; anything else reads
+ * as an empty view. */
+export function executionViewOf(detail) {
+  if (!detail || typeof detail !== "object") return {};
+  if (detail.view && typeof detail.view === "object") return detail.view;
+  return detail;
+}
+
 /** Builds the client over a fetch implementation. `getToken` returns the
  * current bearer (or null); `onUnauthorized` fires once per 401 so the UI
  * can drop the session and return to the sign-in view. */
