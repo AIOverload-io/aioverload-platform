@@ -333,6 +333,39 @@ impl SuiteLease {
     pub fn s3_endpoint(&self) -> String {
         self.infra.s3_endpoint()
     }
+
+    /// A bounded tail of the shared SeaweedFS container's logs, for the
+    /// failure-path diagnostics: object_store surfaces only the HTTP status
+    /// of a failed PUT, never the server's own reason. The shared container
+    /// logs every test's requests, so the tail names what the failing test
+    /// hit last.
+    pub async fn s3_log_tail(&self, tail_lines: usize) -> TestResult<String> {
+        use futures::StreamExt;
+        let mut stream = self.infra.docker.logs(
+            &self.infra.s3.name,
+            Some(
+                bollard::query_parameters::LogsOptionsBuilder::default()
+                    .stdout(true)
+                    .stderr(true)
+                    .tail(&tail_lines.to_string())
+                    .build(),
+            ),
+        );
+        let mut text = String::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk =
+                chunk.map_err(|e| format!("reading the shared SeaweedFS logs failed: {e}"))?;
+            match chunk {
+                bollard::container::LogOutput::StdOut { message }
+                | bollard::container::LogOutput::StdErr { message }
+                | bollard::container::LogOutput::StdIn { message }
+                | bollard::container::LogOutput::Console { message } => {
+                    text.push_str(&String::from_utf8_lossy(&message));
+                }
+            }
+        }
+        Ok(text)
+    }
 }
 
 impl Drop for SuiteLease {
