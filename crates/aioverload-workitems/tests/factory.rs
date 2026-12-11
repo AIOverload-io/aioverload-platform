@@ -329,8 +329,8 @@ impl OrderingWatch {
 }
 
 /// Dumps the diagnostic state of a stalled loop (the execution view, the
-/// run rows, the connector logs) — called on the failure path of the
-/// vertical waits.
+/// run rows, the connector logs, the shared SeaweedFS log tail) — called on
+/// the failure path of the vertical waits.
 async fn dump_state(wired: &FactoryWire, execution_id: Uuid) {
     let admin = wired.workflows_admin();
     let (_, view) = admin
@@ -353,6 +353,12 @@ async fn dump_state(wired: &FactoryWire, execution_id: Uuid) {
         .skip(logs.chars().count().saturating_sub(6000))
         .collect::<String>();
     eprintln!("=== the connector logs (tail) ===\n{tail}");
+    // object_store surfaces only the PUT's HTTP status; the server's own
+    // reason lives in the shared SeaweedFS container's logs.
+    match wired.factory.stack.lease.s3_log_tail(200).await {
+        Ok(tail) => eprintln!("=== the shared SeaweedFS logs (tail) ===\n{tail}"),
+        Err(error) => eprintln!("=== the shared SeaweedFS logs unavailable: {error} ==="),
+    }
 }
 
 /// Runs one vertical wait and, on its failure, dumps the diagnostic state
