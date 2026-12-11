@@ -355,6 +355,26 @@ async fn dump_state(wired: &FactoryWire, execution_id: Uuid) {
     eprintln!("=== the connector logs (tail) ===\n{tail}");
 }
 
+/// Runs one vertical wait and, on its failure, dumps the diagnostic state
+/// (the execution view naming the failed step's error, the launcher runs,
+/// the connector-log tail) before returning the error — so a CI failure
+/// exposes the real snapshot/connector error, not only the assertion. This
+/// is the `f1` failure-path pattern, shared so the vertical waits do not
+/// each duplicate it; the happy path is unchanged.
+async fn dump_on_err<T>(
+    wired: &FactoryWire,
+    execution_id: Uuid,
+    wait: TestResult<T>,
+) -> TestResult<T> {
+    match wait {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            dump_state(wired, execution_id).await;
+            Err(error)
+        }
+    }
+}
+
 /// Waits until the given run exists with its environment recorded, and
 /// returns the environment's exact names. Waiting on "any env" would pass
 /// on a previous run's stale `env_id` row — the implement run must be the
@@ -1023,7 +1043,12 @@ async fn f7_raced_approves_start_one_job() -> TestResult {
     assert_eq!(executions.0, 1, "exactly one execution");
 
     // the winner's implementation completes normally
-    wait_item(&fixture.reporter, &story_id, "pr_review").await?;
+    dump_on_err(
+        &wired,
+        execution_id,
+        wait_item(&fixture.reporter, &story_id, "pr_review").await,
+    )
+    .await?;
     assert_eq!(
         wired
             .factory
@@ -1172,7 +1197,14 @@ async fn f8_cancel_mid_implementation_stops_everything() -> TestResult {
         .parse()?;
     let run_id = implement_run_id(execution_id);
     // the run's environment exists — the implementation is really live
-    let envs = vec![wait_run_env(&wired.factory, run_id).await?];
+    let envs = vec![
+        dump_on_err(
+            &wired,
+            execution_id,
+            wait_run_env(&wired.factory, run_id).await,
+        )
+        .await?,
+    ];
 
     // cancel the story: the status commits, the cancel drives inline
     let (status, body) = fixture
@@ -1333,7 +1365,14 @@ async fn f8_an_executed_but_errd_cancel_is_redriven_with_a_fresh_envelope() -> T
         .expect("the execution id")
         .parse()?;
     let run_id = implement_run_id(execution_id);
-    let envs = vec![wait_run_env(&wired.factory, run_id).await?];
+    let envs = vec![
+        dump_on_err(
+            &wired,
+            execution_id,
+            wait_run_env(&wired.factory, run_id).await,
+        )
+        .await?,
+    ];
 
     // stage the executed-but-Err'd cancel: a malformed cancel payload under
     // the deterministic envelope id — the real handler executes and answers
@@ -1540,8 +1579,17 @@ async fn f8_a_committed_publish_before_the_cancel_is_the_orphan_race() -> TestRe
         )
         .await?;
     assert_eq!(status, reqwest::StatusCode::OK, "{body}");
+    let execution_id: Uuid = body["implementation_execution_id"]
+        .as_str()
+        .expect("the execution id")
+        .parse()?;
     // the publish commits: the PR exists and the story reaches pr_review
-    let pr_review = wait_item(&fixture.reporter, &story_id, "pr_review").await?;
+    let pr_review = dump_on_err(
+        &wired,
+        execution_id,
+        wait_item(&fixture.reporter, &story_id, "pr_review").await,
+    )
+    .await?;
     assert_eq!(
         pr_review["item"]["current_pr"]["provider"], "github",
         "the PR reference is recorded before the cancel: {pr_review}"
@@ -1661,6 +1709,7 @@ async fn f9_collect_failures_fail_the_run() -> TestResult {
             break;
         }
         if attempt > 450 {
+            dump_state(&wired, execution_id).await;
             return Err("the run never failed".into());
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -1771,6 +1820,7 @@ async fn f9_publish_validation_failures_fail_the_execution() -> TestResult {
             break;
         }
         if attempt > 450 {
+            dump_state(&wired, execution_id).await;
             return Err("the run never succeeded (the collect should pass)".into());
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
