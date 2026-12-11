@@ -1899,7 +1899,7 @@ pub struct FactoryObjects {
 /// Creates the test's bucket on the shared SeaweedFS. The bucket dies with
 /// the shared container at the last lease release — nothing is deleted per
 /// test, so no delete ever races a live pool.
-async fn boot_factory_objects(lease: &SuiteLease, tag: &str) -> TestResult<FactoryObjects> {
+pub async fn boot_factory_objects(lease: &SuiteLease, tag: &str) -> TestResult<FactoryObjects> {
     validate_tag(tag)?;
     let endpoint = lease.s3_endpoint();
     let bucket = format!("artifacts-{tag}");

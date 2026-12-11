@@ -740,3 +740,50 @@ async fn import_failures_are_honest_end_to_end() -> TestResult {
     drop(stack);
     Ok(())
 }
+
+/// The shared-SeaweedFS volume-exhaustion probe (the factory CI failure):
+/// ten distinct buckets on the one leased server — every bucket is its own
+/// collection and the master grows volumes per collection, so a
+/// host-dependent slot budget (the image entrypoint's `-volume.max=0`
+/// auto-size) or the 7-volume copy-1 growth batch exhausts a small budget
+/// after two buckets — each bucket taking a tiny write read back
+/// byte-for-byte. No service boots: a real SuiteLease's shared pair is the
+/// whole stack, and the buckets die with the shared container like every
+/// test's (exact-name cleanup, nothing deleted per test). A put failure
+/// carries the server's own log tail, since object_store surfaces only the
+/// HTTP status.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shared_seaweedfs_serves_more_buckets_than_its_default_volume_slots() -> TestResult {
+    use aioverload_shared::object_store::path::Path;
+    use aioverload_shared::object_store::{ObjectStoreExt, PutPayload};
+
+    let docker = support::docker().await?;
+    let lease = integrated::SuiteLease::acquire(&docker).await?;
+    for index in 0..10 {
+        let objects =
+            integrated::boot_factory_objects(&lease, &format!("vprobe{index:02}")).await?;
+        let body = format!("volume probe bucket {index}").into_bytes();
+        let put = objects
+            .client
+            .put(&Path::from("probe.txt"), PutPayload::from(body.clone()))
+            .await;
+        if let Err(error) = put {
+            let tail = lease.s3_log_tail(40).await.unwrap_or_default();
+            return Err(format!(
+                "the put into bucket {} failed: {error}\n--- shared SeaweedFS log tail ---\n{tail}",
+                objects.bucket
+            )
+            .into());
+        }
+        let read = objects
+            .client
+            .get(&Path::from("probe.txt"))
+            .await?
+            .bytes()
+            .await?;
+        if read.as_ref() != body.as_slice() {
+            return Err(format!("bucket {} read back {read:?}", objects.bucket).into());
+        }
+    }
+    Ok(())
+}
