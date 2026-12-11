@@ -433,12 +433,28 @@ async fn boot_shared_infra(docker: &bollard::Docker) -> TestResult<SharedInfra> 
         &format!("workitems-factory-s3-{run}"),
         "chrislusf/seaweedfs:4.54",
         "8333/tcp",
-        vec![],
+        vec![
+            // Grow ONE volume per new bucket collection, not the copy-1
+            // default batch of 7 (weed/topology/volume_growth.go) — the fix
+            // upstream itself ships for `weed mini` (weed/command/mini.go).
+            // No server CLI flag exists; the key rides viper's WEED_ env
+            // binding (weed/util/config.go, weed/server/master_server.go).
+            "WEED_MASTER_VOLUME_GROWTH_COPY_1=1".to_string(),
+        ],
         vec![
             "server".to_string(),
             "-dir=/data".to_string(),
             "-s3".to_string(),
             "-s3.port=8333".to_string(),
+            // A pinned 32-slot budget: without an explicit -volume.max the
+            // image's entrypoint injects -volume.max=0, auto-sized from the
+            // host's free disk — ~850 slots on a dev machine but a handful
+            // on a CI runner, where the suite's per-test buckets exhaust it
+            // ("No writable volumes and no free volumes left"). 32 covers
+            // the largest suite (factory, 16 buckets) plus the 10-bucket
+            // probe with headroom. Never preallocate the 1 GiB volumes.
+            "-volume.max=32".to_string(),
+            "-master.volumePreallocate=false".to_string(),
         ],
     )
     .await
