@@ -75,9 +75,7 @@ flattened into the monorepo (ADR-0024 Round B):
 
 - [`contracts/openapi.json`](contracts/openapi.json) — the server's
   OpenAPI document, the committed baseline gated by iam-server's drift
-  test (`UPDATE_CONTRACTS=1 cargo test` in that crate regenerates;
-  `aioverload-iam-server --write-contracts` writes them from the
-  command line);
+  test (`UPDATE_CONTRACTS=1 cargo test` in that crate regenerates);
 - [`contracts/cedar/schema.json`](contracts/cedar/schema.json) and
   [`contracts/cedar/baseline.cedar`](contracts/cedar/baseline.cedar) —
   the generated Cedar schema and baseline policies.

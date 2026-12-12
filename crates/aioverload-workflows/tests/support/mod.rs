@@ -917,22 +917,79 @@ async fn handle_run(
 }
 
 // ---------------------------------------------------------------------------
-// The service binary under test: spawned with env config, killed and
-// restarted by the scenarios (kill -9 semantics: no graceful shutdown).
+// The workflows module under test: composed in process over the real
+// bootstrap, killed and restarted by the scenarios (abort semantics: DBOS
+// stops immediately, leaving PENDING workflows for the next boot to recover).
 // ---------------------------------------------------------------------------
 
-/// The workflows service process.
+static LOG_SINKS: std::sync::Mutex<Vec<std::sync::Weak<Mutex<String>>>> =
+    std::sync::Mutex::new(Vec::new());
+static LOG_INIT: std::sync::Once = std::sync::Once::new();
+
+#[derive(Clone)]
+struct BroadcastWriter;
+
+struct BroadcastGuard;
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BroadcastWriter {
+    type Writer = BroadcastGuard;
+    fn make_writer(&'a self) -> Self::Writer {
+        BroadcastGuard
+    }
+}
+
+impl std::io::Write for BroadcastGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        let mut sinks = LOG_SINKS.lock().unwrap_or_else(|p| p.into_inner());
+        sinks.retain(|sink| {
+            if let Some(buffer) = sink.upgrade() {
+                buffer
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push_str(&text);
+                true
+            } else {
+                false
+            }
+        });
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn install_log_capture() -> Arc<Mutex<String>> {
+    let buffer = Arc::new(Mutex::new(String::new()));
+    LOG_INIT.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_writer(BroadcastWriter)
+            .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
+            .try_init();
+    });
+    LOG_SINKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(Arc::downgrade(&buffer));
+    buffer
+}
+
+/// The composed workflows module (DBOS executor, durable NATS consumer and
+/// guarded HTTP face).
 pub struct ServiceProc {
-    /// The child.
-    child: tokio::process::Child,
+    engine: Option<aioverload_workflows::engine::Engine>,
+    command_task: Option<tokio::task::JoinHandle<()>>,
+    http_task: tokio::task::JoinHandle<()>,
     /// The base URL of its HTTP face.
     pub base: String,
-    /// The stderr buffer, for failure diagnostics.
+    /// The captured log buffer, for failure diagnostics.
     stderr: Arc<Mutex<String>>,
 }
 
 impl ServiceProc {
-    /// Spawns the service against the stack and waits for its health probe.
+    /// Boots the module against the stack and waits for its health probe.
     pub async fn spawn(stack: &Stack, service_token: &str) -> TestResult<Self> {
         // the connector/launcher doubles serve no HTTP run face, so the
         // agent step's reconciliation reads a dead URL and the bounded
@@ -941,7 +998,7 @@ impl ServiceProc {
         Self::spawn_with_launcher(stack, service_token, "http://127.0.0.1:1").await
     }
 
-    /// Spawns the service with an explicit launcher read URL — the generic
+    /// Boots the module with an explicit launcher read URL — the generic
     /// capability suites point it at the launcher read stub so the agent
     /// step's reconciliation and text capture read a real HTTP face.
     pub async fn spawn_with_launcher(
@@ -949,59 +1006,42 @@ impl ServiceProc {
         service_token: &str,
         launcher_url: &str,
     ) -> TestResult<Self> {
-        // a free port for the HTTP face
-        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let port = probe.local_addr()?.port();
-        drop(probe);
-        let bind = format!("127.0.0.1:{port}");
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_aioverload-workflows"))
-            .arg("--log-level")
-            .arg("debug")
-            .env("WORKFLOWS_DB__URL", &stack.db_url)
-            .env("WORKFLOWS_EVENTS__NATS_URL", &stack.nats_url)
-            .env("WORKFLOWS_GUARD__IAM_URL", &stack.iam_base)
-            .env("WORKFLOWS_GUARD__TOKEN_PUBLIC_KEY", &stack.public_key)
-            .env("WORKFLOWS_IAM__SERVICE_TOKEN", service_token)
-            .env("WORKFLOWS_LAUNCHER__URL", launcher_url)
-            .env("WORKFLOWS_HTTP__BIND", &bind)
-            .env("WORKFLOWS_GUARD__IAM_CONNECT_TIMEOUT_MS", "10000")
-            .env("WORKFLOWS_GUARD__IAM_TIMEOUT_MS", "15000")
-            .env("RUST_LOG", "info")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
-        let stderr_pipe = child.stderr.take().expect("stderr is piped");
-        let stdout_pipe = child.stdout.take().expect("stdout is piped");
-        let stderr = Arc::new(Mutex::new(String::new()));
-        for pipe in [
-            Box::new(stderr_pipe) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
-            Box::new(stdout_pipe),
-        ] {
-            let stderr_buf = stderr.clone();
-            tokio::spawn(async move {
-                use tokio::io::AsyncBufReadExt;
-                let mut lines = tokio::io::BufReader::new(pipe).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let mut buf = stderr_buf
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    buf.push_str(&line);
-                    buf.push('\n');
-                }
-            });
-        }
+        use aioverload_workflows::bootstrap::WorkflowsModule;
+        use aioverload_workflows::config::WorkflowsConfig;
+
+        let mut config = WorkflowsConfig::default();
+        config.db.url = stack.db_url.clone();
+        config.events.nats_url = Some(stack.nats_url.clone());
+        config.guard.iam_url = stack.iam_base.clone();
+        config.guard.token_public_key = stack.public_key.clone();
+        config.iam.service_token = Some(service_token.to_string());
+        config.launcher.url = launcher_url.to_string();
+        config.guard.iam_connect_timeout_ms = 10_000;
+        config.guard.iam_timeout_ms = 15_000;
+
+        let stderr = install_log_capture();
+        let (module, engine) = WorkflowsModule::assemble_worker(config).await?;
+        let ops = module.ops(engine.clone());
+        let router = module.router(ops.clone(), false, ops.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let http_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+        let command_task = module.start_command_consumer(ops).await?;
         let service = ServiceProc {
-            child,
-            base: format!("http://{bind}"),
+            engine: Some(engine),
+            command_task,
+            http_task,
+            base: format!("http://{addr}"),
             stderr,
         };
         service.wait_healthy().await.map_err(|e| {
-            let logs = service
-                .stderr
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
+            let logs = service.logs();
             format!("{e}; the service logs:\n{logs}")
         })?;
         Ok(service)
@@ -1028,7 +1068,7 @@ impl ServiceProc {
         }
     }
 
-    /// The captured stderr, for diagnostics.
+    /// The captured logs, for diagnostics.
     pub fn logs(&self) -> String {
         self.stderr
             .lock()
@@ -1036,18 +1076,31 @@ impl ServiceProc {
             .clone()
     }
 
-    /// Kills the service forcefully — kill -9 semantics: no graceful
-    /// shutdown, no DBOS drain, exactly the crash the engine must recover
-    /// from.
+    /// Kills the module immediately — no graceful HTTP drain, no DBOS
+    /// workflow-completion wait: in-flight workflows stay `PENDING` for the
+    /// next boot's executor to recover from their last checkpoint.
     pub async fn kill(&mut self) {
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        self.http_task.abort();
+        if let Some(task) = self.command_task.take() {
+            task.abort();
+        }
+        if let Some(engine) = self.engine.take() {
+            engine.shutdown().await;
+        }
     }
 }
 
 impl Drop for ServiceProc {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        self.http_task.abort();
+        if let Some(task) = self.command_task.take() {
+            task.abort();
+        }
+        if let Some(engine) = self.engine.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move { engine.shutdown().await });
+        }
     }
 }
 

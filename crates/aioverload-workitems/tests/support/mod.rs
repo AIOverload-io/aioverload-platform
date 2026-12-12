@@ -4,8 +4,8 @@
 //! containers (through bollard), the iam server in process, the REAL
 //! workflows service composed in process, the REAL launcher/sandbox/harness
 //! (the `integrated` module) for the story-refinement vertical, and the
-//! workitems service binary as a killable subprocess. Only the model
-//! endpoint is simulated; no live Jira.
+//! workitems module composed in process (abortable and re-assembled on the
+//! same stores). Only the model endpoint is simulated; no live Jira.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -705,22 +705,77 @@ impl Drop for WorkflowsService {
 }
 
 // ---------------------------------------------------------------------------
-// The workitems service binary: spawned with env config, killed and
-// restarted by the scenarios.
+// The workitems module: composed in process over the real bootstrap, killed
+// and restarted by the scenarios (abort semantics over the durable stores).
 // ---------------------------------------------------------------------------
 
-/// The workitems service process.
+static LOG_SINKS: Mutex<Vec<std::sync::Weak<Mutex<String>>>> = Mutex::new(Vec::new());
+static LOG_INIT: std::sync::Once = std::sync::Once::new();
+
+#[derive(Clone)]
+struct BroadcastWriter;
+
+struct BroadcastGuard;
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BroadcastWriter {
+    type Writer = BroadcastGuard;
+    fn make_writer(&'a self) -> Self::Writer {
+        BroadcastGuard
+    }
+}
+
+impl std::io::Write for BroadcastGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        let mut sinks = LOG_SINKS.lock().unwrap_or_else(|p| p.into_inner());
+        sinks.retain(|sink| {
+            if let Some(buffer) = sink.upgrade() {
+                buffer
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push_str(&text);
+                true
+            } else {
+                false
+            }
+        });
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Registers a log buffer for the in-process modules' `tracing` output.
+pub fn install_log_capture() -> Arc<Mutex<String>> {
+    let buffer = Arc::new(Mutex::new(String::new()));
+    LOG_INIT.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_writer(BroadcastWriter)
+            .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
+            .try_init();
+    });
+    LOG_SINKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(Arc::downgrade(&buffer));
+    buffer
+}
+
+/// The composed workitems module (guarded HTTP face, command/action
+/// consumers and reconciler).
 pub struct WorkitemsProc {
-    /// The child.
-    child: tokio::process::Child,
+    workers: Option<aioverload_workitems::bootstrap::WorkitemsWorkers>,
+    http_task: tokio::task::JoinHandle<()>,
     /// The base URL of its HTTP face.
     pub base: String,
-    /// The stderr buffer, for diagnostics and the secret scan.
+    /// The captured log buffer, for diagnostics and the secret scan.
     stderr: Arc<Mutex<String>>,
 }
 
 impl WorkitemsProc {
-    /// Spawns the service against the stack and waits for its health probe.
+    /// Boots the module against the stack and waits for its health probe.
     pub async fn spawn(
         stack: &Stack,
         service_token: &str,
@@ -737,7 +792,7 @@ impl WorkitemsProc {
         .await
     }
 
-    /// Spawns the service over explicit coordinates (the integrated stack is
+    /// Boots the module over explicit coordinates (the integrated stack is
     /// not a [`Stack`]) and waits for its health probe.
     pub async fn spawn_with(
         db_url: &str,
@@ -747,55 +802,41 @@ impl WorkitemsProc {
         workflows_url: &str,
         service_token: &str,
     ) -> TestResult<Self> {
-        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let port = probe.local_addr()?.port();
-        drop(probe);
-        let bind = format!("127.0.0.1:{port}");
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_aioverload-workitems"))
-            .arg("--log-level")
-            .arg("debug")
-            .env("WORKITEMS_DB__URL", db_url)
-            .env("WORKITEMS_EVENTS__NATS_URL", nats_url)
-            .env("WORKITEMS_GUARD__IAM_URL", iam_base)
-            .env("WORKITEMS_GUARD__TOKEN_PUBLIC_KEY", public_key)
-            .env("WORKITEMS_IAM__SERVICE_TOKEN", service_token)
-            .env("WORKITEMS_WORKFLOWS__URL", workflows_url)
-            .env("WORKITEMS_RECONCILE__INTERVAL_SECS", "2")
-            .env("WORKITEMS_HTTP__BIND", &bind)
-            .env("RUST_LOG", "info")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()?;
-        let stderr_pipe = child.stderr.take().expect("stderr is piped");
-        let stdout_pipe = child.stdout.take().expect("stdout is piped");
-        let stderr = Arc::new(Mutex::new(String::new()));
-        for pipe in [
-            Box::new(stderr_pipe) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
-            Box::new(stdout_pipe),
-        ] {
-            let stderr_buf = stderr.clone();
-            tokio::spawn(async move {
-                use tokio::io::AsyncBufReadExt;
-                let mut lines = tokio::io::BufReader::new(pipe).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let mut buf = stderr_buf.lock().unwrap_or_else(|p| p.into_inner());
-                    buf.push_str(&line);
-                    buf.push('\n');
-                }
-            });
-        }
+        use aioverload_workitems::bootstrap::WorkitemsModule;
+        use aioverload_workitems::config::WorkitemsConfig;
+
+        let mut config = WorkitemsConfig::default();
+        config.db.url = db_url.to_string();
+        config.events.nats_url = Some(nats_url.to_string());
+        config.guard.iam_url = iam_base.to_string();
+        config.guard.token_public_key = public_key.to_string();
+        config.iam.service_token = Some(service_token.to_string());
+        config.workflows.url = workflows_url.to_string();
+        config.reconcile.interval_secs = 2;
+
+        let stderr = install_log_capture();
+        let bus = EventBus::connect(nats_url).await?;
+        let flow = WorkitemsModule::jetstream_flow(&config, &bus, true)?;
+        let module = WorkitemsModule::assemble(config, true, flow).await?;
+        let router = module.router(false);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let http_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+        let workers = module.start_workers().await?;
         let service = WorkitemsProc {
-            child,
-            base: format!("http://{bind}"),
+            workers: Some(workers),
+            http_task,
+            base: format!("http://{addr}"),
             stderr,
         };
         service.wait_healthy().await.map_err(|e| {
-            let logs = service
-                .stderr
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
+            let logs = service.logs();
             format!("{e}; the service logs:\n{logs}")
         })?;
         Ok(service)
@@ -822,7 +863,7 @@ impl WorkitemsProc {
         }
     }
 
-    /// The captured stderr, for diagnostics and the secret scan.
+    /// The captured logs, for diagnostics and the secret scan.
     pub fn logs(&self) -> String {
         self.stderr
             .lock()
@@ -830,16 +871,21 @@ impl WorkitemsProc {
             .clone()
     }
 
-    /// Kills the service forcefully.
+    /// Aborts the consumers, reconciler and HTTP face immediately.
     pub async fn kill(&mut self) {
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        self.http_task.abort();
+        if let Some(workers) = self.workers.take() {
+            workers.shutdown();
+        }
     }
 }
 
 impl Drop for WorkitemsProc {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        self.http_task.abort();
+        if let Some(workers) = self.workers.take() {
+            workers.shutdown();
+        }
     }
 }
 

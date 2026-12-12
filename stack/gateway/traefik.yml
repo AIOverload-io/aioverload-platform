@@ -1,14 +1,15 @@
-# The API gateway of the standalone stack (ADR-0032 §4, M1b-R2): Traefik
-# OSS, static configuration. File provider only — no Docker socket, no
-# dashboard, no API. The sole published face is the `web` entrypoint,
-# loopback-only in compose; `internal` carries the ping probe for the
-# healthcheck and is never published. TLS is opt-in: gateway/compose.tls.yml
-# swaps this file for traefik-tls.yml (a superset adding websecure).
+# The API gateway of the local stack (ADR-0032 §4, M1b-R2; ADR-0038 M2
+# cutover): Traefik OSS, static configuration. File provider only — no
+# Docker socket, no dashboard, no API. The sole published face is the `web`
+# entrypoint, loopback-only in compose; `internal` carries the ping probe
+# for the healthcheck and is never published. TLS is opt-in:
+# gateway/compose.tls.yml swaps this file for traefik-tls.yml (a superset
+# adding websecure).
 #
 # Logging posture: the access log drops EVERY header (defaultmode: drop),
 # so no Authorization, no signature, no cookie ever reaches a log; bodies
-# are never logged. The webhook secret lives only in the connector — it
-# enters this container never.
+# are never logged. The webhook secret lives only in the app's connector
+# module — it enters this container never.
 
 entryPoints:
   web:

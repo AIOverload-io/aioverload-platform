@@ -1,6 +1,6 @@
 //! The github connector acceptance (ADR-0022, ADR-0023, ADR-0036): the
-//! REAL workflows service (composed in process from its published library),
-//! the github-connector binary, real IAM/NATS/Postgres, the launcher behind
+//! REAL workflows module (composed in process from its published library),
+//! the github-connector module, real IAM/NATS/Postgres, the launcher behind
 //! a double with an HTTP read stub, and the simulated GitHub — the only
 //! doubled external service. A live GitHub App smoke test remains later
 //! human validation and is NOT claimed here.

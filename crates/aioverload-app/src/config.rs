@@ -479,4 +479,29 @@ mod tests {
         assert_eq!(config.command_timeout_ms, 30_000);
         assert!(config.validate().is_ok());
     }
+
+    #[test]
+    fn the_compose_stack_config_is_the_single_active_owner() {
+        let config = AppConfig::load_with_env(
+            Some(Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../stack/config/app.toml"
+            ))),
+            &[],
+            std::iter::empty::<(&str, &str)>(),
+        )
+        .expect("stack/config/app.toml parses");
+        assert!(config.roles.api && config.roles.worker);
+        for (name, mode) in config.modules.entries() {
+            assert_eq!(mode, ModuleMode::Active, "{name} is active in the stack");
+        }
+        assert_eq!(config.launcher.harness_api.url, "http://harness:8910");
+        assert_eq!(config.launcher.sandbox.url, "http://127.0.0.1:8960");
+        assert_eq!(config.workflows.guard.iam_url, "http://127.0.0.1:8960");
+        assert_eq!(
+            config.github.github.repositories["smoke"].owner_repo,
+            "AIOverload-io/factory-smoke"
+        );
+        assert!(config.validate().is_ok());
+    }
 }

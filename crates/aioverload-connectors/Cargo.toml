@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.97.1"
 license = "Apache-2.0"
-description = "Vendor-boundary connectors for the AiOverload platform (ADR-0023): a vendor-neutral library (webhook ingress, delivery ledger, command journal, action consumer) plus vendor modules and independently deployable binaries — the first vendor is GitHub. Connectors never import the orchestrator or its engine; they speak the guarded, journaled NATS action wire of aioverload-events."
+description = "Vendor-boundary connectors for the AiOverload platform (ADR-0023): a vendor-neutral library (webhook ingress, delivery ledger, command journal, action consumer) plus vendor modules hosted in process by aioverload-app — the first vendor is GitHub. Connectors never import the orchestrator or its engine; they speak the guarded, journaled NATS action wire of aioverload-events."
 
 [dependencies]
 aioverload-shared = { version = "0.1.0", path = "../aioverload-shared", features = ["http", "objects"] }
@@ -15,7 +15,6 @@ axum = { version = "0.8", features = ["json"] }
 # The change-set contents decode (ADR-0026 §3) — already in the lock.
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4", features = ["derive"] }
 # The snapshot repackaging (ADR-0026 §3): gzip the clean tar — MIT/Apache-2.0,
 # the pure-Rust miniz_oxide backend, the ADR's one new dependency.
 flate2 = "1"
@@ -47,7 +46,7 @@ sqlx = { version = "0.9.1", default-features = false, features = [
 # The snapshot repackaging (ADR-0026 §3): stream-validate and rewrite the
 # tarball — already in the workspace lock.
 tar = "0.4"
-tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "process", "rt-multi-thread", "sync", "time"] }
 uuid = { version = "1", features = ["v5", "v7", "serde"] }
 
 [dev-dependencies]

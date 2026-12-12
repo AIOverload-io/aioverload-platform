@@ -1,0 +1,152 @@
+# The aioverload-app control-plane config of the local stack (non-secret
+# values only; ADR-0038 as revised by ADR-0039): ONE process running both
+# `api` and `worker` with every hosted module `active` — the single owner
+# of each domain store and NATS command face. Secrets arrive via the
+# environment (secrets/env/iam.env, secrets/env/app.env and the four minted
+# *-service.token.env files).
+
+[http]
+# Inside the container the app binds every interface; no host port is
+# published — the face stays on the private stack network behind the
+# gateway.
+bind = "0.0.0.0:8960"
+
+[roles]
+api = true
+worker = true
+
+[modules.iam]
+mode = "active"
+[modules.launcher]
+mode = "active"
+[modules.workflows]
+mode = "active"
+[modules.workitems]
+mode = "active"
+[modules.sandbox]
+mode = "active"
+[modules.connectors]
+mode = "active"
+
+[engine]
+app_name = "aioverload-app"
+app_version = "app-0.1.0"
+
+[iam.token]
+# LOCAL STACK POSTURE (ADR-0032 M1b): 12h tokens so a day's work survives a
+# lunch break. The services hold their tokens statically; rotation is
+# `stack/rotate-tokens.sh`.
+ttl_seconds = 43200
+
+[iam.policy]
+reload_seconds = 30
+
+[iam.exchange]
+# Local stack headroom: one bootstrap run makes ~10 exchanges from one
+# container IP (admin + the four machines).
+rate_limit_per_minute = 100
+
+[launcher.iam]
+# Co-located modules reach the app's own composed HTTP face on loopback.
+url = "http://127.0.0.1:8960"
+# The delegated agent token carries exactly this subset; the launcher
+# machine holds events.agent + events.run so the strict-subset rule passes.
+delegation_scopes = ["events.agent"]
+
+[launcher.sandbox]
+url = "http://127.0.0.1:8960"
+transport = "http"
+
+# The separately deployed own harness (ADR-0032 §6): the caller's bearer
+# rides HTTP, never JetStream. message_timeout_ms covers a full
+# implementation turn (30 minutes).
+[launcher.harness_api]
+url = "http://harness:8910"
+transport = "http"
+message_timeout_ms = 1800000
+stop_timeout_ms = 5000
+stop_grace_ms = 2000
+
+[launcher.catalog]
+file = "/etc/aioverload/harnesses.toml"
+
+[launcher.profiles.story-analyst]
+provider_profile = "kimi"
+model = "kimi-for-coding"
+tools = []
+[launcher.profiles.story-analyst.manifest]
+toolsets = ["shell"]
+
+[launcher.profiles.story-implementer]
+provider_profile = "kimi"
+model = "kimi-for-coding"
+tools = ["exec", "read_file", "write_file"]
+[launcher.profiles.story-implementer.manifest]
+toolsets = ["shell"]
+
+[launcher.artifacts]
+prefix = "launcher"
+[launcher.artifacts.s3]
+endpoint = "http://seaweedfs:8333"
+bucket = "artifacts"
+region = "us-east-1"
+allow_http = true
+
+[workflows.guard]
+iam_url = "http://127.0.0.1:8960"
+
+[workflows.launcher]
+url = "http://127.0.0.1:8960"
+
+[workflows.engine]
+app_name = "aioverload-workflows"
+app_version = "0.1.0"
+
+[workitems.guard]
+iam_url = "http://127.0.0.1:8960"
+
+[workitems.workflows]
+url = "http://127.0.0.1:8960"
+
+[workitems.story_workflow]
+name = "story-refinement"
+version = 1
+
+[workitems.implementation_workflow]
+name = "story-implementation"
+version = 1
+
+[workitems.reconcile]
+interval_secs = 15
+
+[sandbox.guard]
+iam_url = "http://127.0.0.1:8960"
+
+[sandbox.gc]
+max_age_secs = 86400
+interval_secs = 3600
+
+[github.guard]
+iam_url = "http://127.0.0.1:8960"
+
+[github.github]
+app_id = "6130437"
+installations = "190790268"
+api_base = "https://api.github.com"
+
+[github.github.repositories.smoke]
+owner_repo = "AIOverload-io/factory-smoke"
+installation = 190790268
+base_branch = "main"
+import_issues = true
+
+[github.objects]
+change_set_prefix = "launcher"
+[github.objects.s3]
+endpoint = "http://seaweedfs:8333"
+bucket = "artifacts"
+region = "us-east-1"
+allow_http = true
+
+[github.journal]
+lease_ms = 45000

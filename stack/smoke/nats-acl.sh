@@ -1,12 +1,13 @@
 #!/bin/sh
-# The NATS ACL proofs of the standalone stack (ADR-0032 M1b), run as a
-# one-shot in the nats-box image on the private network. For every one of
-# the seven service identities: a positive proof (its own stream or
-# subscription answers) and negative proofs (another service's stream and
-# subject are denied). A wrong password is refused. Finally the workflows
-# identity publishes one forged action command (no publisher proof) so the
-# connector's guard produces a denied-and-audited decision — the
-# connector's audit-trail proof, asserted by http-audit.sh.
+# The NATS ACL proofs of the local stack (ADR-0032 M1b, ADR-0038/ADR-0039),
+# run as a one-shot in the nats-box image on the private network. For every
+# one of the seven module/harness identities (six hosted in `app`, one in
+# `harness`): a positive proof (its own stream or subscription answers) and
+# negative proofs (another module's stream and subject are denied). A wrong
+# password is refused. Finally the workflows identity publishes one forged
+# action command (no publisher proof) so the connector's guard produces a
+# denied-and-audited decision — the connector's audit-trail proof, asserted
+# by http-audit.sh.
 #
 # The service passwords are read from the mounted secrets, never printed.
 # NATS_ACL_SERVER / NATS_ACL_ENVDIR override the coordinates for an
@@ -22,12 +23,12 @@ pw() {
 }
 
 IAM_PW=$(pw iam.env IAM_NATS__PASSWORD)
-SANDBOX_PW=$(pw sandbox.env SANDBOX_EVENTS__NATS_PASSWORD)
+SANDBOX_PW=$(pw app.env SANDBOX_EVENTS__NATS_PASSWORD)
 HARNESS_PW=$(pw harness.env HARNESS_EVENTS__NATS_PASSWORD)
-LAUNCHER_PW=$(pw launcher.env LAUNCHER_EVENTS__NATS_PASSWORD)
-WORKFLOWS_PW=$(pw workflows.env WORKFLOWS_EVENTS__NATS_PASSWORD)
-WORKITEMS_PW=$(pw workitems.env WORKITEMS_EVENTS__NATS_PASSWORD)
-CONNECTOR_PW=$(pw github-connector.env GITHUB_CONNECTOR_EVENTS__NATS_PASSWORD)
+LAUNCHER_PW=$(pw app.env LAUNCHER_EVENTS__NATS_PASSWORD)
+WORKFLOWS_PW=$(pw app.env WORKFLOWS_EVENTS__NATS_PASSWORD)
+WORKITEMS_PW=$(pw app.env WORKITEMS_EVENTS__NATS_PASSWORD)
+CONNECTOR_PW=$(pw app.env GITHUB_CONNECTOR_EVENTS__NATS_PASSWORD)
 
 failures=0
 pass() { echo "ok: $1"; }
@@ -114,11 +115,16 @@ expect_denied "launcher cannot publish its own run commands" pub "launcher.v0.ru
 expect_denied "workflows cannot publish execution commands" pub "workflows.v0.execution.$ID.cmd.cancel" probe --user workflows --password "$WORKFLOWS_PW"
 expect_denied "workitems cannot publish its own item commands" pub "workitems.v0.item.$ID.cmd.assign" probe --user workitems --password "$WORKITEMS_PW"
 
-# The legitimate cross-service command publishes still work (the denies
-# above must not break the proven path): workitems starts/cancels
-# executions, workflows drives runs and action invokes, and the connector
+# The legitimate cross-module command publishes still work (the denies
+# above must not break the proven path): workflows drives runs and action
+# invokes, workitems publishes its action outcomes, and the connector
 # publishes exactly the import_external workitems command (ADR-0035 §6).
-expect_ok "workitems publishes an execution start" pub "workflows.v0.execution.$ID.cmd.start" probe --user workitems --password "$WORKITEMS_PW"
+# Co-located workitems -> Flow rides the app's in-process guarded
+# LocalFlowCommands port (ADR-0038 §6): the workitems NATS identity can
+# neither publish an execution command nor subscribe the execution replies.
+expect_denied "workitems cannot publish an execution start (in-process Flow port)" pub "workflows.v0.execution.$ID.cmd.start" probe --user workitems --password "$WORKITEMS_PW"
+expect_sub_denied "workitems cannot subscribe the execution replies (in-process Flow port)" "workflows.v0.execution.*.evt.reply" --user workitems --password "$WORKITEMS_PW"
+expect_ok "workitems publishes its action outcome" pub "workflows.v0.action.workitems.$ID.evt.completed" probe --user workitems --password "$WORKITEMS_PW"
 expect_ok "workflows publishes a run stop" pub "launcher.v0.run.$ID.cmd.stop" probe --user workflows --password "$WORKFLOWS_PW"
 expect_ok "workflows publishes an action invoke" pub "workflows.v0.action.github.$ID.cmd.invoke" probe --user workflows --password "$WORKFLOWS_PW"
 expect_ok "github-connector publishes the import command" pub "workitems.v0.item.$ID.cmd.import_external" probe --user github-connector --password "$CONNECTOR_PW"

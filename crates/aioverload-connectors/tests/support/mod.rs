@@ -4,8 +4,9 @@
 //! containers (through bollard — the org's precedent, no testcontainers),
 //! the iam server in process, the REAL workflows service composed in process
 //! from its published library (the generic segmented subjects, templating
-//! and launcher-output capture), the github-connector binary as a killable
-//! subprocess, the launcher behind a double (the NATS create + completion)
+//! and launcher-output capture), the github-connector module composed in
+//! process (abortable and re-assembled on the same stores), the launcher
+//! behind a double (the NATS create + completion)
 //! with an HTTP read stub, and the simulated GitHub — the only doubled
 //! external service. Everything around the vendor API is the
 //! production-real platform: transport, guard, Cedar, proofs, audit,
@@ -1133,22 +1134,78 @@ impl LauncherReadStub {
 }
 
 // ---------------------------------------------------------------------------
-// The github-connector process: spawned with env config, killed and
-// restarted by the scenarios (kill -9 semantics).
+// The github-connector module: composed in process over the real bootstrap,
+// killed and restarted by the scenarios (abort semantics — all durable state
+// lives in Postgres, NATS and S3).
 // ---------------------------------------------------------------------------
 
-/// The github-connector process.
+static LOG_SINKS: std::sync::Mutex<Vec<std::sync::Weak<Mutex<String>>>> =
+    std::sync::Mutex::new(Vec::new());
+static LOG_INIT: std::sync::Once = std::sync::Once::new();
+
+#[derive(Clone)]
+struct BroadcastWriter;
+
+struct BroadcastGuard;
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BroadcastWriter {
+    type Writer = BroadcastGuard;
+    fn make_writer(&'a self) -> Self::Writer {
+        BroadcastGuard
+    }
+}
+
+impl std::io::Write for BroadcastGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        let mut sinks = LOG_SINKS.lock().unwrap_or_else(|p| p.into_inner());
+        sinks.retain(|sink| {
+            if let Some(buffer) = sink.upgrade() {
+                buffer
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push_str(&text);
+                true
+            } else {
+                false
+            }
+        });
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn install_log_capture() -> Arc<Mutex<String>> {
+    let buffer = Arc::new(Mutex::new(String::new()));
+    LOG_INIT.call_once(|| {
+        let _ = tracing_subscriber::fmt()
+            .with_writer(BroadcastWriter)
+            .with_max_level(tracing_subscriber::filter::LevelFilter::INFO)
+            .try_init();
+    });
+    LOG_SINKS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push(Arc::downgrade(&buffer));
+    buffer
+}
+
+/// The composed github-connector module (its HTTP ingress and action
+/// consumer), aborted and re-assembled by the crash-window scenarios.
 pub struct ConnectorProc {
-    /// The child.
-    child: tokio::process::Child,
+    workers: Option<aioverload_connectors::bootstrap::GithubConnectorWorkers>,
+    http_task: tokio::task::JoinHandle<()>,
     /// The base URL of its HTTP ingress.
     pub base: String,
-    /// The stderr buffer, for diagnostics and the secret scan.
+    /// The captured log buffer, for diagnostics and the secret scan.
     stderr: Arc<Mutex<String>>,
 }
 
 impl ConnectorProc {
-    /// Spawns the connector against the stack and waits for its health probe.
+    /// Boots the connector against the stack and waits for its health probe.
     pub async fn spawn(
         stack: &Stack,
         sim_base: &str,
@@ -1173,10 +1230,10 @@ impl ConnectorProc {
         .await
     }
 
-    /// Spawns the connector against explicit coordinates (a caller with its
-    /// own datastores). `objects` wires the snapshot/publish
-    /// hand-off: the S3 endpoint and bucket of the test's object store, plus
-    /// the allowlisted repository catalog entry `platform → octo/platform`.
+    /// Boots the connector against explicit coordinates (a caller with its
+    /// own datastores). `objects` wires the snapshot/publish hand-off: the
+    /// S3 endpoint and bucket of the test's object store, plus the
+    /// allowlisted repository catalog entry `platform → octo/platform`.
     /// `import_issues` opts the catalog into the ADR-0035 §6 import family
     /// and adds a second, non-importing entry (`docs → octo/docs`) so the
     /// opted-out case has a known repository.
@@ -1194,110 +1251,77 @@ impl ConnectorProc {
         objects: Option<(&str, &str)>,
         import_issues: bool,
     ) -> TestResult<Self> {
-        let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let port = probe.local_addr()?.port();
-        drop(probe);
-        let bind = format!("127.0.0.1:{port}");
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_github-connector"));
-        command
-            .arg("--log-level")
-            .arg("debug")
-            .env("GITHUB_CONNECTOR_DB__URL", db_url)
-            .env("GITHUB_CONNECTOR_EVENTS__NATS_URL", nats_url)
-            .env("GITHUB_CONNECTOR_GUARD__IAM_URL", iam_base)
-            .env("GITHUB_CONNECTOR_GUARD__TOKEN_PUBLIC_KEY", public_key)
-            .env("GITHUB_CONNECTOR_IAM__SERVICE_TOKEN", service_token)
-            .env("GITHUB_CONNECTOR_GITHUB__APP_ID", github_sim::SIM_APP_ID)
-            .env("GITHUB_CONNECTOR_GITHUB__INSTALLATIONS", installations)
-            .env("GITHUB_CONNECTOR_GITHUB__API_BASE", sim_base)
-            .env(
-                "GITHUB_CONNECTOR_GITHUB__PRIVATE_KEY",
-                github_sim::SIM_APP_KEY_PEM,
-            )
-            .env("GITHUB_CONNECTOR_GITHUB__WEBHOOK_SECRET", webhook_secret)
-            .env(
-                "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__OWNER_REPO",
-                "octo/platform",
-            )
-            .env(
-                "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__INSTALLATION",
-                installations,
-            )
-            .env(
-                "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__BASE_BRANCH",
-                "main",
-            )
-            .env(
-                "GITHUB_CONNECTOR_JOURNAL__LEASE_MS",
-                journal_lease_ms.to_string(),
-            )
-            .env("GITHUB_CONNECTOR_HTTP__BIND", &bind)
-            .env("RUST_LOG", "info")
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+        use aioverload_connectors::config::Secret;
+        use aioverload_connectors::github::config::{GithubConnectorConfig, RepositoryEntry};
+        use aioverload_shared::objects::ObjectStorageConfig;
+
+        let installation: u64 = installations.parse()?;
+        let mut config = GithubConnectorConfig::default();
+        config.db.url = db_url.to_string();
+        config.events.nats_url = Some(nats_url.to_string());
+        config.guard.iam_url = iam_base.to_string();
+        config.guard.token_public_key = public_key.to_string();
+        config.iam.service_token = Some(Secret::new(service_token));
+        config.github.app_id = github_sim::SIM_APP_ID.to_string();
+        config.github.installations = installations.to_string();
+        config.github.api_base = sim_base.to_string();
+        config.github.private_key = Some(Secret::new(github_sim::SIM_APP_KEY_PEM));
+        config.github.webhook_secret = Some(Secret::new(webhook_secret));
+        config.github.repositories.insert(
+            "platform".to_string(),
+            RepositoryEntry {
+                owner_repo: "octo/platform".to_string(),
+                installation,
+                base_branch: "main".to_string(),
+                import_issues,
+            },
+        );
         if import_issues {
-            command
-                .env(
-                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__PLATFORM__IMPORT_ISSUES",
-                    "true",
-                )
-                .env(
-                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__DOCS__OWNER_REPO",
-                    "octo/docs",
-                )
-                .env(
-                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__DOCS__INSTALLATION",
-                    installations,
-                )
-                .env(
-                    "GITHUB_CONNECTOR_GITHUB__REPOSITORIES__DOCS__BASE_BRANCH",
-                    "main",
-                );
+            config.github.repositories.insert(
+                "docs".to_string(),
+                RepositoryEntry {
+                    owner_repo: "octo/docs".to_string(),
+                    installation,
+                    base_branch: "main".to_string(),
+                    import_issues: false,
+                },
+            );
         }
+        config.journal.lease_ms = journal_lease_ms;
         if let Some((endpoint, bucket)) = objects {
-            command
-                .env("GITHUB_CONNECTOR_OBJECTS__S3__ENDPOINT", endpoint)
-                .env("GITHUB_CONNECTOR_OBJECTS__S3__BUCKET", bucket)
-                .env("GITHUB_CONNECTOR_OBJECTS__S3__ACCESS_KEY_ID", "test-key-id")
-                .env(
-                    "GITHUB_CONNECTOR_OBJECTS__S3__SECRET_ACCESS_KEY",
-                    "test-s3-secret",
-                )
-                .env("GITHUB_CONNECTOR_OBJECTS__S3__ALLOW_HTTP", "true");
-        }
-        let mut child = command.spawn()?;
-        let stderr_pipe = child.stderr.take().expect("stderr is piped");
-        let stdout_pipe = child.stdout.take().expect("stdout is piped");
-        let stderr = Arc::new(Mutex::new(String::new()));
-        for pipe in [
-            Box::new(stderr_pipe) as Box<dyn tokio::io::AsyncRead + Unpin + Send>,
-            Box::new(stdout_pipe),
-        ] {
-            let stderr_buf = stderr.clone();
-            tokio::spawn(async move {
-                use tokio::io::AsyncBufReadExt;
-                let mut lines = tokio::io::BufReader::new(pipe).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let mut buf = stderr_buf
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    buf.push_str(&line);
-                    buf.push('\n');
-                }
+            config.objects.s3 = Some(ObjectStorageConfig {
+                endpoint: Some(endpoint.to_string()),
+                bucket: bucket.to_string(),
+                region: None,
+                access_key_id: "test-key-id".to_string(),
+                secret_access_key: "test-s3-secret".to_string(),
+                allow_http: true,
+                sse_kms_key_id: None,
             });
         }
+
+        let stderr = install_log_capture();
+        let module =
+            aioverload_connectors::bootstrap::GithubConnectorModule::assemble(config, true).await?;
+        let router = module.router(false)?;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let http_task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await;
+        });
+        let workers = module.start_workers().await?;
         let connector = ConnectorProc {
-            child,
-            base: format!("http://{bind}"),
+            workers: Some(workers),
+            http_task,
+            base: format!("http://{addr}"),
             stderr,
         };
         connector.wait_healthy().await.map_err(|e| {
-            let logs = connector
-                .stderr
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
+            let logs = connector.logs();
             format!("{e}; the connector logs:\n{logs}")
         })?;
         Ok(connector)
@@ -1324,7 +1348,7 @@ impl ConnectorProc {
         }
     }
 
-    /// The captured stderr, for diagnostics and the secret scan.
+    /// The captured logs, for diagnostics and the secret scan.
     pub fn logs(&self) -> String {
         self.stderr
             .lock()
@@ -1332,15 +1356,24 @@ impl ConnectorProc {
             .clone()
     }
 
-    /// Kills the connector forcefully — kill -9 semantics.
+    /// Aborts the consumer and HTTP face immediately (kill -9 semantics:
+    /// in-flight work is dropped where it stood; the durable journal and
+    /// stream carry recovery on the next spawn).
     pub async fn kill(&mut self) {
-        let _ = self.child.kill().await;
-        let _ = self.child.wait().await;
+        self.http_task.abort();
+        if let Some(workers) = self.workers.take() {
+            workers.shutdown().await;
+        }
     }
 }
 
 impl Drop for ConnectorProc {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
+        self.http_task.abort();
+        if let Some(workers) = self.workers.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(async move { workers.shutdown().await });
+        }
     }
 }

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Rotates the service tokens of the local stack: the bootstrap's identities
-# phase re-exchanges the stored machine API keys for fresh tokens (this
-# stack's tokens live 12h — see config/iam.toml) and rewrites the token env
-# files; the token-consuming daemons are then recreated so they pick the
-# fresh files up. No token manager is built: rotation is this explicit,
-# operator-driven gesture.
+# phase re-exchanges the stored machine API keys for fresh tokens through
+# the app's guarded IAM face (this stack's tokens live 12h — see
+# config/app.toml) and rewrites the token env files; the control plane is
+# then recreated so it picks the fresh files up. There is no token manager:
+# rotation is this explicit, operator-driven gesture.
 set -euo pipefail
 
 # Git Bash (MSYS) rewrites Unix-looking arguments into Windows paths; the
@@ -30,7 +30,7 @@ COMPOSE=(docker compose -f compose.yml)
 
 ADMIN_USERNAME="$(cat secrets/bootstrap/admin-username 2>/dev/null || printf 'admin')"
 "${COMPOSE[@]}" run --rm bootstrap stack-bootstrap identities \
-    --iam-url http://iam:8080 \
+    --iam-url http://app:8960 \
     --admin-username "$ADMIN_USERNAME" \
     --admin-password-file /secrets/bootstrap/admin-password \
     --machines-file /opt/aioverload/machines.json \
@@ -39,6 +39,6 @@ ADMIN_USERNAME="$(cat secrets/bootstrap/admin-username 2>/dev/null || printf 'ad
     --s3-endpoint http://seaweedfs:8333 \
     --s3-bucket artifacts
 
-"${COMPOSE[@]}" up -d --force-recreate --wait launcher workflows workitems github-connector
+"${COMPOSE[@]}" up -d --force-recreate --wait app
 
-echo "the service tokens are rotated; the four token-consuming daemons were recreated and are healthy"
+echo "the service tokens are rotated; the control plane was recreated and is healthy"

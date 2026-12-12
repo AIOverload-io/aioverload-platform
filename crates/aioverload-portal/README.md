@@ -1,23 +1,24 @@
 # aioverload-portal
 
-The presentation-only Portal of the standalone stack (ADR-0032 §1, M2). One
-process serving its own static assets — one HTML page, one stylesheet and
-two vanilla JavaScript modules compiled into the binary with `include_str!`
-— behind the API gateway. No framework, no npm, no `node_modules`, no build
-step: the binary holds bytes and answers `GET`s.
+The presentation-only Portal library hosted by `aioverload-app` (ADR-0032
+§1, M2; ADR-0038). Its router serves its own static assets — one HTML page,
+one stylesheet and two vanilla JavaScript modules compiled into the library
+with `include_str!` — on the app's HTTP face behind the API gateway. No
+framework, no npm, no `node_modules`, no build step, no standalone process:
+the router holds bytes and answers `GET`s.
 
 ## What it is NOT
 
-The ADR-0028/ADR-0031 Portal rules, carried by ADR-0032, are structural
-here:
+The ADR-0028/ADR-0031 Portal rules, carried by ADR-0032 and ADR-0038, are
+structural here:
 
 - **no authoritative store, no database, no NATS, no object store** — the
-  process holds no state beyond the compiled-in assets;
+  router holds no state beyond the compiled-in assets;
 - **no token, no authorization logic** — the browser calls the guarded
-  services same-origin through the gateway with the caller's bearer; every
-  service route keeps its IAM guard, which stays the only authorization
-  layer and audits every decision;
-- **no proxy, no BFF, no secret** — the Portal server never sees a
+  routes same-origin through the gateway with the caller's bearer; every
+  route keeps its IAM guard, which stays the only authorization layer and
+  audits every decision;
+- **no proxy, no BFF, no secret** — the Portal router never sees a
   credential. The session token lives in the tab's `sessionStorage` and
   rides the browser's `Authorization` header straight to the gateway.
 
@@ -84,5 +85,5 @@ cargo test -p aioverload-portal            # the HTTP/asset/security tests
 node --test crates/aioverload-portal/tests-js/   # the client-side unit tests (node:test, no dependency)
 ```
 
-The stack wiring (the twelfth container, the Traefik routes, the smoke
-proofs) lives in `stack/` — see `stack/README.md`.
+The stack wiring (`app-api` serving the Portal router, the Traefik routes,
+the smoke proofs) lives in `stack/` — see `stack/README.md`.

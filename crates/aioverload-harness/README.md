@@ -62,7 +62,7 @@ The sandbox tools need three things per call and refuse honestly when one is mis
 
 ```toml
 [tools]
-sandbox_url = "http://127.0.0.1:8900"
+sandbox_url = "http://127.0.0.1:8960"
 mcp_timeout_secs = 60
 
 [[tools.mcp_servers]]
@@ -111,7 +111,7 @@ nats_url = "nats://..."
 # optional static bus identity (never both, never half a pair):
 # nats_user = "harness" / nats_password = "..." or nats_credentials_file = "..."
 [guard]
-iam_url = "http://127.0.0.1:8900"
+iam_url = "http://127.0.0.1:8960"
 token_public_key = "..."
 [s3]                     # the rollout log backend; sessions.ephemeral disables it
 bucket = "aioverload-harness"

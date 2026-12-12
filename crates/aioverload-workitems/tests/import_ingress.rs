@@ -1,12 +1,12 @@
 //! The external work-item import ingress end to end (ADR-0035 §6, R2): a
-//! signed GitHub delivery crosses the REAL github-connector binary's public
+//! signed GitHub delivery crosses the REAL github-connector module's public
 //! webhook boundary, the connector durably accepts it (the JetStream
-//! PublishAck before the 202), and the REAL workitems service imports it
+//! PublishAck before the 202), and the REAL workitems module imports it
 //! through the guarded `import_external` command — one ready Story under
 //! the deterministic import Epic, the machine reporter, the external
 //! reference 1:1. The stack is the established factory support trimmed to
 //! the import path: the process-shared Postgres (leased), the per-test
-//! NATS, iam in process, the workitems and github-connector binaries, the
+//! NATS, iam in process, the workitems and github-connector modules, the
 //! simulated GitHub — no workflows/launcher/harness/sandbox (the import
 //! never starts a workflow) and no per-test object store (the shared
 //! SeaweedFS rides the lease unused — the snapshot/publish hand-off is

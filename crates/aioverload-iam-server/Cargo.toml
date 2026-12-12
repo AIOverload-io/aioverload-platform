@@ -1,6 +1,6 @@
 [package]
 name = "aioverload-iam-server"
-description = "The deployable IAM API: token exchange, delegations, NATS credentials, command proofs, principal, role and API-key administration, the audit query, and the Cedar policy generator fed by route contracts."
+description = "The IAM domain library hosted by aioverload-app: token exchange, delegations, NATS credentials, command proofs, principal, role and API-key administration, the audit query, and the Cedar policy generator fed by route contracts."
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
@@ -13,7 +13,6 @@ aioverload-shared = { workspace = true, features = ["http"] }
 argon2 = { workspace = true }
 axum = { workspace = true }
 chrono = { workspace = true }
-clap = { workspace = true }
 futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

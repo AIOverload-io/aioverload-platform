@@ -65,5 +65,5 @@ A line that cannot be joined to anything is noise: do not add it.
 `correlation_id` stops at a service boundary: no client propagates
 `x-request-id` yet, so a request can be followed inside one service but not
 across the stack. Trace ids (`trace_id`/`span_id` in `production-json`) need an
-OTLP endpoint and a collector; the standalone stack runs neither, so they stay
+OTLP endpoint and a collector; the local stack runs neither, so they stay
 absent until one is added.

@@ -1,14 +1,18 @@
 # aioverload-platform
 
 The AiOverload platform monorepo (ADR-0024): one cargo workspace, one
-concern per crate, every crate building on `aioverload-shared`. All thirteen
+concern per crate, every crate building on `aioverload-shared`. All fourteen
 crates are here — this repository is the canonical, public source for the
 platform; the eight legacy per-crate repositories are archived read-only
 history (see [Legacy](#legacy)).
 
-Process boundaries are unchanged: every service keeps its own binary,
-state and dual guarded faces; only the source layout and the CI/release
-mechanics moved into one workspace.
+Deployment boundaries (ADR-0038 as revised by ADR-0039, M2 cutover):
+[`aioverload-app`](crates/aioverload-app) is the single control-plane binary,
+hosting IAM, launcher, Flow workflows, Factory workitems, official connectors,
+sandbox and the presentation-only Portal as libraries over their per-domain
+stores. [`aioverload-harness`](crates/aioverload-harness) deploys separately,
+[`aioverload-bridge`](crates/aioverload-bridge) is the per-run sidecar, and
+[`aioverload-iam-cli`](crates/aioverload-iam-cli) is the admin/bootstrap CLI.
 
 ## Crates
 
@@ -16,18 +20,18 @@ mechanics moved into one workspace.
 |---|---|
 | [`aioverload-shared`](crates/aioverload-shared) | The base every crate builds on: CLI flags, layered config, logging, OTLP traces + metrics, plus optional `http` (the common axum service bootstrap) and `objects` (S3-compatible object storage) features |
 | [`aioverload-events`](crates/aioverload-events) | Event-driven library, NATS first: typed versioned subjects, the common event envelope, request-reply, JetStream, the canonical lifecycle events, the guarded command/action wire, JSON Schema contracts |
-| [`aioverload-iam`](crates/aioverload-iam) | The IAM core library every service embeds: principals and delegation, PASETO v4 tokens, argon2id API keys, the Cedar policy store and generator, the authorizer and HTTP guard, scoped NATS credentials, audit events |
-| [`aioverload-iam-server`](crates/aioverload-iam-server) | The deployable IAM API: token exchange, delegations, NATS and deployment credentials, command proofs, principal/role/API-key administration, the audit query |
+| [`aioverload-iam`](crates/aioverload-iam) | The IAM core library every module embeds: principals and delegation, PASETO v4 tokens, argon2id API keys, the Cedar policy store and generator, the authorizer and HTTP guard, scoped NATS credentials, audit events |
+| [`aioverload-iam-server`](crates/aioverload-iam-server) | The IAM domain library hosted by `aioverload-app`: token exchange, delegations, NATS and deployment credentials, command proofs, principal/role/API-key administration, the audit query |
 | [`aioverload-iam-cli`](crates/aioverload-iam-cli) | The IAM admin CLI: sign in, manage principals, roles and API keys, mint delegations and NATS credentials, query the audit trail and running environments |
-| [`aioverload-sandbox`](crates/aioverload-sandbox) | The agent sandbox: container environments over Docker or Podman (bollard) — declarative manifests, toolset and service catalogs as data, isolation by default, lifecycle events, the guarded environment API |
-| [`aioverload-workflows`](crates/aioverload-workflows) | Durable workflow orchestration: versioned `WorkflowDefinition`s as data, one generic DBOS-backed interpreter, a guarded dual-face HTTP + NATS API, effects via guarded journaled NATS commands |
-| [`aioverload-connectors`](crates/aioverload-connectors) | Vendor-boundary connectors: a vendor-neutral library plus vendor modules and independently deployable binaries (GitHub first), speaking only the guarded NATS action wire |
-| [`aioverload-workitems`](crates/aioverload-workitems) | The agent-native work-item service: the provider-neutral WorkItem domain, Projects with membership and repository references, the Epic→Story hierarchy, the status machines, the Story-to-PR loop, dual guarded faces |
+| [`aioverload-sandbox`](crates/aioverload-sandbox) | The agent sandbox library hosted by `aioverload-app`: container environments over Docker or Podman (bollard) — declarative manifests, toolset and service catalogs as data, isolation by default, lifecycle events, the guarded environment API |
+| [`aioverload-workflows`](crates/aioverload-workflows) | Durable workflow orchestration hosted by `aioverload-app`: versioned `WorkflowDefinition`s as data, one generic DBOS-backed interpreter, a guarded dual-face HTTP + NATS API, effects via guarded journaled NATS commands |
+| [`aioverload-connectors`](crates/aioverload-connectors) | Vendor-boundary connectors: a vendor-neutral library plus official vendor modules hosted in process by `aioverload-app` (GitHub first), speaking only the guarded NATS action wire |
+| [`aioverload-workitems`](crates/aioverload-workitems) | The agent-native work-item library hosted by `aioverload-app`: the provider-neutral WorkItem domain, Projects with membership and repository references, the Epic→Story hierarchy, the status machines, the Story-to-PR loop, dual guarded faces |
 | [`aioverload-bridge`](crates/aioverload-bridge) | The deployment bridge sidecar: the only credentialed path between an agent and the platform — one versioned JSON-lines agent protocol, a guarded NATS command face |
-| [`aioverload-harness`](crates/aioverload-harness) | The agent runtime: sessions with the codex event taxonomy, the agent loop over rig providers, MCP tools through rmcp, every tool call Cedar-gated, rollout logs on object storage |
-| [`aioverload-launcher`](crates/aioverload-launcher) | Agent launches: one guarded API turning a prompt into a running harness — catalog-driven dispatch, a delegated agent in a sandboxed environment, streamed and recorded output, artifacts, lifecycle on the bus |
-| [`aioverload-portal`](crates/aioverload-portal) | The presentation-only Portal (ADR-0032, M2): its own static assets (vanilla HTML/CSS/JS, no framework, no build step) served behind the gateway — no store, no token, no authorization logic; the browser calls the guarded services with the caller's bearer |
-| [`aioverload-app`](crates/aioverload-app) | The control plane (ADR-0038/0039, M1): composes IAM, launcher, workflows, workitems, official connectors, Portal and sandbox as libraries, with `api`/`worker` roles, JetStream handoff, passive store protection, the Docker `RuntimeBackend` and the DBOS `LaunchDefinedAgent` use case |
+| [`aioverload-harness`](crates/aioverload-harness) | The separately deployed agent runtime: sessions with the codex event taxonomy, the agent loop over rig providers, MCP tools through rmcp, every tool call Cedar-gated, rollout logs on object storage |
+| [`aioverload-launcher`](crates/aioverload-launcher) | Agent launches hosted by `aioverload-app`: one guarded API turning a prompt into a running harness — catalog-driven dispatch, a delegated agent in a sandboxed environment, streamed and recorded output, artifacts, lifecycle on the bus |
+| [`aioverload-portal`](crates/aioverload-portal) | The presentation-only Portal library hosted by `aioverload-app` (ADR-0032, M2): its own static assets (vanilla HTML/CSS/JS, no framework, no build step) served on the app's HTTP face — no store, no token, no authorization logic; the browser calls the guarded routes with the caller's bearer |
+| [`aioverload-app`](crates/aioverload-app) | The control plane (ADR-0038/0039): composes IAM, launcher, workflows, workitems, official connectors, Portal and sandbox as libraries, with `api`/`worker` roles, JetStream handoff when split, passive store protection, the Docker `RuntimeBackend` and the DBOS `LaunchDefinedAgent` use case |
 | [`tools/xtask`](tools/xtask) | The std-only task runner (`cargo xtask ...`): affected-crates computation from the cargo-metadata DAG plus the committed non-Cargo edges; repo automation, excluded from releases |
 
 ## Platform principles

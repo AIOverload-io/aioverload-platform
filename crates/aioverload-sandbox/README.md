@@ -2,7 +2,7 @@
 
 Agent sandbox for the AiOverload platform: secure, configurable container environments for agents — declarative manifests, toolset and service catalogs as data, isolation by default, lifecycle events, and the guarded environment API on top of Docker or Podman (bollard).
 
-Everything an environment is arrives as data. The daemon turns a manifest into isolated containers and serves the seven-route v0 API; the `SandboxClient` library is the surface other services (launcher, harness, bridge) consume.
+Everything an environment is arrives as data. Hosted as a library by `aioverload-app` (which alone holds the container-engine socket), the sandbox module turns a manifest into isolated containers and serves the seven-route v0 API; the `SandboxClient` library is the surface other modules and the harness consume.
 
 ## Quickstart
 
@@ -17,7 +17,7 @@ const TOKEN: &str = "...";
 async fn main() -> SharedResult<()> {
     // every route requires a platform token; the quickstart hardcodes
     // one — real callers exchange credentials with the iam service
-    let client = SandboxClient::with_bearer_token("http://127.0.0.1:8900", TOKEN)?;
+    let client = SandboxClient::with_bearer_token("http://127.0.0.1:8960", TOKEN)?;
 
     let record = client.create_env(&Manifest {
         name: "demo".into(),
@@ -37,10 +37,10 @@ async fn main() -> SharedResult<()> {
 }
 ```
 
-Run the daemon:
+Run the hosting control plane (the sandbox module mounts on its composed router):
 
 ```text
-aioverload-sandbox --config sandbox.toml
+aioverload-app --config crates/aioverload-app/config.example.toml
 ```
 
 ## The manifest reference

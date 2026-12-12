@@ -1,5 +1,5 @@
 //! The github import trigger family acceptance (ADR-0035 §6, R2): the REAL
-//! github-connector binary behind the public webhook boundary, real
+//! github-connector module behind the public webhook boundary, real
 //! IAM/NATS/Postgres, the simulated GitHub — proving the per-repository
 //! opt-in, the exact `ExternalWorkItemUpsert` mapping, the durable
 //! PublishAck-before-202 discipline and the ledger honesty (`accepted`,

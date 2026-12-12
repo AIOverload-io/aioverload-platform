@@ -1,29 +1,34 @@
-# The standalone stack's NATS server (ADR-0032 M1b): static per-service
-# user/password identities with exact subject ACLs, rendered by
-# secrets-init.sh from this template (the __*_NATS_PASSWORD__ placeholders
-# become the generated secrets; the rendered file is git-ignored).
+# The local stack's NATS server (ADR-0032 M1b, ADR-0038/ADR-0039 M2
+# cutover): static per-module user/password identities with exact subject
+# ACLs, rendered by secrets-init.sh from this template (the __*_NATS_PASSWORD__
+# placeholders become the generated secrets; the rendered file is git-ignored).
 #
-# The matrix is derived from the daemons' code, not copied from a table:
+# Six identities connect from inside the single `aioverload-app` process
+# (iam, sandbox, launcher, workflows, workitems, github-connector — one
+# connection per hosted module) and `harness` connects from the separately
+# deployed harness container. The matrix is derived from the modules' code,
+# not copied from a table:
 #
-# - every service publishes its own lifecycle/reply subjects and
+# - every module publishes its own lifecycle/reply subjects and
 #   iam.v0.audit.> (the guard's audit trail); only iam subscribes there;
 # - every JetStream command-face owner gets exactly its own stream's
 #   $JS.API STREAM/CONSUMER/MSG.NEXT and $JS.ACK subjects;
-# - cross-service publishes are exactly the proven ones:
+# - co-located `workitems -> Flow` rides the app's guarded in-process
+#   `LocalFlowCommands` port (ADR-0038 §6), so `workitems` holds NO
+#   workflows.v0.execution.*.cmd.> publish or *.evt.reply subscription;
+# - cross-module publishes on the bus are exactly the proven ones:
 #   workflows -> launcher.v0.run.*.cmd.> (the agent step's run create and
-#   the cancel chain's run stop), workitems ->
-#   workflows.v0.execution.*.cmd.> (start/cancel), the action outcomes ->
+#   the cancel chain's run stop), the action outcomes ->
 #   workflows.v0.action.<connector>.*.evt.completed, and the github
 #   connector -> workitems.v0.item.*.cmd.import_external ONLY (the
 #   ADR-0035 §6 external work-item import — no other workitems verb, and
 #   no execution start since the triage vertical's removal, ADR-0036);
-# - reply waits: workitems subscribes
-#   workflows.v0.execution.*.evt.reply; workflows subscribes
-#   run.v0.completed (the agent step's completion);
+# - reply waits: workflows subscribes run.v0.completed (the agent step's
+#   completion);
 # - every JetStream client subscribes _INBOX.> (the API/publish acks);
-# - an explicit deny keeps every daemon from publishing COMMANDS to
+# - an explicit deny keeps every module from publishing COMMANDS to
 #   itself: the broad own-domain allow (sandbox.v0.>, …) would otherwise
-#   include the daemon's own .cmd.> subjects (NATS deny wins over allow).
+#   include the module's own .cmd.> subjects (NATS deny wins over allow).
 #
 # Anything not listed is denied. There is deliberately no admin user and no
 # monitoring authentication: the monitoring port stays container-internal
@@ -137,15 +142,14 @@ authorization {
           ] },
         subscribe: ["_INBOX.>", "run.v0.completed"] } },
 
-    # workitems: item/project lifecycle + replies, the execution
-    # start/cancel and its own action outcomes; WORKITEMS_CMD (with the
-    # additive stream/durable updates of ADR-0029 §8) and
-    # WORKITEMS_ACTION_CMD.
+    # workitems: item/project lifecycle + replies and its own action
+    # outcomes; WORKITEMS_CMD (with the additive stream/durable updates of
+    # ADR-0029 §8) and WORKITEMS_ACTION_CMD. Execution start/cancel rides
+    # the app's in-process guarded Flow port, never this bus identity.
     { user: workitems, password: "__WORKITEMS_NATS_PASSWORD__", permissions: {
         publish: {
           allow: [
             "workitems.v0.>",
-            "workflows.v0.execution.*.cmd.>",
             "workflows.v0.action.workitems.*.evt.completed",
             "iam.v0.audit.>",
             "$JS.API.STREAM.INFO.WORKITEMS_CMD",
@@ -171,7 +175,7 @@ authorization {
             "workitems.v0.item.*.cmd.>",
             "workitems.v0.project.*.cmd.>"
           ] },
-        subscribe: ["_INBOX.>", "workflows.v0.execution.*.evt.reply"] } },
+        subscribe: ["_INBOX.>"] } },
 
     # github-connector: the action outcomes and exactly the import_external
     # workitems command (ADR-0035 §6 — no other workitems verb, and no
