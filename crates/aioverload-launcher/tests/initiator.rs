@@ -23,7 +23,7 @@ use aioverload_events::command::payload_hash;
 use aioverload_events::subject::Version;
 use aioverload_launcher::artifacts::{Artifacts, OUTPUT_LOG};
 use aioverload_launcher::commands as face;
-use aioverload_launcher::state::RunEvent;
+use aioverload_launcher::state::{RunEvent, RunStatus};
 use common::{
     ALICE_NAME, ALICE_PASSWORD, BOB_NAME, BOB_PASSWORD, Container, Stack, TestResult, boot_stack,
     remove_container,
@@ -70,7 +70,7 @@ async fn post(stack: &Stack, path: &str, token: &str) -> TestResult<(reqwest::St
 /// the two run-log artifacts — everything the read matrix needs.
 async fn seed_run(stack: &Stack, owner_id: Uuid, initiator_id: Option<Uuid>) -> TestResult<Uuid> {
     let run_id = Uuid::now_v7();
-    stack
+    let lease = stack
         .store
         .create_run(
             run_id,
@@ -81,16 +81,25 @@ async fn seed_run(stack: &Stack, owner_id: Uuid, initiator_id: Option<Uuid>) -> 
             false,
             None,
             initiator_id,
+            "local",
+            Duration::from_secs(30),
         )
         .await?;
     stack
         .store
         .append_event(
-            run_id,
+            &lease,
             1,
             &RunEvent::new("log", json!({ "line": "the seeded event" })),
             &aioverload_launcher::config::EventsQuotaConfig::default(),
         )
+        .await?;
+    // A completed run: `/output` on a non-terminal run follows durable
+    // events until terminal (proven in `ha_leases.rs`), whereas this read
+    // matrix asserts the replayed body of a closed run.
+    stack
+        .store
+        .finish(&lease, RunStatus::Succeeded, Some(0), None)
         .await?;
     let artifacts = Artifacts::new(stack.object_store.clone(), "test");
     artifacts

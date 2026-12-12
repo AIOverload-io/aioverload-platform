@@ -113,9 +113,19 @@ async fn seed_run(stack: &Stack, owner: Uuid) -> TestResult<Uuid> {
             false,
             None,
             None,
+            "local",
+            std::time::Duration::from_secs(30),
         )
         .await?;
     Ok(run_id)
+}
+
+fn seeded_lease(run_id: Uuid) -> aioverload_launcher::state::RunLease {
+    aioverload_launcher::state::RunLease {
+        run_id,
+        owner_replica_id: "local".into(),
+        fencing_epoch: 1,
+    }
 }
 
 /// Closes a seeded run and backdates its `finished_at` — the purge's
@@ -123,7 +133,7 @@ async fn seed_run(stack: &Stack, owner: Uuid) -> TestResult<Uuid> {
 async fn finish_run(stack: &Stack, run_id: Uuid, finished_at: DateTime<Utc>) -> TestResult<()> {
     let closed = stack
         .store
-        .finish(run_id, RunStatus::Succeeded, Some(0), None)
+        .finish(&seeded_lease(run_id), RunStatus::Succeeded, Some(0), None)
         .await?;
     assert!(closed, "the seeded run closes");
     sqlx::query("UPDATE runs SET finished_at = $2 WHERE id = $1")
@@ -248,7 +258,7 @@ async fn disabled_scenario(stack: &Stack) -> TestResult<()> {
         let appended = stack
             .store
             .append_event(
-                run_id,
+                &seeded_lease(run_id),
                 seq,
                 &log_event(&format!("event {seq}")),
                 &EventsQuotaConfig::default(),
@@ -1043,7 +1053,12 @@ async fn purge_scenario(stack: &Stack) -> TestResult<()> {
     for seq in 1..=5 {
         let appended = stack
             .store
-            .append_event(run_a, seq, &log_event(&format!("a{seq}")), &quota)
+            .append_event(
+                &seeded_lease(run_a),
+                seq,
+                &log_event(&format!("a{seq}")),
+                &quota,
+            )
             .await?;
         assert_eq!(appended, EventAppend::Appended);
     }
@@ -1053,7 +1068,12 @@ async fn purge_scenario(stack: &Stack) -> TestResult<()> {
     for seq in 1..=3 {
         stack
             .store
-            .append_event(run_b, seq, &log_event(&format!("b{seq}")), &quota)
+            .append_event(
+                &seeded_lease(run_b),
+                seq,
+                &log_event(&format!("b{seq}")),
+                &quota,
+            )
             .await?;
     }
     finish_run(stack, run_b, now - Duration::days(1)).await?;
@@ -1062,7 +1082,12 @@ async fn purge_scenario(stack: &Stack) -> TestResult<()> {
     for seq in 1..=3 {
         stack
             .store
-            .append_event(run_c, seq, &log_event(&format!("c{seq}")), &quota)
+            .append_event(
+                &seeded_lease(run_c),
+                seq,
+                &log_event(&format!("c{seq}")),
+                &quota,
+            )
             .await?;
     }
     // run A's command journal: never selected

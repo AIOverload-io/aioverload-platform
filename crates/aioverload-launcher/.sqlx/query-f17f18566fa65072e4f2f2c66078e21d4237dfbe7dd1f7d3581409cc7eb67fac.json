@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Renew this process incarnation's replica identity lease. Zero rows\n-- means the identity was lost (or released), so the caller shuts down\n-- rather than running unfenced.\nUPDATE launcher_replicas\nSET lease_until = now() + $4 * interval '1 millisecond',\n    updated_at = now()\nWHERE replica_id = $1\n  AND boot_id = $2\n  AND fencing_epoch = $3\nRETURNING replica_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "replica_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "launcher_replicas",
+            "name": "replica_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Int8",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f17f18566fa65072e4f2f2c66078e21d4237dfbe7dd1f7d3581409cc7eb67fac"
+}

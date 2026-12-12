@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The environment destroy is confirmed by the current\n-- (owner_replica_id, fencing_epoch): the reconciler's sweep never retries\n-- a confirmed environment, and a stale owner whose epoch was superseded\n-- cannot confirm (or mask) a destroy. Valid both when reconcile destroys\n-- a claimed run's environment just before its terminal transition and\n-- when finalize/stop/sweep confirm after it. Bookkeeping only — the\n-- record's updated_at stays untouched.\nUPDATE runs\nSET env_destroyed = true\nWHERE id = $1\n  AND owner_replica_id = $2\n  AND fencing_epoch = $3\nRETURNING id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "8bb51b243b02b731ff60fcec057b8996bad069def1eb83baf25e70615106a683"
+}

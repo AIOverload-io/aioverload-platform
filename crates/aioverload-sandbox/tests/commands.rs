@@ -1658,7 +1658,8 @@ async fn the_nats_client_drives_the_whole_lifecycle() -> TestResult<()> {
     let create_id = Uuid::now_v7();
     let record = client
         .create_env(env_id, create_id, &manifest("client-lifecycle"))
-        .await?;
+        .await?
+        .into_inner();
     assert_eq!(record.env_id, env_id, "the client create binds the id");
 
     // exec

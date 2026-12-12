@@ -373,6 +373,8 @@ async fn face_scenario(stack: &Stack) -> TestResult<()> {
             false,
             None,
             None,
+            "local",
+            std::time::Duration::from_secs(30),
         )
         .await?;
     let mut crashed_envelope = EventEnvelope::new(
@@ -397,7 +399,12 @@ async fn face_scenario(stack: &Stack) -> TestResult<()> {
             .contains("crashed mid-launch"),
         "the crashed create reconciles honestly: {crashed_reply}"
     );
-    // the boot reconciler closes the dangling run
+    // once the crashed owner's lease expires, the reconciler closes the
+    // dangling run
+    sqlx::query("UPDATE runs SET lease_until = now() - interval '1 second' WHERE id = $1")
+        .bind(crashed_run)
+        .execute(stack.store.pool())
+        .await?;
     let reconciler = build_launcher(stack, Some(stack.admin.token.clone()))?;
     reconciler.reconcile().await?;
     let run = stack.store.run(crashed_run).await?.expect("the run");

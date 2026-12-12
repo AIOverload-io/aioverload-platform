@@ -5,6 +5,9 @@
 
 # How long a split app-api awaits a worker command reply, in milliseconds.
 command_timeout_ms = 30000
+# Bind of the private worker HTTP face when running roles.worker without
+# roles.api (serves only the guarded sandbox HTTP exceptions).
+#worker_bind = "127.0.0.1:8961"
 
 [http]
 bind = "127.0.0.1:8960"
@@ -12,6 +15,14 @@ bind = "127.0.0.1:8960"
 [roles]
 api = true
 worker = true
+
+# Stable replica/DBOS executor identity and lease intervals (M3): the
+# single-owner default is "local"; every concurrent worker must set a
+# distinct, stable id (e.g. its pod name) that survives restarts.
+[replica]
+id = "local"
+lease_ttl_ms = 30000
+heartbeat_interval_ms = 10000
 
 # Safe default: every module is passive while the standalone daemons own
 # their stores. Flip a module to "active" ONLY on an isolated/snapshot
@@ -63,6 +74,11 @@ nats_url = "nats://127.0.0.1:54222"
 # Disabled until sandbox is active AND the worker role owns the store.
 interval_secs = 3600
 max_age_secs = 86400
+# Split app-api only: private HTTP base URL of an app-worker for the
+# synchronous exceptions (secret-bearing bridge manifests, streaming NDJSON
+# exec, org-admin env list). Unset refuses those three with 503 before any
+# side effect; all other sandbox operations ride the NATS command face.
+#worker_url = "http://127.0.0.1:8961"
 
 [github.db]
 url = "postgres://postgres:postgres@127.0.0.1:55432/connectors"

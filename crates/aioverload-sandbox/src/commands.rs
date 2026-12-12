@@ -11,6 +11,7 @@
 //! | `sandbox.v0.env.<env_id>.cmd.copy-in`      | `copy-in`  | `sandbox.envs.files`    | owner or org-admin     |
 //! | `sandbox.v0.env.<env_id>.cmd.copy-out`     | `copy-out` | `sandbox.envs.files`    | owner or org-admin     |
 //! | `sandbox.v0.env.<env_id>.cmd.destroy`      | `destroy`  | `sandbox.envs.destroy`  | owner or org-admin     |
+//! | `sandbox.v0.env.<env_id>.cmd.inspect`      | `inspect`  | `sandbox.envs.read`     | owner or org-admin     |
 //!
 //! The actions, the resource kind (`SandboxEnv`) and the `who` are the HTTP
 //! routes' own vocabulary: one Cedar baseline governs both faces, so a
@@ -102,7 +103,7 @@ use aioverload_iam::principal::{Principal, PrincipalKind};
 use aioverload_shared::tracing;
 
 use crate::events::EnvEvents;
-use crate::guard::{IamDelegationSource, TokenVerifier};
+use crate::guard::{IamDelegationSource, IamPrincipalSource, TokenVerifier};
 use crate::manifest::Manifest;
 use crate::ops;
 use crate::orchestrator::{ENV_KIND, Orchestrator};
@@ -178,6 +179,12 @@ pub struct CopyOutCommand {
 #[serde(deny_unknown_fields)]
 pub struct DestroyCommand {}
 
+/// The `inspect` read command payload: empty — the subject names the
+/// environment to inspect on the worker's runtime backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct InspectCommand {}
+
 /// The declared command contracts — the data the registry resolves, the
 /// policy generator consumes, and the committed document serializes. The
 /// actions, kinds and `who` deliberately repeat the HTTP routes': one
@@ -242,6 +249,16 @@ pub fn contracts() -> Vec<CommandContract> {
             resource_kind: ENV_KIND.to_string(),
             who: owner_or_admin(),
         },
+        CommandContract {
+            domain: DOMAIN.to_string(),
+            version: Version::V0,
+            kind: KIND.to_string(),
+            connector: None,
+            verb: "inspect".to_string(),
+            action: "sandbox.envs.read".to_string(),
+            resource_kind: ENV_KIND.to_string(),
+            who: owner_or_admin(),
+        },
     ]
 }
 
@@ -268,12 +285,13 @@ pub fn command_filter() -> SharedResult<aioverload_events::subject::SubjectFilte
 /// face's `openapi.json`, committed at `contracts/commands.json`.
 #[must_use]
 pub fn contract_document() -> serde_json::Value {
-    let schemas: [(&str, schemars::Schema); 5] = [
+    let schemas: [(&str, schemars::Schema); 6] = [
         ("create", schemars::schema_for!(CreateEnvCommand)),
         ("exec", schemars::schema_for!(ExecCommand)),
         ("copy-in", schemars::schema_for!(CopyInCommand)),
         ("copy-out", schemars::schema_for!(CopyOutCommand)),
         ("destroy", schemars::schema_for!(DestroyCommand)),
+        ("inspect", schemars::schema_for!(InspectCommand)),
     ];
     let commands: Vec<serde_json::Value> = contracts()
         .iter()
@@ -793,15 +811,29 @@ impl CommandHandler {
                 )
                 .await
                 .map_err(|e| e.to_string())?;
-                if outcome.was_executed() {
-                    let record = outcome.into_inner();
+                let replayed = !outcome.was_executed();
+                let record = outcome.into_inner();
+                if !replayed {
                     self.events.created(&record).await;
                     self.events.ready(&record).await;
-                    return serde_json::to_value(record)
-                        .map_err(|e| format!("the create record does not serialize: {e}"));
                 }
-                serde_json::to_value(outcome.into_inner())
-                    .map_err(|e| format!("the create record does not serialize: {e}"))
+                let mut value = serde_json::to_value(record)
+                    .map_err(|e| format!("the create record does not serialize: {e}"))?;
+                // Preserve Fresh/Replayed arbitration for a split app-api's
+                // 201-vs-200 mapping without changing the EnvRecord schema.
+                value["replayed"] = serde_json::json!(replayed);
+                Ok(value)
+            }
+            "inspect" => {
+                let _command: InspectCommand =
+                    serde_json::from_value(payload).map_err(|e| malformed("inspect", e))?;
+                let record = self
+                    .orchestrator
+                    .inspect_env(env_id)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                serde_json::to_value(record)
+                    .map_err(|e| format!("the inspect record does not serialize: {e}"))
             }
             "exec" => {
                 let command: ExecCommand =
@@ -941,6 +973,13 @@ pub fn assemble_guard(
     replies: ReplyPublisher,
     service: &str,
 ) -> CommandGuard {
+    let human_roles = IamPrincipalSource::new(
+        delegations.base().as_str(),
+        delegations.connect_timeout(),
+        delegations.timeout(),
+    )
+    .ok()
+    .map(|source| Arc::new(IamHumanRoles(source)) as Arc<dyn command::HumanRoleSource>);
     CommandGuard::new(
         // the contracts are validated constants; a failure here is a
         // build-time bug the unit tests catch
@@ -953,6 +992,30 @@ pub fn assemble_guard(
         service,
     )
     .with_owners(Some(Arc::new(EngineOwners::new(orchestrator))))
+    .with_human_roles(human_roles)
+}
+
+/// Fresh human roles from IAM's `GET /v0/principals/{id}` self-read,
+/// presenting the verified command proof as the bearer (ADR-0016: roles
+/// never ride the proof). Machines and delegated agents never carry roles;
+/// disabled principals read as `None` (deny).
+struct IamHumanRoles(crate::guard::IamPrincipalSource);
+
+impl command::HumanRoleSource for IamHumanRoles {
+    fn roles<'a>(
+        &'a self,
+        principal_id: Uuid,
+        proof: &'a str,
+    ) -> command::BoxFuture<'a, SharedResult<Option<Vec<String>>>> {
+        Box::pin(async move {
+            Ok(self
+                .0
+                .load(principal_id, proof)
+                .await?
+                .filter(|record| !record.disabled)
+                .map(|record| record.roles))
+        })
+    }
 }
 
 /// Serves the core NATS queue group (the request-reply exception): every
@@ -1057,10 +1120,12 @@ mod tests {
     /// the actions repeat the HTTP vocabulary, so the committed Cedar
     /// baseline governs both faces.
     #[test]
-    fn the_registry_covers_the_five_verbs() -> SharedResult<()> {
+    fn the_registry_covers_the_six_verbs() -> SharedResult<()> {
         let registry = registry()?;
         let id = Uuid::now_v7();
-        for verb in ["create", "exec", "copy-in", "copy-out", "destroy"] {
+        for verb in [
+            "create", "exec", "copy-in", "copy-out", "destroy", "inspect",
+        ] {
             let subject =
                 command::command_subject(DOMAIN, Version::V0, KIND, id.to_string(), verb)?;
             let resolved = registry

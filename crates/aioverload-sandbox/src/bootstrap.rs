@@ -2,7 +2,7 @@
 //! `aioverload-app` control plane (ADR-0038 §9, ADR-0039 §4).
 //!
 //! [`SandboxModule::assemble`] wires the catalogs, the Docker
-//! [`RuntimeBackend`](crate::runtime::RuntimeBackend), the idempotence store, the bus and the IAM guard
+//! [`RuntimeBackend`], the idempotence store, the bus and the IAM guard
 //! without starting any background effect. [`SandboxModule::start_workers`]
 //! is the single place that arms the label-based garbage collector and the
 //! durable NATS command consumer — called only when the module is `active`
@@ -24,7 +24,7 @@ use crate::events::EnvEvents;
 use crate::guard;
 use crate::http::AppState;
 use crate::openapi;
-use crate::runtime::DockerRuntime;
+use crate::runtime::{DockerRuntime, RuntimeBackend};
 use crate::services::ServiceCatalog;
 use crate::store::Store;
 use crate::toolsets::ToolsetCatalog;
@@ -145,6 +145,73 @@ impl SandboxModule {
     /// or only the explicitly read-only routes when `read_only` is `true`.
     pub fn router(&self, read_only: bool) -> Router {
         crate::http::router(self.app_state(), self.guard_state.clone(), read_only)
+    }
+
+    /// The split `app-api` router: the same guarded `/v0` routes and Cedar
+    /// baseline, with ownership resolved from Postgres (`StoreOwners`) and
+    /// every runtime operation handed to `app-worker` through
+    /// [`WorkerSandbox`](crate::port::WorkerSandbox) — zero Docker socket
+    /// requirement at boot or on any sandbox route.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the guard state cannot be assembled.
+    pub fn api_router(&self) -> SharedResult<Router> {
+        let toolsets = self.runtime.toolsets();
+        let commands = Arc::new(crate::port::WorkerSandbox {
+            bus: self.bus.clone(),
+            iam_url: self.config.guard.iam_url.clone(),
+            worker_url: self.config.worker_url.clone(),
+            timeout: crate::port::DEFAULT_WORKER_COMMAND_TIMEOUT,
+            toolsets: toolsets.clone(),
+        });
+        let guard_state = self.api_guard_state()?;
+        Ok(crate::http::router(
+            Arc::new(AppState::with_commands(toolsets, commands)),
+            guard_state,
+            false,
+        ))
+    }
+
+    /// The private `app-worker` HTTP face (served only when the worker
+    /// role runs without the public `api` role): the real guarded sandbox
+    /// router owning Docker operations for the documented HTTP exceptions.
+    pub fn worker_router(&self) -> Router {
+        self.router(false)
+    }
+
+    fn api_guard_state(&self) -> SharedResult<Arc<guard::GuardState>> {
+        let read_timeouts = (
+            Duration::from_millis(self.config.guard.iam_connect_timeout_ms),
+            Duration::from_millis(self.config.guard.iam_timeout_ms),
+        );
+        let audit: Arc<dyn AuditSink> =
+            Arc::new(AuditPublisher::new(self.bus.clone(), guard::SERVICE));
+        let verifier = guard::TokenVerifier::from_public_key(&self.config.guard.token_public_key)?;
+        let principals = guard::IamPrincipalSource::new(
+            &self.config.guard.iam_url,
+            read_timeouts.0,
+            read_timeouts.1,
+        )?;
+        let delegations = guard::IamDelegationSource::new(
+            &self.config.guard.iam_url,
+            read_timeouts.0,
+            read_timeouts.1,
+        )?;
+        Ok(Arc::new(
+            guard::GuardState::new(
+                openapi::contracts()?,
+                verifier,
+                principals,
+                delegations,
+                self.authorizer.clone(),
+                audit,
+                Vec::new(),
+            )
+            .attributes(Some(Arc::new(crate::store::StoreOwners(
+                self.store.clone(),
+            )))),
+        ))
     }
 
     /// Arms the label-based garbage collector and the durable NATS command

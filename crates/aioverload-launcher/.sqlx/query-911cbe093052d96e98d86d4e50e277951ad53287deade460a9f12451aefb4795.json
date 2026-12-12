@@ -1,0 +1,76 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The diagnostic read behind a refused event append (ADR-0027 §6): the\n-- run's status, exact counters and current fencing owner/epoch, so the\n-- caller tells a terminal or stale-epoch refusal (silent) from a quota\n-- refusal (explicit) and names the limit that bit. Off the hot path: it\n-- runs only when the append inserted zero rows.\nSELECT status, events_count, events_bytes, owner_replica_id, fencing_epoch\nFROM runs\nWHERE id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "events_count",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "events_count"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "events_bytes",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "events_bytes"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "owner_replica_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "owner_replica_id"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "fencing_epoch",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "fencing_epoch"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true,
+      false
+    ]
+  },
+  "hash": "911cbe093052d96e98d86d4e50e277951ad53287deade460a9f12451aefb4795"
+}

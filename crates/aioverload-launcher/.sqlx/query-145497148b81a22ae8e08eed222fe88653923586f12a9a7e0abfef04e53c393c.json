@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Lightweight status probe for cross-replica output follow: an api\n-- replica with no in-memory channel polls durable events by seq and\n-- checks this status to close right after the terminal run's last event.\nSELECT status\nFROM runs\nWHERE id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "status"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "145497148b81a22ae8e08eed222fe88653923586f12a9a7e0abfef04e53c393c"
+}

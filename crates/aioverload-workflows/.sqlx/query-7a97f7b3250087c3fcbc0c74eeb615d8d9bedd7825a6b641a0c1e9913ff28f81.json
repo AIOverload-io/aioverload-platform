@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Claim one DBOS executor identity for this process incarnation (`boot_id`)\n-- BEFORE DBOS::launch() runs its own-executor recovery. A live holder's\n-- lease cannot be taken over; an expired or cleanly released lease is\n-- adopted with fencing_epoch + 1.\nINSERT INTO dbos_executor_leases (app_name, executor_id, boot_id, lease_until, fencing_epoch, updated_at)\nVALUES ($1, $2, $3, now() + $4 * interval '1 millisecond', 1, now())\nON CONFLICT (app_name, executor_id) DO UPDATE\nSET boot_id = EXCLUDED.boot_id,\n    lease_until = EXCLUDED.lease_until,\n    fencing_epoch = dbos_executor_leases.fencing_epoch + 1,\n    updated_at = now()\nWHERE dbos_executor_leases.lease_until <= now()\n   OR dbos_executor_leases.boot_id = EXCLUDED.boot_id\nRETURNING fencing_epoch\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "fencing_epoch",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "dbos_executor_leases",
+            "name": "fencing_epoch"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7a97f7b3250087c3fcbc0c74eeb615d8d9bedd7825a6b641a0c1e9913ff28f81"
+}

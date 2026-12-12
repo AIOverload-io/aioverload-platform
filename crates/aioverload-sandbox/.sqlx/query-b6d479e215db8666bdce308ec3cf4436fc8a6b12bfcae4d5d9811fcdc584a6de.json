@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Resolve one environment's platform owner from the idempotence store on a\n-- split app-api (no container-engine dial): the creating principal recorded\n-- by ops::create_env, identical to the engine's LABEL_CREATOR.\nSELECT owner_id\nFROM environments\nWHERE env_id = $1\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "owner_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "environments",
+            "name": "owner_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "b6d479e215db8666bdce308ec3cf4436fc8a6b12bfcae4d5d9811fcdc584a6de"
+}

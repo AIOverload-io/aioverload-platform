@@ -3,9 +3,10 @@
 //!
 //! [`LauncherModule::assemble`] builds the store, bus, guard and launch
 //! pipeline with zero background effects. [`LauncherModule::start_workers`]
-//! arms the boot reconciler, the opt-in retention loops and the durable
-//! NATS command face — only when the module is `active` and the process
-//! runs the `worker` role.
+//! claims the stable replica lease, arms the boot and periodic lease-fenced
+//! reconcilers, the opt-in retention loops and the durable NATS command
+//! face — only when the module is `active` and the process runs the
+//! `worker` role.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -139,13 +140,33 @@ impl LauncherModule {
         &self,
         port: Arc<dyn RunCommandPort>,
     ) -> SharedResult<LauncherWorkers> {
-        let closed = self.launcher.reconcile().await?;
+        self.launcher.claim_replica().await?;
+        let closed = self.launcher.reconcile_boot().await?;
         if closed > 0 {
             tracing::info!(
                 runs = closed,
-                "the boot reconciler closed dangling runs left by a previous launcher process"
+                "the boot reconciler closed reclaimable runs left by a dead launcher owner"
             );
         }
+        let reconcile_launcher = self.launcher.clone();
+        let reconcile_interval = self.config.replica.heartbeat_interval();
+        let reconcile_task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(reconcile_interval).await;
+                match reconcile_launcher.reconcile().await {
+                    Ok(0) => {}
+                    Ok(closed) => {
+                        tracing::info!(
+                            runs = closed,
+                            "the periodic reconciler reclaimed expired runs"
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "the periodic launcher reconcile failed");
+                    }
+                }
+            }
+        });
 
         let retention_loops = RetentionLoops::start(
             self.store.clone(),
@@ -201,7 +222,9 @@ impl LauncherModule {
         };
 
         Ok(LauncherWorkers {
+            launcher: self.launcher.clone(),
             retention_loops,
+            reconcile_task,
             command_task,
         })
     }
@@ -209,16 +232,21 @@ impl LauncherModule {
 
 /// The background workers of an active launcher module.
 pub struct LauncherWorkers {
+    launcher: Launcher,
     retention_loops: RetentionLoops,
+    reconcile_task: JoinHandle<()>,
     command_task: Option<JoinHandle<()>>,
 }
 
 impl LauncherWorkers {
-    /// Stops the retention loops between sweeps and aborts the consumer.
+    /// Stops the reconciler, retention loops, consumer and lease
+    /// heartbeats, releasing the replica identity lease on a clean drain.
     pub async fn shutdown(self) {
-        self.retention_loops.shutdown().await;
+        self.reconcile_task.abort();
         if let Some(task) = self.command_task {
             task.abort();
         }
+        self.retention_loops.shutdown().await;
+        self.launcher.shutdown_leases().await;
     }
 }

@@ -21,8 +21,32 @@ struct Args {
     common: CommonArgs,
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
+    // Windows' default 1 MiB main-thread stack overflows unoptimized async
+    // composition (composite OpenAPI + Cedar assembly); run the CLI on a
+    // Tokio worker with an explicit 8 MiB stack (Linux's main-thread size).
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("failed to build the tokio runtime: {error}");
+            std::process::exit(1);
+        }
+    };
+    match runtime.block_on(async { tokio::spawn(run_cli()).await }) {
+        Ok(()) => {}
+        Err(join) if join.is_panic() => std::panic::resume_unwind(join.into_panic()),
+        Err(join) => {
+            eprintln!("the control-plane task did not complete: {join}");
+            std::process::exit(1);
+        }
+    }
+}
+
+async fn run_cli() {
     let args = Args::parse();
     let _guard = match aioverload_shared::init(SERVICE, &args.common) {
         Ok(guard) => guard,
@@ -45,13 +69,37 @@ async fn run(args: Args) -> SharedResult<()> {
     let bind = config.http.bind.clone();
     let has_api = config.roles.api;
     let has_worker = config.roles.worker;
+    let has_sandbox = config.modules.sandbox.mode.is_active();
+    let worker_bind = config.worker_bind_addr().to_string();
     let app = aioverload_app::App::assemble(config).await?;
 
     if !has_api {
         let workers = app.start_workers().await?;
-        tracing::info!("the worker role is running without an HTTP face");
-        aioverload_shared::http::shutdown_signal().await;
-        tracing::info!("the control plane is draining");
+        if has_sandbox {
+            let listener = tokio::net::TcpListener::bind(&worker_bind)
+                .await
+                .map_err(|e| {
+                    format!("failed to bind the private worker face {worker_bind}: {e}")
+                })?;
+            let router = app.worker_router()?;
+            tracing::info!(%worker_bind, "the worker role is serving its private sandbox HTTP face");
+            let server = axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            );
+            tokio::select! {
+                result = server => {
+                    result.map_err(|e| format!("the private worker HTTP server failed: {e}"))?;
+                }
+                () = aioverload_shared::http::shutdown_signal() => {
+                    tracing::info!("the control plane is draining");
+                }
+            }
+        } else {
+            tracing::info!("the worker role is running without an HTTP face");
+            aioverload_shared::http::shutdown_signal().await;
+            tracing::info!("the control plane is draining");
+        }
         app.shutdown(workers).await;
         return Ok(());
     }

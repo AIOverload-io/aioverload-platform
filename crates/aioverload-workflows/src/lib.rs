@@ -24,6 +24,7 @@ pub mod ids;
 pub mod interpreter;
 pub mod openapi;
 pub mod ops;
+pub mod replicas;
 pub mod store;
 
 pub use aioverload_shared::SharedResult;

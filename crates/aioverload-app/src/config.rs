@@ -181,9 +181,19 @@ pub struct AppConfig {
     pub modules: ModulesConfig,
     /// The app's typed DBOS process identity.
     pub engine: EngineSection,
+    /// This process's stable replica identity and lease/heartbeat
+    /// intervals (ADR-0039 §4): fills `launcher.replica` and
+    /// `workflows.replica` when those are left at their defaults.
+    #[serde(default)]
+    pub replica: aioverload_shared::replica::ReplicaConfig,
     /// How long a split `app-api` awaits a worker command reply, in ms.
     #[serde(default = "default_command_timeout_ms")]
     pub command_timeout_ms: u64,
+    /// Bind address of the private `app-worker` HTTP face when the process
+    /// runs `worker` without `api` (default `127.0.0.1:8961`). Serves only
+    /// the guarded sandbox HTTP exceptions, never Portal or public routes.
+    #[serde(default)]
+    pub worker_bind: Option<String>,
     /// IAM configuration (`IAM_` env prefix or `[iam]`).
     pub iam: IamConfig,
     /// Launcher configuration (`LAUNCHER_` env prefix or `[launcher]`).
@@ -211,7 +221,9 @@ impl Default for AppConfig {
             roles: RolesConfig::default(),
             modules: ModulesConfig::default(),
             engine: EngineSection::default(),
+            replica: aioverload_shared::replica::ReplicaConfig::default(),
             command_timeout_ms: DEFAULT_COMMAND_TIMEOUT_MS,
+            worker_bind: None,
             iam: IamConfig::default(),
             launcher: LauncherConfig::default(),
             workflows: WorkflowsConfig::default(),
@@ -287,6 +299,12 @@ impl AppConfig {
     /// Fills unset co-located URLs and the committed harness catalog path
     /// so a single-process local run boots from any working directory.
     pub fn normalize(&mut self) {
+        if self.launcher.replica == aioverload_shared::replica::ReplicaConfig::default() {
+            self.launcher.replica = self.replica.clone();
+        }
+        if self.workflows.replica == aioverload_shared::replica::ReplicaConfig::default() {
+            self.workflows.replica = self.replica.clone();
+        }
         if self.launcher.catalog.file.is_none() {
             let candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../aioverload-launcher/catalog/harnesses.toml");
@@ -379,7 +397,30 @@ impl AppConfig {
         if self.command_timeout_ms == 0 {
             return Err("command_timeout_ms must be greater than zero".into());
         }
+        self.replica.validate()?;
+        if let Some(bind) = &self.worker_bind {
+            bind.parse::<SocketAddr>()
+                .map_err(|e| format!("worker_bind `{bind}` is not a socket address: {e}"))?;
+        }
         Ok(())
+    }
+
+    /// The bind address of the private worker HTTP face.
+    #[must_use]
+    pub fn worker_bind_addr(&self) -> &str {
+        self.worker_bind.as_deref().unwrap_or("127.0.0.1:8961")
+    }
+
+    /// The loopback URL of the private worker HTTP face.
+    #[must_use]
+    pub fn worker_loopback_base_url(&self) -> String {
+        match self.worker_bind_addr().parse::<SocketAddr>() {
+            Ok(addr) if addr.ip().is_unspecified() => {
+                format!("http://127.0.0.1:{}", addr.port())
+            }
+            Ok(addr) => format!("http://{addr}"),
+            Err(_) => format!("http://{}", self.worker_bind_addr()),
+        }
     }
 
     /// The loopback URL of the composed HTTP face (`0.0.0.0` maps to

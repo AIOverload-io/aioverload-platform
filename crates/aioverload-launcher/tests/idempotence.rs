@@ -402,6 +402,8 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             false,
             None,
             None,
+            "local",
+            std::time::Duration::from_secs(30),
         )
         .await?;
     let (status, body) = launch_with_id(stack, &alice.token, run_id, "the crashed launch").await;
@@ -413,6 +415,10 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             .contains("crashed mid-launch"),
         "the reconcile is honest about the crash: {body}"
     );
+    sqlx::query("UPDATE runs SET lease_until = now() - interval '1 second' WHERE id = $1")
+        .bind(run_id)
+        .execute(stack.store.pool())
+        .await?;
     let reconciler = build_launcher(stack, Some("launcher-test-service-token".to_string()))?;
     reconciler.reconcile().await?;
     let run = stack.store.run(run_id).await?.expect("the run");
@@ -453,7 +459,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         &request,
     );
     seed_crashed_command(stack, run_id, run_id, "create", &hash).await?;
-    stack
+    let lease = stack
         .store
         .create_run(
             run_id,
@@ -464,12 +470,14 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             false,
             None,
             None,
+            "local",
+            std::time::Duration::from_secs(30),
         )
         .await?;
     assert!(
         stack
             .store
-            .finish(run_id, RunStatus::Failed, None, Some("the pipeline failed"))
+            .finish(&lease, RunStatus::Failed, None, Some("the pipeline failed"))
             .await?
     );
     let (status, body) = launch_with_id(stack, &alice.token, run_id, "the adopted launch").await;

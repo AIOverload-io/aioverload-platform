@@ -33,6 +33,8 @@ use aioverload_launcher::launch::{
 use aioverload_launcher::state::RunRecord;
 use aioverload_sandbox::runtime::RuntimeSpec;
 use aioverload_shared::SharedResult;
+use aioverload_shared::replica::ReplicaConfig;
+use aioverload_workflows::replicas::ExecutorLease;
 use dbos::{
     DBOS, StartOptions, StepOptions, WorkflowIdReusePolicy, WorkflowRef,
     sysdb::types::WorkflowFilter,
@@ -52,6 +54,9 @@ pub struct LaunchEngineConfig {
     pub app_version: String,
     /// The Postgres URL hosting the `dbos` system schema.
     pub database_url: String,
+    /// This worker's stable replica/DBOS executor identity and lease
+    /// intervals (ADR-0039 §4).
+    pub replica: ReplicaConfig,
 }
 
 /// The pinned input of one `LaunchDefinedAgent` execution.
@@ -152,6 +157,10 @@ pub struct LaunchDefinedAgent {
     dbos: DBOS,
     workflow: LaunchWorkflowRef,
     launcher: Launcher,
+    database_url: String,
+    app_version: String,
+    replica: ReplicaConfig,
+    lease: tokio::sync::Mutex<Option<std::sync::Arc<ExecutorLease>>>,
 }
 
 impl LaunchDefinedAgent {
@@ -163,10 +172,10 @@ impl LaunchDefinedAgent {
     ///
     /// Returns an error when workflow registration fails.
     pub fn register(config: &LaunchEngineConfig, launcher: Launcher) -> SharedResult<Self> {
+        config.replica.validate()?;
         let mut dbos_config = dbos::Config::new(&config.app_name, &config.database_url);
         dbos_config.app_version = Some(config.app_version.clone());
-        // executor_id stays DBOS's stable instance id (`DBOS__VMID` or
-        // "local"): launch() only recovers PENDING rows stamped with it.
+        dbos_config.executor_id = Some(config.replica.id.clone());
         let dbos = DBOS::new(dbos_config);
         let registered_launcher = launcher.clone();
         let workflow = dbos
@@ -182,21 +191,46 @@ impl LaunchDefinedAgent {
             dbos,
             workflow,
             launcher,
+            database_url: config.database_url.clone(),
+            app_version: config.app_version.clone(),
+            replica: config.replica.clone(),
+            lease: tokio::sync::Mutex::new(None),
         })
     }
 
-    /// Launches the DBOS executor: migrates the app's `dbos` system tables,
-    /// registers the application version and recovers abandoned launches.
-    /// Worker role only — never called by an `api`-only process.
+    /// Launches the DBOS executor: claims the stable `(app_name, replica.id)`
+    /// executor lease BEFORE `DBOS::launch()` (so recovery only re-enqueues
+    /// a dead predecessor's rows), launches, and arms the dead-executor
+    /// recovery sweep. Worker role only — never called by an `api`-only
+    /// process.
     ///
     /// # Errors
     ///
-    /// Returns the DBOS launch error.
+    /// Returns the lease-claim or DBOS launch error.
     pub async fn launch_executor(&self) -> SharedResult<()> {
-        self.dbos
-            .launch()
+        let pool = aioverload_workflows::store::connect(&self.database_url).await?;
+        aioverload_workflows::store::migrate(&pool).await?;
+        let lease =
+            ExecutorLease::acquire(&pool, self.dbos.config().app_name.as_str(), &self.replica)
+                .await?;
+        if let Err(error) = self.dbos.launch().await {
+            lease.shutdown().await;
+            return Err(format!("failed to launch the app DBOS executor: {error}").into());
+        }
+        if let Err(error) = lease
+            .start_recovery(
+                &self.database_url,
+                &self.app_version,
+                self.replica.heartbeat_interval(),
+            )
             .await
-            .map_err(|e| format!("failed to launch the app DBOS executor: {e}").into())
+        {
+            self.dbos.shutdown().await;
+            lease.shutdown().await;
+            return Err(error);
+        }
+        *self.lease.lock().await = Some(lease);
+        Ok(())
     }
 
     /// Whether the DBOS executor is running in this process.
@@ -205,9 +239,12 @@ impl LaunchDefinedAgent {
         self.dbos.is_launched()
     }
 
-    /// Drains the DBOS executor at shutdown.
+    /// Drains the DBOS executor at shutdown and releases its executor lease.
     pub async fn shutdown(&self) {
         self.dbos.shutdown().await;
+        if let Some(lease) = self.lease.lock().await.take() {
+            lease.shutdown().await;
+        }
     }
 
     /// Starts the launch workflow under `run_id` and awaits its terminal

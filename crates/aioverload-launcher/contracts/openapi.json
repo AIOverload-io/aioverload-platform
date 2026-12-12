@@ -293,7 +293,7 @@
         "tags": [
           "agents"
         ],
-        "summary": "Streams a run's output as server-sent events: the durable replay from\nthe store, then the live tail while the run runs.",
+        "summary": "Streams a run's output as server-sent events: the durable replay from\n`after_seq`, then the live tail while the run runs — on ANY api replica,\nfollowing durable `run_events` by `seq` when no local live channel\nexists, and closing after the terminal run's last event.",
         "operationId": "stream_output",
         "parameters": [
           {
@@ -305,11 +305,21 @@
               "type": "string",
               "format": "uuid"
             }
+          },
+          {
+            "name": "after_seq",
+            "in": "query",
+            "description": "Resume strictly after this per-run sequence number (absent or 0\nreplays from the first event). The `Last-Event-ID` header is used\nwhen the query parameter is absent.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
           }
         ],
         "responses": {
           "200": {
-            "description": "The output stream: one run event per SSE data frame, ending when the run ends",
+            "description": "The output stream: one JSON SequencedEvent per blank-line-separated frame, ending after the terminal run's last event",
             "content": {
               "text/event-stream": {}
             }

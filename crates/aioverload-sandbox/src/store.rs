@@ -125,6 +125,39 @@ pub enum EnvelopeBegin {
     InProgress,
 }
 
+/// The split `app-api`'s `SandboxEnv` attribute resolver over Postgres
+/// (`environments.owner_id`), so guard ownership checks never dial the
+/// container engine on an API-only replica.
+#[derive(Debug, Clone)]
+pub struct StoreOwners(pub Store);
+
+impl aioverload_iam::AttributeResolver for StoreOwners {
+    fn resolve(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> aioverload_iam::BoxFuture<
+        '_,
+        aioverload_iam::SharedResult<Option<aioverload_iam::ResourceAttributes>>,
+    > {
+        let kind = kind.to_string();
+        let id = id.to_string();
+        Box::pin(async move {
+            if kind != crate::orchestrator::ENV_KIND {
+                return Err(format!("no resource attributes are served for kind `{kind}`").into());
+            }
+            let env_id: Uuid = id
+                .parse()
+                .map_err(|_| format!("the resource id `{id}` is not a uuid"))?;
+            Ok(self
+                .0
+                .owner_of(env_id)
+                .await?
+                .map(|owner| aioverload_iam::ResourceAttributes::owned_by([owner])))
+        })
+    }
+}
+
 /// The idempotence store: one pool, the two arbiters, and the completion
 /// writes.
 #[derive(Debug, Clone)]
@@ -157,6 +190,20 @@ impl Store {
         let pool = connect(url).await?;
         migrate(&pool).await?;
         Ok(Store { pool })
+    }
+
+    /// Reads the recorded platform owner of one environment from Postgres —
+    /// the split `app-api`'s guard resolver, requiring no engine dial.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the read fails.
+    pub async fn owner_of(&self, env_id: Uuid) -> SharedResult<Option<Uuid>> {
+        let row = sqlx::query_file!("queries/env_owner.sql", env_id as Uuid)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("reading the owner of environment {env_id} failed: {e}"))?;
+        Ok(row.map(|row| row.owner_id))
     }
 
     /// Claims the creation of `env_id` for `(owner, manifest_hash)`; see

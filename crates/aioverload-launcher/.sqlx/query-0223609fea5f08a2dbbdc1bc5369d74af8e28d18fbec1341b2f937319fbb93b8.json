@@ -1,0 +1,272 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Atomically claim reclaimable non-terminal runs for this replica and\n-- bump their fencing epoch so any stale owner is fenced out in the same\n-- write. A run is reclaimable when its lease is absent/expired (crashed\n-- or pre-0011 owner), or — at boot only ($4) — when it belongs to this\n-- same replica id and this process holds the live launcher_replicas row\n-- for $5 (proving the previous incarnation of this id is gone). Another\n-- live replica's leased runs are never matched, and excluded ids (this\n-- process's active runs) are never reclaimed. Postgres re-evaluates the\n-- WHERE under the row lock, so concurrent reconcilers claim disjoint sets.\nUPDATE runs\nSET owner_replica_id = $1,\n    fencing_epoch = fencing_epoch + 1,\n    lease_until = now() + $2 * interval '1 millisecond',\n    updated_at = now()\nWHERE status IN ('launching', 'running', 'stopping')\n  AND NOT (id = ANY($3))\n  AND (\n      lease_until IS NULL\n      OR lease_until <= now()\n      OR (\n          $4::boolean\n          AND owner_replica_id = $1\n          AND EXISTS (\n              SELECT 1 FROM launcher_replicas\n              WHERE replica_id = $1 AND boot_id = $5 AND lease_until > now()\n          )\n      )\n  )\nRETURNING id, owner_id, harness, harness_kind, prompt, status, env_id, session_id,\n          agent_id, delegation_id, exit_code, error, created_at, updated_at,\n          started_at, finished_at, job_id, workflow_execution_id, step_execution_id,\n          owner_replica_id, fencing_epoch\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "owner_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "owner_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "harness",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "harness"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "harness_kind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "harness_kind"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "prompt",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "prompt"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "status",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "status"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "env_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "env_id"
+          }
+        }
+      },
+      {
+        "ordinal": 7,
+        "name": "session_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "session_id"
+          }
+        }
+      },
+      {
+        "ordinal": 8,
+        "name": "agent_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "agent_id"
+          }
+        }
+      },
+      {
+        "ordinal": 9,
+        "name": "delegation_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "delegation_id"
+          }
+        }
+      },
+      {
+        "ordinal": 10,
+        "name": "exit_code",
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "exit_code"
+          }
+        }
+      },
+      {
+        "ordinal": 11,
+        "name": "error",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "error"
+          }
+        }
+      },
+      {
+        "ordinal": 12,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "created_at"
+          }
+        }
+      },
+      {
+        "ordinal": 13,
+        "name": "updated_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "updated_at"
+          }
+        }
+      },
+      {
+        "ordinal": 14,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 15,
+        "name": "finished_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "finished_at"
+          }
+        }
+      },
+      {
+        "ordinal": 16,
+        "name": "job_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "job_id"
+          }
+        }
+      },
+      {
+        "ordinal": 17,
+        "name": "workflow_execution_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "workflow_execution_id"
+          }
+        }
+      },
+      {
+        "ordinal": 18,
+        "name": "step_execution_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "step_execution_id"
+          }
+        }
+      },
+      {
+        "ordinal": 19,
+        "name": "owner_replica_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "owner_replica_id"
+          }
+        }
+      },
+      {
+        "ordinal": 20,
+        "name": "fencing_epoch",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "fencing_epoch"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Float8",
+        "UuidArray",
+        "Bool",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "0223609fea5f08a2dbbdc1bc5369d74af8e28d18fbec1341b2f937319fbb93b8"
+}

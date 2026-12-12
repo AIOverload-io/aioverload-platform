@@ -300,7 +300,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
     let run_id = Uuid::now_v7();
     let env_id = Uuid::now_v7();
     let session_id = Uuid::now_v7();
-    stack
+    let lease = stack
         .store
         .create_run(
             run_id,
@@ -311,12 +311,14 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             false,
             None,
             None,
+            "local",
+            Duration::from_secs(30),
         )
         .await?;
     assert!(
         stack
             .store
-            .mark_spawned(run_id, Some(env_id), Some(session_id))
+            .mark_spawned(&lease, Some(env_id), Some(session_id))
             .await?
     );
     let calls_before = stack.stubs.calls.lock().unwrap().len();
@@ -348,7 +350,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
     let run_id = Uuid::now_v7();
     let env_id = Uuid::now_v7();
     let session_id = Uuid::now_v7();
-    stack
+    let lease = stack
         .store
         .create_run(
             run_id,
@@ -359,12 +361,14 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             false,
             None,
             None,
+            "local",
+            Duration::from_secs(30),
         )
         .await?;
     assert!(
         stack
             .store
-            .mark_spawned(run_id, Some(env_id), Some(session_id))
+            .mark_spawned(&lease, Some(env_id), Some(session_id))
             .await?
     );
     let token_less = build_launcher(stack, None)?;
@@ -435,7 +439,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
 
     // --- 6. post-terminal writes are refused at the SQL guard -----------
     let run_id = Uuid::now_v7();
-    stack
+    let lease = stack
         .store
         .create_run(
             run_id,
@@ -446,19 +450,21 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             false,
             None,
             None,
+            "local",
+            Duration::from_secs(30),
         )
         .await?;
     // the spawn guard: only from launching, only once
     assert!(
         stack
             .store
-            .mark_spawned(run_id, Some(Uuid::now_v7()), None)
+            .mark_spawned(&lease, Some(Uuid::now_v7()), None)
             .await?
     );
     assert!(
         !stack
             .store
-            .mark_spawned(run_id, Some(Uuid::now_v7()), None)
+            .mark_spawned(&lease, Some(Uuid::now_v7()), None)
             .await?,
         "a second spawn is refused"
     );
@@ -467,7 +473,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         stack
             .store
             .append_event(
-                run_id,
+                &lease,
                 1,
                 &RunEvent::new(RunEvent::LOG, json!({ "n": 1 })),
                 &EventsQuotaConfig::default(),
@@ -476,12 +482,16 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         EventAppend::Appended
     );
     // the stop claims the run; stopping stays writable
-    assert!(stack.store.begin_stop(run_id).await?);
+    let stop_lease = stack
+        .store
+        .begin_stop(run_id, "local", Duration::from_secs(30))
+        .await?
+        .expect("the stop claims the running run");
     assert_eq!(
         stack
             .store
             .append_event(
-                run_id,
+                &lease,
                 2,
                 &RunEvent::new(RunEvent::LOG, json!({ "n": 2 })),
                 &EventsQuotaConfig::default(),
@@ -494,14 +504,19 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
     assert!(
         !stack
             .store
-            .finish(run_id, RunStatus::Succeeded, Some(0), None)
+            .finish(&lease, RunStatus::Succeeded, Some(0), None)
             .await?,
         "the monitor's terminal transition is refused from stopping"
     );
     assert!(
         stack
             .store
-            .finish(run_id, RunStatus::Stopped, None, Some("stopped by request"))
+            .finish(
+                &stop_lease,
+                RunStatus::Stopped,
+                None,
+                Some("stopped by request")
+            )
             .await?
     );
     // post-terminal: everything refuses
@@ -509,7 +524,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         stack
             .store
             .append_event(
-                run_id,
+                &lease,
                 3,
                 &RunEvent::new(RunEvent::LOG, json!({ "n": 3 })),
                 &EventsQuotaConfig::default(),
@@ -518,18 +533,24 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         EventAppend::RefusedTerminal,
         "no content after the terminal transition"
     );
-    assert!(!stack.store.begin_stop(run_id).await?);
+    assert!(
+        stack
+            .store
+            .begin_stop(run_id, "local", Duration::from_secs(30))
+            .await?
+            .is_none()
+    );
     assert!(
         !stack
             .store
-            .finish(run_id, RunStatus::Failed, None, None)
+            .finish(&stop_lease, RunStatus::Failed, None, None)
             .await?,
         "no second terminal transition"
     );
     assert!(
         !stack
             .store
-            .mark_spawned(run_id, Some(Uuid::now_v7()), None)
+            .mark_spawned(&lease, Some(Uuid::now_v7()), None)
             .await?,
         "no non-terminal transition after the close"
     );
@@ -575,7 +596,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
     // --- 8. the reconciler closes a stopping run as stopped, a dangling
     //        running run as failed --------------------------------------
     let stopping_run = Uuid::now_v7();
-    stack
+    let stopping_lease = stack
         .store
         .create_run(
             stopping_run,
@@ -586,15 +607,23 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             false,
             None,
             None,
+            "local",
+            Duration::from_secs(30),
         )
         .await?;
     assert!(
         stack
             .store
-            .mark_spawned(stopping_run, Some(Uuid::now_v7()), Some(Uuid::now_v7()))
+            .mark_spawned(&stopping_lease, Some(Uuid::now_v7()), Some(Uuid::now_v7()))
             .await?
     );
-    assert!(stack.store.begin_stop(stopping_run).await?);
+    assert!(
+        stack
+            .store
+            .begin_stop(stopping_run, "local", Duration::from_secs(30))
+            .await?
+            .is_some()
+    );
     // a dangling running run with a real stub environment
     let response = stack
         .client()
@@ -619,7 +648,7 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
         .expect("the env id")
         .parse()?;
     let dangling_run = Uuid::now_v7();
-    stack
+    let dangling_lease = stack
         .store
         .create_run(
             dangling_run,
@@ -630,14 +659,22 @@ async fn scenario(stack: &Stack) -> TestResult<()> {
             false,
             None,
             None,
+            "local",
+            Duration::from_secs(30),
         )
         .await?;
     assert!(
         stack
             .store
-            .mark_spawned(dangling_run, Some(dangling_env), None)
+            .mark_spawned(&dangling_lease, Some(dangling_env), None)
             .await?
     );
+    // the crashed owner's lease expires before another reconciler claims it
+    sqlx::query("UPDATE runs SET lease_until = now() - interval '1 second' WHERE id IN ($1, $2)")
+        .bind(stopping_run)
+        .bind(dangling_run)
+        .execute(stack.store.pool())
+        .await?;
     let closed = reconciler.reconcile().await?;
     assert_eq!(closed, 2, "both dangling runs closed");
     let run = stack

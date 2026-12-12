@@ -11,6 +11,7 @@ pub mod cli;
 pub mod config;
 pub mod logging;
 pub mod observability;
+pub mod replica;
 
 #[cfg(feature = "http")]
 pub mod http;

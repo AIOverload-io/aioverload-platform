@@ -55,7 +55,7 @@ async fn passive_boot_leaves_seeded_runs_envs_and_dbos_untouched_and_blocks_writ
     let admin_id: Uuid = sqlx::query_scalar("SELECT id FROM principals WHERE name = 'admin'")
         .fetch_one(&sqlx::PgPool::connect(&infra.iam_db_url).await?)
         .await?;
-    launcher_store
+    let inflight_lease = launcher_store
         .create_run(
             inflight_run_id,
             admin_id,
@@ -65,10 +65,12 @@ async fn passive_boot_leaves_seeded_runs_envs_and_dbos_untouched_and_blocks_writ
             false,
             None,
             Some(admin_id),
+            "seed",
+            Duration::from_secs(30),
         )
         .await?;
     launcher_store
-        .mark_spawned(inflight_run_id, Some(inflight_env_id), None)
+        .mark_spawned(&inflight_lease, Some(inflight_env_id), None)
         .await?;
 
     let runtime = DockerRuntime::connect(

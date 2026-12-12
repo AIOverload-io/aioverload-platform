@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aioverload_shared::SharedResult;
+use aioverload_shared::replica::ReplicaConfig;
 use dbos::{Children, DBOS, SendMessage, SendOptions, StartOptions, Timeout};
 use serde_json::Value;
 use uuid::Uuid;
@@ -15,6 +16,7 @@ use crate::contracts::{
     ExecutionOutcome, ExecutionStatus, ExecutionView, OutcomeStatus, StepExecutionView,
 };
 use crate::interpreter::{InterpretInput, InterpreterDeps, InterpreterRef, register};
+use crate::replicas::ExecutorLease;
 
 /// The engine configuration.
 #[derive(Debug, Clone)]
@@ -27,6 +29,9 @@ pub struct EngineConfig {
     /// The system database URL (the same Postgres the service stores its
     /// own state in; the engine owns the `dbos` schema).
     pub database_url: String,
+    /// This worker's stable replica/DBOS executor identity and lease
+    /// intervals (ADR-0039 §4).
+    pub replica: ReplicaConfig,
 }
 
 /// The engine's record of one execution, mapped off the engine types.
@@ -67,29 +72,49 @@ enum EngineHandle {
 pub struct Engine {
     handle: Option<EngineHandle>,
     interpreter: Option<InterpreterRef>,
+    lease: Option<Arc<ExecutorLease>>,
 }
 
 impl Engine {
-    /// Boots the engine: config, interpreter registration, launch (which
-    /// migrates the system database and recovers abandoned executions).
+    /// Boots the engine: claims the stable `(app_name, replica.id)` executor
+    /// lease BEFORE `DBOS::launch()` (so DBOS's own-executor recovery only
+    /// touches a dead predecessor's rows), launches, and arms the periodic
+    /// dead-executor recovery sweep over expired peers.
     ///
     /// # Errors
     ///
-    /// Returns the engine's boot error.
+    /// Returns the lease-claim, migration or engine boot error.
     pub async fn boot(config: &EngineConfig, deps: Arc<InterpreterDeps>) -> SharedResult<Self> {
+        config.replica.validate()?;
+        let pool = crate::store::connect(&config.database_url).await?;
+        crate::store::migrate(&pool).await?;
+        let lease = ExecutorLease::acquire(&pool, &config.app_name, &config.replica).await?;
         let mut dbos_config = dbos::Config::new(&config.app_name, &config.database_url);
         dbos_config.app_version = Some(config.app_version.clone());
-        // executor_id stays DBOS's stable instance id (`DBOS__VMID` or
-        // "local"): launch() only recovers PENDING rows stamped with it.
+        dbos_config.executor_id = Some(config.replica.id.clone());
         let dbos = DBOS::new(dbos_config);
         let interpreter = register(&dbos, deps)
             .map_err(|e| format!("failed to register the interpreter: {e}"))?;
-        dbos.launch()
+        if let Err(error) = dbos.launch().await {
+            lease.shutdown().await;
+            return Err(format!("failed to launch the engine: {error}").into());
+        }
+        if let Err(error) = lease
+            .start_recovery(
+                &config.database_url,
+                &config.app_version,
+                config.replica.heartbeat_interval(),
+            )
             .await
-            .map_err(|e| format!("failed to launch the engine: {e}"))?;
+        {
+            dbos.shutdown().await;
+            lease.shutdown().await;
+            return Err(error);
+        }
         Ok(Engine {
             handle: Some(EngineHandle::Executor(dbos)),
             interpreter: Some(interpreter),
+            lease: Some(lease),
         })
     }
 
@@ -110,6 +135,7 @@ impl Engine {
         Ok(Engine {
             handle: Some(EngineHandle::Reader(client)),
             interpreter: None,
+            lease: None,
         })
     }
 
@@ -120,6 +146,7 @@ impl Engine {
         Engine {
             handle: None,
             interpreter: None,
+            lease: None,
         }
     }
 
@@ -357,12 +384,21 @@ impl Engine {
         Ok(steps)
     }
 
-    /// Drains the engine at shutdown.
+    /// The claimed DBOS executor id, when this engine runs an executor.
+    #[must_use]
+    pub fn executor_id(&self) -> Option<&str> {
+        self.lease.as_ref().map(|lease| lease.executor_id())
+    }
+
+    /// Drains the engine at shutdown and releases its executor lease.
     pub async fn shutdown(&self) {
         match &self.handle {
             Some(EngineHandle::Executor(dbos)) => dbos.shutdown().await,
             Some(EngineHandle::Reader(client)) => client.close().await,
             None => {}
+        }
+        if let Some(lease) = &self.lease {
+            lease.shutdown().await;
         }
     }
 }

@@ -88,6 +88,7 @@ pub mod manifest;
 pub mod openapi;
 pub mod ops;
 pub mod orchestrator;
+pub mod port;
 pub mod runtime;
 pub mod services;
 pub mod store;
@@ -510,6 +511,12 @@ pub mod config {
         /// The NATS command face: guarded, idempotent environment commands.
         #[serde(default)]
         pub commands: CommandsConfig,
+        /// The private HTTP base URL of an `app-worker` (e.g.
+        /// `http://127.0.0.1:8961`), used only by a split `app-api` for the
+        /// documented synchronous HTTP exceptions: secret-bearing bridge
+        /// manifests, streaming NDJSON exec and the org-admin env list.
+        #[serde(default)]
+        pub worker_url: Option<String>,
         /// Catalog entries layered on top of the built-ins (merged by id).
         #[serde(default)]
         pub catalogs: CatalogConfig,

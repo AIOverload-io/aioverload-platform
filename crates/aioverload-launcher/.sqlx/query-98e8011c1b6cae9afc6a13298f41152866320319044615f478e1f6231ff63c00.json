@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Claim this replica's stable identity for one process incarnation\n-- (`boot_id`). A live holder's lease cannot be taken over: the caller\n-- retries until a crashed predecessor's lease expires (or fails boot if a\n-- live duplicate keeps renewing it), while a clean release or an expired\n-- lease is adopted immediately with fencing_epoch + 1.\nINSERT INTO launcher_replicas (replica_id, boot_id, lease_until, fencing_epoch, updated_at)\nVALUES ($1, $2, now() + $3 * interval '1 millisecond', 1, now())\nON CONFLICT (replica_id) DO UPDATE\nSET boot_id = EXCLUDED.boot_id,\n    lease_until = EXCLUDED.lease_until,\n    fencing_epoch = launcher_replicas.fencing_epoch + 1,\n    updated_at = now()\nWHERE launcher_replicas.lease_until <= now()\n   OR launcher_replicas.boot_id = EXCLUDED.boot_id\nRETURNING fencing_epoch\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "fencing_epoch",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "launcher_replicas",
+            "name": "fencing_epoch"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "98e8011c1b6cae9afc6a13298f41152866320319044615f478e1f6231ff63c00"
+}

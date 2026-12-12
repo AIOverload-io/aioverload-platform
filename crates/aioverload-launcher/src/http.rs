@@ -39,6 +39,7 @@
 
 use std::sync::Arc;
 
+use aioverload_shared::tracing;
 use axum::Json;
 use axum::Router;
 use axum::extract::Path;
@@ -624,16 +625,33 @@ fn download_filename(uri: &str) -> String {
     }
 }
 
+/// How often an output stream with no local live event polls the durable
+/// store — bounds cross-replica follow latency without busy-looping.
+const OUTPUT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// The output resume query: reconnect after an already-received `seq`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct OutputParams {
+    /// Resume strictly after this per-run sequence number (absent or 0
+    /// replays from the first event). The `Last-Event-ID` header is used
+    /// when the query parameter is absent.
+    #[serde(default)]
+    pub after_seq: Option<i64>,
+}
+
 /// Streams a run's output as server-sent events: the durable replay from
-/// the store, then the live tail while the run runs.
+/// `after_seq`, then the live tail while the run runs — on ANY api replica,
+/// following durable `run_events` by `seq` when no local live channel
+/// exists, and closing after the terminal run's last event.
 #[utoipa::path(
     get,
     path = "/v0/agents/{id}/output",
     operation_id = "stream_output",
     tag = "agents",
-    params(("id" = Uuid, Path, description = "The run id")),
+    params(("id" = Uuid, Path, description = "The run id"), OutputParams),
     responses(
-        (status = 200, description = "The output stream: one run event per SSE data frame, ending when the run ends", content_type = "text/event-stream"),
+        (status = 200, description = "The output stream: one JSON SequencedEvent per blank-line-separated frame, ending after the terminal run's last event", content_type = "text/event-stream"),
         (status = 404, description = "No run with this id", body = ErrorDto),
         (status = 403, description = "Denied by the guard", body = ErrorDto),
     ),
@@ -650,6 +668,8 @@ fn download_filename(uri: &str) -> String {
 async fn stream_output(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    Query(params): Query<OutputParams>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
     let id = run_id(id)?;
     let run = state
@@ -659,27 +679,38 @@ async fn stream_output(
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?
         .ok_or_else(|| ApiError::NotFound(format!("no such run: {id}")))?;
+    let after_seq = params
+        .after_seq
+        .or_else(|| {
+            headers
+                .get("last-event-id")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|raw| raw.trim().parse::<i64>().ok())
+        })
+        .unwrap_or(0)
+        .max(0);
 
-    // the durable replay first, then the live tail while the run runs
+    // the durable replay first; any active run (on any replica) then
+    // follows durable `run_events` by seq, using the local broadcast only
+    // as a low-latency fast path
     let replay = state
         .launcher
         .store
-        .replay(id, 0)
+        .replay(id, after_seq)
         .await
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let live = if run.status.is_terminal() {
+    let terminal = run.status.is_terminal();
+    let live = if terminal {
         None
     } else {
         state.launcher.live.subscribe(id)
     };
-    let terminal = run.status.is_terminal();
-    let last_seq = replay.last().map(|event| event.seq).unwrap_or(0);
     let stream = OutputStream {
         store: state.launcher.store.clone(),
         run_id: id,
         replay: replay.into_iter(),
         live,
-        last_seq,
+        last_seq: after_seq,
         terminal,
         done: false,
     };
@@ -704,8 +735,8 @@ async fn stream_output(
         .into_response())
 }
 
-/// The output stream's state: the durable replay, then the live tail,
-/// re-checking the store when the live channel lags or closes.
+/// The output stream's state: the durable replay from `after_seq`, then a
+/// gap-free, duplicate-free follow across any api replica.
 struct OutputStream {
     store: crate::state::Store,
     run_id: Uuid,
@@ -717,64 +748,82 @@ struct OutputStream {
 }
 
 impl OutputStream {
-    /// The next event, or `None` when the stream ends: the replay drains,
-    /// the live tail follows, and a closed live channel means the run
-    /// finalized — its tail is replayed from the store and the stream ends.
+    /// The next event, or `None` once the terminal run's last event has
+    /// streamed. A local broadcast event is returned directly only when it
+    /// is the exact next `seq` (it was committed to Postgres before being
+    /// broadcast); any gap, lag or absent channel reads durable `run_events`
+    /// after `last_seq`, so reconnects and cross-replica reads never skip
+    /// or duplicate an event.
     async fn next_event(&mut self) -> Option<crate::state::SequencedEvent> {
         if self.done {
             return None;
         }
         loop {
-            // the durable replay first
-            if let Some(event) = self.replay.next() {
-                self.last_seq = self.last_seq.max(event.seq);
-                return Some(event);
+            for event in self.replay.by_ref() {
+                if event.seq > self.last_seq {
+                    self.last_seq = event.seq;
+                    return Some(event);
+                }
             }
             if self.terminal {
                 self.done = true;
                 return None;
             }
-            let Some(live) = self.live.as_mut() else {
-                // the run was live when the stream opened but no live
-                // channel exists: the store's replay above was everything
-                self.done = true;
-                return None;
-            };
-            match live.recv().await {
-                Ok(event) => {
-                    if event.seq > self.last_seq {
-                        self.last_seq = event.seq;
-                        return Some(event);
-                    }
-                    // a duplicate of the replay: skip it, keep draining
-                    continue;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                    // missed frames: recover from the durable store,
-                    // skipping what already streamed
-                    if let Ok(tail) = self.store.replay(self.run_id, self.last_seq).await {
-                        let mut events = tail.into_iter();
-                        if let Some(first) = events.next() {
-                            self.last_seq = first.seq;
-                            self.replay = events;
-                            return Some(first);
+            if let Some(live) = self.live.as_mut() {
+                match live.try_recv() {
+                    Ok(event) => {
+                        if event.seq <= self.last_seq {
+                            continue;
                         }
+                        if event.seq == self.last_seq + 1 {
+                            self.last_seq = event.seq;
+                            return Some(event);
+                        }
+                        // a gap: fall through to the durable read below
                     }
-                    continue;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    // the channel closed: the run finalized — the durable
-                    // tail, then the stream ends
-                    self.done = true;
-                    let tail = self.store.replay(self.run_id, self.last_seq).await.ok()?;
-                    let mut events = tail.into_iter();
-                    if let Some(first) = events.next() {
-                        self.replay = events;
-                        return Some(first);
+                    Err(tokio::sync::broadcast::error::TryRecvError::Empty) => {}
+                    Err(
+                        tokio::sync::broadcast::error::TryRecvError::Lagged(_)
+                        | tokio::sync::broadcast::error::TryRecvError::Closed,
+                    ) => {
+                        // never terminate early on a closed/lagged local
+                        // channel: follow from durable events instead
+                        self.live = None;
                     }
-                    return None;
                 }
             }
+            match self.store.replay(self.run_id, self.last_seq).await {
+                Ok(tail) if !tail.is_empty() => {
+                    self.replay = tail.into_iter();
+                    continue;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(error = %error, run = %self.run_id, "output follow read failed; retrying");
+                    tokio::time::sleep(OUTPUT_POLL_INTERVAL).await;
+                    continue;
+                }
+            }
+            match self.store.run_status(self.run_id).await {
+                Ok(Some(status)) if status.is_terminal() => {
+                    self.terminal = true;
+                    // `finish` commits after the last event append, so one
+                    // final durable read drains the complete tail
+                    if let Ok(tail) = self.store.replay(self.run_id, self.last_seq).await
+                        && !tail.is_empty()
+                    {
+                        self.replay = tail.into_iter();
+                        continue;
+                    }
+                    self.done = true;
+                    return None;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(error = %error, run = %self.run_id, "output status probe failed; retrying");
+                }
+            }
+            tokio::time::sleep(OUTPUT_POLL_INTERVAL).await;
         }
     }
 }

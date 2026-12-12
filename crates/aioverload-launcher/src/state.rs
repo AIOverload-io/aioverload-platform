@@ -7,17 +7,21 @@
 //! the source of truth of the pipeline: every phase transition persists as it
 //! happens ([`Store::mark_minted`], [`Store::mark_spawned`],
 //! [`Store::begin_stop`], [`Store::finish`]), so a crashed launch resumes
-//! from the table — the boot reconciler ([`Store::non_terminal`]) closes
-//! dangling states instead of guessing, and its sweep
-//! ([`Store::env_destroy_pending`]) retries the environment destroys that
-//! never confirmed ([`Store::mark_env_destroyed`]), so a failed destroy
-//! leaks nothing and a confirmed one is never destroyed twice.
+//! from the table — the reconciler atomically claims only reclaimable
+//! non-terminal runs ([`Store::claim_expired`]) instead of guessing, and
+//! its sweep claims terminal runs whose environment destroy never confirmed
+//! ([`Store::claim_env_destroy`], [`Store::mark_env_destroyed`]), so a
+//! failed destroy leaks nothing and a live replica's runs are never touched.
 //!
 //! Every state transition and every event append is a single conditional
 //! statement — the guards ride the SQL itself, so first-writer-wins holds
 //! across replicas: no non-terminal transition lands on a terminal run, no
 //! event records after the close, and from `stopping` only the claiming
-//! stop's `stopped` may land.
+//! stop's `stopped` may land. Non-terminal runs carry an owner lease
+//! ([`RunLease`], migration `0011`): only the current
+//! `(owner_replica_id, fencing_epoch)` may write, finalize or confirm a
+//! destroy, and reclaiming an expired (or dead same-id incarnation's) run
+//! bumps the epoch so a stale owner is fenced out in the same write.
 //!
 //! The streamed output is the [`RunEvent`] taxonomy — the codex-rs JSONL
 //! vocabulary (`thread/turn/item.*` with usage) the platform adopted as its
@@ -310,6 +314,41 @@ pub struct SequencedEvent {
     pub event: RunEvent,
 }
 
+/// The current fencing claim on one non-terminal (or destroy-pending
+/// terminal) run (migration `0011`, ADR-0039 §4). Every write, finalize,
+/// stop and destroy confirmation presents this pair in SQL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunLease {
+    /// The run this lease binds.
+    pub run_id: Uuid,
+    /// The stable replica id currently owning the run.
+    pub owner_replica_id: String,
+    /// Monotonically increasing fencing token; bumped on every adoption.
+    pub fencing_epoch: i64,
+}
+
+/// One non-terminal run atomically reclaimed by the reconciler, with its
+/// new fencing lease.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClaimedRun {
+    /// The run record as claimed.
+    pub record: RunRecord,
+    /// The new current fencing lease owned by the reclaiming replica.
+    pub lease: RunLease,
+}
+
+/// This process incarnation's exclusive claim on a stable replica id in
+/// `launcher_replicas`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplicaClaim {
+    /// The stable replica id.
+    pub replica_id: String,
+    /// The per-process boot token holding the claim.
+    pub boot_id: Uuid,
+    /// The claim's fencing epoch in `launcher_replicas`.
+    pub fencing_epoch: i64,
+}
+
 /// The outcome of one quota-checked event append (ADR-0027 §6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventAppend {
@@ -318,6 +357,10 @@ pub enum EventAppend {
     /// The run is terminal: the late event lost quietly — a monitor's
     /// trailing chunks after a stop are expected, never an error.
     RefusedTerminal,
+    /// Another replica adopted the run (or a stop on another replica
+    /// bumped the epoch): this owner's epoch is stale, so the event lost
+    /// quietly and the stale monitor must stop without touching the run.
+    RefusedFenced,
     /// A quota refused the event: explicit, never a silent drop — the
     /// caller fails the run naming the limit.
     RefusedQuota(QuotaLimit),
@@ -502,7 +545,8 @@ impl Store {
         &self.pool
     }
 
-    /// Records a run at the start of its pipeline, in [`RunStatus::Launching`].
+    /// Records a run at the start of its pipeline, in [`RunStatus::Launching`],
+    /// bound to `owner_replica_id` at fencing epoch 1 with a fresh lease.
     /// `initiator_id` is the human the run is initiated for — resolver-only,
     /// never surfaced on the public record.
     ///
@@ -520,7 +564,9 @@ impl Store {
         service_owned_env: bool,
         workflow: Option<(Uuid, Uuid, Uuid)>,
         initiator_id: Option<Uuid>,
-    ) -> SharedResult<()> {
+        owner_replica_id: &str,
+        lease_ttl: Duration,
+    ) -> SharedResult<RunLease> {
         let (job_id, workflow_execution_id, step_execution_id) = match workflow {
             Some((job_id, workflow_execution_id, step_execution_id)) => (
                 Some(job_id),
@@ -529,7 +575,7 @@ impl Store {
             ),
             None => (None, None, None),
         };
-        sqlx::query_file!(
+        let row = sqlx::query_file!(
             "queries/run_create.sql",
             id as Uuid,
             owner_id as Uuid,
@@ -540,9 +586,11 @@ impl Store {
             job_id as Option<Uuid>,
             workflow_execution_id as Option<Uuid>,
             step_execution_id as Option<Uuid>,
-            initiator_id as Option<Uuid>
+            initiator_id as Option<Uuid>,
+            owner_replica_id as &str,
+            lease_ttl.as_millis() as i64
         )
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
         .map_err(|e| format!("creating the run failed: {e}"))?;
         // the run's lifecycle starts here. `harness` is the catalog id of the
@@ -556,7 +604,11 @@ impl Store {
             owner = %owner_id,
             "the run was created"
         );
-        Ok(())
+        Ok(RunLease {
+            run_id: id,
+            owner_replica_id: owner_replica_id.to_string(),
+            fencing_epoch: row.fencing_epoch,
+        })
     }
 
     /// Whether the run's environment is owned by the launcher's service
@@ -587,97 +639,129 @@ impl Store {
         row.map(RunRow::into_record).transpose()
     }
 
-    /// Persists the minted delegation: the agent principal and its record.
+    /// Persists the minted delegation: the agent principal and its record,
+    /// only while `lease` is still current on a non-terminal run.
     ///
     /// # Errors
     ///
-    /// Returns an error when the update fails or matches no run.
+    /// Returns an error when the update fails; `Ok(false)` when the run is
+    /// gone, terminal or fenced to another replica/epoch.
     pub async fn mark_minted(
         &self,
-        id: Uuid,
+        lease: &RunLease,
         agent_id: Uuid,
         delegation_id: Uuid,
-    ) -> SharedResult<()> {
+    ) -> SharedResult<bool> {
         let updated = sqlx::query_file!(
             "queries/run_mark_minted.sql",
-            id as Uuid,
+            lease.run_id as Uuid,
             agent_id as Uuid,
-            delegation_id as Uuid
+            delegation_id as Uuid,
+            &lease.owner_replica_id as &str,
+            lease.fencing_epoch as i64
         )
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| format!("recording the delegation of run {id} failed: {e}"))?;
-        updated
-            .map(|_| ())
-            .ok_or_else(|| format!("no run {id} to record the delegation on").into())
+        .map_err(|e| {
+            format!(
+                "recording the delegation of run {} failed: {e}",
+                lease.run_id
+            )
+        })?;
+        Ok(updated.is_some())
     }
 
     /// Persists the spawn: the environment (and session, for ours) and the
     /// transition to [`RunStatus::Running`] — only from
-    /// [`RunStatus::Launching`]: a stop that claimed the run underneath the
-    /// spawn refuses the transition (`false`), and the launch then destroys
-    /// the environment it created, the one it alone knows about.
+    /// [`RunStatus::Launching`] under the current `lease`: a stop or lease
+    /// adoption that claimed the run underneath the spawn refuses the
+    /// transition (`false`), and the launch then destroys the environment
+    /// it created, the one it alone knows about.
     ///
     /// # Errors
     ///
     /// Returns an error when the update fails.
     pub async fn mark_spawned(
         &self,
-        id: Uuid,
+        lease: &RunLease,
         env_id: Option<Uuid>,
         session_id: Option<Uuid>,
     ) -> SharedResult<bool> {
         let updated = sqlx::query_file!(
             "queries/run_mark_spawned.sql",
-            id as Uuid,
+            lease.run_id as Uuid,
             env_id as Option<Uuid>,
-            session_id as Option<Uuid>
+            session_id as Option<Uuid>,
+            &lease.owner_replica_id as &str,
+            lease.fencing_epoch as i64
         )
         .fetch_optional(&self.pool)
         .await
-        .map_err(|e| format!("recording the spawn of run {id} failed: {e}"))?;
+        .map_err(|e| format!("recording the spawn of run {} failed: {e}", lease.run_id))?;
         Ok(updated.is_some())
     }
 
     /// The stop claims the run: the transition to [`RunStatus::Stopping`],
     /// won by exactly one concurrent stop (the conditional update is the
-    /// first-writer-wins decision, atomic across replicas). The winner
-    /// drives the graceful session stop, the environment destroy and the
-    /// terminal transition; the losers read the record back.
+    /// first-writer-wins decision, atomic across replicas). A stop by the
+    /// run's current `owner_replica_id` keeps the epoch (wind-down events
+    /// still record); a stop from another replica adopts ownership and
+    /// bumps the epoch, fencing out the previous owner. The winner drives
+    /// the graceful session stop, the environment destroy and the terminal
+    /// transition; the losers read the record back.
     ///
     /// # Errors
     ///
-    /// Returns an error when the update fails.
-    pub async fn begin_stop(&self, id: Uuid) -> SharedResult<bool> {
-        let updated = sqlx::query_file!("queries/run_begin_stop.sql", id as Uuid)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| format!("stopping the run {id} failed: {e}"))?;
-        Ok(updated.is_some())
+    /// Returns an error when the update fails, or `None` when the run is
+    /// missing or already terminal/stopping.
+    pub async fn begin_stop(
+        &self,
+        id: Uuid,
+        owner_replica_id: &str,
+        lease_ttl: Duration,
+    ) -> SharedResult<Option<RunLease>> {
+        let updated = sqlx::query_file!(
+            "queries/run_begin_stop.sql",
+            id as Uuid,
+            owner_replica_id as &str,
+            lease_ttl.as_millis() as i64
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("stopping the run {id} failed: {e}"))?;
+        Ok(updated.map(|row| RunLease {
+            run_id: id,
+            owner_replica_id: owner_replica_id.to_string(),
+            fencing_epoch: row.fencing_epoch,
+        }))
     }
 
-    /// A terminal transition, with the exit code and the pipeline error.
-    /// First-writer-wins: a run already terminal is a no-op, and from
-    /// [`RunStatus::Stopping`] only the claiming stop's
-    /// [`RunStatus::Stopped`] may land — the monitor's racing finalize is
-    /// refused, so exactly one terminal transition ever happens.
+    /// A terminal transition, with the exit code and the pipeline error,
+    /// under the current `lease`. First-writer-wins: a run already terminal
+    /// or fenced to another epoch is a no-op (`false`), and from
+    /// [`RunStatus::Stopping`] only the claiming stop's [`RunStatus::Stopped`]
+    /// may land — the monitor's racing finalize is refused, so exactly one
+    /// terminal transition ever happens.
     ///
     /// # Errors
     ///
     /// Returns an error when the update fails.
     pub async fn finish(
         &self,
-        id: Uuid,
+        lease: &RunLease,
         status: RunStatus,
         exit_code: Option<i32>,
         error: Option<&str>,
     ) -> SharedResult<bool> {
+        let id = lease.run_id;
         let closed = sqlx::query_file!(
             "queries/run_finish.sql",
             id as Uuid,
             status.as_str() as &str,
             exit_code as Option<i32>,
-            error as Option<&str>
+            error as Option<&str>,
+            &lease.owner_replica_id as &str,
+            lease.fencing_epoch as i64
         )
         .fetch_optional(&self.pool)
         .await
@@ -722,7 +806,9 @@ impl Store {
         Ok(closed.is_some())
     }
 
-    /// Every run still in flight or dangling — the boot reconciler's input.
+    /// Every run still in flight or dangling — a read-only diagnostic
+    /// listing (the reconciler claims atomically through
+    /// [`Store::claim_expired`]).
     ///
     /// # Errors
     ///
@@ -735,18 +821,199 @@ impl Store {
         rows.into_iter().map(RunRow::into_record).collect()
     }
 
-    /// Confirms the environment destroy on a run: the reconciler's sweep
-    /// never retries a confirmed environment.
+    /// Renews one non-terminal run's lease under its current `lease`.
+    /// `Ok(false)` means the run closed or was adopted by another replica.
     ///
     /// # Errors
     ///
     /// Returns an error when the update fails.
-    pub async fn mark_env_destroyed(&self, id: Uuid) -> SharedResult<()> {
-        sqlx::query_file!("queries/run_mark_env_destroyed.sql", id as Uuid)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| format!("confirming the environment destroy of run {id} failed: {e}"))?;
+    pub async fn heartbeat(&self, lease: &RunLease, lease_ttl: Duration) -> SharedResult<bool> {
+        let row = sqlx::query_file!(
+            "queries/run_heartbeat.sql",
+            lease.run_id as Uuid,
+            &lease.owner_replica_id as &str,
+            lease.fencing_epoch as i64,
+            lease_ttl.as_millis() as i64
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("heartbeating run {} failed: {e}", lease.run_id))?;
+        Ok(row.is_some())
+    }
+
+    /// Atomically claims every reclaimable non-terminal run for
+    /// `owner_replica_id`, bumping each run's fencing epoch: runs whose
+    /// lease is absent/expired, plus (when `include_own_incarnation` is
+    /// `true` and `boot_id` holds the live `launcher_replicas` row) runs of
+    /// this same replica id's dead predecessor incarnation. Excludes
+    /// `exclude` (this process's active runs) and never matches another
+    /// live replica's leased runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn claim_expired(
+        &self,
+        owner_replica_id: &str,
+        lease_ttl: Duration,
+        include_own_incarnation: bool,
+        boot_id: Uuid,
+        exclude: &[Uuid],
+    ) -> SharedResult<Vec<ClaimedRun>> {
+        let rows = sqlx::query_file_as!(
+            ClaimedRunRow,
+            "queries/run_claim_expired.sql",
+            owner_replica_id as &str,
+            lease_ttl.as_millis() as i64,
+            exclude.to_vec() as Vec<Uuid>,
+            include_own_incarnation as bool,
+            boot_id as Uuid
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("claiming reclaimable runs failed: {e}"))?;
+        rows.into_iter().map(ClaimedRunRow::into_claimed).collect()
+    }
+
+    /// Atomically claims one terminal run's unconfirmed environment destroy
+    /// for `owner_replica_id`, bumping the fencing epoch so a racing stale
+    /// finalizer cannot confirm it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails, or `None` when the destroy
+    /// was already confirmed, the run is missing/non-terminal, or another
+    /// live owner holds the run.
+    pub async fn claim_env_destroy(
+        &self,
+        run_id: Uuid,
+        owner_replica_id: &str,
+        lease_ttl: Duration,
+    ) -> SharedResult<Option<RunLease>> {
+        let row = sqlx::query_file!(
+            "queries/run_claim_env_destroy.sql",
+            run_id as Uuid,
+            owner_replica_id as &str,
+            lease_ttl.as_millis() as i64
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("claiming the environment destroy of run {run_id} failed: {e}"))?;
+        Ok(row.map(|row| RunLease {
+            run_id,
+            owner_replica_id: owner_replica_id.to_string(),
+            fencing_epoch: row.fencing_epoch,
+        }))
+    }
+
+    /// Claims this process incarnation's exclusive lease on `replica_id`
+    /// in `launcher_replicas`. Returns `None` while a different live
+    /// `boot_id` still holds a fresh lease on that id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the upsert fails.
+    pub async fn claim_replica(
+        &self,
+        replica_id: &str,
+        boot_id: Uuid,
+        lease_ttl: Duration,
+    ) -> SharedResult<Option<ReplicaClaim>> {
+        let row = sqlx::query_file!(
+            "queries/replica_claim.sql",
+            replica_id as &str,
+            boot_id as Uuid,
+            lease_ttl.as_millis() as i64
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("claiming replica `{replica_id}` failed: {e}"))?;
+        Ok(row.map(|row| ReplicaClaim {
+            replica_id: replica_id.to_string(),
+            boot_id,
+            fencing_epoch: row.fencing_epoch,
+        }))
+    }
+
+    /// Renews this incarnation's replica identity lease. `Ok(false)` means
+    /// the identity is no longer held by this `boot_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn heartbeat_replica(
+        &self,
+        claim: &ReplicaClaim,
+        lease_ttl: Duration,
+    ) -> SharedResult<bool> {
+        let row = sqlx::query_file!(
+            "queries/replica_heartbeat.sql",
+            &claim.replica_id as &str,
+            claim.boot_id as Uuid,
+            claim.fencing_epoch as i64,
+            lease_ttl.as_millis() as i64
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("heartbeating replica `{}` failed: {e}", claim.replica_id))?;
+        Ok(row.is_some())
+    }
+
+    /// Releases this incarnation's replica identity lease on a clean drain
+    /// so a restarted process with the same stable id can claim it at once.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn release_replica(&self, claim: &ReplicaClaim) -> SharedResult<()> {
+        sqlx::query_file!(
+            "queries/replica_release.sql",
+            &claim.replica_id as &str,
+            claim.boot_id as Uuid
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("releasing replica `{}` failed: {e}", claim.replica_id))?;
         Ok(())
+    }
+
+    /// Confirms the environment destroy on a terminal run under the current
+    /// `lease`: the reconciler's sweep never retries a confirmed environment,
+    /// and a stale epoch cannot confirm one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the update fails.
+    pub async fn mark_env_destroyed(&self, lease: &RunLease) -> SharedResult<bool> {
+        let row = sqlx::query_file!(
+            "queries/run_mark_env_destroyed.sql",
+            lease.run_id as Uuid,
+            &lease.owner_replica_id as &str,
+            lease.fencing_epoch as i64
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| {
+            format!(
+                "confirming the environment destroy of run {} failed: {e}",
+                lease.run_id
+            )
+        })?;
+        Ok(row.is_some())
+    }
+
+    /// Reads one run's status without loading the full record — the
+    /// cross-replica output follow's terminal check.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the read fails.
+    pub async fn run_status(&self, id: Uuid) -> SharedResult<Option<RunStatus>> {
+        let row = sqlx::query_file!("queries/run_status.sql", id as Uuid)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("reading the status of run {id} failed: {e}"))?;
+        row.map(|row| RunStatus::parse(&row.status)).transpose()
     }
 
     /// Terminal runs whose environment destroy never confirmed — the boot
@@ -1020,11 +1287,12 @@ impl Store {
     /// or a refusal cannot be classified honestly.
     pub async fn append_event(
         &self,
-        run_id: Uuid,
+        lease: &RunLease,
         seq: i64,
         event: &RunEvent,
         quota: &crate::config::EventsQuotaConfig,
     ) -> SharedResult<EventAppend> {
+        let run_id = lease.run_id;
         let payload_len = serde_json::to_vec(&event.data)
             .map_err(|e| format!("the event payload does not serialize: {e}"))?
             .len() as i64;
@@ -1039,7 +1307,9 @@ impl Store {
             event.data.clone() as serde_json::Value,
             payload_len,
             quota.max_events_per_stream,
-            quota.max_stream_bytes
+            quota.max_stream_bytes,
+            &lease.owner_replica_id as &str,
+            lease.fencing_epoch as i64
         )
         .execute(&self.pool)
         .await
@@ -1047,8 +1317,8 @@ impl Store {
         if appended.rows_affected() > 0 {
             return Ok(EventAppend::Appended);
         }
-        // zero rows is ambiguous — terminal or quota: one diagnostic read
-        // classifies, off the hot path (refusals only)
+        // zero rows is ambiguous — terminal, fenced or quota: one
+        // diagnostic read classifies, off the hot path (refusals only)
         let row = sqlx::query_file!("queries/run_event_refusal.sql", run_id as Uuid)
             .fetch_optional(&self.pool)
             .await
@@ -1059,6 +1329,11 @@ impl Store {
         };
         if matches!(row.status.as_str(), "succeeded" | "failed" | "stopped") {
             return Ok(EventAppend::RefusedTerminal);
+        }
+        if row.owner_replica_id.as_deref() != Some(lease.owner_replica_id.as_str())
+            || row.fencing_epoch != lease.fencing_epoch
+        {
+            return Ok(EventAppend::RefusedFenced);
         }
         if row.events_count >= quota.max_events_per_stream {
             return Ok(EventAppend::RefusedQuota(QuotaLimit::Events));
@@ -1510,6 +1785,72 @@ impl RunRow {
             job_id: self.job_id,
             workflow_execution_id: self.workflow_execution_id,
             step_execution_id: self.step_execution_id,
+        })
+    }
+}
+
+/// The row shape returned by `run_claim_expired`: the run columns plus the
+/// newly assigned fencing owner and epoch.
+#[derive(Debug, sqlx::FromRow)]
+struct ClaimedRunRow {
+    id: Uuid,
+    owner_id: Uuid,
+    harness: String,
+    harness_kind: String,
+    prompt: String,
+    status: String,
+    env_id: Option<Uuid>,
+    session_id: Option<Uuid>,
+    agent_id: Option<Uuid>,
+    delegation_id: Option<Uuid>,
+    exit_code: Option<i32>,
+    error: Option<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    started_at: Option<DateTime<Utc>>,
+    finished_at: Option<DateTime<Utc>>,
+    job_id: Option<Uuid>,
+    workflow_execution_id: Option<Uuid>,
+    step_execution_id: Option<Uuid>,
+    owner_replica_id: Option<String>,
+    fencing_epoch: i64,
+}
+
+impl ClaimedRunRow {
+    fn into_claimed(self) -> SharedResult<ClaimedRun> {
+        let id = self.id;
+        let owner_replica_id = self
+            .owner_replica_id
+            .ok_or("a claimed run always carries an owner_replica_id")?;
+        let record = RunRow {
+            id: self.id,
+            owner_id: self.owner_id,
+            harness: self.harness,
+            harness_kind: self.harness_kind,
+            prompt: self.prompt,
+            status: self.status,
+            env_id: self.env_id,
+            session_id: self.session_id,
+            agent_id: self.agent_id,
+            delegation_id: self.delegation_id,
+            exit_code: self.exit_code,
+            error: self.error,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            started_at: self.started_at,
+            finished_at: self.finished_at,
+            job_id: self.job_id,
+            workflow_execution_id: self.workflow_execution_id,
+            step_execution_id: self.step_execution_id,
+        }
+        .into_record()?;
+        Ok(ClaimedRun {
+            record,
+            lease: RunLease {
+                run_id: id,
+                owner_replica_id,
+                fencing_epoch: self.fencing_epoch,
+            },
         })
     }
 }
