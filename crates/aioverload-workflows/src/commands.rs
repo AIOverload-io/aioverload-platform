@@ -886,6 +886,319 @@ impl CommandHandler {
     }
 }
 
+/// The worker-requiring workflow command port (ADR-0039 §4/§5): owned by
+/// the consuming workflows crate and wired by the hosting application.
+/// Co-located `api` + `worker` calls `Ops` directly; a split `app-api`
+/// hands off over the guarded, journaled JetStream command face below,
+/// minting IAM's short-lived command proof with the in-memory caller
+/// bearer so the worker verifies the human principal and their roles.
+pub trait WorkflowCommandPort: Send + Sync {
+    /// Starts (or replays) an execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operation error.
+    fn start_execution<'a>(
+        &'a self,
+        caller_token: Option<&'a str>,
+        caller: Uuid,
+        request: &'a StartExecutionRequest,
+    ) -> command::BoxFuture<'a, Result<crate::contracts::StartedExecution, crate::ops::OpError>>;
+
+    /// Signals a waiting execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operation error.
+    fn signal_execution<'a>(
+        &'a self,
+        caller_token: Option<&'a str>,
+        caller: Uuid,
+        execution_id: &'a str,
+        request: &'a SignalRequest,
+    ) -> command::BoxFuture<'a, Result<(), crate::ops::OpError>>;
+
+    /// Cancels an execution and its children.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operation error.
+    fn cancel_execution<'a>(
+        &'a self,
+        caller_token: Option<&'a str>,
+        caller: Uuid,
+        execution_id: &'a str,
+    ) -> command::BoxFuture<'a, Result<(), crate::ops::OpError>>;
+
+    /// Decides a pending approval.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operation error.
+    fn decide_approval<'a>(
+        &'a self,
+        caller_token: Option<&'a str>,
+        caller: Uuid,
+        execution_id: &'a str,
+        request: &'a crate::contracts::DecideApprovalRequest,
+    ) -> command::BoxFuture<'a, Result<crate::contracts::ApprovalDecision, crate::ops::OpError>>;
+}
+
+impl WorkflowCommandPort for Ops {
+    fn start_execution<'a>(
+        &'a self,
+        _caller_token: Option<&'a str>,
+        caller: Uuid,
+        request: &'a StartExecutionRequest,
+    ) -> command::BoxFuture<'a, Result<crate::contracts::StartedExecution, crate::ops::OpError>>
+    {
+        Box::pin(async move { self.start_execution(request, caller).await })
+    }
+
+    fn signal_execution<'a>(
+        &'a self,
+        _caller_token: Option<&'a str>,
+        _caller: Uuid,
+        execution_id: &'a str,
+        request: &'a SignalRequest,
+    ) -> command::BoxFuture<'a, Result<(), crate::ops::OpError>> {
+        Box::pin(async move { self.signal_execution(execution_id, request, None).await })
+    }
+
+    fn cancel_execution<'a>(
+        &'a self,
+        _caller_token: Option<&'a str>,
+        _caller: Uuid,
+        execution_id: &'a str,
+    ) -> command::BoxFuture<'a, Result<(), crate::ops::OpError>> {
+        Box::pin(async move { self.cancel_execution(execution_id).await })
+    }
+
+    fn decide_approval<'a>(
+        &'a self,
+        _caller_token: Option<&'a str>,
+        caller: Uuid,
+        execution_id: &'a str,
+        request: &'a crate::contracts::DecideApprovalRequest,
+    ) -> command::BoxFuture<'a, Result<crate::contracts::ApprovalDecision, crate::ops::OpError>>
+    {
+        Box::pin(async move {
+            self.decide_approval(execution_id, request, caller, None)
+                .await
+        })
+    }
+}
+
+/// The split-`api` [`WorkflowCommandPort`]: publishes the existing guarded,
+/// journaled workflows commands and awaits durable acceptance plus the
+/// correlated reply — never an in-memory fire-and-forget channel.
+///
+/// A human caller's bearer stays in this process: it is used only to mint
+/// IAM's short-lived, subject+payload-bound proof, so the worker verifies
+/// the human principal (and loads their fresh roles through IAM's self-read)
+/// rather than trusting a payload id.
+/// Start/cancel/decide keep deterministic envelope ids for journaled retry;
+/// every `signal` invocation gets a fresh id so two identical signals at
+/// separate wait steps are both delivered.
+pub struct JetStreamWorkflowCommands {
+    bus: EventBus,
+    minter: Arc<dyn ProofMinter>,
+    iam_url: String,
+    source: String,
+    bound: std::time::Duration,
+}
+
+impl JetStreamWorkflowCommands {
+    /// Wraps the bus, the service proof minter (for internal machine calls),
+    /// the IAM URL used to mint per-call human proofs, and the reply bound.
+    #[must_use]
+    pub fn new(
+        bus: EventBus,
+        minter: Arc<dyn ProofMinter>,
+        iam_url: impl Into<String>,
+        source: impl Into<String>,
+        bound: std::time::Duration,
+    ) -> Self {
+        Self {
+            bus,
+            minter,
+            iam_url: iam_url.into(),
+            source: source.into(),
+            bound,
+        }
+    }
+
+    async fn call<T: serde::de::DeserializeOwned>(
+        &self,
+        kind: &str,
+        resource_id: &str,
+        verb: &str,
+        payload: serde_json::Value,
+        caller: Uuid,
+        caller_token: Option<&str>,
+    ) -> Result<T, crate::ops::OpError> {
+        let command_id = if verb == "signal" {
+            Uuid::now_v7()
+        } else {
+            let bytes = serde_json::to_vec(&payload)
+                .map_err(|e| crate::ops::OpError::BadRequest(format!("payload: {e}")))?;
+            Uuid::new_v5(
+                &uuid::Uuid::NAMESPACE_OID,
+                format!(
+                    "aioverload-app/{kind}/{resource_id}/{verb}/{}",
+                    command::payload_hash(&bytes)
+                )
+                .as_bytes(),
+            )
+        };
+        let subject = command::command_subject(DOMAIN, Version::V0, kind, resource_id, verb)
+            .map_err(|e| crate::ops::OpError::BadRequest(e.to_string()))?;
+        let reply = reply_subject(kind, resource_id)
+            .map_err(|e| crate::ops::OpError::Internal(e.to_string()))?;
+        let mut envelope = EventEnvelope::new(self.source.clone(), payload);
+        envelope.id = command_id;
+        envelope.correlation_id = Some(caller);
+        envelope.causation_id = Some(caller);
+        let caller_minter;
+        let minter = match caller_token {
+            Some(token) => {
+                caller_minter = IamProofMinter::new(&self.iam_url, token)
+                    .map_err(|e| crate::ops::OpError::BadRequest(e.to_string()))?;
+                &caller_minter as &dyn ProofMinter
+            }
+            None => self.minter.as_ref(),
+        };
+        self.bus
+            .publish_command_await_reply(&subject, &reply, &envelope, minter, self.bound)
+            .await
+            .map_err(|e| classify_command_error(&e.to_string()))
+    }
+}
+
+fn classify_command_error(message: &str) -> crate::ops::OpError {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("already published")
+        || lower.contains("exists with different content")
+        || lower.contains("already owns")
+        || lower.contains("conflict")
+        || lower.contains("already decided")
+        || lower.contains("no pending approval")
+    {
+        crate::ops::OpError::Conflict(message.to_string())
+    } else if lower.contains("no execution") || lower.contains("not found") {
+        crate::ops::OpError::NotFound(message.to_string())
+    } else if lower.contains("no definition")
+        || lower.contains("invalid")
+        || lower.contains("must be")
+        || lower.contains("does not match")
+    {
+        crate::ops::OpError::BadRequest(message.to_string())
+    } else {
+        crate::ops::OpError::Internal(message.to_string())
+    }
+}
+
+impl WorkflowCommandPort for JetStreamWorkflowCommands {
+    fn start_execution<'a>(
+        &'a self,
+        caller_token: Option<&'a str>,
+        caller: Uuid,
+        request: &'a StartExecutionRequest,
+    ) -> command::BoxFuture<'a, Result<crate::contracts::StartedExecution, crate::ops::OpError>>
+    {
+        Box::pin(async move {
+            let execution_id = request
+                .execution_id
+                .clone()
+                .unwrap_or_else(|| Uuid::now_v7().to_string());
+            let mut request = request.clone();
+            request.execution_id = Some(execution_id.clone());
+            request.initiator_id = Some(caller);
+            let payload = serde_json::to_value(&request)
+                .map_err(|e| crate::ops::OpError::BadRequest(e.to_string()))?;
+            self.call(
+                "execution",
+                &execution_id,
+                "start",
+                payload,
+                caller,
+                caller_token,
+            )
+            .await
+        })
+    }
+
+    fn signal_execution<'a>(
+        &'a self,
+        caller_token: Option<&'a str>,
+        caller: Uuid,
+        execution_id: &'a str,
+        request: &'a SignalRequest,
+    ) -> command::BoxFuture<'a, Result<(), crate::ops::OpError>> {
+        Box::pin(async move {
+            let payload = serde_json::to_value(request)
+                .map_err(|e| crate::ops::OpError::BadRequest(e.to_string()))?;
+            self.call::<serde_json::Value>(
+                "execution",
+                execution_id,
+                "signal",
+                payload,
+                caller,
+                caller_token,
+            )
+            .await
+            .map(|_| ())
+        })
+    }
+
+    fn cancel_execution<'a>(
+        &'a self,
+        caller_token: Option<&'a str>,
+        caller: Uuid,
+        execution_id: &'a str,
+    ) -> command::BoxFuture<'a, Result<(), crate::ops::OpError>> {
+        Box::pin(async move {
+            self.call::<serde_json::Value>(
+                "execution",
+                execution_id,
+                "cancel",
+                json!({}),
+                caller,
+                caller_token,
+            )
+            .await
+            .map(|_| ())
+        })
+    }
+
+    fn decide_approval<'a>(
+        &'a self,
+        caller_token: Option<&'a str>,
+        caller: Uuid,
+        execution_id: &'a str,
+        request: &'a crate::contracts::DecideApprovalRequest,
+    ) -> command::BoxFuture<'a, Result<crate::contracts::ApprovalDecision, crate::ops::OpError>>
+    {
+        Box::pin(async move {
+            let payload = serde_json::to_value(crate::contracts::DecideCommand {
+                step_id: request.step_id.clone(),
+                approved: request.approved,
+                comment: request.comment.clone(),
+            })
+            .map_err(|e| crate::ops::OpError::BadRequest(e.to_string()))?;
+            self.call(
+                "approval",
+                execution_id,
+                "decide",
+                payload,
+                caller,
+                caller_token,
+            )
+            .await
+        })
+    }
+}
+
 /// The command stream, ensured (WorkQueue retention).
 ///
 /// # Errors
@@ -928,6 +1241,28 @@ pub async fn durable_consumer(
         .await
 }
 
+/// Fresh human roles from IAM's `GET /v0/principals/{id}` self-read,
+/// presenting the verified command proof as the bearer (ADR-0016: roles
+/// never ride the proof). Disabled principals read as `None` (deny).
+struct IamHumanRoles(crate::guard::IamPrincipalSource);
+
+impl aioverload_events::command::HumanRoleSource for IamHumanRoles {
+    fn roles<'a>(
+        &'a self,
+        principal_id: Uuid,
+        proof: &'a str,
+    ) -> command::BoxFuture<'a, SharedResult<Option<Vec<String>>>> {
+        Box::pin(async move {
+            Ok(self
+                .0
+                .load(principal_id, proof)
+                .await?
+                .filter(|record| !record.disabled)
+                .map(|record| record.roles))
+        })
+    }
+}
+
 /// Assembles the production guard over the real iam ports and the command
 /// journal — the one composition both the daemon and the tests use.
 #[must_use]
@@ -940,6 +1275,15 @@ pub fn assemble_guard(
     replies: ReplyPublisher,
     service: &str,
 ) -> CommandGuard {
+    let human_roles = crate::guard::IamPrincipalSource::new(
+        delegations.base().as_str(),
+        delegations.connect_timeout(),
+        delegations.timeout(),
+    )
+    .ok()
+    .map(|source| {
+        Arc::new(IamHumanRoles(source)) as Arc<dyn aioverload_events::command::HumanRoleSource>
+    });
     CommandGuard::new(
         // the contracts are validated constants; a failure here is a
         // build-time bug the unit tests catch
@@ -952,6 +1296,7 @@ pub fn assemble_guard(
         service,
     )
     .with_owners(Some(Arc::new(WorkflowOwners::new(store))))
+    .with_human_roles(human_roles)
 }
 
 /// Serves the JetStream durable pull consumer on the WorkQueue command

@@ -22,3 +22,7 @@ aioverload-workflows -> aioverload-iam
 # so a connectors test-support change affects workitems even if the Cargo
 # dev edge between them ever disappears:
 aioverload-workitems -> aioverload-connectors
+# app's test support includes the connectors' synthetic GitHub App PEM by
+# path (crates/aioverload-app/tests/support/mod.rs:
+# include_str!("../../../aioverload-connectors/tests/support/sim_app_key.pem")):
+aioverload-app -> aioverload-connectors

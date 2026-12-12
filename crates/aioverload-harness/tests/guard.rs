@@ -189,7 +189,7 @@ async fn stack() -> TestResult<Stack> {
     }
     // iam persists every OTHER service's audit events off the bus
     aioverload_iam_server::spawn_audit_subscriber(iam_state.clone());
-    let iam_router = aioverload_iam_server::router(iam_state.clone())?;
+    let iam_router = aioverload_iam_server::router(iam_state.clone(), false)?;
     let iam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let iam_addr = iam_listener.local_addr()?;
     let iam_server = tokio::spawn(async move {

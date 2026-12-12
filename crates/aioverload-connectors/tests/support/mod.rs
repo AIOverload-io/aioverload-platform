@@ -44,7 +44,17 @@ impl Container {
     /// Stops and removes the container.
     pub async fn remove(self, docker: &bollard::Docker) {
         let _ = docker.stop_container(&self.name, None).await;
-        let _ = docker.remove_container(&self.name, None).await;
+        let _ = docker
+            .remove_container(
+                &self.name,
+                Some(
+                    bollard::query_parameters::RemoveContainerOptionsBuilder::default()
+                        .force(true)
+                        .v(true)
+                        .build(),
+                ),
+            )
+            .await;
     }
 }
 
@@ -502,7 +512,7 @@ pub async fn boot_base() -> TestResult<Stack> {
             .await?;
     }
     aioverload_iam_server::spawn_audit_subscriber(state.clone());
-    let iam_router = aioverload_iam_server::router(state.clone())?;
+    let iam_router = aioverload_iam_server::router(state.clone(), false)?;
     let iam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let iam_addr = iam_listener.local_addr()?;
     let iam_server = tokio::spawn(async move {
@@ -658,7 +668,7 @@ impl WorkflowsService {
                 delegations,
                 authorizer.clone(),
                 audit,
-                guard::public_routes(),
+                Vec::new(),
             )
             .attributes(Some(owners.clone())),
         );
@@ -721,8 +731,9 @@ impl WorkflowsService {
         )
         .await?;
 
-        let state = Arc::new(AppState { ops, store });
-        let router = aioverload_workflows::http::router(state, guard_state);
+        let commands: Arc<dyn aioverload_workflows::commands::WorkflowCommandPort> = ops.clone();
+        let state = Arc::new(AppState::new(ops, store, commands));
+        let router = aioverload_workflows::http::router(state, guard_state, false);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let http_task = tokio::spawn(async move {
@@ -1292,16 +1303,17 @@ impl ConnectorProc {
         Ok(connector)
     }
 
-    /// Polls the health probe until the connector answers.
+    /// Polls the webhook verification door until the connector's HTTP face
+    /// answers (a 401 missing-HMAC refusal proves the server is serving).
     async fn wait_healthy(&self) -> TestResult<()> {
         let mut attempt = 0;
         loop {
             attempt += 1;
             if let Ok(response) = reqwest::Client::new()
-                .get(format!("{}/healthz", self.base))
+                .post(format!("{}/webhooks/github/verify", self.base))
                 .send()
                 .await
-                && response.status().is_success()
+                && response.status() == reqwest::StatusCode::UNAUTHORIZED
             {
                 return Ok(());
             }

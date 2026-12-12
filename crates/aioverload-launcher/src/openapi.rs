@@ -1,9 +1,9 @@
 //! The launcher OpenAPI contract: the launch API as one document.
 //!
-//! Assembled from the route annotations ([`utoipa`]), served at
-//! `/openapi.json` from the service router, committed as the CI baseline
-//! (`contracts/openapi.json`, regenerated with `UPDATE_CONTRACTS=1 cargo
-//! test`) — and the carrier of each route's action/resource contract
+//! Assembled from the route annotations ([`utoipa`]), exposed by the hosting
+//! `aioverload-app` at `/v0/openapi/launcher` and in `/openapi.json`,
+//! committed as the CI baseline (`contracts/openapi.json`, regenerated with
+//! `UPDATE_CONTRACTS=1 cargo test`) — and the carrier of each route's action/resource contract
 //! through the [`CONTRACT_EXTENSION`] the IAM policy generator and guard
 //! consume.
 //!
@@ -18,7 +18,6 @@
 //!   `contracts/cedar/`;
 //! - external **tooling**, which reads the same public document.
 
-use axum::response::IntoResponse;
 use std::path::Path;
 
 use aioverload_shared::SharedResult;
@@ -65,26 +64,6 @@ pub const BASELINE_PATH: &str = "contracts/openapi.json";
     )
 )]
 pub struct ApiDoc;
-
-/// `GET /openapi.json`: the committed OpenAPI document, served from the
-/// router — the same surface the drift tests gate.
-pub async fn serve() -> axum::response::Response {
-    match api_doc_json().map(|doc| serde_json::to_string_pretty(&doc)) {
-        // infallible for this document, but a broken document must not 500
-        // without saying why
-        Ok(Ok(body)) => (
-            axum::http::StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, "application/json")],
-            body,
-        )
-            .into_response(),
-        _ => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "failed to serialize the OpenAPI document",
-        )
-            .into_response(),
-    }
-}
 
 /// The OpenAPI document.
 #[must_use]

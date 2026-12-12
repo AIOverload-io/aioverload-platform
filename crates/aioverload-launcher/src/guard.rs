@@ -543,18 +543,6 @@ fn query_param(uri: &axum::http::Uri, name: &str) -> Option<String> {
     None
 }
 
-/// The public infrastructure routes reachable without a contract: the
-/// health probe and the OpenAPI document the router serves itself. For the
-/// guard's purposes the document is public tooling surface, not an action
-/// on a resource. Everything else goes through the guard.
-#[must_use]
-pub fn public_routes() -> Vec<(String, String)> {
-    vec![
-        ("GET".to_string(), "/healthz".to_string()),
-        ("GET".to_string(), "/openapi.json".to_string()),
-    ]
-}
-
 /// The guard middleware: the consumer-side twin of iam's
 /// `guard_middleware`, mirroring it decision for decision. Run it with
 /// `axum::middleware::from_fn_with_state(guard, guard_middleware)` and

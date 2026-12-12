@@ -167,7 +167,7 @@ async fn start_operator_api(tune: impl FnOnce(&mut Config)) -> TestResult<(Opera
             .await?;
     }
 
-    let app = aioverload_iam_server::router(state.clone())?;
+    let app = aioverload_iam_server::router(state.clone(), false)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr: SocketAddr = listener.local_addr()?;
     let server = tokio::spawn(async move {

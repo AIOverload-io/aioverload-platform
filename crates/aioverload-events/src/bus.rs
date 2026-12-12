@@ -688,6 +688,12 @@ impl EventBus {
     pub fn connection_state(&self) -> nats::connection::State {
         self.client.connection_state()
     }
+
+    /// Whether the underlying NATS client is currently connected.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.client.connection_state() == nats::connection::State::Connected
+    }
 }
 
 /// An event received through the bus: the concrete subject it arrived on, plus the

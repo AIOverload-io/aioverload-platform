@@ -245,13 +245,30 @@ impl WorkflowsConfig {
         })
     }
 
-    /// Validates the assembled configuration: the guard and the engine are
-    /// not optional, so their inputs are not either.
+    /// Validates the active configuration: the guard, the engine and the
+    /// service credential minting effect proofs are not optional.
     ///
     /// # Errors
     ///
     /// Returns one clear error naming the missing piece.
     pub fn validate(&self) -> SharedResult<()> {
+        self.validate_read_only()?;
+        if self.iam.service_token.is_none() {
+            return Err(
+                "iam.service_token is required: the interpreter's effect commands mint proofs with the service's own credential"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Validates the read-only (passive) configuration: no write credential
+    /// is required to serve guarded reads over a store owned elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// Returns one clear error naming the missing piece.
+    pub fn validate_read_only(&self) -> SharedResult<()> {
         if self.events.nats_url.is_none() {
             return Err(
                 "events.nats_url is required: the guard's audit trail travels on the event bus, and an allow that cannot be audited is withdrawn"
@@ -271,12 +288,6 @@ impl WorkflowsConfig {
         if self.guard.token_public_key.trim().is_empty() {
             return Err(
                 "guard.token_public_key is required: tokens and proofs verify against iam's public key"
-                    .into(),
-            );
-        }
-        if self.iam.service_token.is_none() {
-            return Err(
-                "iam.service_token is required: the interpreter's effect commands mint proofs with the service's own credential"
                     .into(),
             );
         }

@@ -257,11 +257,10 @@ fn is_false(flag: &bool) -> bool {
 /// transport ACL and the proof already confine and authenticate the
 /// publisher.
 ///
-/// Roles are resolved by the publisher's identity provider at proof time;
-/// they never ride the proof itself, and they are never delegated — a
-/// role-gated command is for direct human administration through channels
-/// that load fresh roles, not for service-to-service traffic. Owners and
-/// members are resolved fresh at decision time by the owning service's
+/// Roles are resolved by the publisher's identity provider at decision time
+/// through [`HumanRoleSource`] (for direct human publishers); they never
+/// ride the proof itself, and they are never delegated — a delegated agent
+/// always evaluates without roles. Owners and members are resolved fresh at decision time by the owning service's
 /// [`OwnerResolver`], never from client input; a delegated agent evaluates
 /// on behalf of its delegator, so the owner compared is the delegator
 /// (ADR-0012).
@@ -519,7 +518,9 @@ pub struct CommandDelegation {
 /// The principal a command decision evaluates — the output of the guard's
 /// identity pipeline, never of a payload field:
 ///
-/// - a direct publisher evaluates as itself, with the proof's scopes;
+/// - a direct publisher evaluates as itself, with the proof's scopes; a
+///   direct **human** publisher's roles are loaded fresh at decision time
+///   through the [`HumanRoleSource`] port (never from the proof);
 /// - a chain-verified agent evaluates **on behalf of its delegator**
 ///   (ADR-0012): the delegator is the principal, its **roles are stripped**
 ///   (roles are never delegated — no chain escalates to admin) and the
@@ -534,8 +535,9 @@ pub struct EffectivePrincipal {
     pub id: Uuid,
     /// The principal kind.
     pub kind: PublisherKind,
-    /// Roles the decision may use — always empty for command publishers:
-    /// proofs carry no roles and delegations never transfer them.
+    /// Roles the decision may use — loaded fresh from IAM for a direct
+    /// human publisher when a [`HumanRoleSource`] is registered; always
+    /// empty for machine proofs and delegated agents.
     pub roles: Vec<String>,
     /// The scopes the decision may use (the delegation's fresh scopes for a
     /// verified chain).
@@ -660,6 +662,32 @@ pub trait DelegationSource: Send + Sync {
         delegation_id: Uuid,
         proof: &'a str,
     ) -> BoxFuture<'a, SharedResult<Option<CommandDelegation>>>;
+}
+
+/// Loads a direct human publisher's fresh administrative roles at decision
+/// time — the consumer-side port to IAM's existing `GET /v0/principals/{id}`
+/// self-read (`org-admin` or self). The verified command proof itself is
+/// presented as the read credential: `iam-server`'s HTTP guard verifies its
+/// signature and expiry and admits the `self_resource` read, so roles never
+/// ride the proof (ADR-0016) and a role revocation or disable bites on the
+/// very next command.
+///
+/// Only invoked for direct human publishers (`PublisherKind::Human` with no
+/// on-behalf-of chain): machine proofs and delegated agents never carry
+/// roles and never trigger this read.
+pub trait HumanRoleSource: Send + Sync {
+    /// Loads the fresh roles of `principal_id`, or `Ok(None)` when the
+    /// principal is unknown or disabled (both deny).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when IAM cannot answer or refuses the read; the
+    /// guard fails closed (transient, never executing the handler).
+    fn roles<'a>(
+        &'a self,
+        principal_id: Uuid,
+        proof: &'a str,
+    ) -> BoxFuture<'a, SharedResult<Option<Vec<String>>>>;
 }
 
 /// The attributes of a command's target resource, as the owning service
@@ -985,6 +1013,86 @@ impl EventBus {
         }
         .instrument(span)
         .await
+    }
+
+    /// Publishes a guarded, journaled command on its JetStream WorkQueue
+    /// subject and awaits the correlated [`CommandReply`] on the service's
+    /// reply subject (`<domain>.v0.<kind>.<id>.evt.reply`) within `bound`.
+    ///
+    /// The reply subscription is flushed before the publish so a fast
+    /// consumer cannot answer before the subscription is registered. The
+    /// JetStream publish acknowledgement proves durable acceptance; the
+    /// reply proves the domain journal executed or replayed the command.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the subscription, proof mint, publish or wait
+    /// fails, when the reply does not correlate, or when the handler
+    /// answers `Err`.
+    pub async fn publish_command_await_reply<Req, Res, M>(
+        &self,
+        subject: &Subject,
+        reply_subject: &Subject,
+        envelope: &EventEnvelope<Req>,
+        minter: &M,
+        bound: std::time::Duration,
+    ) -> SharedResult<Res>
+    where
+        Req: Serialize,
+        Res: DeserializeOwned,
+        M: ProofMinter + ?Sized,
+    {
+        if parse_command_subject(subject).is_none() {
+            return Err(format!(
+                "`{subject}` is not a command subject (`<domain>.v0.<kind>.<resource_id>.cmd.<verb>`)"
+            )
+            .into());
+        }
+        use futures::FutureExt;
+        use futures::StreamExt;
+        let mut replies = self.client().subscribe(reply_subject.to_string()).await?;
+        self.client().flush().await?;
+        self.publish_command(subject, envelope, minter).await?;
+        // One overall deadline across every unrelated message on the shared
+        // reply subject: another command's reply never fails this wait or
+        // restarts its clock.
+        let mut deadline = std::pin::pin!(futures_timer::Delay::new(bound));
+        loop {
+            let message = match futures::future::select(
+                replies.next().fuse(),
+                deadline.as_mut().fuse(),
+            )
+            .await
+            {
+                futures::future::Either::Left((message, _)) => {
+                    message.ok_or_else(|| "the reply subscription ended".to_string())?
+                }
+                futures::future::Either::Right(_) => {
+                    return Err(format!(
+                        "the command reply on `{reply_subject}` timed out within {}s",
+                        bound.as_secs()
+                    )
+                    .into());
+                }
+            };
+            let Ok(reply) = serde_json::from_slice::<EventEnvelope<CommandReply<serde_json::Value>>>(
+                &message.payload,
+            ) else {
+                continue;
+            };
+            if reply.payload.command_id != envelope.id {
+                continue;
+            }
+            return match reply.payload.outcome {
+                CommandOutcome::Ok(value) => serde_json::from_value(value).map_err(|e| {
+                    format!("the reply on `{reply_subject}` does not match the expected type: {e}")
+                        .into()
+                }),
+                CommandOutcome::Err(reason) => {
+                    Err(format!("the command on `{subject}` was refused: {reason}").into())
+                }
+            };
+        }
     }
 
     /// Sends a command as a core NATS request-reply — the documented

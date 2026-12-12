@@ -126,5 +126,15 @@
     "sqlx_offline": false,
     "sqlx": false,
     "note": "no store, no sqlx; the client-side node:test suite runs in the stack job (the runner has Node), never here"
+  },
+  "aioverload-app": {
+    "feature_configs": [
+      ""
+    ],
+    "test_args": "-- --test-threads=2",
+    "doc_pre_clean": false,
+    "sqlx_offline": true,
+    "sqlx": false,
+    "note": "composes the hosted domain libraries over disposable Postgres/NATS/Docker stacks in tests; --test-threads=2 bounds concurrent Docker Desktop stacks like launcher/workflows/workitems; owns no SQL of its own (per-domain .sqlx caches stay in the domain crates); SQLX_OFFLINE=true on the test step only"
   }
 }

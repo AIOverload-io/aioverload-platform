@@ -94,16 +94,10 @@ async fn the_assets_serve_with_their_content_types() {
 }
 
 #[tokio::test]
-async fn the_health_probe_answers() {
-    let (status, headers, body) = get("/healthz").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_every_answer_headers(&headers);
-    assert_eq!(body, "ok");
-}
-
-#[tokio::test]
 async fn every_unknown_route_is_a_404_with_the_security_headers() {
     for path in [
+        "/healthz",
+        "/openapi.json",
         "/v0/items",
         "/v0/projects",
         "/v0/tokens/exchange",

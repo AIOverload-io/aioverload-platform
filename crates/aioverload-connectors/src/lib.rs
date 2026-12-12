@@ -25,6 +25,7 @@
 //! Adding a vendor = one module + one binary + one manifest, with zero
 //! neutral-library change. The first vendor is [`github`].
 
+pub mod bootstrap;
 pub mod config;
 pub mod consumer;
 pub mod github;

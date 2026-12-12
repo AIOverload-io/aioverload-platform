@@ -262,6 +262,23 @@ impl WorkitemsConfig {
     ///
     /// Returns one clear error naming the missing piece.
     pub fn validate(&self) -> SharedResult<()> {
+        self.validate_read_only()?;
+        if self.iam.service_token.is_none() {
+            return Err(
+                "iam.service_token is required: the start commands mint proofs with the service's own credential"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Validates the read-only (passive) configuration: no write credential
+    /// is required to serve guarded reads over a store owned elsewhere.
+    ///
+    /// # Errors
+    ///
+    /// Returns one clear error naming the missing piece.
+    pub fn validate_read_only(&self) -> SharedResult<()> {
         if self.events.nats_url.is_none() {
             return Err(
                 "events.nats_url is required: the guard's audit trail travels on the event bus"
@@ -278,12 +295,6 @@ impl WorkitemsConfig {
         if self.guard.token_public_key.trim().is_empty() {
             return Err(
                 "guard.token_public_key is required: tokens and proofs verify against iam's public key"
-                    .into(),
-            );
-        }
-        if self.iam.service_token.is_none() {
-            return Err(
-                "iam.service_token is required: the start commands mint proofs with the service's own credential"
                     .into(),
             );
         }

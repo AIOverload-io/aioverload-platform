@@ -999,7 +999,7 @@ async fn boot_iam(datastores: &Datastores) -> TestResult<IamParts> {
     }
     // iam persists every OTHER service's audit events off the bus
     aioverload_iam_server::spawn_audit_subscriber(state.clone());
-    let iam_router = aioverload_iam_server::router(state.clone())?;
+    let iam_router = aioverload_iam_server::router(state.clone(), false)?;
     let iam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let iam_addr = iam_listener.local_addr()?;
     let iam_server = tokio::spawn(async move {
@@ -1078,7 +1078,7 @@ pub fn launcher_guard(
             )?,
             authorizer,
             audit,
-            aioverload_launcher::guard::public_routes(),
+            Vec::new(),
         )
         .attributes(Some(Arc::new(
             aioverload_launcher::guard::RunAttributeResolver::new(launcher_store.clone()),
@@ -1171,8 +1171,9 @@ async fn boot_launcher(
     } else {
         None
     };
-    let app_state = Arc::new(aioverload_launcher::http::AppState { launcher });
-    let router = aioverload_launcher::http::router(app_state, guard_state);
+    let commands: Arc<dyn aioverload_launcher::launch::RunCommandPort> = Arc::new(launcher.clone());
+    let app_state = Arc::new(aioverload_launcher::http::AppState::new(launcher, commands));
+    let router = aioverload_launcher::http::router(app_state, guard_state, false);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let daemon = tokio::spawn(async move {
@@ -2005,7 +2006,7 @@ async fn boot_real_sandbox(
             )?,
             authorizer.clone(),
             audit,
-            aioverload_sandbox::guard::public_routes(),
+            Vec::new(),
         )
         .attributes(Some(Arc::new(orchestrator.clone()))),
     );
@@ -2014,7 +2015,12 @@ async fn boot_real_sandbox(
         events.clone(),
         idem_store.clone(),
     ));
-    let served = serve_router(aioverload_sandbox::http::router(app_state, guard_state)).await?;
+    let served = serve_router(aioverload_sandbox::http::router(
+        app_state,
+        guard_state,
+        false,
+    ))
+    .await?;
     // the sandbox's NATS command face over the same bus and store — the
     // launcher's NATS sandbox leg drives it (the HTTP router stays for the
     // streaming exec and the documented HTTP alternative)

@@ -142,25 +142,29 @@ pub struct Orchestrator {
     toolsets: ToolsetCatalog,
     services: ServiceCatalog,
     exec: ExecRunner,
+    /// Set by [`Orchestrator::connect`]: negotiates the engine's API version
+    /// once, on the first runtime call rather than at assembly, so an
+    /// `api`-only or `passive` process never dials the engine socket. Bollard
+    /// stores the negotiated version in shared atomics, so every clone
+    /// (including the exec runner) sees it.
+    negotiation: Option<std::sync::Arc<tokio::sync::OnceCell<()>>>,
 }
 
 impl Orchestrator {
-    /// Connects to the local container engine (Docker or Podman, whatever
-    /// `DOCKER_HOST` points at) and negotiates the API version: the client's
-    /// default is capped to whatever the engine supports, so a newer bollard
+    /// Builds a lazy client for the local container engine (Docker or Podman,
+    /// whatever `DOCKER_HOST` points at) without dialing it. The API version
+    /// is negotiated once on the first runtime operation, so a newer bollard
     /// against an older engine still works.
     ///
     /// # Errors
     ///
-    /// Returns an error when no engine is reachable.
+    /// Returns an error when `DOCKER_HOST` cannot be parsed.
     pub async fn connect(toolsets: ToolsetCatalog, services: ServiceCatalog) -> SharedResult<Self> {
         let docker = Docker::connect_with_defaults()
-            .map_err(|e| format!("failed to connect to the container engine: {e}"))?;
-        let docker = docker
-            .negotiate_version()
-            .await
-            .map_err(|e| format!("failed to negotiate the engine API version: {e}"))?;
-        Ok(Self::with_docker(docker, toolsets, services))
+            .map_err(|e| format!("failed to configure the container engine client: {e}"))?;
+        let mut orchestrator = Self::with_docker(docker, toolsets, services);
+        orchestrator.negotiation = Some(std::sync::Arc::new(tokio::sync::OnceCell::new()));
+        Ok(orchestrator)
     }
 
     /// Builds an orchestrator over an already-configured engine client:
@@ -175,7 +179,27 @@ impl Orchestrator {
             toolsets,
             services,
             exec,
+            negotiation: None,
         }
+    }
+
+    /// The engine client, negotiating its API version once on first use for
+    /// [`Orchestrator::connect`].
+    pub(crate) async fn engine(&self) -> SharedResult<&Docker> {
+        if let Some(negotiation) = &self.negotiation {
+            let docker = &self.docker;
+            negotiation
+                .get_or_try_init(|| async {
+                    docker
+                        .clone()
+                        .negotiate_version()
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| format!("failed to negotiate the engine API version: {e}"))
+                })
+                .await?;
+        }
+        Ok(&self.docker)
     }
 
     /// The catalogs this orchestrator resolves manifests against.
@@ -595,7 +619,8 @@ impl Orchestrator {
             plan.created_at,
             "network",
         );
-        self.docker
+        self.engine()
+            .await?
             .create_network(NetworkCreateRequest {
                 name: plan.network_name.clone(),
                 internal: Some(true),
@@ -621,7 +646,8 @@ impl Orchestrator {
                 plan.created_at,
                 isolation::ROLE_BRIDGE,
             );
-            self.docker
+            self.engine()
+                .await?
                 .create_network(NetworkCreateRequest {
                     name: bus_network.clone(),
                     internal: Some(true),
@@ -641,7 +667,8 @@ impl Orchestrator {
             plan.created_at,
             "workspace",
         );
-        self.docker
+        self.engine()
+            .await?
             .create_volume(VolumeCreateRequest {
                 name: Some(plan.workspace_volume.clone()),
                 labels: Some(volume_labels),
@@ -656,7 +683,8 @@ impl Orchestrator {
             })?;
         for service in &plan.services {
             if let Some(volume) = &service.data_volume {
-                self.docker
+                self.engine()
+                    .await?
                     .create_volume(VolumeCreateRequest {
                         name: Some(volume.clone()),
                         labels: Some(isolation::env_labels(
@@ -706,7 +734,8 @@ impl Orchestrator {
                 (bus_network.clone(), Vec::new()),
             ];
             let id = self.create_container_on(bridge, &endpoints).await?;
-            self.docker
+            self.engine()
+                .await?
                 .start_container(&id, None)
                 .await
                 .map_err(|e| format!("failed to start {}: {e}", bridge.name))?;
@@ -776,7 +805,8 @@ impl Orchestrator {
     /// removes it; it must exit zero.
     async fn run_bootstrap(&self, bootstrap: &PlannedContainer) -> SharedResult<()> {
         let bootstrap_id = self.create_container(bootstrap, "none").await?;
-        self.docker
+        self.engine()
+            .await?
             .start_container(&bootstrap_id, None)
             .await
             .map_err(|e| format!("failed to start the workspace bootstrap: {e}"))?;
@@ -787,7 +817,8 @@ impl Orchestrator {
         // the command ran
         let exit_code = loop {
             let inspect = self
-                .docker
+                .engine()
+                .await?
                 .inspect_container(&bootstrap_id, None)
                 .await
                 .map_err(|e| format!("failed to inspect the workspace bootstrap: {e}"))?;
@@ -821,7 +852,8 @@ impl Orchestrator {
         network: &str,
     ) -> SharedResult<String> {
         let id = self.create_container(container, network).await?;
-        self.docker
+        self.engine()
+            .await?
             .start_container(&id, None)
             .await
             .map_err(|e| format!("failed to start {}: {e}", container.name))?;
@@ -892,7 +924,8 @@ impl Orchestrator {
             ..ContainerCreateBody::default()
         };
         let created = self
-            .docker
+            .engine()
+            .await?
             .create_container(
                 Some(
                     CreateContainerOptionsBuilder::default()
@@ -909,7 +942,7 @@ impl Orchestrator {
     /// Pulls an image if the engine does not have it, failing with a clear
     /// error when the pull fails.
     async fn ensure_image(&self, image: &str) -> SharedResult<()> {
-        let pull = self.docker.create_image(
+        let pull = self.engine().await?.create_image(
             Some(
                 CreateImageOptionsBuilder::default()
                     .from_image(image)
@@ -947,7 +980,8 @@ impl Orchestrator {
         let deadline = tokio::time::Instant::now() + wait;
         loop {
             let inspect = self
-                .docker
+                .engine()
+                .await?
                 .inspect_container(container, None)
                 .await
                 .map_err(|e| format!("failed to inspect {container}: {e}"))?;
@@ -992,7 +1026,8 @@ impl Orchestrator {
 
     /// Removes one container, force-flagged, tolerating a missing container.
     async fn remove_container(&self, name: &str) -> SharedResult<()> {
-        self.docker
+        self.engine()
+            .await?
             .remove_container(
                 name,
                 Some(
@@ -1014,7 +1049,7 @@ impl Orchestrator {
     /// container is left running, only detached. A network that vanished
     /// mid-destroy is not a failure.
     async fn remove_network(&self, name: &str) -> SharedResult<()> {
-        match self.docker.remove_network(name).await {
+        match self.engine().await?.remove_network(name).await {
             Ok(()) => return Ok(()),
             Err(e) if vanished(&e.to_string()) => return Ok(()),
             Err(e) if !e.to_string().contains("active endpoints") => {
@@ -1023,7 +1058,8 @@ impl Orchestrator {
             Err(_) => {}
         }
         let inspect = self
-            .docker
+            .engine()
+            .await?
             .inspect_network(
                 name,
                 Some(bollard::query_parameters::InspectNetworkOptionsBuilder::default().build()),
@@ -1033,7 +1069,8 @@ impl Orchestrator {
                 format!("failed to inspect the network {name} before disconnecting it: {e}")
             })?;
         for (container, _) in inspect.containers.unwrap_or_default() {
-            self.docker
+            self.engine()
+                .await?
                 .disconnect_network(
                     name,
                     bollard::models::NetworkDisconnectRequest {
@@ -1046,7 +1083,8 @@ impl Orchestrator {
                     format!("failed to disconnect {container} from the network {name}: {e}")
                 })?;
         }
-        self.docker
+        self.engine()
+            .await?
             .remove_network(name)
             .await
             .map_err(|e| format!("failed to remove the network {name}: {e}"))?;
@@ -1082,7 +1120,8 @@ impl Orchestrator {
             let bus_network = self.bus_network_name(env_id);
             if containers.is_empty() && volumes.is_empty() {
                 let networks = self
-                    .docker
+                    .engine()
+                    .await?
                     .list_networks(Some(ListNetworksOptionsBuilder::default().build()))
                     .await
                     .unwrap_or_default();
@@ -1109,7 +1148,8 @@ impl Orchestrator {
             }
             for volume in volumes {
                 if let Err(e) = self
-                    .docker
+                    .engine()
+                    .await?
                     .remove_volume(&volume, Some(RemoveVolumeOptionsBuilder::default().build()))
                     .await
                     && !vanished(&e.to_string())
@@ -1147,7 +1187,8 @@ impl Orchestrator {
     /// Returns an error when the engine cannot answer.
     pub async fn env_exists(&self, env_id: Uuid) -> SharedResult<bool> {
         match self
-            .docker
+            .engine()
+            .await?
             .inspect_network(
                 &self.network_name(env_id),
                 Some(bollard::query_parameters::InspectNetworkOptionsBuilder::default().build()),
@@ -1223,7 +1264,8 @@ impl Orchestrator {
 
         let network_name = self.network_name(env_id);
         let network_internal = self
-            .docker
+            .engine()
+            .await?
             .inspect_network(
                 &network_name,
                 Some(InspectNetworkOptionsBuilder::default().build()),
@@ -1247,7 +1289,8 @@ impl Orchestrator {
                 .map(|name| name.trim_start_matches('/').to_string())
                 .unwrap_or_default();
             let inspect = self
-                .docker
+                .engine()
+                .await?
                 .inspect_container(
                     &container_name,
                     Some(InspectContainerOptionsBuilder::default().build()),
@@ -1358,7 +1401,8 @@ impl Orchestrator {
                 .or_insert(created);
         }
         for network in self
-            .docker
+            .engine()
+            .await?
             .list_networks(Some(ListNetworksOptionsBuilder::default().build()))
             .await
             .map_err(|e| format!("failed to list networks: {e}"))?
@@ -1387,7 +1431,8 @@ impl Orchestrator {
         }
         let options = ListVolumesOptionsBuilder::default().build();
         let volumes = self
-            .docker
+            .engine()
+            .await?
             .list_volumes(Some(options))
             .await
             .map_err(|e| format!("failed to list volumes: {e}"))?;
@@ -1486,7 +1531,8 @@ impl Orchestrator {
             .all(true)
             .filters(&filters)
             .build();
-        self.docker
+        self.engine()
+            .await?
             .list_containers(Some(options))
             .await
             .map_err(|e| format!("failed to list containers: {e}"))
@@ -1508,7 +1554,8 @@ impl Orchestrator {
     async fn env_volumes(&self, env_id: Uuid) -> SharedResult<Vec<String>> {
         let options = ListVolumesOptionsBuilder::default().build();
         let response = self
-            .docker
+            .engine()
+            .await?
             .list_volumes(Some(options))
             .await
             .map_err(|e| format!("failed to list volumes: {e}"))?;
@@ -1950,18 +1997,15 @@ mod tests {
 
     fn orchestrator() -> Orchestrator {
         // planning is pure: the Docker client is never touched by plan_env
-        Orchestrator {
-            docker: Docker::connect_with_defaults().unwrap_or_else(|_| {
-                Docker::connect_with_http("http://127.0.0.1:1", 5, bollard::API_DEFAULT_VERSION)
-                    .expect("test client")
-            }),
-            toolsets: ToolsetCatalog::builtins(),
-            services: ServiceCatalog::builtins(),
-            exec: ExecRunner::new(
-                Docker::connect_with_http("http://127.0.0.1:1", 5, bollard::API_DEFAULT_VERSION)
-                    .expect("test client"),
-            ),
-        }
+        let docker = Docker::connect_with_defaults().unwrap_or_else(|_| {
+            Docker::connect_with_http("http://127.0.0.1:1", 5, bollard::API_DEFAULT_VERSION)
+                .expect("test client")
+        });
+        Orchestrator::with_docker(
+            docker,
+            ToolsetCatalog::builtins(),
+            ServiceCatalog::builtins(),
+        )
     }
 
     fn orchestrator_with(toolsets: ToolsetCatalog, services: ServiceCatalog) -> Orchestrator {
@@ -2552,12 +2596,12 @@ mod tests {
     fn setup_commands_are_planned_from_the_catalog_entry() {
         let mut custom = crate::toolsets::SHELL.to_entry();
         custom.setup_commands = vec!["echo ready > /workspace/setup-ran.txt".into()];
-        let orchestrator = Orchestrator {
-            docker: orchestrator().docker,
-            toolsets: ToolsetCatalog::with_extras(vec![custom]).unwrap(),
-            services: ServiceCatalog::builtins(),
-            exec: ExecRunner::new(orchestrator().docker),
-        };
+        let base = orchestrator();
+        let orchestrator = Orchestrator::with_docker(
+            base.docker.clone(),
+            ToolsetCatalog::with_extras(vec![custom]).unwrap(),
+            ServiceCatalog::builtins(),
+        );
         let plan = orchestrator
             .plan_env(&manifest(&["shell"], &[]), creator())
             .unwrap();

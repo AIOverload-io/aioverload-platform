@@ -90,11 +90,14 @@ pub async fn purge_batch(
 /// destroys data). With the default config (the switch off) nothing
 /// spawns; an interval of `0` disables the loop entirely. The loop dies
 /// with the process, like the policy reload loop.
-pub fn spawn_loop(store: Store, config: AuditRetentionConfig) {
+pub fn spawn_loop(
+    store: Store,
+    config: AuditRetentionConfig,
+) -> Option<tokio::task::JoinHandle<()>> {
     if !config.enabled || config.interval_secs == 0 {
-        return;
+        return None;
     }
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         // a sane floor so a misconfigured tiny interval cannot spin
         let interval = std::time::Duration::from_secs(config.interval_secs.max(1));
         loop {
@@ -109,5 +112,5 @@ pub fn spawn_loop(store: Store, config: AuditRetentionConfig) {
                 );
             }
         }
-    });
+    }))
 }

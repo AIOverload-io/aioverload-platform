@@ -35,7 +35,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::post;
 use serde_json::Value;
 
 use crate::ids;
@@ -53,13 +53,20 @@ pub struct TriggerState {
     pub config: Arc<crate::github::config::GithubConnectorConfig>,
 }
 
-/// The ingress router: the public webhook route, the gateway's internal
-/// verification endpoint and the health probe.
-pub fn router(state: Arc<TriggerState>) -> axum::Router {
-    let app = axum::Router::new()
-        .route("/webhooks/github", post(webhook))
-        .route("/webhooks/github/verify", post(verify))
-        .route("/healthz", get(|| async { "ok" }))
+/// The webhook ingress router: `POST /webhooks/github` and the gateway's
+/// internal `POST /webhooks/github/verify` when `read_only` is `false`; only
+/// the side-effect-free HMAC verification endpoint when `read_only` is
+/// `true` (passive data-protection mode). The health probe belongs to the
+/// hosting `aioverload-app`.
+pub fn router(state: Arc<TriggerState>, read_only: bool) -> axum::Router {
+    let routes = if read_only {
+        axum::Router::new().route("/webhooks/github/verify", post(verify))
+    } else {
+        axum::Router::new()
+            .route("/webhooks/github", post(webhook))
+            .route("/webhooks/github/verify", post(verify))
+    };
+    let app = routes
         .layer(axum::extract::DefaultBodyLimit::max(ingress::BODY_LIMIT))
         .with_state(state);
     // the ingress is the vendor boundary: no IAM guard, but the request id and

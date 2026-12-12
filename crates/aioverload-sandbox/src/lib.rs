@@ -76,6 +76,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod bootstrap;
 pub mod client;
 pub mod commands;
 pub mod events;
@@ -87,6 +88,7 @@ pub mod manifest;
 pub mod openapi;
 pub mod ops;
 pub mod orchestrator;
+pub mod runtime;
 pub mod services;
 pub mod store;
 pub mod toolsets;

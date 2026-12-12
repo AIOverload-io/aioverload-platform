@@ -157,7 +157,7 @@ fn denial_line<'a>(lines: &'a [serde_json::Value], path: &str) -> Option<&'a ser
 fn the_denial_line_carries_the_request_it_refused() -> TestResult {
     let (result, lines) = logged(|runtime| {
         runtime.block_on(async {
-            let app = aioverload_iam_server::router(state()?)?;
+            let app = aioverload_iam_server::router(state()?, false)?;
             denied_get(app).await
         })
     });

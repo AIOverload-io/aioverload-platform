@@ -1,5 +1,6 @@
 //! The IAM OpenAPI contract: assembled from the route annotations (utoipa),
-//! served at `/openapi.json`, committed as the baseline the CI diffs — and
+//! exposed by the hosting `aioverload-app` at `/v0/openapi/iam` and in
+//! `/openapi.json`, committed as the baseline the CI diffs — and
 //! the carrier of each route's action/resource contract, through the
 //! `x-aioverload-contract` extension the policy generator consumes.
 //!

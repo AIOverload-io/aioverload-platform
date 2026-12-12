@@ -64,6 +64,7 @@ use crate::ops;
 use crate::orchestrator::EnvRecord;
 use crate::orchestrator::EnvSummary;
 use crate::orchestrator::Orchestrator;
+use crate::runtime::RuntimeBackend;
 use crate::store::Store;
 use crate::toolsets::ToolsetEntry;
 
@@ -134,7 +135,9 @@ pub fn map_error(error: Box<dyn std::error::Error + Send + Sync>) -> ApiError {
 
 /// The state every route handler works with.
 pub struct AppState {
-    /// The orchestrator driving the engine.
+    /// The backend-neutral runtime behind the read and sweep paths.
+    pub runtime: Arc<dyn RuntimeBackend>,
+    /// The Docker orchestrator driving the idempotent and streaming paths.
     pub orchestrator: Orchestrator,
     /// The lifecycle publisher.
     pub events: EnvEvents,
@@ -144,10 +147,22 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Assembles the state.
+    /// Assembles the state over the local Docker orchestrator.
     #[must_use]
     pub fn new(orchestrator: Orchestrator, events: EnvEvents, store: Store) -> Self {
+        Self::with_runtime(Arc::new(orchestrator.clone()), orchestrator, events, store)
+    }
+
+    /// Assembles the state with an explicit runtime backend.
+    #[must_use]
+    pub fn with_runtime(
+        runtime: Arc<dyn RuntimeBackend>,
+        orchestrator: Orchestrator,
+        events: EnvEvents,
+        store: Store,
+    ) -> Self {
         AppState {
+            runtime,
             orchestrator,
             events,
             store,
@@ -155,10 +170,16 @@ impl AppState {
     }
 }
 
-/// The full API router: the seven guarded routes plus the public
-/// infrastructure routes, behind the real guard.
-pub fn router(state: Arc<AppState>, guard: Arc<crate::guard::GuardState>) -> Router {
-    router_with_extra(state, guard, Router::new())
+/// The guarded `/v0` environment API: all seven routes when `read_only` is
+/// `false`, or only the read routes when `read_only` is `true` (passive
+/// data-protection mode). Public health and OpenAPI routes belong to the
+/// hosting `aioverload-app`.
+pub fn router(
+    state: Arc<AppState>,
+    guard: Arc<crate::guard::GuardState>,
+    read_only: bool,
+) -> Router {
+    router_with_extra(state, guard, read_only, Router::new())
 }
 
 /// [`router`] with extra routes grafted in *before* the guard layer — the
@@ -167,16 +188,23 @@ pub fn router(state: Arc<AppState>, guard: Arc<crate::guard::GuardState>) -> Rou
 pub fn router_with_extra(
     state: Arc<AppState>,
     guard: Arc<crate::guard::GuardState>,
+    read_only: bool,
     extra: Router<Arc<AppState>>,
 ) -> Router {
-    let app = Router::new()
-        .route("/v0/envs", post(create_env).get(list_envs))
-        .route("/v0/envs/{id}", get(read_env).delete(destroy_env))
-        .route("/v0/envs/{id}/exec", post(exec_env))
-        .route("/v0/envs/{id}/files", post(copy_files))
-        .route("/v0/toolsets", get(list_toolsets))
-        .route("/openapi.json", get(crate::openapi::serve))
-        .route("/healthz", get(healthz))
+    let routes = if read_only {
+        Router::new()
+            .route("/v0/envs", get(list_envs))
+            .route("/v0/envs/{id}", get(read_env))
+            .route("/v0/toolsets", get(list_toolsets))
+    } else {
+        Router::new()
+            .route("/v0/envs", post(create_env).get(list_envs))
+            .route("/v0/envs/{id}", get(read_env).delete(destroy_env))
+            .route("/v0/envs/{id}/exec", post(exec_env))
+            .route("/v0/envs/{id}/files", post(copy_files))
+            .route("/v0/toolsets", get(list_toolsets))
+    };
+    let app = routes
         .merge(extra)
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
@@ -185,11 +213,6 @@ pub fn router_with_extra(
         ));
     // outside the guard: the span and the request id cover denials too
     aioverload_shared::http::instrument_requests(app)
-}
-
-/// `GET /healthz`: the daemon answers.
-async fn healthz() -> Response {
-    (StatusCode::OK, "ok").into_response()
 }
 
 /// The parsed `:id` path parameter: a `404` on malformed ids.
@@ -295,7 +318,7 @@ async fn create_env(
     )
 )]
 async fn list_envs(State(state): State<Arc<AppState>>) -> Result<Json<Vec<EnvSummary>>, ApiError> {
-    let envs = state.orchestrator.list_envs().await.map_err(map_error)?;
+    let envs = state.runtime.list_envs().await.map_err(map_error)?;
     Ok(Json(envs))
 }
 
@@ -325,11 +348,7 @@ async fn read_env(
     Path(id): Path<String>,
 ) -> Result<Json<EnvRecord>, ApiError> {
     let id = env_id(id)?;
-    let record = state
-        .orchestrator
-        .inspect_env(id)
-        .await
-        .map_err(map_error)?;
+    let record = state.runtime.inspect_env(id).await.map_err(map_error)?;
     Ok(Json(record))
 }
 
@@ -709,8 +728,7 @@ async fn copy_files(
 async fn list_toolsets(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<ToolsetEntry>>, ApiError> {
-    let (toolsets, _) = state.orchestrator.catalogs();
-    Ok(Json(toolsets.entries().to_vec()))
+    Ok(Json(state.runtime.toolsets()))
 }
 
 #[cfg(test)]

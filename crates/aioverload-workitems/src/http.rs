@@ -912,38 +912,45 @@ async fn remove_project_repository(
     }))
 }
 
-/// The service router: the guarded `/v0` routes plus the public
-/// infrastructure routes.
-pub fn router(state: Arc<AppState>, guard: Arc<GuardState>) -> Router {
-    let app = Router::new()
-        .route("/v0/items", post(create_item))
+/// The guarded `/v0` workitems API: every route when `read_only` is `false`,
+/// or only the read routes when `read_only` is `true` (passive
+/// data-protection mode). Public health and OpenAPI routes belong to the
+/// hosting `aioverload-app`.
+pub fn router(state: Arc<AppState>, guard: Arc<GuardState>, read_only: bool) -> Router {
+    let reads = Router::new()
         .route("/v0/items/{id}", get(read_item))
-        .route("/v0/items/{id}/edit", post(edit_item))
-        .route("/v0/items/{id}/reparent", post(reparent_item))
-        .route("/v0/items/{id}/assign", post(assign_item))
-        .route("/v0/items/{id}/decide", post(decide_item))
-        .route("/v0/items/{id}/transition", post(transition_item))
-        .route("/v0/projects", post(create_project).get(list_projects))
+        .route("/v0/projects", get(list_projects))
         .route("/v0/projects/{id}", get(read_project))
-        .route("/v0/projects/{id}/items", get(list_project_items))
-        .route("/v0/projects/{id}/edit", post(edit_project))
-        .route("/v0/projects/{id}/archive", post(archive_project))
-        .route("/v0/projects/{id}/restore", post(restore_project))
-        .route("/v0/projects/{id}/members", post(add_project_member))
-        .route(
-            "/v0/projects/{id}/members/remove",
-            post(remove_project_member),
-        )
-        .route(
-            "/v0/projects/{id}/repositories",
-            post(add_project_repository),
-        )
-        .route(
-            "/v0/projects/{id}/repositories/remove",
-            post(remove_project_repository),
-        )
-        .route("/openapi.json", get(crate::openapi::serve))
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/v0/projects/{id}/items", get(list_project_items));
+    let routes = if read_only {
+        reads
+    } else {
+        reads
+            .route("/v0/items", post(create_item))
+            .route("/v0/items/{id}/edit", post(edit_item))
+            .route("/v0/items/{id}/reparent", post(reparent_item))
+            .route("/v0/items/{id}/assign", post(assign_item))
+            .route("/v0/items/{id}/decide", post(decide_item))
+            .route("/v0/items/{id}/transition", post(transition_item))
+            .route("/v0/projects", post(create_project))
+            .route("/v0/projects/{id}/edit", post(edit_project))
+            .route("/v0/projects/{id}/archive", post(archive_project))
+            .route("/v0/projects/{id}/restore", post(restore_project))
+            .route("/v0/projects/{id}/members", post(add_project_member))
+            .route(
+                "/v0/projects/{id}/members/remove",
+                post(remove_project_member),
+            )
+            .route(
+                "/v0/projects/{id}/repositories",
+                post(add_project_repository),
+            )
+            .route(
+                "/v0/projects/{id}/repositories/remove",
+                post(remove_project_repository),
+            )
+    };
+    let app = routes
         .layer(axum::middleware::from_fn_with_state(
             guard,
             guard_middleware,

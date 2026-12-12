@@ -27,6 +27,7 @@ mechanics moved into one workspace.
 | [`aioverload-harness`](crates/aioverload-harness) | The agent runtime: sessions with the codex event taxonomy, the agent loop over rig providers, MCP tools through rmcp, every tool call Cedar-gated, rollout logs on object storage |
 | [`aioverload-launcher`](crates/aioverload-launcher) | Agent launches: one guarded API turning a prompt into a running harness — catalog-driven dispatch, a delegated agent in a sandboxed environment, streamed and recorded output, artifacts, lifecycle on the bus |
 | [`aioverload-portal`](crates/aioverload-portal) | The presentation-only Portal (ADR-0032, M2): its own static assets (vanilla HTML/CSS/JS, no framework, no build step) served behind the gateway — no store, no token, no authorization logic; the browser calls the guarded services with the caller's bearer |
+| [`aioverload-app`](crates/aioverload-app) | The control plane (ADR-0038/0039, M1): composes IAM, launcher, workflows, workitems, official connectors, Portal and sandbox as libraries, with `api`/`worker` roles, JetStream handoff, passive store protection, the Docker `RuntimeBackend` and the DBOS `LaunchDefinedAgent` use case |
 | [`tools/xtask`](tools/xtask) | The std-only task runner (`cargo xtask ...`): affected-crates computation from the cargo-metadata DAG plus the committed non-Cargo edges; repo automation, excluded from releases |
 
 ## Platform principles

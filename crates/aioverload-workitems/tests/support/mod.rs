@@ -464,7 +464,7 @@ pub async fn boot_base() -> TestResult<Stack> {
             .await?;
     }
     aioverload_iam_server::spawn_audit_subscriber(state.clone());
-    let iam_router = aioverload_iam_server::router(state.clone())?;
+    let iam_router = aioverload_iam_server::router(state.clone(), false)?;
     let iam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let iam_addr = iam_listener.local_addr()?;
     let iam_server = tokio::spawn(async move {
@@ -613,7 +613,7 @@ impl WorkflowsService {
                 delegations,
                 authorizer.clone(),
                 audit,
-                guard::public_routes(),
+                Vec::new(),
             )
             .attributes(Some(owners.clone())),
         );
@@ -676,8 +676,9 @@ impl WorkflowsService {
         )
         .await?;
 
-        let state = Arc::new(AppState { ops, store });
-        let router = aioverload_workflows::http::router(state, guard_state);
+        let commands: Arc<dyn aioverload_workflows::commands::WorkflowCommandPort> = ops.clone();
+        let state = Arc::new(AppState::new(ops, store, commands));
+        let router = aioverload_workflows::http::router(state, guard_state, false);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
         let http_task = tokio::spawn(async move {
@@ -800,16 +801,17 @@ impl WorkitemsProc {
         Ok(service)
     }
 
-    /// Polls the health probe until the service answers.
+    /// Polls a guarded route until the service answers (a 401 from the IAM
+    /// guard proves the HTTP face is serving).
     async fn wait_healthy(&self) -> TestResult<()> {
         let mut attempt = 0;
         loop {
             attempt += 1;
             if let Ok(response) = reqwest::Client::new()
-                .get(format!("{}/healthz", self.base))
+                .get(format!("{}/v0/projects", self.base))
                 .send()
                 .await
-                && response.status().is_success()
+                && response.status() == reqwest::StatusCode::UNAUTHORIZED
             {
                 return Ok(());
             }

@@ -837,14 +837,15 @@ async fn range_scenario(stack: &Stack) -> TestResult<()> {
     let hooked_store: Arc<dyn aioverload_shared::object_store::ObjectStore> = hooked.clone();
     let launcher =
         build_launcher_with_artifacts(stack, None, Some(Artifacts::new(hooked_store, "test")))?;
-    let app_state = Arc::new(aioverload_launcher::http::AppState { launcher });
+    let commands: Arc<dyn aioverload_launcher::launch::RunCommandPort> = Arc::new(launcher.clone());
+    let app_state = Arc::new(aioverload_launcher::http::AppState::new(launcher, commands));
     let guard = launcher_guard(
         &stack.iam_base,
         &stack.signing_public,
         &stack.store,
         &stack.bus,
     )?;
-    let served = serve_router(aioverload_launcher::http::router(app_state, guard)).await?;
+    let served = serve_router(aioverload_launcher::http::router(app_state, guard, false)).await?;
 
     // the streaming proof: the 206's first bytes arrive while the second
     // chunk is gated — a handler riding get_range/bytes() would deadlock

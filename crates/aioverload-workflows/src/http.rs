@@ -29,6 +29,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use crate::commands::WorkflowCommandPort;
 use crate::contracts::{
     ApprovalDecision, DecideApprovalRequest, DefinitionRecord, ExecutionDetail, ExecutionView,
     PublishDefinitionRequest, PublishedDefinition, SignalRequest, StartExecutionRequest,
@@ -40,10 +41,27 @@ use crate::store::Store;
 
 /// The shared handler state.
 pub struct AppState {
-    /// The operation layer.
+    /// The operation layer (local execution reads).
     pub ops: Arc<Ops>,
     /// The own-state store (the definition reads).
     pub store: Store,
+    /// The single workflow command port for worker-requiring mutations
+    /// (start/signal/cancel/decide): the local `Ops` on a worker/standalone
+    /// process, or `JetStreamWorkflowCommands` on a split `app-api`.
+    /// Definition publish is a synchronous local store write through `ops`.
+    pub commands: Arc<dyn WorkflowCommandPort>,
+}
+
+impl AppState {
+    /// Assembles the state over the operation layer, store and command port.
+    #[must_use]
+    pub fn new(ops: Arc<Ops>, store: Store, commands: Arc<dyn WorkflowCommandPort>) -> Self {
+        Self {
+            ops,
+            store,
+            commands,
+        }
+    }
 }
 
 /// One API error body.
@@ -91,6 +109,25 @@ impl IntoResponse for ApiError {
 
 fn internal(error: impl std::fmt::Display) -> ApiError {
     ApiError::Internal(error.to_string())
+}
+
+/// Extracts the verified request's bearer token so a split `app-api` can
+/// mint the caller-bound IAM command proof in memory (never persisted).
+fn bearer_of(headers: &axum::http::HeaderMap) -> Result<String, ApiError> {
+    let value = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| {
+            ApiError::BadRequest("the request carries no Authorization header".into())
+        })?;
+    value
+        .strip_prefix("Bearer ")
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            ApiError::BadRequest("the Authorization header is not a bearer token".into())
+        })
 }
 
 /// Publishes a new immutable definition version.
@@ -217,6 +254,7 @@ async fn read_definition(
 async fn start_execution(
     State(state): State<Arc<AppState>>,
     Authenticated(caller): Authenticated,
+    headers: axum::http::HeaderMap,
     Json(request): Json<StartExecutionRequest>,
 ) -> Result<(StatusCode, Json<StartedExecution>), ApiError> {
     // anti-spoof: the initiator is the caller — an explicitly different
@@ -230,9 +268,10 @@ async fn start_execution(
         ));
     }
     request.initiator_id = Some(caller.id);
+    let caller_token = bearer_of(&headers)?;
     let started = state
-        .ops
-        .start_execution(&request, caller.id)
+        .commands
+        .start_execution(Some(&caller_token), caller.id, &request)
         .await
         .map_err(ApiError::from)?;
     let status = if started.replayed {
@@ -364,12 +403,15 @@ async fn read_execution_steps(
 )]
 async fn signal_execution(
     State(state): State<Arc<AppState>>,
+    Authenticated(caller): Authenticated,
+    headers: axum::http::HeaderMap,
     Path(execution_id): Path<String>,
     Json(request): Json<SignalRequest>,
 ) -> Result<StatusCode, ApiError> {
+    let caller_token = bearer_of(&headers)?;
     state
-        .ops
-        .signal_execution(&execution_id, &request, None)
+        .commands
+        .signal_execution(Some(&caller_token), caller.id, &execution_id, &request)
         .await
         .map_err(ApiError::from)?;
     Ok(StatusCode::ACCEPTED)
@@ -398,11 +440,14 @@ async fn signal_execution(
 )]
 async fn cancel_execution(
     State(state): State<Arc<AppState>>,
+    Authenticated(caller): Authenticated,
+    headers: axum::http::HeaderMap,
     Path(execution_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    let caller_token = bearer_of(&headers)?;
     state
-        .ops
-        .cancel_execution(&execution_id)
+        .commands
+        .cancel_execution(Some(&caller_token), caller.id, &execution_id)
         .await
         .map_err(ApiError::from)?;
     Ok(StatusCode::ACCEPTED)
@@ -436,36 +481,44 @@ async fn cancel_execution(
 async fn decide_approval(
     State(state): State<Arc<AppState>>,
     Authenticated(caller): Authenticated,
+    headers: axum::http::HeaderMap,
     Path(execution_id): Path<String>,
     Json(request): Json<DecideApprovalRequest>,
 ) -> Result<Json<ApprovalDecision>, ApiError> {
+    let caller_token = bearer_of(&headers)?;
     let decision = state
-        .ops
-        .decide_approval(&execution_id, &request, caller.id, None)
+        .commands
+        .decide_approval(Some(&caller_token), caller.id, &execution_id, &request)
         .await
         .map_err(ApiError::from)?;
     Ok(Json(decision))
 }
 
-/// The service router: the guarded `/v0` routes plus the public
-/// infrastructure routes.
-pub fn router(state: Arc<AppState>, guard: Arc<GuardState>) -> Router {
-    let app = Router::new()
-        .route("/v0/definitions", post(publish_definition))
+/// The guarded `/v0` workflows API: every route when `read_only` is `false`,
+/// or only the read routes when `read_only` is `true` (passive
+/// data-protection mode). Public health and OpenAPI routes belong to the
+/// hosting `aioverload-app`.
+pub fn router(state: Arc<AppState>, guard: Arc<GuardState>, read_only: bool) -> Router {
+    let reads = Router::new()
         .route("/v0/definitions", get(list_definitions))
         .route("/v0/definitions/{name}/{version}", get(read_definition))
-        .route("/v0/executions", post(start_execution))
         .route("/v0/executions", get(list_executions))
         .route("/v0/executions/{id}", get(read_execution))
-        .route("/v0/executions/{id}/steps", get(read_execution_steps))
-        .route("/v0/executions/{id}/signals", post(signal_execution))
-        .route("/v0/executions/{id}/cancel", post(cancel_execution))
-        .route(
-            "/v0/executions/{id}/approvals/decide",
-            post(decide_approval),
-        )
-        .route("/openapi.json", get(crate::openapi::serve))
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/v0/executions/{id}/steps", get(read_execution_steps));
+    let routes = if read_only {
+        reads
+    } else {
+        reads
+            .route("/v0/definitions", post(publish_definition))
+            .route("/v0/executions", post(start_execution))
+            .route("/v0/executions/{id}/signals", post(signal_execution))
+            .route("/v0/executions/{id}/cancel", post(cancel_execution))
+            .route(
+                "/v0/executions/{id}/approvals/decide",
+                post(decide_approval),
+            )
+    };
+    let app = routes
         .layer(axum::middleware::from_fn_with_state(
             guard,
             guard_middleware,

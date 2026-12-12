@@ -384,7 +384,7 @@ async fn boot_stack() -> TestResult<Stack> {
             Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
         });
     }
-    let iam_router = aioverload_iam_server::router(state.clone())?;
+    let iam_router = aioverload_iam_server::router(state.clone(), false)?;
     let iam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let iam_addr = iam_listener.local_addr()?;
     let iam_server = tokio::spawn(async move {

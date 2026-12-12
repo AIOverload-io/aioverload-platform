@@ -30,9 +30,10 @@ generator fed by route contracts.
 | `POST /v0/api-keys/{id}/revoke` | signed-in | the key's principal or org admins — idempotent, first writer wins; the exchange denies the key from its next attempt |
 | `GET /v0/audit` | signed-in | org admins — the queryable trail |
 
-Plus `GET /openapi.json` (the contract document itself). Every route runs
-behind the iam guard with its declared contract; the committed OpenAPI
-baseline lives in the sibling iam crate
+Every route runs behind the iam guard with its declared contract. The
+OpenAPI document is assembled in process (`openapi::api_doc_json()`) and
+served publicly by `aioverload-app` at `/openapi.json` and
+`/v0/openapi/iam`; the committed baseline lives in the sibling iam crate
 ([`contracts/openapi.json`](../aioverload-iam/contracts/openapi.json)),
 drift-gated by this crate's tests.
 

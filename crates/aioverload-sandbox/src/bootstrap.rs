@@ -1,0 +1,258 @@
+//! The reusable sandbox assembly shared by the standalone daemon and the
+//! `aioverload-app` control plane (ADR-0038 §9, ADR-0039 §4).
+//!
+//! [`SandboxModule::assemble`] wires the catalogs, the Docker
+//! [`RuntimeBackend`](crate::runtime::RuntimeBackend), the idempotence store, the bus and the IAM guard
+//! without starting any background effect. [`SandboxModule::start_workers`]
+//! is the single place that arms the label-based garbage collector and the
+//! durable NATS command consumer — called only when the module is `active`
+//! and the process runs the `worker` role.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use aioverload_iam::audit::{AuditPublisher, AuditSink};
+use aioverload_iam::authorizer::Authorizer;
+use aioverload_shared::SharedResult;
+use aioverload_shared::tracing;
+use axum::Router;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::config::SandboxConfig;
+use crate::events::EnvEvents;
+use crate::guard;
+use crate::http::AppState;
+use crate::openapi;
+use crate::runtime::DockerRuntime;
+use crate::services::ServiceCatalog;
+use crate::store::Store;
+use crate::toolsets::ToolsetCatalog;
+
+/// The service name traces, events and audit carry.
+pub const SERVICE: &str = "sandbox-service";
+
+/// The assembled sandbox module: state and guard, with zero background
+/// workers started until [`SandboxModule::start_workers`] is called.
+pub struct SandboxModule {
+    /// The validated module configuration.
+    pub config: SandboxConfig,
+    /// The durable get-or-create and command-journal store.
+    pub store: Store,
+    /// The local Docker/Podman runtime backend.
+    pub runtime: DockerRuntime,
+    /// The lifecycle event publisher.
+    pub events: EnvEvents,
+    /// The connected event bus.
+    pub bus: aioverload_events::EventBus,
+    /// The Cedar authorizer shared by the HTTP and NATS guards.
+    pub authorizer: Arc<Authorizer>,
+    /// The HTTP guard state.
+    pub guard_state: Arc<guard::GuardState>,
+}
+
+impl SandboxModule {
+    /// Connects the local container engine and assembles the module. When
+    /// `migrate` is `false` (passive coexistence), no migration runs against
+    /// the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns any catalog, contract, engine, store, bus or guard error.
+    pub async fn assemble(config: SandboxConfig, migrate: bool) -> SharedResult<Self> {
+        let toolsets = ToolsetCatalog::with_extras(config.catalogs.toolsets.clone())?;
+        let services = ServiceCatalog::with_extras(config.catalogs.services.clone())?;
+        let runtime = DockerRuntime::connect(toolsets, services).await?;
+        Self::with_runtime(config, runtime, migrate).await
+    }
+
+    /// Assembles the module over an already-connected Docker runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns any config, contract, store, bus or guard error.
+    pub async fn with_runtime(
+        config: SandboxConfig,
+        runtime: DockerRuntime,
+        migrate: bool,
+    ) -> SharedResult<Self> {
+        config.validate()?;
+        openapi::check()?;
+        let pool = crate::store::connect(&config.db.url).await?;
+        if migrate {
+            crate::store::migrate(&pool).await?;
+        }
+        let store = Store::new(pool);
+        let bus = aioverload_events::EventBus::connect(config.events.bus_options(SERVICE)?).await?;
+        let events = EnvEvents::connected(bus.clone());
+
+        let (schema, policies) = guard::committed_cedar()?;
+        let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
+        policy_store.reload(&schema, &policies)?;
+        let authorizer = Arc::new(Authorizer::new(policy_store));
+        let audit: Arc<dyn AuditSink> = Arc::new(AuditPublisher::new(bus.clone(), guard::SERVICE));
+        let verifier = guard::TokenVerifier::from_public_key(&config.guard.token_public_key)?;
+        let read_timeouts = (
+            Duration::from_millis(config.guard.iam_connect_timeout_ms),
+            Duration::from_millis(config.guard.iam_timeout_ms),
+        );
+        let principals = guard::IamPrincipalSource::new(
+            &config.guard.iam_url,
+            read_timeouts.0,
+            read_timeouts.1,
+        )?;
+        let delegations = guard::IamDelegationSource::new(
+            &config.guard.iam_url,
+            read_timeouts.0,
+            read_timeouts.1,
+        )?;
+        let guard_state = Arc::new(
+            guard::GuardState::new(
+                openapi::contracts()?,
+                verifier,
+                principals,
+                delegations,
+                authorizer.clone(),
+                audit,
+                Vec::new(),
+            )
+            .attributes(Some(Arc::new(runtime.orchestrator().clone()))),
+        );
+
+        Ok(Self {
+            config,
+            store,
+            runtime,
+            events,
+            bus,
+            authorizer,
+            guard_state,
+        })
+    }
+
+    /// The shared HTTP state over this module's runtime and store.
+    #[must_use]
+    pub fn app_state(&self) -> Arc<AppState> {
+        Arc::new(AppState::with_runtime(
+            Arc::new(self.runtime.clone()),
+            self.runtime.orchestrator().clone(),
+            self.events.clone(),
+            self.store.clone(),
+        ))
+    }
+
+    /// The guarded `/v0` router: the full face when `read_only` is `false`,
+    /// or only the explicitly read-only routes when `read_only` is `true`.
+    pub fn router(&self, read_only: bool) -> Router {
+        crate::http::router(self.app_state(), self.guard_state.clone(), read_only)
+    }
+
+    /// Arms the label-based garbage collector and the durable NATS command
+    /// consumer. Never called in `passive` mode or on an `api`-only process.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the command stream or consumer cannot start.
+    pub async fn start_workers(&self) -> SharedResult<SandboxWorkers> {
+        let gc = if self.config.gc.interval_secs > 0 {
+            let runtime = self.runtime.clone();
+            let max_age = Duration::from_secs(self.config.gc.max_age_secs);
+            let interval = Duration::from_secs(self.config.gc.interval_secs.max(1));
+            let (shutdown, mut stopping) = watch::channel(false);
+            let handle = tokio::spawn(async move {
+                sweep(&runtime, max_age).await;
+                loop {
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => sweep(&runtime, max_age).await,
+                        _ = stopping.changed() => break,
+                    }
+                }
+            });
+            Some((shutdown, handle))
+        } else {
+            None
+        };
+
+        let commands = if self.config.commands.enabled {
+            let read_timeouts = (
+                Duration::from_millis(self.config.guard.iam_connect_timeout_ms),
+                Duration::from_millis(self.config.guard.iam_timeout_ms),
+            );
+            let replies = crate::commands::ReplyPublisher::new(self.bus.clone(), guard::SERVICE);
+            let command_guard = Arc::new(crate::commands::assemble_guard(
+                guard::TokenVerifier::from_public_key(&self.config.guard.token_public_key)?,
+                guard::IamDelegationSource::new(
+                    &self.config.guard.iam_url,
+                    read_timeouts.0,
+                    read_timeouts.1,
+                )?,
+                self.authorizer.clone(),
+                AuditPublisher::new(self.bus.clone(), guard::SERVICE),
+                self.store.clone(),
+                self.runtime.orchestrator().clone(),
+                replies.clone(),
+                guard::SERVICE,
+            ));
+            let handler = Arc::new(crate::commands::CommandHandler::new(
+                self.store.clone(),
+                self.runtime.orchestrator().clone(),
+                self.events.clone(),
+                replies,
+            ));
+            let durable = crate::commands::serve_durable(
+                command_guard,
+                handler,
+                self.bus.clone(),
+                &self.config.commands.stream,
+                &self.config.commands.durable,
+            )
+            .await?;
+            tracing::info!(
+                stream = %self.config.commands.stream,
+                durable = %self.config.commands.durable,
+                "serving the sandbox NATS command face"
+            );
+            Some(durable)
+        } else {
+            None
+        };
+
+        Ok(SandboxWorkers { gc, commands })
+    }
+}
+
+/// The background workers of an active sandbox module.
+pub struct SandboxWorkers {
+    gc: Option<(watch::Sender<bool>, JoinHandle<()>)>,
+    commands: Option<JoinHandle<()>>,
+}
+
+impl SandboxWorkers {
+    /// Stops the command consumer and drains the garbage collector between
+    /// sweeps, never mid-destroy.
+    pub async fn shutdown(self) {
+        if let Some(task) = self.commands {
+            task.abort();
+        }
+        if let Some((shutdown, handle)) = self.gc {
+            let _ = shutdown.send(true);
+            if let Err(error) = handle.await {
+                tracing::warn!(error = %error, "the garbage collector did not stop cleanly");
+            }
+        }
+    }
+}
+
+async fn sweep(runtime: &DockerRuntime, max_age: Duration) {
+    use crate::runtime::RuntimeBackend;
+    match runtime.gc_sweep(max_age).await {
+        Ok(destroyed) if !destroyed.is_empty() => {
+            tracing::info!(
+                count = destroyed.len(),
+                "garbage-collected abandoned environments"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!(error = %error, "the garbage-collection sweep failed"),
+    }
+}

@@ -11,12 +11,14 @@
 //!
 //! The actions, the resource kind (`LauncherRun`) and the `who` are the
 //! HTTP routes' own vocabulary: one Cedar baseline governs both faces, so
-//! a policy change bites everywhere at once. One deliberate asymmetry, by
-//! design of the proof format: proofs never carry roles, so the org-admin
-//! arm — declared for vocabulary parity — stays inert on this face; what
-//! remains is the owner arm, resolved fresh from the run store. The
-//! contracts are committed as data (`contracts/commands.json`, regenerated
-//! with `UPDATE_CONTRACTS=1 cargo test`), payload schemas included.
+//! a policy change bites everywhere at once. Proofs never carry roles: for
+//! a direct human publisher the guard loads fresh roles from IAM's
+//! `GET /v0/principals/{id}` self-read (with the proof as the credential),
+//! so the `org-admin` arm works on this face too; machine proofs and
+//! delegated agent chains carry no roles, and the owner arm is resolved
+//! fresh from the run store. The contracts are committed as data
+//! (`contracts/commands.json`, regenerated with `UPDATE_CONTRACTS=1 cargo
+//! test`), payload schemas included.
 //!
 //! # The composition — nothing is duplicated
 //!
@@ -48,21 +50,20 @@
 //!
 //! # The publisher's credential, honestly
 //!
-//! A command carries a proof, not the publisher's platform token — and the
-//! guard never hands the proof to the handler. The launch pipeline mints a
-//! delegation and creates the environment, which both need a credential:
-//! the face drives them with **the launcher's own service credential**
-//! (the existing `sandbox.service_token`, no new secret), so the
-//! delegation's delegator and the environment's owner are the launcher's
-//! service principal, while the **run belongs to the verified publisher**
-//! (the `caller_id` of [`crate::launch::Launcher::launch`]). End-user
-//! attribution rides the run's owner and the command's correlation id —
-//! exactly ADR-0016's model for the messaging face. The consequence,
-//! documented: a NATS-launched run's environment and harness session
-//! belong to the launcher service, so the publisher drives the run through
-//! the launcher (events, artifacts) rather than touching the environment
-//! or the session directly — unlike the HTTP face, where the caller's own
-//! token owns them.
+//! A command carries a short-lived, subject+payload-bound proof, never the
+//! publisher's bearer token. When a split `app-api` handles a human HTTP
+//! request, it mints that proof with the caller's in-memory bearer, so the
+//! proof's verified subject is the human (whose roles the guard loads fresh
+//! from IAM at decision time through `HumanRoleSource`, never from the
+//! proof), and the **run belongs to that verified human** (`owner_id`,
+//! identical to the co-located HTTP face). The launch pipeline's delegation
+//! mint and sandbox leg use **the launcher's own service credential**
+//! (`sandbox.service_token`, no new secret): the environment is service-owned
+//! (`service_owned_env = true`) and torn down with that service credential,
+//! while the run owner and command-proof principal stay the verified human.
+//! On the direct HTTP face (including co-located `api` + `worker`), the
+//! caller's bearer drives `Launcher::launch`/`stop` in memory, so the
+//! environment and any `AgentDeployment` bridge composition are caller-owned.
 //!
 //! # Serving
 //!
@@ -105,7 +106,7 @@ use aioverload_iam::principal::{Principal, PrincipalKind};
 use aioverload_shared::tracing;
 
 use crate::guard::{IamDelegationSource, TokenVerifier};
-use crate::launch::{CommandError, Launcher};
+use crate::launch::{CommandError, Launcher, RunCommandPort};
 use crate::state::{EnvelopeBegin, Store};
 
 /// The subject domain of the launcher command face.
@@ -636,6 +637,10 @@ pub struct CommandHandler {
     service_token: Option<String>,
     /// The correlated reply channel.
     replies: ReplyPublisher,
+    /// The optional application run port: when set by a hosting control
+    /// plane, verified commands drive the application's durable launch
+    /// process with the subject's deterministic run id.
+    port: Option<Arc<dyn RunCommandPort>>,
 }
 
 impl CommandHandler {
@@ -646,7 +651,16 @@ impl CommandHandler {
             launcher,
             service_token,
             replies,
+            port: None,
         }
+    }
+
+    /// Routes verified create/stop commands through the application's run
+    /// command port while keeping this guard, journal and reply contract.
+    #[must_use]
+    pub fn with_port(mut self, port: Arc<dyn RunCommandPort>) -> Self {
+        self.port = Some(port);
+        self
     }
 
     /// Handles one verified command: dispatches it, then publishes the
@@ -748,24 +762,44 @@ impl CommandHandler {
                     workflow_execution_id: command.workflow_execution_id,
                     step_execution_id: command.step_execution_id,
                 };
-                let outcome = self
-                    .launcher
-                    .launch(&service_token, principal.id, &request, command.initiator_id)
-                    .await
-                    .map_err(command_error)?;
-                serde_json::to_value(outcome.into_inner())
-                    .map_err(|e| format!("the run record does not serialize: {e}"))
+                let outcome = match &self.port {
+                    Some(port) => port
+                        .create(None, principal.id, command.initiator_id, &request)
+                        .await
+                        .map_err(|e| e.to_string())?,
+                    None => self
+                        .launcher
+                        .launch(&service_token, principal.id, &request, command.initiator_id)
+                        .await
+                        .map_err(command_error)?,
+                };
+                let replayed = !outcome.was_executed();
+                let mut value = serde_json::to_value(outcome.into_inner())
+                    .map_err(|e| format!("the run record does not serialize: {e}"))?;
+                // Preserve the journal's Fresh/Replayed arbitration for the
+                // split API's 201-vs-200 mapping without persisting a token.
+                value["replayed"] = serde_json::json!(replayed);
+                Ok(value)
             }
             "stop" => {
                 let _command: StopRunCommand =
                     serde_json::from_value(payload).map_err(|e| malformed("stop", e))?;
-                let outcome = self
-                    .launcher
-                    .stop(run_id, Some(command_id), None)
-                    .await
-                    .map_err(command_error)?;
-                serde_json::to_value(outcome.into_inner())
-                    .map_err(|e| format!("the run record does not serialize: {e}"))
+                let outcome = match &self.port {
+                    Some(port) => port
+                        .stop(None, principal.id, run_id, Some(command_id))
+                        .await
+                        .map_err(|e| e.to_string())?,
+                    None => self
+                        .launcher
+                        .stop(run_id, Some(command_id), None)
+                        .await
+                        .map_err(command_error)?,
+                };
+                let replayed = !outcome.was_executed();
+                let mut value = serde_json::to_value(outcome.into_inner())
+                    .map_err(|e| format!("the run record does not serialize: {e}"))?;
+                value["replayed"] = serde_json::json!(replayed);
+                Ok(value)
             }
             other => Err(format!("no handler for the `{other}` command")),
         }
@@ -775,6 +809,173 @@ impl CommandHandler {
 /// Maps the operation error onto the reply's error string.
 fn command_error(error: CommandError) -> String {
     error.to_string()
+}
+
+/// The split-`api` [`RunCommandPort`]: hands run create/stop off to the
+/// worker over the existing guarded, journaled JetStream command face,
+/// awaiting durable acceptance and the correlated reply on
+/// `launcher.v0.run.<run_id>.evt.reply` — never an in-memory channel.
+/// A human caller's bearer stays in this process: it is used only to mint
+/// IAM's short-lived, subject+payload-bound proof, so the worker verifies
+/// the human principal (and loads their roles fresh from IAM at decision
+/// time through `HumanRoleSource`, never from the proof), never a payload id.
+pub struct JetStreamRunCommands {
+    bus: EventBus,
+    minter: Arc<dyn aioverload_events::command::ProofMinter>,
+    iam_url: String,
+    source: String,
+    bound: std::time::Duration,
+}
+
+impl JetStreamRunCommands {
+    /// Wraps the bus, the service proof minter (for internal machine calls),
+    /// the IAM URL used to mint per-call human proofs, and the reply bound.
+    #[must_use]
+    pub fn new(
+        bus: EventBus,
+        minter: Arc<dyn aioverload_events::command::ProofMinter>,
+        iam_url: impl Into<String>,
+        source: impl Into<String>,
+        bound: std::time::Duration,
+    ) -> Self {
+        Self {
+            bus,
+            minter,
+            iam_url: iam_url.into(),
+            source: source.into(),
+            bound,
+        }
+    }
+
+    async fn call(
+        &self,
+        run_id: Uuid,
+        command_id: Uuid,
+        verb: &str,
+        payload: serde_json::Value,
+        caller_id: Uuid,
+        caller_token: Option<&str>,
+    ) -> Result<crate::launch::OpOutcome<crate::state::RunRecord>, CommandError> {
+        let subject = command::command_subject(DOMAIN, VERSION, KIND, run_id.to_string(), verb)
+            .map_err(|e| CommandError::Invalid(e.to_string()))?;
+        let reply = reply_subject(run_id).map_err(|e| CommandError::Failed(e.to_string()))?;
+        let mut envelope = EventEnvelope::new(self.source.clone(), payload);
+        envelope.id = command_id;
+        envelope.correlation_id = Some(caller_id);
+        envelope.causation_id = Some(caller_id);
+        let caller_minter;
+        let minter = match caller_token {
+            Some(token) => {
+                caller_minter = crate::harnesses::nats::IamProofMinter::new(&self.iam_url, token)
+                    .map_err(|e| CommandError::Invalid(e.to_string()))?;
+                &caller_minter as &dyn aioverload_events::command::ProofMinter
+            }
+            None => self.minter.as_ref(),
+        };
+        let mut value: serde_json::Value = self
+            .bus
+            .publish_command_await_reply(&subject, &reply, &envelope, minter, self.bound)
+            .await
+            .map_err(|e| classify_launch_error(&e.to_string()))?;
+        // A completed journal row whose reply was not yet recorded (the crash
+        // window) omits `replayed`: it already ran, so it replays as 200.
+        let replayed = value
+            .as_object_mut()
+            .and_then(|map| map.remove("replayed"))
+            .and_then(|flag| flag.as_bool())
+            .unwrap_or(true);
+        let run = serde_json::from_value(value)
+            .map_err(|e| CommandError::Failed(format!("the run reply does not parse: {e}")))?;
+        Ok(if replayed {
+            crate::launch::OpOutcome::Replayed(run)
+        } else {
+            crate::launch::OpOutcome::Executed(run)
+        })
+    }
+}
+
+fn classify_launch_error(message: &str) -> CommandError {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("already exists") || lower.contains("in flight") || lower.contains("conflict")
+    {
+        CommandError::Conflict(message.to_string())
+    } else if lower.contains("no such run") || lower.contains("not found") {
+        CommandError::NotFound(message.to_string())
+    } else if lower.contains("does not match")
+        || lower.contains("must be")
+        || lower.contains("no handler")
+    {
+        CommandError::Invalid(message.to_string())
+    } else {
+        CommandError::Failed(message.to_string())
+    }
+}
+
+impl RunCommandPort for JetStreamRunCommands {
+    fn create<'a>(
+        &'a self,
+        caller_token: Option<&'a str>,
+        caller_id: Uuid,
+        initiator_id: Option<Uuid>,
+        request: &'a crate::launch::LaunchRequest,
+    ) -> crate::launch::BoxFuture<
+        'a,
+        Result<crate::launch::OpOutcome<crate::state::RunRecord>, CommandError>,
+    > {
+        Box::pin(async move {
+            if request.deployment.is_some() {
+                return Err(CommandError::Invalid(
+                    "AgentDeployment launches carry bridge secrets and are not supported on the NATS command face"
+                        .to_string(),
+                ));
+            }
+            let run_id = request.run_id.unwrap_or_else(Uuid::now_v7);
+            let payload = serde_json::to_value(CreateRunCommand {
+                harness: request.harness.clone(),
+                prompt: request.prompt.clone(),
+                profile: request.profile.clone(),
+                workspace: request.workspace.clone(),
+                job_id: request.job_id,
+                workflow_execution_id: request.workflow_execution_id,
+                step_execution_id: request.step_execution_id,
+                initiator_id,
+            })
+            .map_err(|e| CommandError::Invalid(e.to_string()))?;
+            // A fresh envelope id per call: LAUNCHER_CMD deduplicates
+            // Nats-Msg-Id for 900s at the broker, which would drop an HTTP
+            // replay before the worker sees it. `run_id` in the subject is
+            // the idempotency key the worker's DBOS process and launch
+            // journal resolve.
+            self.call(
+                run_id,
+                Uuid::now_v7(),
+                "create",
+                payload,
+                caller_id,
+                caller_token,
+            )
+            .await
+        })
+    }
+
+    fn stop<'a>(
+        &'a self,
+        caller_token: Option<&'a str>,
+        caller_id: Uuid,
+        run_id: Uuid,
+        command_id: Option<Uuid>,
+    ) -> crate::launch::BoxFuture<
+        'a,
+        Result<crate::launch::OpOutcome<crate::state::RunRecord>, CommandError>,
+    > {
+        Box::pin(async move {
+            let command_id = command_id.unwrap_or_else(Uuid::now_v7);
+            let payload = serde_json::to_value(StopRunCommand {})
+                .map_err(|e| CommandError::Invalid(e.to_string()))?;
+            self.call(run_id, command_id, "stop", payload, caller_id, caller_token)
+                .await
+        })
+    }
 }
 
 /// Ensures the durable command stream exists: WorkQueue retention over the
@@ -813,6 +1014,28 @@ pub async fn durable_consumer(
         .await
 }
 
+/// Fresh human roles from IAM's `GET /v0/principals/{id}` self-read,
+/// presenting the verified command proof as the bearer (ADR-0016: roles
+/// never ride the proof). Disabled principals read as `None` (deny).
+struct IamHumanRoles(crate::guard::IamPrincipalSource);
+
+impl aioverload_events::command::HumanRoleSource for IamHumanRoles {
+    fn roles<'a>(
+        &'a self,
+        principal_id: Uuid,
+        proof: &'a str,
+    ) -> command::BoxFuture<'a, SharedResult<Option<Vec<String>>>> {
+        Box::pin(async move {
+            Ok(self
+                .0
+                .load(principal_id, proof)
+                .await?
+                .filter(|record| !record.disabled)
+                .map(|record| record.roles))
+        })
+    }
+}
+
 /// Assembles the production guard over the real iam ports and the R3A
 /// store — the one composition both the daemon and the tests use.
 #[must_use]
@@ -825,6 +1048,15 @@ pub fn assemble_guard(
     replies: ReplyPublisher,
     service: &str,
 ) -> CommandGuard {
+    let human_roles = crate::guard::IamPrincipalSource::new(
+        delegations.base().as_str(),
+        delegations.connect_timeout(),
+        delegations.timeout(),
+    )
+    .ok()
+    .map(|source| {
+        Arc::new(IamHumanRoles(source)) as Arc<dyn aioverload_events::command::HumanRoleSource>
+    });
     CommandGuard::new(
         // the contracts are validated constants; a failure here is a
         // build-time bug the unit tests catch
@@ -837,6 +1069,7 @@ pub fn assemble_guard(
         service,
     )
     .with_owners(Some(Arc::new(RunOwners::new(store))))
+    .with_human_roles(human_roles)
 }
 
 /// Serves the core NATS queue group (the request-reply exception): every

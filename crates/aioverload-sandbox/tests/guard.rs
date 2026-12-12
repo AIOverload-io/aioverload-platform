@@ -428,7 +428,7 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
     // iam persists every OTHER service's audit events off the bus —
     // this service's decisions land on iam's queryable trail through it
     aioverload_iam_server::spawn_audit_subscriber(state.clone());
-    let iam_router = aioverload_iam_server::router(state.clone())?;
+    let iam_router = aioverload_iam_server::router(state.clone(), false)?;
     let iam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let iam_addr = iam_listener.local_addr()?;
     let iam_server = tokio::spawn(async move {
@@ -474,7 +474,7 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
             )?,
             authorizer,
             audit,
-            guard::public_routes(),
+            Vec::new(),
         )
         .attributes(Some(Arc::new(orchestrator.clone()))),
     );
@@ -484,7 +484,8 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
     let graft = axum::Router::<Arc<AppState>>::new()
         .route("/v0/undeclared", axum::routing::get(|| async { "never" }));
     let app_state = Arc::new(AppState::new(orchestrator.clone(), events, sandbox_store));
-    let sandbox_router = aioverload_sandbox::http::router_with_extra(app_state, guard_state, graft);
+    let sandbox_router =
+        aioverload_sandbox::http::router_with_extra(app_state, guard_state, false, graft);
     let daemon_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let daemon_addr = daemon_listener.local_addr()?;
     let daemon = tokio::spawn(async move {
@@ -551,20 +552,21 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
     let admin_client = stack.client(&stack.admin)?;
     let plain_client = stack.client(&plain)?;
 
-    // public infrastructure answers without any token
+    // infrastructure probes and OpenAPI documents are owned by aioverload-app,
+    // never declared on the sandbox module router — the guard denies them
     let anonymous = SandboxClient::new(&sandbox_base)?;
     let doc = anonymous
         .http()
         .get(format!("{sandbox_base}/openapi.json"))
         .send()
         .await?;
-    assert_eq!(doc.status(), 200, "the OpenAPI document is public");
+    assert_eq!(doc.status(), 403, "an undeclared route is denied");
     let health = anonymous
         .http()
         .get(format!("{sandbox_base}/healthz"))
         .send()
         .await?;
-    assert_eq!(health.status(), 200, "the health probe is public");
+    assert_eq!(health.status(), 403, "an undeclared route is denied");
     // ...and every declared route refuses an unauthenticated call
     let response = anonymous
         .http()
