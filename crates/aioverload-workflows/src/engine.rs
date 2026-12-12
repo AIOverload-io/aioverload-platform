@@ -52,10 +52,21 @@ pub struct EngineExecution {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// The running engine: the DBOS instance plus the registered interpreter.
+#[derive(Clone)]
+enum EngineHandle {
+    /// The launched DBOS executor (worker role / standalone daemon).
+    Executor(DBOS),
+    /// A non-executing DBOS client for reads on an `api`-only process:
+    /// no migration, no recovery, no dequeue or schedule loop.
+    Reader(dbos::Client),
+}
+
+/// The running engine: the DBOS handle (executor or read-only client) plus
+/// the registered interpreter when this process executes workflows.
+#[derive(Clone)]
 pub struct Engine {
-    dbos: DBOS,
-    interpreter: InterpreterRef,
+    handle: Option<EngineHandle>,
+    interpreter: Option<InterpreterRef>,
 }
 
 impl Engine {
@@ -68,13 +79,64 @@ impl Engine {
     pub async fn boot(config: &EngineConfig, deps: Arc<InterpreterDeps>) -> SharedResult<Self> {
         let mut dbos_config = dbos::Config::new(&config.app_name, &config.database_url);
         dbos_config.app_version = Some(config.app_version.clone());
+        // executor_id stays DBOS's stable instance id (`DBOS__VMID` or
+        // "local"): launch() only recovers PENDING rows stamped with it.
         let dbos = DBOS::new(dbos_config);
         let interpreter = register(&dbos, deps)
             .map_err(|e| format!("failed to register the interpreter: {e}"))?;
         dbos.launch()
             .await
             .map_err(|e| format!("failed to launch the engine: {e}"))?;
-        Ok(Engine { dbos, interpreter })
+        Ok(Engine {
+            handle: Some(EngineHandle::Executor(dbos)),
+            interpreter: Some(interpreter),
+        })
+    }
+
+    /// Connects a read-only DBOS client for an `api`-only process: reads
+    /// execution status and step journals without launching an executor,
+    /// running recovery, or migrating the system schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the system schema is absent or unreachable.
+    pub async fn connect_reader(config: &EngineConfig) -> SharedResult<Self> {
+        let client = dbos::Client::connect(dbos::ClientConfig {
+            app_name: Some(config.app_name.clone()),
+            ..dbos::ClientConfig::new(&config.database_url)
+        })
+        .await
+        .map_err(|e| format!("failed to connect the read-only DBOS client: {e}"))?;
+        Ok(Engine {
+            handle: Some(EngineHandle::Reader(client)),
+            interpreter: None,
+        })
+    }
+
+    /// An engine with no DBOS connection, for passive coexistence before
+    /// any DBOS schema exists: reads answer empty and mutations refuse.
+    #[must_use]
+    pub fn disabled() -> Self {
+        Engine {
+            handle: None,
+            interpreter: None,
+        }
+    }
+
+    /// Whether this process runs a launched DBOS executor.
+    #[must_use]
+    pub fn is_executor(&self) -> bool {
+        matches!(self.handle, Some(EngineHandle::Executor(_)))
+    }
+
+    fn executor(&self) -> SharedResult<&DBOS> {
+        match &self.handle {
+            Some(EngineHandle::Executor(dbos)) => Ok(dbos),
+            _ => Err(
+                "this process runs no workflow executor (api-only or passive); worker effects must use the NATS command face"
+                    .into(),
+            ),
+        }
     }
 
     /// Starts an execution: the workflow id is the execution id, the
@@ -85,13 +147,16 @@ impl Engine {
     ///
     /// Returns the engine's start error.
     pub async fn start(&self, input: InterpretInput) -> SharedResult<()> {
+        let interpreter = self.interpreter.as_ref().ok_or(
+            "this process runs no workflow executor (api-only or passive); start executions through the NATS command face",
+        )?;
         let execution_id = input.execution_id.clone();
         let timeout = input
             .definition
             .deadline_secs
             .map(|secs| Timeout::Explicit(Duration::from_secs(secs)))
             .unwrap_or_default();
-        self.interpreter
+        interpreter
             .start_with(
                 input,
                 StartOptions {
@@ -118,7 +183,7 @@ impl Engine {
         payload: &Value,
         idempotency_key: Option<String>,
     ) -> SharedResult<()> {
-        self.dbos
+        self.executor()?
             .send_with(
                 SendMessage {
                     destination_id: execution_id,
@@ -145,7 +210,7 @@ impl Engine {
         message: &T,
         idempotency_key: Option<String>,
     ) -> SharedResult<()> {
-        self.dbos
+        self.executor()?
             .send_with(
                 SendMessage {
                     destination_id: execution_id,
@@ -166,7 +231,7 @@ impl Engine {
     ///
     /// Returns the engine's cancel error.
     pub async fn cancel(&self, execution_id: &str) -> SharedResult<()> {
-        self.dbos
+        self.executor()?
             .cancel_all(&[execution_id], Children::Include)
             .await
             .map_err(|e| format!("the engine refused to cancel `{execution_id}`: {e}"))?;
@@ -179,14 +244,16 @@ impl Engine {
     ///
     /// Returns the engine's read error.
     pub async fn execution(&self, execution_id: &str) -> SharedResult<Option<EngineExecution>> {
-        let records = self
-            .dbos
-            .list_workflows(&dbos::sysdb::types::WorkflowFilter {
-                workflow_ids: vec![execution_id],
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| format!("the engine could not read `{execution_id}`: {e}"))?;
+        let filter = dbos::sysdb::types::WorkflowFilter {
+            workflow_ids: vec![execution_id],
+            ..Default::default()
+        };
+        let records = match &self.handle {
+            Some(EngineHandle::Executor(dbos)) => dbos.list_workflows(&filter).await,
+            Some(EngineHandle::Reader(client)) => client.list_workflows(&filter).await,
+            None => return Ok(None),
+        }
+        .map_err(|e| format!("the engine could not read `{execution_id}`: {e}"))?;
         Ok(records.into_iter().next().map(engine_execution))
     }
 
@@ -200,16 +267,16 @@ impl Engine {
         &self,
         execution_id: &str,
     ) -> SharedResult<Vec<(String, EngineExecution)>> {
-        let records = self
-            .dbos
-            .list_workflows(&dbos::sysdb::types::WorkflowFilter {
-                parent_workflow_ids: vec![execution_id],
-                ..Default::default()
-            })
-            .await
-            .map_err(|e| {
-                format!("the engine could not read the children of `{execution_id}`: {e}")
-            })?;
+        let filter = dbos::sysdb::types::WorkflowFilter {
+            parent_workflow_ids: vec![execution_id],
+            ..Default::default()
+        };
+        let records = match &self.handle {
+            Some(EngineHandle::Executor(dbos)) => dbos.list_workflows(&filter).await,
+            Some(EngineHandle::Reader(client)) => client.list_workflows(&filter).await,
+            None => return Ok(Vec::new()),
+        }
+        .map_err(|e| format!("the engine could not read the children of `{execution_id}`: {e}"))?;
         Ok(records
             .into_iter()
             .map(|record| {
@@ -225,11 +292,12 @@ impl Engine {
     ///
     /// Returns the engine's read error.
     pub async fn steps(&self, execution_id: &str) -> SharedResult<Vec<StepExecutionView>> {
-        let records = self
-            .dbos
-            .list_workflow_steps(execution_id)
-            .await
-            .map_err(|e| format!("the engine could not read the steps of `{execution_id}`: {e}"))?;
+        let records = match &self.handle {
+            Some(EngineHandle::Executor(dbos)) => dbos.list_workflow_steps(execution_id).await,
+            Some(EngineHandle::Reader(client)) => client.list_workflow_steps(execution_id).await,
+            None => return Ok(Vec::new()),
+        }
+        .map_err(|e| format!("the engine could not read the steps of `{execution_id}`: {e}"))?;
         let mut steps = Vec::new();
         for record in records {
             steps.push(StepExecutionView {
@@ -257,7 +325,11 @@ impl Engine {
 
     /// Drains the engine at shutdown.
     pub async fn shutdown(&self) {
-        self.dbos.shutdown().await;
+        match &self.handle {
+            Some(EngineHandle::Executor(dbos)) => dbos.shutdown().await,
+            Some(EngineHandle::Reader(client)) => client.close().await,
+            None => {}
+        }
     }
 }
 

@@ -709,11 +709,12 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
     .await;
     assert_eq!(status, reqwest::StatusCode::UNAUTHORIZED);
 
-    // the public infrastructure answers without any token
+    // infrastructure probes and OpenAPI documents are owned by aioverload-app,
+    // never declared on the launcher module router — the guard denies them
     let (status, _body) = request(stack, "GET", "/healthz", None, None).await;
-    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
     let (status, _body) = request(stack, "GET", "/openapi.json", None, None).await;
-    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
 
     // --- the audit trail: iam's own query surface ---------------------
     // The launcher's decisions reach the trail asynchronously: poll,

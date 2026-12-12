@@ -180,7 +180,7 @@ async fn start_api_with(
     if nats_url.is_some() {
         aioverload_iam_server::spawn_audit_subscriber(state.clone());
     }
-    let app = aioverload_iam_server::router_with_extra(state.clone(), extra)?;
+    let app = aioverload_iam_server::router_with_extra(state.clone(), false, extra)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr: SocketAddr = listener.local_addr()?;
     let server = tokio::spawn(async move {
@@ -384,7 +384,7 @@ async fn the_exchange_is_rate_limited_per_origin() -> TestResult {
 
 #[tokio::test]
 async fn the_guard_denies_unauthenticated_and_unauthorized_requests() -> TestResult {
-    let (api, _admin) = start_api().await?;
+    let (api, admin) = start_api().await?;
 
     // No token: 401.
     let response = api
@@ -403,18 +403,31 @@ async fn the_guard_denies_unauthenticated_and_unauthorized_requests() -> TestRes
         .await?;
     assert_eq!(response.status(), 401);
 
-    // The openapi document stays public.
-    let response = api
-        .anon()
-        .get(format!("{}/openapi.json", api.base))
-        .send()
-        .await?;
-    assert_eq!(response.status(), 200);
-    let doc: Value = response.json().await?;
+    // The IAM module router declares no infrastructure routes: public health
+    // and OpenAPI documents are owned by the hosting aioverload-app, so the
+    // guard denies /openapi.json as undeclared even to an org-admin.
+    for request in [
+        api.anon().get(format!("{}/openapi.json", api.base)),
+        api.anon()
+            .get(format!("{}/openapi.json", api.base))
+            .bearer_auth(&admin.token),
+    ] {
+        let response = request.send().await?;
+        assert_eq!(response.status(), 403);
+        let body: Value = response.json().await?;
+        assert!(
+            body["error"]
+                .as_str()
+                .expect("error")
+                .contains("no action/resource contract"),
+            "the denial explains itself: {body}"
+        );
+    }
+    let doc = aioverload_iam_server::openapi::api_doc_json()?;
     assert!(
         doc["paths"]["/v0/principals"]["get"]["x-aioverload-contract"]["action"]
             == "iam.principal.list",
-        "the document carries the route contracts"
+        "the in-process document carries the route contracts"
     );
     Ok(())
 }

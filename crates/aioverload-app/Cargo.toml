@@ -1,0 +1,48 @@
+[package]
+name = "aioverload-app"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+description = "The AiOverload control-plane artifact (ADR-0038, ADR-0039): composes IAM, launcher, workflows, workitems, official connectors, Portal and sandbox as libraries, with configurable api and worker roles, in-process OpenAPI/Cedar assembly, per-module passive cutover and the DBOS LaunchDefinedAgent application process."
+
+[dependencies]
+aioverload-shared = { version = "0.1.0", path = "../aioverload-shared", features = ["http", "objects"] }
+aioverload-events = { version = "0.1.0", path = "../aioverload-events" }
+aioverload-iam = { version = "0.1.0", path = "../aioverload-iam" }
+aioverload-iam-server = { version = "0.1.0", path = "../aioverload-iam-server" }
+aioverload-sandbox = { version = "0.1.0", path = "../aioverload-sandbox" }
+aioverload-launcher = { version = "0.1.0", path = "../aioverload-launcher" }
+aioverload-workflows = { version = "0.1.0", path = "../aioverload-workflows" }
+aioverload-workitems = { version = "0.1.0", path = "../aioverload-workitems" }
+aioverload-connectors = { version = "0.1.0", path = "../aioverload-connectors" }
+aioverload-portal = { version = "0.1.0", path = "../aioverload-portal" }
+axum = { version = "0.8", features = ["json"] }
+clap = { version = "4", features = ["derive"] }
+# Exact pin (ADR-0018 / ADR-0039 §1): typed durable application processes;
+# aioverload-workflows stays the only generic JSON interpreter.
+dbos = "=0.6.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "chrono",
+    "json",
+    "postgres",
+    "runtime-tokio",
+    "tls-rustls",
+    "uuid",
+] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+
+[dev-dependencies]
+aioverload-harness = { version = "0.1.0", path = "../aioverload-harness" }
+async-nats = "0.50"
+bollard = "0.20"
+chrono = { version = "0.4", features = ["serde"] }
+futures = "0.3"
+object_store = { version = "0.14", features = ["fs"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+testcontainers = "0.27"
+testcontainers-modules = { version = "0.15", features = ["nats", "postgres"] }
+tower = { version = "0.5", features = ["util"] }

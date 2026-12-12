@@ -57,6 +57,7 @@
 #![deny(missing_docs)]
 
 pub mod artifacts;
+pub mod bootstrap;
 pub mod commands;
 pub mod config;
 pub mod deployment;

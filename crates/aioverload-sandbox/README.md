@@ -138,7 +138,7 @@ Because the audit trail travels on the event bus and an unauditable allow is wit
 
 \* the owner condition is live: the committed Cedar baseline carries `resource.owner.contains(principal.id)` beside the org-admin arm, and the attribute resolver names the creator as the owner (ADR-0012).
 
-Exec streams NDJSON: one event per line, `{"type":"stdout","text":...}` / `{"type":"stderr",...}` and a final `{"type":"exit","code":0}`. File copy carries base64 payloads in both directions. The OpenAPI document is served at `/openapi.json` and committed as `contracts/openapi.json` (regenerate with `UPDATE_CONTRACTS=1 cargo test`; a drift test fails otherwise). Per ADR-0007, v0 is unstable: breaking changes are allowed and expected; the surface graduates to v1 when another brick depends on it.
+Exec streams NDJSON: one event per line, `{"type":"stdout","text":...}` / `{"type":"stderr",...}` and a final `{"type":"exit","code":0}`. File copy carries base64 payloads in both directions. The OpenAPI document is assembled in process (`openapi::api_doc_json()`), served publicly by `aioverload-app` at `/openapi.json` and `/v0/openapi/sandbox`, and committed as `contracts/openapi.json` (regenerate with `UPDATE_CONTRACTS=1 cargo test`; a drift test fails otherwise). Per ADR-0007, v0 is unstable: breaking changes are allowed and expected; the surface graduates to v1 when another brick depends on it.
 
 ## Lifecycle events
 

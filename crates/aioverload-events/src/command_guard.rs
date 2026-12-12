@@ -25,7 +25,10 @@
 //!    are a subset of the delegation's. A chain-valid agent then evaluates
 //!    **on behalf of its delegator** — roles stripped (roles are never
 //!    delegated), the delegation's fresh scopes on the principal — exactly
-//!    the platform's reference pattern;
+//!    the platform's reference pattern. A direct **human** publisher's roles
+//!    are loaded fresh through the [`HumanRoleSource`] port (when
+//!    registered) with the proof as the self-read credential — never from
+//!    the proof or payload;
 //! 6. owner-gated contracts (`who.owner`) resolve the resource's owners
 //!    fresh at decision time through the [`OwnerResolver`] port — the
 //!    owning service's own data, never client input. An unknown resource
@@ -82,8 +85,8 @@ use crate::SharedResult;
 use crate::bus::EventBus;
 use crate::command::{
     CommandAuditEvent, CommandAuditKind, CommandAuditSink, CommandAuthorizer, CommandBegin,
-    CommandDecision, CommandRegistry, DelegationSource, EffectivePrincipal, IdempotencyStore,
-    OwnerResolver, PROOF_HEADER, ProofVerifier, PublisherClaims, payload_hash,
+    CommandDecision, CommandRegistry, DelegationSource, EffectivePrincipal, HumanRoleSource,
+    IdempotencyStore, OwnerResolver, PROOF_HEADER, ProofVerifier, PublisherClaims, payload_hash,
 };
 use crate::events::EventEnvelope;
 use crate::stream::Consumer;
@@ -142,6 +145,10 @@ pub struct CommandGuard {
     /// guards owner contracts. `None` leaves the owner arm of every
     /// `who.owner` contract unable to fire — fail closed (ADR-0012).
     owners: Option<Arc<dyn OwnerResolver>>,
+    /// Fresh role loader for direct human publishers, when this composition
+    /// serves human role-gated commands. `None` leaves every command
+    /// publisher role-free, exactly as before.
+    human_roles: Option<Arc<dyn HumanRoleSource>>,
     /// The service name audit events are attributed to.
     service: String,
     /// The best-effort replay cache: proof jti → the recorded outcome bytes
@@ -184,6 +191,7 @@ impl CommandGuard {
             audit,
             store,
             owners: None,
+            human_roles: None,
             service: service.into(),
             jti: Mutex::new(HashMap::new()),
             jti_ttl: DEFAULT_JTI_TTL,
@@ -197,6 +205,15 @@ impl CommandGuard {
     #[must_use]
     pub fn with_owners(mut self, owners: Option<Arc<dyn OwnerResolver>>) -> Self {
         self.owners = owners;
+        self
+    }
+
+    /// Registers the fresh role source for direct human publishers
+    /// (ADR-0016: roles never ride the proof; machines and delegated agents
+    /// never call it).
+    #[must_use]
+    pub fn with_human_roles(mut self, human_roles: Option<Arc<dyn HumanRoleSource>>) -> Self {
+        self.human_roles = human_roles;
         self
     }
 
@@ -479,7 +496,7 @@ impl CommandGuard {
         let resource = format!("{}::{}", contract.resource_kind, resolved.resource_id);
         // 8. the delegation chain verifies (ADR-0012), and a chain-valid
         // agent evaluates on behalf of its delegator.
-        let principal = match self.verify_chain(&claims, &proof).await {
+        let mut principal = match self.verify_chain(&claims, &proof).await {
             Ok(principal) => principal,
             Err(ChainFailure::Denied(reason)) => {
                 return self
@@ -508,6 +525,45 @@ impl CommandGuard {
                     .await;
             }
         };
+        // A direct human publisher's roles are read fresh from IAM with the
+        // verified proof as the self-read credential — never from the proof
+        // or the payload. Machines and delegated agents never carry roles.
+        if principal.kind == crate::command::PublisherKind::Human
+            && principal.on_behalf_of.is_none()
+            && let Some(source) = &self.human_roles
+        {
+            match source.roles(principal.id, &proof).await {
+                Ok(Some(roles)) => principal.roles = roles,
+                Ok(None) => {
+                    return self
+                        .deny_final(
+                            &contract.action,
+                            raw_subject,
+                            Some(&claims),
+                            Some(&resource),
+                            "the human publisher is unknown or disabled in iam".to_string(),
+                            command_id,
+                            started,
+                        )
+                        .await;
+                }
+                Err(error) => {
+                    return self
+                        .transient(
+                            &contract.action,
+                            raw_subject,
+                            Some(&claims),
+                            Some(&resource),
+                            format!(
+                                "the human publisher's roles could not be loaded; the guard fails closed: {error}"
+                            ),
+                            command_id,
+                            started,
+                        )
+                        .await;
+                }
+            }
+        }
         // the effective principal (the delegator for a verified chain) is what
         // the executed line reports, and it moves into the request below
         let principal_id = principal.id;
@@ -1385,6 +1441,132 @@ mod tests {
         Ok(())
     }
 
+    struct FixedRoleSource {
+        answer: Result<Option<Vec<String>>, &'static str>,
+        calls: Mutex<usize>,
+    }
+
+    impl HumanRoleSource for FixedRoleSource {
+        fn roles<'a>(
+            &'a self,
+            _principal_id: Uuid,
+            proof: &'a str,
+        ) -> crate::command::BoxFuture<'a, SharedResult<Option<Vec<String>>>> {
+            Box::pin(async move {
+                assert_eq!(
+                    proof, "test-proof",
+                    "the proof itself is the read credential"
+                );
+                *self.calls.lock().unwrap() += 1;
+                self.answer.clone().map_err(Into::into)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_human_roles_come_from_the_fresh_source_and_machines_skip_it() {
+        for (kind, answer, expected_runs, expected_calls, expected_transient) in [
+            (
+                PublisherKind::Human,
+                Ok(Some(vec!["org-admin".to_string()])),
+                1,
+                1,
+                false,
+            ),
+            (PublisherKind::Human, Ok(None), 0, 1, false),
+            (PublisherKind::Human, Err("iam down"), 0, 1, true),
+            (
+                PublisherKind::Machine,
+                Err("must not be called"),
+                1,
+                0,
+                false,
+            ),
+        ] {
+            let subject = command_subject(
+                "sandbox",
+                Version::V0,
+                "env",
+                Uuid::now_v7().to_string(),
+                "exec",
+            )
+            .unwrap();
+            let payload = serde_json::to_vec(&EventEnvelope::new(
+                "caller",
+                serde_json::json!({ "command": "pytest -q" }),
+            ))
+            .unwrap();
+            let claims = PublisherClaims {
+                subject: Uuid::now_v7(),
+                kind,
+                scopes: Vec::new(),
+                on_behalf_of: None,
+                audience: Some(subject.to_string()),
+                payload_hash: Some(payload_hash(&payload)),
+                token_id: Uuid::now_v7(),
+                expires_at: chrono::Utc::now() + chrono::Duration::seconds(30),
+            };
+            let source = Arc::new(FixedRoleSource {
+                answer,
+                calls: Mutex::new(0),
+            });
+            let authorizer = Arc::new(RecordingAuthorizer::default());
+            let guard = CommandGuard::new(
+                registry(),
+                Arc::new(FixedVerifier { claims }),
+                Arc::new(Unreachable),
+                authorizer.clone(),
+                Arc::new(RecordingAudit::default()),
+                Arc::new(FreshStore),
+                "test",
+            )
+            .with_human_roles(Some(source.clone()));
+            let runs = Arc::new(Mutex::new(0usize));
+            let counter = runs.clone();
+            let mut headers = HeaderMap::new();
+            headers.insert(PROOF_HEADER, "test-proof");
+            let flow = guard
+                .process::<serde_json::Value, serde_json::Value, _, _>(
+                    &subject.to_string(),
+                    Some(&headers),
+                    &payload,
+                    &move |_request| {
+                        let counter = counter.clone();
+                        async move {
+                            *counter.lock().unwrap() += 1;
+                            Ok(serde_json::json!({ "ok": true }))
+                        }
+                    },
+                )
+                .await;
+            assert_eq!(
+                matches!(flow, CommandFlow::Transient(_)),
+                expected_transient,
+                "Final for allow/deny, Transient for an unavailable role source"
+            );
+            assert_eq!(*runs.lock().unwrap(), expected_runs);
+            assert_eq!(*source.calls.lock().unwrap(), expected_calls);
+            if expected_runs == 1 {
+                let seen_roles = authorizer.roles.lock().unwrap();
+                let expected_roles: Vec<String> = if kind == PublisherKind::Human {
+                    vec!["org-admin".to_string()]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(
+                    seen_roles.as_slice(),
+                    &[expected_roles],
+                    "the fresh roles reach Cedar for the human, empty for the machine"
+                );
+            } else {
+                assert!(
+                    authorizer.roles.lock().unwrap().is_empty(),
+                    "a denied or transient human never reaches Cedar"
+                );
+            }
+        }
+    }
+
     /// A verifier returning fixed claims — the composition tests drive the
     /// pipeline without a network.
     struct FixedVerifier {
@@ -1408,6 +1590,8 @@ mod tests {
     struct RecordingAuthorizer {
         /// The attributes seen per decision.
         seen: Mutex<Vec<Option<crate::command::OwnerAttributes>>>,
+        /// The principal roles seen per decision.
+        roles: Mutex<Vec<Vec<String>>>,
     }
 
     impl CommandAuthorizer for RecordingAuthorizer {
@@ -1417,6 +1601,10 @@ mod tests {
         ) -> crate::command::BoxFuture<'a, SharedResult<crate::command::CommandAuthorization>>
         {
             Box::pin(async move {
+                self.roles
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(decision.principal.roles.clone());
                 self.seen
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())

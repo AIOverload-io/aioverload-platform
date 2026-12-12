@@ -170,14 +170,6 @@ pub fn openapi_document() -> serde_json::Value {
                     },
                 },
             },
-            "/healthz": {
-                "get": {
-                    "operationId": "github.healthz",
-                    "summary": "The health probe",
-                    "security": [],
-                    "responses": { "200": { "description": "ok" } },
-                },
-            },
         },
     })
 }

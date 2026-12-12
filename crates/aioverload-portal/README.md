@@ -21,12 +21,12 @@ here:
   credential. The session token lives in the tab's `sessionStorage` and
   rides the browser's `Authorization` header straight to the gateway.
 
-Every answer (assets, health probe, 404 fallback) carries the same strict
-security headers: a self-only Content-Security-Policy (no inline script or
-style, no external origin, never framed), `nosniff`, no referrer. The
-client renders every dynamic value with `textContent` — the committed
-assets are test-guarded against DOM-injection sinks, persistent web
-storage, cookies and external references.
+Every answer (assets and 404 fallback) carries the same strict security
+headers: a self-only Content-Security-Policy (no inline script or style, no
+external origin, never framed), `nosniff`, no referrer. The client renders
+every dynamic value with `textContent` — the committed assets are
+test-guarded against DOM-injection sinks, persistent web storage, cookies
+and external references.
 
 ## Routes
 
@@ -34,8 +34,7 @@ storage, cookies and external references.
 |---|---|
 | `GET /` | the portal page |
 | `GET /assets/styles.css`, `/assets/api.js`, `/assets/app.js` | the static assets (exact routes, no wildcard) |
-| `GET /healthz` | `ok` (the container healthcheck) |
-| everything else | `404` — including every `/v0` path: the portal never proxies the API |
+| everything else | `404` — including `/healthz` and every `/v0` path: the composite health probe belongs to `aioverload-app` and the portal never proxies the API |
 
 ## What the UI does (against the real guarded routes)
 

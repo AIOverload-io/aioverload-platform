@@ -1,0 +1,70 @@
+# Example aioverload-app configuration with SYNTHETIC values only.
+# Never commit real credentials. For a disposable local run, generate a
+# throwaway Ed25519 key pair with `iam-cli` or a test helper and pass
+# secrets through environment variables.
+
+# How long a split app-api awaits a worker command reply, in milliseconds.
+command_timeout_ms = 30000
+
+[http]
+bind = "127.0.0.1:8960"
+
+[roles]
+api = true
+worker = true
+
+# Safe default: every module is passive while the standalone daemons own
+# their stores. Flip a module to "active" ONLY on an isolated/snapshot
+# database (or after the previous owner has fully drained and stopped).
+[modules.iam]
+mode = "passive"
+[modules.launcher]
+mode = "passive"
+[modules.workflows]
+mode = "passive"
+[modules.workitems]
+mode = "passive"
+[modules.sandbox]
+mode = "passive"
+[modules.connectors]
+mode = "passive"
+
+[engine]
+app_name = "aioverload-app"
+# Distinct from workflows' "0.1.0": DBOS requires unique version names per
+# application sharing one system schema.
+app_version = "app-0.1.0"
+
+[iam.db]
+url = "postgres://postgres:postgres@127.0.0.1:55432/iam"
+[iam.bootstrap]
+admin_password = "synthetic-local-only-admin-password"
+
+[launcher.db]
+url = "postgres://postgres:postgres@127.0.0.1:55432/launcher"
+[launcher.events]
+nats_url = "nats://127.0.0.1:54222"
+
+[workflows.db]
+url = "postgres://postgres:postgres@127.0.0.1:55432/workflows"
+[workflows.events]
+nats_url = "nats://127.0.0.1:54222"
+
+[workitems.db]
+url = "postgres://postgres:postgres@127.0.0.1:55432/workitems"
+[workitems.events]
+nats_url = "nats://127.0.0.1:54222"
+
+[sandbox.db]
+url = "postgres://postgres:postgres@127.0.0.1:55432/sandbox"
+[sandbox.events]
+nats_url = "nats://127.0.0.1:54222"
+[sandbox.gc]
+# Disabled until sandbox is active AND the worker role owns the store.
+interval_secs = 3600
+max_age_secs = 86400
+
+[github.db]
+url = "postgres://postgres:postgres@127.0.0.1:55432/connectors"
+[github.events]
+nats_url = "nats://127.0.0.1:54222"

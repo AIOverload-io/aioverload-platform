@@ -490,7 +490,7 @@ pub async fn boot_iam_with_token_ttl(
             .await?;
     }
     aioverload_iam_server::spawn_audit_subscriber(state.clone());
-    let iam_router = aioverload_iam_server::router(state.clone())?;
+    let iam_router = aioverload_iam_server::router(state.clone(), false)?;
     let iam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let iam_addr = iam_listener.local_addr()?;
     let task = tokio::spawn(async move {
@@ -507,7 +507,7 @@ pub async fn boot_iam_with_token_ttl(
     let mut attempt = 0;
     loop {
         attempt += 1;
-        match http.get(format!("{base}/openapi.json")).send().await {
+        match http.get(format!("{base}/v0/principals")).send().await {
             Ok(_) => break,
             Err(_) if attempt < 50 => tokio::time::sleep(Duration::from_millis(100)).await,
             Err(e) => return Err(format!("the iam server never served: {e}").into()),

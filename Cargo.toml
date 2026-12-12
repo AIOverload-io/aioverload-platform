@@ -14,6 +14,7 @@ members = [
     "crates/aioverload-harness",
     "crates/aioverload-launcher",
     "crates/aioverload-portal",
+    "crates/aioverload-app",
     "tools/xtask",
 ]
 
@@ -50,6 +51,7 @@ aioverload-workitems = { version = "0.1.0", path = "crates/aioverload-workitems"
 aioverload-bridge = { version = "0.1.0", path = "crates/aioverload-bridge" }
 aioverload-harness = { version = "0.1.0", path = "crates/aioverload-harness" }
 aioverload-launcher = { version = "0.1.0", path = "crates/aioverload-launcher" }
+aioverload-app = { version = "0.1.0", path = "crates/aioverload-app" }
 argon2 = "0.5"
 async-nats = "0.50"
 axum = "0.8"

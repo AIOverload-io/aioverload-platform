@@ -563,17 +563,6 @@ fn query_param(uri: &axum::http::Uri, name: &str) -> Option<String> {
     None
 }
 
-/// The public infrastructure routes reachable without a contract: the
-/// OpenAPI document and the health probe. Everything else goes through
-/// the guard.
-#[must_use]
-pub fn public_routes() -> Vec<(String, String)> {
-    vec![
-        ("GET".to_string(), "/openapi.json".to_string()),
-        ("GET".to_string(), "/healthz".to_string()),
-    ]
-}
-
 /// The guard middleware: the consumer-side twin of iam's
 /// `guard_middleware`, mirroring it decision for decision. Run it with
 /// `axum::middleware::from_fn_with_state(guard, guard_middleware)` and
@@ -1172,17 +1161,6 @@ mod tests {
     #[test]
     fn the_service_name_is_the_workitems_service() {
         assert_eq!(SERVICE, "workitems-service");
-    }
-
-    #[test]
-    fn public_infrastructure_routes_pass_through() {
-        let public = public_routes();
-        assert!(
-            public
-                .iter()
-                .any(|(m, p)| m == "GET" && p == "/openapi.json")
-        );
-        assert!(public.iter().any(|(m, p)| m == "GET" && p == "/healthz"));
     }
 }
 

@@ -316,3 +316,115 @@ async fn publish_with_id_deduplicates_within_the_duplicate_window() -> TestResul
     );
     Ok(())
 }
+
+struct StaticProofMinter;
+
+impl aioverload_events::command::ProofMinter for StaticProofMinter {
+    fn mint<'a>(
+        &'a self,
+        _subject: &'a Subject,
+        _payload_hash: &'a str,
+    ) -> aioverload_events::command::BoxFuture<'a, SharedResult<String>> {
+        Box::pin(async { Ok("test-proof".to_string()) })
+    }
+}
+
+#[tokio::test]
+async fn await_reply_skips_unrelated_replies_under_one_deadline() -> TestResult {
+    use aioverload_events::command::{CommandReply, command_subject};
+
+    let (_container, url) = start_nats().await?;
+    let bus = EventBus::connect(&url).await?;
+    let commands = SubjectFilter::new("sandbox.v0.env.*.cmd.exec")?;
+    bus.jetstream()
+        .get_or_create_stream(&StreamSpec::new("REPLY_CMD", vec![commands.clone()]))
+        .await?;
+
+    let env_id = Uuid::now_v7();
+    let subject = command_subject("sandbox", Version::V0, "env", env_id.to_string(), "exec")?;
+    let reply_subject = Subject::new("sandbox", Version::V0, format!("env.{env_id}.evt.reply"))?;
+
+    // Two concurrent commands on the same resource share one reply subject;
+    // the responder answers the second command first.
+    let first = EventEnvelope::new("caller", serde_json::json!({ "cmd": "first" }));
+    let second = EventEnvelope::new("caller", serde_json::json!({ "cmd": "second" }));
+    let mut subscriber = bus.client().subscribe(commands.to_string()).await?;
+    bus.client().flush().await?;
+
+    let responder_bus = bus.clone();
+    let responder_reply = reply_subject.clone();
+    let responder = tokio::spawn(async move {
+        let mut received = Vec::new();
+        while received.len() < 2 {
+            let message = subscriber.next().await.expect("two commands arrive");
+            let envelope: EventEnvelope<serde_json::Value> =
+                serde_json::from_slice(&message.payload).expect("command envelope parses");
+            received.push(envelope);
+        }
+        for envelope in received.iter().rev() {
+            let reply = EventEnvelope::new(
+                "worker",
+                CommandReply::ok(envelope.id, envelope.payload["cmd"].clone()),
+            );
+            responder_bus
+                .publish(&responder_reply, &reply)
+                .await
+                .expect("reply publishes");
+        }
+    });
+
+    let (first_result, second_result) = tokio::join!(
+        bus.publish_command_await_reply::<_, String, _>(
+            &subject,
+            &reply_subject,
+            &first,
+            &StaticProofMinter,
+            RECEIVE_TIMEOUT,
+        ),
+        bus.publish_command_await_reply::<_, String, _>(
+            &subject,
+            &reply_subject,
+            &second,
+            &StaticProofMinter,
+            RECEIVE_TIMEOUT,
+        ),
+    );
+    responder.await?;
+    assert_eq!(first_result?, "first");
+    assert_eq!(second_result?, "second");
+
+    // Unrelated replies arriving faster than `bound` must neither error the
+    // wait nor reset its single overall deadline.
+    let noise_bus = bus.clone();
+    let noise_reply = reply_subject.clone();
+    let noise = tokio::spawn(async move {
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let unrelated = EventEnvelope::new(
+                "worker",
+                CommandReply::ok(Uuid::now_v7(), serde_json::json!("noise")),
+            );
+            let _ = noise_bus.publish(&noise_reply, &unrelated).await;
+        }
+    });
+    let pending = EventEnvelope::new("caller", serde_json::json!({ "cmd": "never-answered" }));
+    let started = std::time::Instant::now();
+    let error = bus
+        .publish_command_await_reply::<_, String, _>(
+            &subject,
+            &reply_subject,
+            &pending,
+            &StaticProofMinter,
+            Duration::from_millis(150),
+        )
+        .await
+        .expect_err("an unanswered command times out");
+    let elapsed = started.elapsed();
+    noise.await?;
+    assert!(error.to_string().contains("timed out"), "{error}");
+    assert!(
+        elapsed < Duration::from_millis(700),
+        "the deadline is global, not reset per unrelated reply: {elapsed:?}"
+    );
+    Ok(())
+}

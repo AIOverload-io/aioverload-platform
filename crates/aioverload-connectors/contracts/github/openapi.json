@@ -60,18 +60,6 @@
           }
         }
       }
-    },
-    "/healthz": {
-      "get": {
-        "operationId": "github.healthz",
-        "summary": "The health probe",
-        "security": [],
-        "responses": {
-          "200": {
-            "description": "ok"
-          }
-        }
-      }
     }
   }
 }

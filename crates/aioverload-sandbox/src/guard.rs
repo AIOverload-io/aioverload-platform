@@ -561,17 +561,6 @@ fn query_param(uri: &axum::http::Uri, name: &str) -> Option<String> {
     None
 }
 
-/// The public infrastructure routes reachable without a contract: the
-/// OpenAPI document and the health probe. Everything else goes through
-/// the guard.
-#[must_use]
-pub fn public_routes() -> Vec<(String, String)> {
-    vec![
-        ("GET".to_string(), "/openapi.json".to_string()),
-        ("GET".to_string(), "/healthz".to_string()),
-    ]
-}
-
 /// The guard middleware: the consumer-side twin of iam's
 /// `guard_middleware`, mirroring it decision for decision. Run it with
 /// `axum::middleware::from_fn_with_state(guard, guard_middleware)` and
@@ -1681,7 +1670,7 @@ mod tests {
                 IamDelegationSource::new(iam_base, Duration::from_secs(2), Duration::from_secs(5))?,
                 authorizer,
                 sink,
-                public_routes(),
+                Vec::new(),
             )
             .attributes(attributes),
         );

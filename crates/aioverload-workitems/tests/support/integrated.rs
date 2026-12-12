@@ -624,7 +624,7 @@ pub async fn boot_iam(datastores: &Datastores, token_ttl_seconds: u64) -> TestRe
             .await?;
     }
     aioverload_iam_server::spawn_audit_subscriber(state.clone());
-    let iam_router = aioverload_iam_server::router(state.clone())?;
+    let iam_router = aioverload_iam_server::router(state.clone(), false)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let iam_server = tokio::spawn(async move {
@@ -725,7 +725,7 @@ pub async fn boot_real_sandbox(
             )?,
             authorizer.clone(),
             audit,
-            aioverload_sandbox::guard::public_routes(),
+            Vec::new(),
         )
         .attributes(Some(Arc::new(orchestrator.clone()))),
     );
@@ -734,7 +734,12 @@ pub async fn boot_real_sandbox(
         events.clone(),
         idem_store.clone(),
     ));
-    let served = serve_router(aioverload_sandbox::http::router(app_state, guard_state)).await?;
+    let served = serve_router(aioverload_sandbox::http::router(
+        app_state,
+        guard_state,
+        false,
+    ))
+    .await?;
     let command_guard = Arc::new(aioverload_sandbox::commands::assemble_guard(
         aioverload_sandbox::guard::TokenVerifier::from_public_key(&iam.signing_public)?,
         aioverload_sandbox::guard::IamDelegationSource::new(&iam.iam_base, timeouts.0, timeouts.1)?,
@@ -945,7 +950,7 @@ fn launcher_guard(
             )?,
             authorizer,
             audit,
-            aioverload_launcher::guard::public_routes(),
+            Vec::new(),
         )
         .attributes(Some(Arc::new(
             aioverload_launcher::guard::RunAttributeResolver::new(launcher_store.clone()),
@@ -1031,8 +1036,9 @@ pub async fn boot_launcher(
         &command_durable,
     )
     .await?;
-    let app_state = Arc::new(aioverload_launcher::http::AppState { launcher });
-    let router = aioverload_launcher::http::router(app_state, guard_state);
+    let commands: Arc<dyn aioverload_launcher::launch::RunCommandPort> = Arc::new(launcher.clone());
+    let app_state = Arc::new(aioverload_launcher::http::AppState::new(launcher, commands));
+    let router = aioverload_launcher::http::router(app_state, guard_state, false);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
     let daemon = tokio::spawn(async move {
@@ -2190,16 +2196,20 @@ impl FactoryConnector {
         Ok(connector)
     }
 
-    /// Polls the health probe until the connector answers. One client for
-    /// every probe — a fresh client per attempt measurably multiplied the
-    /// wait.
+    /// Polls the webhook verification door until the connector's HTTP face
+    /// answers (a 401 missing-HMAC refusal proves the server is serving).
+    /// One client for every probe — a fresh client per attempt measurably
+    /// multiplied the wait.
     async fn wait_healthy(&self) -> TestResult<()> {
         let http = reqwest::Client::new();
         let mut attempt = 0;
         loop {
             attempt += 1;
-            if let Ok(response) = http.get(format!("{}/healthz", self.base)).send().await
-                && response.status().is_success()
+            if let Ok(response) = http
+                .post(format!("{}/webhooks/github/verify", self.base))
+                .send()
+                .await
+                && response.status() == reqwest::StatusCode::UNAUTHORIZED
             {
                 return Ok(());
             }

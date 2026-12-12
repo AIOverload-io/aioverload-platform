@@ -129,13 +129,8 @@ fn asset(content_type: &'static str, body: &'static str) -> Response {
         .into_response()
 }
 
-/// `GET /healthz`: the daemon answers (the container healthcheck).
-async fn healthz() -> Response {
-    asset("text/plain; charset=utf-8", "ok")
-}
-
-/// The security headers, set on EVERY answer — the assets, the health probe
-/// and the fallback alike.
+/// The security headers, set on EVERY answer — the assets and the 404
+/// fallback alike.
 async fn security_headers(request: axum::extract::Request, next: Next) -> Response {
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
@@ -158,9 +153,9 @@ async fn security_headers(request: axum::extract::Request, next: Next) -> Respon
     response
 }
 
-/// The portal's router: the index, the three assets, the health probe, and
-/// a 404 fallback for everything else — including every `/v0` path, which
-/// the gateway never routes here (the API prefixes belong to the daemons).
+/// The presentation-only Portal router: the index and the three compiled-in
+/// assets with the strict security headers, and a 404 fallback for
+/// everything else. The composite health probe belongs to `aioverload-app`.
 pub fn router() -> Router {
     let app = Router::new()
         .route(
@@ -179,7 +174,6 @@ pub fn router() -> Router {
             "/assets/app.js",
             get(|| async { asset("text/javascript; charset=utf-8", APP_JS) }),
         )
-        .route("/healthz", get(healthz))
         .fallback(|| async { (StatusCode::NOT_FOUND, "not found") })
         .layer(middleware::from_fn(security_headers));
     // outside the security headers: every answer, the 404 fallback included,

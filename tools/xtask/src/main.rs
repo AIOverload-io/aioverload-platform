@@ -1178,6 +1178,10 @@ mod tests {
                     "aioverload-workitems".to_string(),
                     "aioverload-connectors".to_string()
                 ),
+                (
+                    "aioverload-app".to_string(),
+                    "aioverload-connectors".to_string()
+                ),
             ]
         );
     }

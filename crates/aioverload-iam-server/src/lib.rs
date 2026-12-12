@@ -12,6 +12,7 @@
 
 pub mod admin;
 pub mod audit_retention;
+pub mod bootstrap;
 pub mod db;
 pub mod deployment_credentials;
 pub mod http;
@@ -36,23 +37,11 @@ pub fn error_json(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
-/// The infrastructure routes reachable without an action/resource contract:
-/// the OpenAPI document itself. Everything else goes through the guard.
-pub fn public_routes() -> Vec<(String, String)> {
-    vec![("GET".to_string(), "/openapi.json".to_string())]
-}
-
-/// Serves the assembled OpenAPI document.
-async fn serve_openapi() -> Response {
-    match openapi::api_doc_json() {
-        Ok(doc) => (StatusCode::OK, Json(doc)).into_response(),
-        Err(error) => error_json(StatusCode::INTERNAL_SERVER_ERROR, error.to_string()),
-    }
-}
-
 /// Assembles the guard over the state: the contracts parsed from the OpenAPI
 /// document, the token authority, the principal source, the authorizer over
-/// the hot-reloadable policy store, and the fan-out audit sink.
+/// the hot-reloadable policy store, and the fan-out audit sink. Every route
+/// on this router passes the guard; public health and OpenAPI documents are
+/// owned by the hosting `aioverload-app`.
 ///
 /// # Errors
 ///
@@ -74,22 +63,22 @@ pub fn build_guard(state: &AppState) -> SharedResult<Arc<Guard>> {
             source,
             state.authorizer.clone(),
             audit,
-            public_routes(),
+            Vec::new(),
             crate::state::SERVICE_NAME,
         )
         .attributes(Some(attributes)),
     ))
 }
 
-/// The whole API behind the guard: the nineteen planned routes plus the public
-/// OpenAPI document. A route mounted here without a declared contract is
-/// denied by the guard before any handler logic runs.
+/// The guarded IAM `/v0` API: every route when `read_only` is `false`, or
+/// only the public token-exchange door and the read routes when `read_only`
+/// is `true` (passive data-protection mode).
 ///
 /// # Errors
 ///
 /// Returns an error when the guard cannot be assembled (contract drift).
-pub fn router(state: Arc<AppState>) -> SharedResult<axum::Router> {
-    router_with_extra(state, axum::Router::new())
+pub fn router(state: Arc<AppState>, read_only: bool) -> SharedResult<axum::Router> {
+    router_with_extra(state, read_only, axum::Router::new())
 }
 
 /// [`router`] with extra routes grafted in *before* the guard layer — the
@@ -101,69 +90,75 @@ pub fn router(state: Arc<AppState>) -> SharedResult<axum::Router> {
 /// Returns an error when the guard cannot be assembled (contract drift).
 pub fn router_with_extra(
     state: Arc<AppState>,
+    read_only: bool,
     extra: axum::Router<Arc<AppState>>,
 ) -> SharedResult<axum::Router> {
     let guard = build_guard(&state)?;
-    let app = axum::Router::new()
+    let reads = axum::Router::new()
         .route("/v0/tokens/exchange", axum::routing::post(http::exchange))
-        .route(
-            "/v0/delegations",
-            axum::routing::post(http::create_delegation),
-        )
         .route("/v0/delegations/{id}", get(http::read_delegation))
-        .route(
-            "/v0/delegations/{id}/revoke",
-            axum::routing::post(http::revoke_delegation),
-        )
-        .route(
-            "/v0/nats-credentials",
-            axum::routing::post(http::mint_nats_credentials),
-        )
-        .route(
-            "/v0/command-proofs",
-            axum::routing::post(http::mint_command_proof),
-        )
-        .route(
-            "/v0/deployment-credentials",
-            axum::routing::post(deployment_credentials::provision_deployment_credential),
-        )
-        .route(
-            "/v0/deployment-credentials/{id}/renew",
-            axum::routing::post(deployment_credentials::renew_deployment_credential),
-        )
-        .route(
-            "/v0/deployment-credentials/{id}/revoke",
-            axum::routing::post(deployment_credentials::revoke_deployment_credential),
-        )
         .route("/v0/principals", get(admin::list_principals))
-        .route(
-            "/v0/principals",
-            axum::routing::post(admin::create_principal),
-        )
         .route("/v0/principals/{id}", get(admin::read_principal))
-        .route(
-            "/v0/principals/{id}/roles",
-            axum::routing::post(admin::assign_roles),
-        )
-        .route(
-            "/v0/principals/{id}/scopes",
-            axum::routing::post(admin::assign_scopes),
-        )
-        .route(
-            "/v0/principals/{id}/disable",
-            axum::routing::post(admin::disable_principal),
-        )
-        .route(
-            "/v0/principals/{id}/enable",
-            axum::routing::post(admin::enable_principal),
-        )
-        .route("/v0/api-keys", axum::routing::post(admin::create_api_key))
-        .route(
-            "/v0/api-keys/{id}/revoke",
-            axum::routing::post(admin::revoke_api_key),
-        )
-        .route("/v0/audit", get(admin::query_audit))
-        .route("/openapi.json", get(serve_openapi))
+        .route("/v0/audit", get(admin::query_audit));
+    let routes = if read_only {
+        reads
+    } else {
+        reads
+            .route(
+                "/v0/delegations",
+                axum::routing::post(http::create_delegation),
+            )
+            .route(
+                "/v0/delegations/{id}/revoke",
+                axum::routing::post(http::revoke_delegation),
+            )
+            .route(
+                "/v0/nats-credentials",
+                axum::routing::post(http::mint_nats_credentials),
+            )
+            .route(
+                "/v0/command-proofs",
+                axum::routing::post(http::mint_command_proof),
+            )
+            .route(
+                "/v0/deployment-credentials",
+                axum::routing::post(deployment_credentials::provision_deployment_credential),
+            )
+            .route(
+                "/v0/deployment-credentials/{id}/renew",
+                axum::routing::post(deployment_credentials::renew_deployment_credential),
+            )
+            .route(
+                "/v0/deployment-credentials/{id}/revoke",
+                axum::routing::post(deployment_credentials::revoke_deployment_credential),
+            )
+            .route(
+                "/v0/principals",
+                axum::routing::post(admin::create_principal),
+            )
+            .route(
+                "/v0/principals/{id}/roles",
+                axum::routing::post(admin::assign_roles),
+            )
+            .route(
+                "/v0/principals/{id}/scopes",
+                axum::routing::post(admin::assign_scopes),
+            )
+            .route(
+                "/v0/principals/{id}/disable",
+                axum::routing::post(admin::disable_principal),
+            )
+            .route(
+                "/v0/principals/{id}/enable",
+                axum::routing::post(admin::enable_principal),
+            )
+            .route("/v0/api-keys", axum::routing::post(admin::create_api_key))
+            .route(
+                "/v0/api-keys/{id}/revoke",
+                axum::routing::post(admin::revoke_api_key),
+            )
+    };
+    let app = routes
         .merge(extra)
         .layer(axum::middleware::from_fn_with_state(
             guard,
@@ -192,18 +187,20 @@ pub async fn reload_policies(state: &AppState) -> SharedResult<()> {
 /// they are published, so their bus echo is skipped: no double write, no
 /// misleading warn. No-op when NATS is not configured: the trail then
 /// persists this service's own decisions only.
-pub fn spawn_audit_subscriber(state: std::sync::Arc<AppState>) {
+pub fn spawn_audit_subscriber(
+    state: std::sync::Arc<AppState>,
+) -> Option<tokio::task::JoinHandle<()>> {
     use futures::StreamExt;
 
     let Some(publisher) = state.audit.publisher() else {
         aioverload_shared::tracing::info!(
             "no NATS configured; the audit trail persists locally only"
         );
-        return;
+        return None;
     };
     let bus = publisher.bus().clone();
     let store = state.store.clone();
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         let filter = match aioverload_events::subject::SubjectFilter::new("iam.v0.audit.>") {
             Ok(filter) => filter,
             Err(error) => {
@@ -254,5 +251,5 @@ pub fn spawn_audit_subscriber(state: std::sync::Arc<AppState>) {
                 }
             }
         }
-    });
+    }))
 }

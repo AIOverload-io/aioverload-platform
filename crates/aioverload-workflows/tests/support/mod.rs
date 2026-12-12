@@ -282,7 +282,7 @@ pub async fn boot() -> TestResult<Stack> {
             .await?;
     }
     aioverload_iam_server::spawn_audit_subscriber(state.clone());
-    let iam_router = aioverload_iam_server::router(state.clone())?;
+    let iam_router = aioverload_iam_server::router(state.clone(), false)?;
     let iam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let iam_addr = iam_listener.local_addr()?;
     let iam_server = tokio::spawn(async move {
@@ -1007,16 +1007,17 @@ impl ServiceProc {
         Ok(service)
     }
 
-    /// Polls the health probe until the service answers.
+    /// Polls a guarded route until the service answers (a 401 from the IAM
+    /// guard proves the HTTP face is serving).
     async fn wait_healthy(&self) -> TestResult<()> {
         let mut attempt = 0;
         loop {
             attempt += 1;
             if let Ok(response) = reqwest::Client::new()
-                .get(format!("{}/healthz", self.base))
+                .get(format!("{}/v0/definitions", self.base))
                 .send()
                 .await
-                && response.status().is_success()
+                && response.status() == reqwest::StatusCode::UNAUTHORIZED
             {
                 return Ok(());
             }

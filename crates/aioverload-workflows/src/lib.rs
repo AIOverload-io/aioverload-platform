@@ -9,6 +9,7 @@
 //! journal.
 
 pub mod agent;
+pub mod bootstrap;
 pub mod commands;
 pub mod config;
 pub mod contracts;

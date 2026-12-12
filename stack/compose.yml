@@ -107,9 +107,10 @@ services:
       nats:
         condition: service_healthy
     healthcheck:
-      # iam has no /healthz route; /openapi.json is public and proves the
-      # server serves (its contracts are not modified for this stack).
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/openapi.json"]
+      # Domain routers serve only their guarded business routes; public
+      # health/OpenAPI composites belong to aioverload-app. A 401 from the
+      # guard proves the HTTP face is serving and enforcing authentication.
+      test: ["CMD-SHELL", "test \"$$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/v0/principals)\" = 401"]
       interval: 5s
       timeout: 3s
       retries: 30
@@ -130,7 +131,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     command: ["--config", "/etc/aioverload/sandbox.toml"]
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8900/healthz"]
+      test: ["CMD-SHELL", "test \"$$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8900/v0/toolsets)\" = 401"]
       interval: 5s
       timeout: 3s
       retries: 30
@@ -167,7 +168,7 @@ services:
       - ./config/launcher.toml:/etc/aioverload/launcher.toml:ro
     command: ["--config", "/etc/aioverload/launcher.toml"]
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8950/healthz"]
+      test: ["CMD-SHELL", "test \"$$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8950/v0/harnesses)\" = 401"]
       interval: 5s
       timeout: 3s
       retries: 30
@@ -186,7 +187,7 @@ services:
       - ./config/workflows.toml:/etc/aioverload/workflows.toml:ro
     command: ["--config", "/etc/aioverload/workflows.toml"]
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8903/healthz"]
+      test: ["CMD-SHELL", "test \"$$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8903/v0/definitions)\" = 401"]
       interval: 5s
       timeout: 3s
       retries: 30
@@ -205,7 +206,7 @@ services:
       - ./config/workitems.toml:/etc/aioverload/workitems.toml:ro
     command: ["--config", "/etc/aioverload/workitems.toml"]
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8905/healthz"]
+      test: ["CMD-SHELL", "test \"$$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8905/v0/projects)\" = 401"]
       interval: 5s
       timeout: 3s
       retries: 30
@@ -234,7 +235,7 @@ services:
         export GITHUB_CONNECTOR_GITHUB__PRIVATE_KEY="$$(cat /run/secrets/github-app-pem)"
         exec github-connector --config /etc/aioverload/github-connector.toml
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8904/healthz"]
+      test: ["CMD-SHELL", "test \"$$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:8904/webhooks/github/verify)\" = 401"]
       interval: 5s
       timeout: 3s
       retries: 30
@@ -257,7 +258,7 @@ services:
       - ./config/portal.toml:/etc/aioverload/portal.toml:ro
     command: ["--config", "/etc/aioverload/portal.toml"]
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8920/healthz"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8920/"]
       interval: 5s
       timeout: 3s
       retries: 30

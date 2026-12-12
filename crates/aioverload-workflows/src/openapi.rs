@@ -1,7 +1,8 @@
 //! The workflows OpenAPI contract: the dual-face HTTP API as one document.
 //!
-//! Assembled from the route annotations ([`utoipa`]), served at
-//! `/openapi.json`, committed as the CI baseline (`contracts/openapi.json`,
+//! Assembled from the route annotations ([`utoipa`]), exposed by the hosting
+//! `aioverload-app` at `/v0/openapi/workflows` and in `/openapi.json`,
+//! committed as the CI baseline (`contracts/openapi.json`,
 //! regenerated with `UPDATE_CONTRACTS=1 cargo test`) — and the carrier of
 //! each route's action/resource contract through the
 //! [`CONTRACT_EXTENSION`] the policy generator consumes.
@@ -19,7 +20,6 @@
 use std::path::Path;
 
 use aioverload_shared::SharedResult;
-use axum::response::IntoResponse;
 use utoipa::OpenApi;
 
 use crate::http;
@@ -108,23 +108,6 @@ pub fn api_doc() -> utoipa::openapi::OpenApi {
 pub fn api_doc_json() -> SharedResult<serde_json::Value> {
     serde_json::to_value(api_doc())
         .map_err(|e| format!("failed to serialize the OpenAPI document: {e}").into())
-}
-
-/// The `GET /openapi.json` handler: the document, pretty-printed.
-pub async fn serve() -> axum::response::Response {
-    match api_doc_json().map(|doc| serde_json::to_string_pretty(&doc)) {
-        Ok(Ok(body)) => (
-            axum::http::StatusCode::OK,
-            [(axum::http::header::CONTENT_TYPE, "application/json")],
-            body,
-        )
-            .into_response(),
-        _ => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "failed to serialize the OpenAPI document",
-        )
-            .into_response(),
-    }
 }
 
 /// Parses every route's action/resource contract out of the document — the

@@ -324,6 +324,68 @@ impl std::fmt::Display for CommandError {
 
 impl std::error::Error for CommandError {}
 
+/// A boxed, sendable future for the object-safe run command port.
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+/// The caller-context run command port (ADR-0038 §5, ADR-0039 §4): the
+/// consuming launcher's create/stop contract, wired by the hosting
+/// application either directly in process (co-located `api` + `worker`)
+/// or over the guarded, journaled JetStream command face (split `api`).
+pub trait RunCommandPort: Send + Sync {
+    /// Creates (or replays) a run for the verified caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns the launcher's command error.
+    fn create<'a>(
+        &'a self,
+        caller_token: Option<&'a str>,
+        caller_id: Uuid,
+        initiator_id: Option<Uuid>,
+        request: &'a LaunchRequest,
+    ) -> BoxFuture<'a, Result<OpOutcome<RunRecord>, CommandError>>;
+
+    /// Stops (or replays the stop of) a run for the verified caller.
+    ///
+    /// # Errors
+    ///
+    /// Returns the launcher's command error.
+    fn stop<'a>(
+        &'a self,
+        caller_token: Option<&'a str>,
+        caller_id: Uuid,
+        run_id: Uuid,
+        command_id: Option<Uuid>,
+    ) -> BoxFuture<'a, Result<OpOutcome<RunRecord>, CommandError>>;
+}
+
+impl RunCommandPort for Launcher {
+    fn create<'a>(
+        &'a self,
+        caller_token: Option<&'a str>,
+        caller_id: Uuid,
+        initiator_id: Option<Uuid>,
+        request: &'a LaunchRequest,
+    ) -> BoxFuture<'a, Result<OpOutcome<RunRecord>, CommandError>> {
+        Box::pin(async move {
+            let token = caller_token
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.teardown_token());
+            self.launch(&token, caller_id, request, initiator_id).await
+        })
+    }
+
+    fn stop<'a>(
+        &'a self,
+        caller_token: Option<&'a str>,
+        _caller_id: Uuid,
+        run_id: Uuid,
+        command_id: Option<Uuid>,
+    ) -> BoxFuture<'a, Result<OpOutcome<RunRecord>, CommandError>> {
+        Box::pin(async move { self.stop(run_id, command_id, caller_token).await })
+    }
+}
+
 /// Maps a store failure to the internal error it is.
 fn internal(error: impl std::fmt::Display) -> CommandError {
     CommandError::Failed(format!("the idempotence store failed: {error}"))
@@ -2278,7 +2340,7 @@ impl Launcher {
             if let Some(env_id) = run.env_id {
                 // the environment dies with the run: nothing outlives the
                 // exit; the teardown credential is the launcher's own
-                self.destroy_run_env(run_id, env_id).await;
+                self.destroy_run_env(run_id, env_id, None).await;
             }
             self.live.close(run_id);
             self.events
@@ -2526,7 +2588,7 @@ impl Launcher {
                 .ok_or_else(|| format!("no run {run_id}").into());
         }
         if let Some(env_id) = run.env_id {
-            self.destroy_run_env(run_id, env_id).await;
+            self.destroy_run_env(run_id, env_id, caller_token).await;
         }
         self.live.close(run_id);
         let run = self
@@ -2642,10 +2704,28 @@ impl Launcher {
     /// failed destroy leaves the marker unset — the sweep retries it at
     /// the next boot; an already-gone environment is confirmed as the
     /// goal state.
-    async fn destroy_run_env(&self, run_id: Uuid, env_id: Uuid) -> EnvDestroy {
+    async fn destroy_run_env(
+        &self,
+        run_id: Uuid,
+        env_id: Uuid,
+        caller_token: Option<&str>,
+    ) -> EnvDestroy {
         let service_owned = self.store.env_service_owned(run_id).await.unwrap_or(false);
         let leg = self.sandbox_leg(service_owned);
-        match leg.destroy_env(&self.teardown_token(), env_id).await {
+        // A service-owned environment is cleaned with the launcher's service
+        // credential (which created it). A caller-owned environment uses the
+        // stopping caller's bearer when the stop came over HTTP (the owner
+        // or an org-admin), falling back to the service credential for the
+        // background finalize/reconciler paths where no bearer is persisted.
+        let fallback;
+        let token = match (service_owned, caller_token) {
+            (false, Some(token)) => token,
+            _ => {
+                fallback = self.teardown_token();
+                &fallback
+            }
+        };
+        match leg.destroy_env(token, env_id).await {
             Ok(()) => {
                 self.confirm_env_destroyed(run_id, env_id).await;
                 EnvDestroy::Confirmed
@@ -2702,7 +2782,7 @@ impl Launcher {
             let env_gone = match run.env_id {
                 None => true,
                 Some(env_id) => !matches!(
-                    self.destroy_run_env(run.id, env_id).await,
+                    self.destroy_run_env(run.id, env_id, None).await,
                     EnvDestroy::Failed
                 ),
             };
@@ -2738,7 +2818,8 @@ impl Launcher {
             }
         }
         for pending in self.store.env_destroy_pending().await? {
-            self.destroy_run_env(pending.run_id, pending.env_id).await;
+            self.destroy_run_env(pending.run_id, pending.env_id, None)
+                .await;
         }
         Ok(closed)
     }

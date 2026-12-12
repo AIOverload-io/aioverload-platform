@@ -57,6 +57,7 @@ use uuid::Uuid;
 
 use crate::launch::LaunchRequest;
 use crate::launch::Launcher;
+use crate::launch::RunCommandPort;
 use crate::state::{ArtifactRecord, RunRecord};
 
 /// The shared API error body.
@@ -122,25 +123,53 @@ impl From<crate::launch::CommandError> for ApiError {
 
 /// The state every route handler works with.
 pub struct AppState {
-    /// The launcher pipeline.
+    /// The launcher pipeline (reads, artifacts and live streams).
     pub launcher: Launcher,
+    /// The run command port every create/stop goes through: `LaunchDefinedAgent`
+    /// (co-located worker), `JetStreamRunCommands` (split `app-api`) or the
+    /// direct `Launcher` pipeline (standalone tests).
+    pub commands: Arc<dyn RunCommandPort>,
 }
 
-/// The full API router: the six guarded routes plus the public health
-/// probe, behind the real guard.
-pub fn router(state: Arc<AppState>, guard: Arc<crate::guard::GuardState>) -> axum::Router {
-    let app = Router::new()
-        .route("/v0/agents", post(launch_agent))
-        .route("/v0/agents/{id}", get(read_run))
-        .route("/v0/agents/{id}/output", get(stream_output))
-        .route(
-            "/v0/agents/{id}/artifacts/{artifact_id}",
-            get(read_artifact),
-        )
-        .route("/v0/agents/{id}/stop", post(stop_run))
-        .route("/v0/harnesses", get(list_harnesses))
-        .route("/openapi.json", get(crate::openapi::serve))
-        .route("/healthz", get(healthz))
+impl AppState {
+    /// Assembles the state over the launcher and its run command port.
+    #[must_use]
+    pub fn new(launcher: Launcher, commands: Arc<dyn RunCommandPort>) -> Self {
+        Self { launcher, commands }
+    }
+}
+
+/// The guarded `/v0` launcher API: all six routes when `read_only` is
+/// `false`, or only the read routes when `read_only` is `true` (passive
+/// data-protection mode). Public health and OpenAPI routes belong to the
+/// hosting `aioverload-app`.
+pub fn router(
+    state: Arc<AppState>,
+    guard: Arc<crate::guard::GuardState>,
+    read_only: bool,
+) -> axum::Router {
+    let routes = if read_only {
+        Router::new()
+            .route("/v0/agents/{id}", get(read_run))
+            .route("/v0/agents/{id}/output", get(stream_output))
+            .route(
+                "/v0/agents/{id}/artifacts/{artifact_id}",
+                get(read_artifact),
+            )
+            .route("/v0/harnesses", get(list_harnesses))
+    } else {
+        Router::new()
+            .route("/v0/agents", post(launch_agent))
+            .route("/v0/agents/{id}", get(read_run))
+            .route("/v0/agents/{id}/output", get(stream_output))
+            .route(
+                "/v0/agents/{id}/artifacts/{artifact_id}",
+                get(read_artifact),
+            )
+            .route("/v0/agents/{id}/stop", post(stop_run))
+            .route("/v0/harnesses", get(list_harnesses))
+    };
+    let app = routes
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
             guard,
@@ -148,35 +177,6 @@ pub fn router(state: Arc<AppState>, guard: Arc<crate::guard::GuardState>) -> axu
         ));
     // outside the guard: the span and the request id cover denials too
     aioverload_shared::http::instrument_requests(app)
-}
-
-/// `GET /healthz`: the daemon answers.
-async fn healthz() -> Response {
-    (StatusCode::OK, "ok").into_response()
-}
-
-/// The guard-verified caller's bearer token, read again by the handler for
-/// the downstream calls the launch pipeline makes on the caller's behalf —
-/// the guard verified it; this is transport, not a second decision.
-#[derive(Debug, Clone)]
-pub struct CallerToken(pub String);
-
-/// Extracts the bearer token from the `Authorization` header.
-///
-/// # Errors
-///
-/// Returns a `401`-shaped error when the header carries no bearer token.
-fn bearer_of(headers: &axum::http::HeaderMap) -> Result<String, ApiError> {
-    let value = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .ok_or_else(|| {
-            ApiError::BadRequest("the request carries no Authorization header".into())
-        })?;
-    let token = value.strip_prefix("Bearer ").ok_or_else(|| {
-        ApiError::BadRequest("the Authorization header carries no bearer token".into())
-    })?;
-    Ok(token.trim().to_string())
 }
 
 /// The run with its artifacts, as the read route returns it.
@@ -266,15 +266,16 @@ async fn launch_agent(
         return Err(ApiError::BadRequest("the prompt must not be empty".into()));
     }
     let caller_token = bearer_of(&headers)?;
-    // an AgentDeployment composes through the same journaled create face
-    // (ADR-0019, ADR-0020): the pipeline branches on the deployment spec,
-    // so the create's idempotence (replay, conflict, crash reconciliation)
-    // covers deployments unchanged
+    // the initiator is the caller — set internally, never a public
+    // request field (the body's deny_unknown_fields refuses one)
     let outcome = state
-        .launcher
-        // the initiator is the caller — set internally, never a public
-        // request field (the body's deny_unknown_fields refuses one)
-        .launch(&caller_token, principal.id, &request, Some(principal.id))
+        .commands
+        .create(
+            Some(&caller_token),
+            principal.id,
+            Some(principal.id),
+            &request,
+        )
         .await
         .map_err(ApiError::from)?;
     let status = if outcome.was_executed() {
@@ -809,22 +810,39 @@ impl OutputStream {
 )]
 async fn stop_run(
     State(state): State<Arc<AppState>>,
+    aioverload_iam::Authenticated(principal): aioverload_iam::Authenticated,
     Path(id): Path<String>,
     Query(params): Query<StopParams>,
     headers: axum::http::HeaderMap,
 ) -> Result<Json<RunDto>, ApiError> {
     let id = run_id(id)?;
     // the caller's token drives the graceful bridge stop of a deployment
-    // (the bridge's owner gate resolves the deployment owner from its
-    // config; the caller's proof is what passes it)
     let caller_token = bearer_of(&headers).ok();
     let run = state
-        .launcher
-        .stop(id, params.command_id, caller_token.as_deref())
+        .commands
+        .stop(caller_token.as_deref(), principal.id, id, params.command_id)
         .await
         .map_err(ApiError::from)?
         .into_inner();
     Ok(Json(run_dto(&state, run).await?))
+}
+
+/// Extracts the bearer token from the `Authorization` header.
+///
+/// # Errors
+///
+/// Returns a `400`-shaped error when the header carries no bearer token.
+fn bearer_of(headers: &axum::http::HeaderMap) -> Result<String, ApiError> {
+    let value = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| {
+            ApiError::BadRequest("the request carries no Authorization header".into())
+        })?;
+    let token = value.strip_prefix("Bearer ").ok_or_else(|| {
+        ApiError::BadRequest("the Authorization header carries no bearer token".into())
+    })?;
+    Ok(token.trim().to_string())
 }
 
 /// The stop query: the caller's idempotency id.
@@ -911,22 +929,6 @@ mod tests {
         let error = run_id("not-a-uuid".into()).unwrap_err();
         assert!(matches!(error, ApiError::NotFound(_)));
         assert!(run_id("00000000-0000-7000-8000-000000000000".into()).is_ok());
-    }
-
-    #[test]
-    fn the_bearer_extracts_or_refuses() {
-        let mut headers = axum::http::HeaderMap::new();
-        assert!(matches!(bearer_of(&headers), Err(ApiError::BadRequest(_))));
-        headers.insert(
-            axum::http::header::AUTHORIZATION,
-            axum::http::HeaderValue::from_static("Bearer v4.public.x"),
-        );
-        assert_eq!(bearer_of(&headers).unwrap(), "v4.public.x");
-        headers.insert(
-            axum::http::header::AUTHORIZATION,
-            axum::http::HeaderValue::from_static("Basic zzz"),
-        );
-        assert!(matches!(bearer_of(&headers), Err(ApiError::BadRequest(_))));
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! aioverload-connectors with the same contract.
 
 pub mod action;
+pub mod bootstrap;
 pub mod commands;
 pub mod config;
 pub mod contracts;
