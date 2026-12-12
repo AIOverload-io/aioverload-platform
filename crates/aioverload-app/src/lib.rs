@@ -161,6 +161,7 @@ impl App {
                     app_name: config.engine.app_name.clone(),
                     app_version: config.engine.app_version.clone(),
                     database_url: config.workflows.db.url.clone(),
+                    replica: config.launcher.replica.clone(),
                 },
                 launcher.launcher.clone(),
             )?;
@@ -302,6 +303,11 @@ impl App {
             } else {
                 self.jetstream_workflow_commands()?
             };
+        let sandbox_router = if sandbox_active && !self.config.roles.worker {
+            self.sandbox.api_router()?
+        } else {
+            self.sandbox.router(!sandbox_active)
+        };
 
         Ok(infra
             .merge(self.iam.router(!iam_active)?)
@@ -312,9 +318,39 @@ impl App {
                 flow_commands,
             ))
             .merge(self.workitems.router(!workitems_active))
-            .merge(self.sandbox.router(!sandbox_active))
+            .merge(sandbox_router)
             .merge(self.connectors.router(!connectors_active)?)
             .merge(aioverload_portal::router()))
+    }
+
+    /// The private `app-worker` HTTP router (used when the process runs
+    /// `worker` without `api`): only the public health probe and the
+    /// guarded sandbox HTTP exception routes backed by the worker's Docker
+    /// runtime — no Portal, no other domain routes, no DBOS or consumers
+    /// on the HTTP task.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the sandbox module is passive (no worker
+    /// runtime face exists for a passive module).
+    pub fn worker_router(&self) -> SharedResult<Router> {
+        if !self.config.roles.worker || !self.config.modules.sandbox.mode.is_active() {
+            return Err(
+                "the private worker HTTP face requires the worker role and an active sandbox module"
+                    .into(),
+            );
+        }
+        let pools = vec![self.sandbox.store.pool().clone()];
+        let bus = self.command_bus.clone();
+        let infra = Router::new().route(
+            "/healthz",
+            get(move || {
+                let pools = pools.clone();
+                let bus = bus.clone();
+                async move { healthz(pools, bus).await }
+            }),
+        );
+        Ok(infra.merge(self.sandbox.worker_router()))
     }
 
     /// Serves the `api` router on `listener` with `ConnectInfo` (required by

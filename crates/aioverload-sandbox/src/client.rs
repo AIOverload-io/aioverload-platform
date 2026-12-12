@@ -42,10 +42,12 @@ use aioverload_events::subject::Subject;
 use aioverload_events::{EventBus, EventEnvelope, SharedResult};
 
 use crate::commands::{
-    self, CommandFile, CopyInCommand, CopyOutCommand, CreateEnvCommand, DestroyCommand, ExecCommand,
+    self, CommandFile, CopyInCommand, CopyOutCommand, CreateEnvCommand, DestroyCommand,
+    ExecCommand, InspectCommand,
 };
 use crate::exec::ExecOutcome;
 use crate::manifest::Manifest;
+use crate::ops::OpOutcome;
 use crate::orchestrator::EnvRecord;
 
 /// The default total wait for one command's reply.
@@ -300,7 +302,7 @@ impl CommandClient {
         env_id: Uuid,
         command_id: Uuid,
         manifest: &Manifest,
-    ) -> SharedResult<EnvRecord> {
+    ) -> SharedResult<OpOutcome<EnvRecord>> {
         if manifest.carries_secrets() {
             return Err(
                 "a manifest carrying a bridge spec is secret-bearing: it is never \
@@ -314,9 +316,35 @@ impl CommandClient {
             manifest: manifest.clone(),
         })
         .map_err(|e| format!("the create command does not serialize: {e}"))?;
-        let value = self.call("create", env_id, command_id, payload).await?;
+        let mut value = self.call("create", env_id, command_id, payload).await?;
+        // A completed create whose reply was not yet recorded omits the
+        // flag: it already ran, so it replays.
+        let replayed = value
+            .as_object_mut()
+            .and_then(|map| map.remove("replayed"))
+            .and_then(|flag| flag.as_bool())
+            .unwrap_or(true);
+        let record: EnvRecord = serde_json::from_value(value)
+            .map_err(|e| format!("the create reply does not parse: {e}"))?;
+        Ok(if replayed {
+            OpOutcome::Replayed(record)
+        } else {
+            OpOutcome::Executed(record)
+        })
+    }
+
+    /// Inspects one environment on the worker's runtime backend through the
+    /// guarded read command (no engine access on the calling replica).
+    ///
+    /// # Errors
+    ///
+    /// Returns the service's honest error or an honest timeout.
+    pub async fn inspect_env(&self, env_id: Uuid, command_id: Uuid) -> SharedResult<EnvRecord> {
+        let payload = serde_json::to_value(InspectCommand {})
+            .map_err(|e| format!("the inspect command does not serialize: {e}"))?;
+        let value = self.call("inspect", env_id, command_id, payload).await?;
         serde_json::from_value(value)
-            .map_err(|e| format!("the create reply does not parse: {e}").into())
+            .map_err(|e| format!("the inspect reply does not parse: {e}").into())
     }
 
     /// Executes a command in the environment's primary container, exactly

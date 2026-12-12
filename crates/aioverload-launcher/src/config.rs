@@ -132,6 +132,9 @@ pub struct LauncherConfig {
     /// deployment-facing coordinates injected into bridge specs.
     #[serde(default)]
     pub deployment: DeploymentConfig,
+    /// This replica's stable identity and run-lease intervals (ADR-0039 §4).
+    #[serde(default)]
+    pub replica: aioverload_shared::replica::ReplicaConfig,
 }
 
 /// The AgentDeployment composition (ADR-0019): bridges run inside the
@@ -1014,6 +1017,7 @@ impl LauncherConfig {
     ///
     /// Returns one clear error naming the missing piece.
     pub fn validate(&self) -> SharedResult<()> {
+        self.replica.validate()?;
         if self.events.nats_url.is_none() {
             return Err(
                 "events.nats_url is required: the guard's audit trail travels on the event bus, and an allow that cannot be audited is withdrawn"

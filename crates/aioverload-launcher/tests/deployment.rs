@@ -1222,6 +1222,51 @@ except Exception:
     Ok(())
 }
 
+/// A second launcher replica over the same store and real services, used
+/// to prove a live deployment is never reclaimed after its first turn.
+fn peer_launcher(
+    stack: &Stack,
+    replica_id: &str,
+) -> TestResult<aioverload_launcher::launch::Launcher> {
+    let mut config = common::test_config(
+        &stack.iam_base,
+        &stack.nats_url,
+        &stack.sandbox_base,
+        &stack.harness_base,
+        &stack.signing_public,
+        &stack.launcher_db_url,
+        None,
+    );
+    config.replica.id = replica_id.to_string();
+    config.replica.lease_ttl_ms = 3_000;
+    config.replica.heartbeat_interval_ms = 500;
+    config.sandbox.service_token = Some(stack.admin.token.clone());
+    let registry = aioverload_launcher::config::HarnessRegistry::assemble(&config.catalog)?;
+    let iam = aioverload_launcher::IamClient::new(
+        &stack.iam_base,
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+    )?;
+    Ok(aioverload_launcher::launch::Launcher::new(
+        stack.store.clone(),
+        iam,
+        registry,
+        Arc::new(config),
+        aioverload_launcher::launch::LauncherEvents::connected(stack.bus.clone()),
+        None,
+    ))
+}
+
+async fn run_lease(stack: &Stack, run_id: Uuid) -> TestResult<(String, i64, bool)> {
+    let row: (Option<String>, i64, bool) = sqlx::query_as(
+        "SELECT owner_replica_id, fencing_epoch, COALESCE(lease_until > now(), false) FROM runs WHERE id = $1",
+    )
+    .bind(run_id)
+    .fetch_one(stack.store.pool())
+    .await?;
+    Ok((row.0.unwrap_or_default(), row.1, row.2))
+}
+
 /// The D2 scenario: the platform's own harness behind the bridge, the
 /// session owned by the deployment owner through the chained delegation.
 #[allow(clippy::too_many_lines)]
@@ -1366,6 +1411,42 @@ async fn scenario_d2(stack: &Stack, forwarder: &str, model: &AnswerModel) -> Tes
         "the deployment's run stays running until the stop"
     );
 
+    // --- the answered turn does NOT end the deployment's lease ------------
+    // Past one full TTL after the first turn answered, the long-lived D2
+    // deployment must still be renewing its lease: a peer's reconcile leaves
+    // the run running, its epoch untouched, and its environment intact.
+    tokio::time::sleep(Duration::from_millis(4_000)).await;
+    assert_eq!(
+        run_lease(stack, run_id).await?,
+        ("deployment-daemon".to_string(), 1, true),
+        "the D2 holder kept renewing past the initial TTL after the turn answered"
+    );
+    let peer = peer_launcher(stack, "deployment-peer")?;
+    assert_eq!(
+        peer.reconcile().await?,
+        0,
+        "a peer never reclaims a live D2 deployment whose first turn answered"
+    );
+    assert_eq!(
+        stack
+            .store
+            .run(run_id)
+            .await?
+            .expect("the run record")
+            .status,
+        aioverload_launcher::state::RunStatus::Running,
+        "the D2 run is still running after the peer's reconcile"
+    );
+    assert_eq!(
+        run_lease(stack, run_id).await?.1,
+        1,
+        "no adoption bumped the fencing epoch"
+    );
+    assert!(
+        !env_leftovers(&stack.docker, env_id).await?.is_empty(),
+        "the live D2 environment survives a peer's reconcile"
+    );
+
     // --- message/output over the bridge face ------------------------------
     let mut replies = tap(stack, deployment_id, "reply").await?;
     let mut outputs = tap(stack, deployment_id, "output").await?;
@@ -1504,6 +1585,15 @@ async fn scenario_d2(stack: &Stack, forwarder: &str, model: &AnswerModel) -> Tes
         },
     )
     .await?;
+    assert!(
+        !run_lease(stack, run_id).await?.2,
+        "the stop released the D2 run's lease"
+    );
+    assert_eq!(
+        peer.reconcile().await?,
+        0,
+        "a stopped D2 deployment is never reclaimed"
+    );
     println!("the d2 deployment stopped gracefully and left nothing");
     Ok(())
 }
@@ -2034,6 +2124,9 @@ async fn the_deployment_slice() -> TestResult<()> {
         config.deployment.bridge_image = bridge_image.clone();
         config.deployment.nats_url = Some(format!("nats://{NATS_BUS_ALIAS}:4222"));
         config.deployment.iam_url = Some(format!("http://{IAM_BUS_ALIAS}:8080"));
+        config.replica.id = "deployment-daemon".to_string();
+        config.replica.lease_ttl_ms = 3_000;
+        config.replica.heartbeat_interval_ms = 500;
         let mut d1 = aioverload_launcher::config::HarnessProfile::default();
         d1.manifest.toolsets = vec!["python-uv".to_string()];
         config.profiles.insert("d1".to_string(), d1);

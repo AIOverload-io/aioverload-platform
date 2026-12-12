@@ -47,6 +47,10 @@ pub struct WorkflowsConfig {
     /// The NATS command face.
     #[serde(default)]
     pub commands: CommandsConfig,
+    /// This worker's stable replica/DBOS executor identity and lease
+    /// intervals (ADR-0039 §4).
+    #[serde(default)]
+    pub replica: aioverload_shared::replica::ReplicaConfig,
 }
 
 /// The launcher service the agent step drives and reconciles against.
@@ -269,6 +273,7 @@ impl WorkflowsConfig {
     ///
     /// Returns one clear error naming the missing piece.
     pub fn validate_read_only(&self) -> SharedResult<()> {
+        self.replica.validate()?;
         if self.events.nats_url.is_none() {
             return Err(
                 "events.nats_url is required: the guard's audit trail travels on the event bus, and an allow that cannot be audited is withdrawn"

@@ -635,6 +635,7 @@ impl WorkflowsService {
                 app_name: config.engine.app_name.clone(),
                 app_version: config.engine.app_version.clone(),
                 database_url: config.db.url.clone(),
+                replica: config.replica.clone(),
             },
             deps.clone(),
         )

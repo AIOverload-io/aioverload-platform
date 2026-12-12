@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The stop claims the run: only a non-terminal run can enter `stopping`,\n-- and exactly one concurrent stop wins the transition — the conditional\n-- update is the first-writer-wins decision, atomic across replicas.\n-- A stop by the run's current owner keeps the epoch so the monitor's\n-- wind-down events still record while `stopping`; a stop landing on\n-- another replica (or a pre-0011 row) adopts ownership and bumps the\n-- fencing epoch, fencing out the previous owner's writes and destroys.\nUPDATE runs\nSET status = 'stopping',\n    fencing_epoch = CASE WHEN owner_replica_id = $2\n                         THEN fencing_epoch\n                         ELSE fencing_epoch + 1 END,\n    owner_replica_id = $2,\n    lease_until = now() + $3 * interval '1 millisecond',\n    updated_at = now()\nWHERE id = $1 AND status IN ('launching', 'running')\nRETURNING fencing_epoch\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "fencing_epoch",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "fencing_epoch"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "1b15a67c8f4be735741adfaf66697aea0bd18e59f40f22f06ecf78a53d6d086b"
+}

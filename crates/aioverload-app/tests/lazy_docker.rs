@@ -1,7 +1,10 @@
-//! S3: `api`-only and `passive` boots never dial the Docker socket at
-//! assembly; the first real runtime operation negotiates lazily and fails
-//! honestly when the engine is unreachable. Single test in this binary so
-//! overriding `DOCKER_HOST` touches no other test.
+//! S3 / M3a: `api`-only and `passive` boots never dial the Docker socket,
+//! and on a split `app-api` no sandbox route touches the engine either:
+//! non-secret mutations hand off over the sandbox NATS command face (an
+//! honest timeout when no worker is up), while a secret-bearing bridge
+//! manifest with no `sandbox.worker_url` fails closed with `503` before
+//! any side effect. Single test in this binary so overriding `DOCKER_HOST`
+//! touches no other test.
 
 mod support;
 
@@ -11,6 +14,7 @@ use aioverload_app::App;
 use aioverload_app::config::{ModuleMode, ModulesConfig, RolesConfig};
 use serde_json::{Value, json};
 use support::*;
+use uuid::Uuid;
 
 #[tokio::test]
 async fn api_only_and_passive_boot_without_docker_and_runtime_calls_fail_honestly() -> TestResult {
@@ -43,8 +47,9 @@ async fn api_only_and_passive_boot_without_docker_and_runtime_calls_fail_honestl
     let worker_workers = worker_app.start_workers().await?;
     worker_app.shutdown(worker_workers).await;
 
-    // 1. Active api-only boot: zero workers/executors start, and assembly
-    //    never touches the unreachable Docker endpoint.
+    // 1. Active api-only boot: zero workers/executors start, and neither
+    //    assembly nor any sandbox route touches the unreachable Docker
+    //    endpoint.
     let mut api_config = infra.app_config(
         RolesConfig {
             api: true,
@@ -55,6 +60,7 @@ async fn api_only_and_passive_boot_without_docker_and_runtime_calls_fail_honestl
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let base = format!("http://{}", listener.local_addr()?);
     api_config.http.bind = listener.local_addr()?.to_string();
+    api_config.command_timeout_ms = 1_200;
     api_config.launcher.sandbox.service_token = service_token.clone();
     api_config.github.iam.service_token = github_token.clone();
     let api_app = App::assemble(api_config).await?;
@@ -83,24 +89,58 @@ async fn api_only_and_passive_boot_without_docker_and_runtime_calls_fail_honestl
         "only the clean v0 module name is served"
     );
 
-    // An actual runtime operation dials lazily and fails honestly.
-    let create = http
+    // A secret-bearing bridge manifest with no worker HTTP endpoint fails
+    // closed with 503 before any broker or engine side effect.
+    let secret_create = http
         .post(format!("{base}/v0/envs"))
+        .bearer_auth(&admin_token)
+        .json(&json!({
+            "name": "lazy-secret-probe",
+            "owner": "admin",
+            "toolsets": ["shell"],
+            "bridge": {
+                "image": "aioverload-bridge:test",
+                "env": { "BRIDGE_NATS_SEED": "SUAC SyntheticSeedNeverPublished000000000000" }
+            }
+        }))
+        .send()
+        .await?;
+    assert_eq!(
+        secret_create.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let secret_body: Value = secret_create.json().await?;
+    assert!(
+        secret_body["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("sandbox.worker_url")),
+        "the refusal names the missing private worker endpoint: {secret_body}"
+    );
+    let env_count: i64 = sqlx::query_scalar("SELECT count(*) FROM environments")
+        .fetch_one(&sqlx::PgPool::connect(&infra.sandbox_db_url).await?)
+        .await?;
+    assert_eq!(
+        env_count, 0,
+        "the refused secret create had zero side effects"
+    );
+
+    // A non-secret create on app-api hands off to the sandbox NATS command
+    // face (never dialing Docker locally): with no worker consuming, it
+    // answers the honest command-reply timeout.
+    let create = http
+        .post(format!("{base}/v0/envs?env_id={}", Uuid::now_v7()))
         .bearer_auth(&admin_token)
         .json(&json!({ "name": "lazy-probe", "owner": "admin", "toolsets": ["shell"] }))
         .send()
         .await?;
     let status = create.status();
     let body: Value = create.json().await?;
-    assert!(
-        status.is_server_error(),
-        "an unreachable engine fails the runtime call honestly, got {status}: {body}"
-    );
+    assert_eq!(status, reqwest::StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert!(
         body["error"]
             .as_str()
-            .is_some_and(|message| message.contains("negotiate the engine API version")),
-        "the error names the lazy engine negotiation: {body}"
+            .is_some_and(|message| message.contains("no reply for command")),
+        "app-api handed off over the sandbox command face without dialing Docker: {body}"
     );
     server.abort();
 

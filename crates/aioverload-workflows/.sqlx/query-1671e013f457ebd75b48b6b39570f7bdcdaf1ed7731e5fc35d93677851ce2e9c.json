@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Renew this incarnation's DBOS executor lease. Zero rows means the claim\n-- was lost or released, so the heartbeat loop stops.\nUPDATE dbos_executor_leases\nSET lease_until = now() + $5 * interval '1 millisecond',\n    updated_at = now()\nWHERE app_name = $1\n  AND executor_id = $2\n  AND boot_id = $3\n  AND fencing_epoch = $4\nRETURNING executor_id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "executor_id",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dbos_executor_leases",
+            "name": "executor_id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid",
+        "Int8",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "1671e013f457ebd75b48b6b39570f7bdcdaf1ed7731e5fc35d93677851ce2e9c"
+}

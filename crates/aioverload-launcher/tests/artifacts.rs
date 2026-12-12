@@ -74,6 +74,8 @@ async fn seed_run(stack: &Stack, owner_id: Uuid) -> TestResult<Uuid> {
             false,
             None,
             None,
+            "local",
+            std::time::Duration::from_secs(30),
         )
         .await?;
     Ok(run_id)
@@ -122,10 +124,15 @@ async fn metadata_scenario(stack: &Stack) -> TestResult<()> {
 
     // --- A1: every new upload carries its lifecycle metadata ------------
     // one streamed event, so the real upload_run_logs path writes both logs
+    let lease = aioverload_launcher::state::RunLease {
+        run_id,
+        owner_replica_id: "local".into(),
+        fencing_epoch: 1,
+    };
     stack
         .store
         .append_event(
-            run_id,
+            &lease,
             1,
             &aioverload_launcher::state::RunEvent::new(
                 "log",

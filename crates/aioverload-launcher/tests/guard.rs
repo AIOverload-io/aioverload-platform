@@ -27,6 +27,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::*;
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -239,6 +241,8 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
             false,
             None,
             None,
+            "local",
+            Duration::from_secs(30),
         )
         .await?;
     let admin_run = Uuid::now_v7();
@@ -253,6 +257,8 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
             false,
             None,
             None,
+            "local",
+            Duration::from_secs(30),
         )
         .await?;
 
@@ -465,6 +471,8 @@ async fn scenario(stack: &mut Stack) -> TestResult<()> {
             false,
             None,
             None,
+            "local",
+            Duration::from_secs(30),
         )
         .await?;
 

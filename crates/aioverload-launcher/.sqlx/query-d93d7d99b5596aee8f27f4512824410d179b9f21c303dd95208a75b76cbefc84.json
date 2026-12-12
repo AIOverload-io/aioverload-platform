@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Clean drain: release this incarnation's replica identity immediately so\n-- a restarted process with the same stable id can claim it without waiting\n-- out the crash TTL. Only the matching boot_id may release it.\nUPDATE launcher_replicas\nSET lease_until = now(),\n    updated_at = now()\nWHERE replica_id = $1\n  AND boot_id = $2\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d93d7d99b5596aee8f27f4512824410d179b9f21c303dd95208a75b76cbefc84"
+}

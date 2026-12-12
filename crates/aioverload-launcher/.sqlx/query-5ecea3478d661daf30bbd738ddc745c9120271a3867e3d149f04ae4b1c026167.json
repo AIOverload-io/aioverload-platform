@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Renew one non-terminal run's lease under its current\n-- (owner_replica_id, fencing_epoch). Zero rows means the run closed or\n-- was adopted by another replica, so the caller stops heartbeating it.\n-- `updated_at` is a state-change timestamp and stays untouched.\nUPDATE runs\nSET lease_until = now() + $4 * interval '1 millisecond'\nWHERE id = $1\n  AND owner_replica_id = $2\n  AND fencing_epoch = $3\n  AND status IN ('launching', 'running', 'stopping')\nRETURNING id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int8",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "5ecea3478d661daf30bbd738ddc745c9120271a3867e3d149f04ae4b1c026167"
+}

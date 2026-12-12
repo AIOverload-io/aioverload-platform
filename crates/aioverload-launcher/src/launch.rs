@@ -25,15 +25,15 @@
 //! # Resumable state
 //!
 //! Every phase transition persists as it happens ([`Store::mark_minted`],
-//! [`Store::mark_spawned`], [`Store::begin_stop`], [`Store::finish`]), so
-//! the store is the source of truth a crashed launcher resumes from:
-//! [`Launcher::reconcile`] closes every run left non-terminal — the
-//! harness process died with the launcher's exec stream — destroying the
-//! environment left behind, and sweeps the terminal runs whose environment
-//! destroy never confirmed, so a failed destroy leaks nothing and a
-//! confirmed one is never destroyed twice. True reattachment to a
-//! still-running harness needs a sandbox exec-session API (a named
-//! follow-up); the reconciler's honest close-out is what round 1 ships.
+//! [`Store::mark_spawned`], [`Store::begin_stop`], [`Store::finish`]) under
+//! the run's current [`RunLease`] (migration `0011`), so the store is the
+//! source of truth across replicas: [`Launcher::reconcile`] atomically
+//! claims and closes only runs whose owner lease expired (never another
+//! live replica's active runs), and [`Launcher::reconcile_boot`] also
+//! reclaims a dead predecessor incarnation of this same replica id once
+//! this process holds the exclusive `launcher_replicas` claim. Every
+//! adoption bumps `fencing_epoch`, so a stale owner's writes, finalize and
+//! destroy confirmations are refused in SQL.
 //!
 //! # Exactly one destroy, exactly one terminal event
 //!
@@ -96,7 +96,8 @@ use crate::config::LauncherConfig;
 use crate::harnesses::ours::{HarnessApiClient, SessionStop};
 use crate::harnesses::{self, HarnessKind, LaunchInputs};
 use crate::state::{
-    BeginCommand, EventAppend, RunEvent, RunRecord, RunStatus, SequencedEvent, Store,
+    BeginCommand, ClaimedRun, EventAppend, ReplicaClaim, RunEvent, RunLease, RunRecord, RunStatus,
+    SequencedEvent, Store,
 };
 
 /// The service name lifecycle events are attributed to.
@@ -850,6 +851,85 @@ pub struct Launcher {
     pub artifacts: Option<Artifacts>,
     /// The live output channels.
     pub live: Arc<LiveRuns>,
+    /// Per-run and per-replica lease state and heartbeat tasks; dropping
+    /// a run's [`RunHeartbeatGuard`] (or the last launcher handle) stops
+    /// its heartbeat so a peer can adopt the run once the lease expires.
+    leases: Arc<LeaseTasks>,
+}
+
+/// The launcher's lease heartbeat tasks and replica identity claim.
+#[derive(Debug, Default)]
+struct LeaseTasks {
+    run_heartbeats: std::sync::Mutex<HashMap<Uuid, Arc<RunHeartbeatRegistration>>>,
+    replica_claim: std::sync::Mutex<Option<ReplicaClaim>>,
+    replica_heartbeat: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for LeaseTasks {
+    fn drop(&mut self) {
+        if let Ok(slot) = self.replica_heartbeat.get_mut()
+            && let Some(handle) = slot.take()
+        {
+            handle.abort();
+        }
+        if let Ok(map) = self.run_heartbeats.get_mut() {
+            for (_, registration) in map.drain() {
+                registration.abort_handle.abort();
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct RunHeartbeatRegistration {
+    abort_handle: tokio::task::AbortHandle,
+    stopped_tx: tokio::sync::watch::Sender<bool>,
+}
+
+struct NotifyOnDrop(tokio::sync::watch::Sender<bool>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
+/// Keeps one run's lease heartbeat alive for the owning scope. Dropping the
+/// guard (or calling [`Self::stop`]) aborts renewal so a peer can adopt the
+/// run once its lease expires; only the registration this guard owns is
+/// removed, never a newer heartbeat for the same run.
+#[derive(Debug)]
+pub(crate) struct RunHeartbeatGuard {
+    lease: RunLease,
+    registration: Arc<RunHeartbeatRegistration>,
+    leases: Arc<LeaseTasks>,
+}
+
+impl RunHeartbeatGuard {
+    pub(crate) fn lease(&self) -> &RunLease {
+        &self.lease
+    }
+
+    pub(crate) fn stop(&self) {
+        self.registration.abort_handle.abort();
+        if let Ok(mut map) = self.leases.run_heartbeats.lock()
+            && map
+                .get(&self.lease.run_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.registration))
+        {
+            map.remove(&self.lease.run_id);
+        }
+    }
+
+    pub(crate) fn wait_until_stopped(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.registration.stopped_tx.subscribe()
+    }
+}
+
+impl Drop for RunHeartbeatGuard {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// The launcher→harness leg: the harness's durable NATS command face (the
@@ -959,11 +1039,10 @@ impl SandboxLeg {
         manifest: &aioverload_sandbox::manifest::Manifest,
     ) -> SharedResult<aioverload_sandbox::orchestrator::EnvRecord> {
         match self {
-            SandboxLeg::Nats { bus, iam_base } => {
-                Self::nats_client(bus, iam_base, token)?
-                    .create_env(Uuid::now_v7(), Uuid::now_v7(), manifest)
-                    .await
-            }
+            SandboxLeg::Nats { bus, iam_base } => Self::nats_client(bus, iam_base, token)?
+                .create_env(Uuid::now_v7(), Uuid::now_v7(), manifest)
+                .await
+                .map(aioverload_sandbox::ops::OpOutcome::into_inner),
             SandboxLeg::Http { url } => {
                 SandboxClient::with_bearer_token(url, token)?
                     .create_env(manifest)
@@ -1094,6 +1173,143 @@ impl Launcher {
             events,
             artifacts,
             live: Arc::new(LiveRuns::default()),
+            leases: Arc::default(),
+        }
+    }
+
+    /// Claims this launcher's stable `replica.id` in `launcher_replicas`
+    /// before any worker/reconciler starts: waits out a crashed predecessor's
+    /// lease (bounded), refuses to boot alongside a live duplicate id, and
+    /// arms the replica identity heartbeat.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store fails or a live process keeps
+    /// renewing the same replica id past the claim deadline.
+    pub async fn claim_replica(&self) -> SharedResult<ReplicaClaim> {
+        let replica = &self.config.replica;
+        let boot_id = Uuid::now_v7();
+        let deadline =
+            tokio::time::Instant::now() + (replica.lease_ttl() * 3).max(Duration::from_secs(2));
+        let retry = replica
+            .heartbeat_interval()
+            .min(Duration::from_millis(100))
+            .max(Duration::from_millis(20));
+        let claim = loop {
+            if let Some(claim) = self
+                .store
+                .claim_replica(&replica.id, boot_id, replica.lease_ttl())
+                .await?
+            {
+                break claim;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "replica id `{}` is held by another live process; configure a distinct replica.id per concurrent worker",
+                    replica.id
+                )
+                .into());
+            }
+            tokio::time::sleep(retry).await;
+        };
+        let store = self.store.clone();
+        let heartbeat_claim = claim.clone();
+        let ttl = replica.lease_ttl();
+        let interval = replica.heartbeat_interval();
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                match store.heartbeat_replica(&heartbeat_claim, ttl).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        tracing::error!(
+                            replica = %heartbeat_claim.replica_id,
+                            "lost the replica identity lease; stopping its heartbeat"
+                        );
+                        break;
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "replica identity heartbeat failed; retrying");
+                    }
+                }
+            }
+        });
+        if let Ok(mut slot) = self.leases.replica_claim.lock() {
+            *slot = Some(claim.clone());
+        }
+        if let Ok(mut slot) = self.leases.replica_heartbeat.lock() {
+            *slot = Some(handle);
+        }
+        Ok(claim)
+    }
+
+    /// Stops every per-run heartbeat and releases the replica identity
+    /// lease on a clean drain (called by `LauncherWorkers::shutdown`).
+    pub async fn shutdown_leases(&self) {
+        if let Ok(mut slot) = self.leases.replica_heartbeat.lock()
+            && let Some(handle) = slot.take()
+        {
+            handle.abort();
+        }
+        let claim = self
+            .leases
+            .replica_claim
+            .lock()
+            .ok()
+            .and_then(|mut s| s.take());
+        if let Some(claim) = claim
+            && let Err(error) = self.store.release_replica(&claim).await
+        {
+            tracing::warn!(error = %error, replica = %claim.replica_id, "releasing the replica lease failed");
+        }
+        let registrations: Vec<Arc<RunHeartbeatRegistration>> = self
+            .leases
+            .run_heartbeats
+            .lock()
+            .map(|mut map| map.drain().map(|(_, r)| r).collect())
+            .unwrap_or_default();
+        for registration in registrations {
+            registration.abort_handle.abort();
+        }
+    }
+
+    /// Arms the lease heartbeat for one run this process owns and returns
+    /// its guard: dropping the guard stops renewal, and the task also exits
+    /// on its own once the run closes or is adopted by another epoch.
+    pub(crate) fn start_run_heartbeat(&self, lease: &RunLease) -> RunHeartbeatGuard {
+        let store = self.store.clone();
+        let heartbeat_lease = lease.clone();
+        let ttl = self.config.replica.lease_ttl();
+        let interval = self.config.replica.heartbeat_interval();
+        let run_id = lease.run_id;
+        let (stopped_tx, _) = tokio::sync::watch::channel(false);
+        let task_stopped_tx = stopped_tx.clone();
+        let handle = tokio::spawn(async move {
+            let _notify = NotifyOnDrop(task_stopped_tx);
+            loop {
+                tokio::time::sleep(interval).await;
+                match store.heartbeat(&heartbeat_lease, ttl).await {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(error) => {
+                        tracing::warn!(error = %error, run = %run_id, "run lease heartbeat failed; retrying");
+                    }
+                }
+            }
+        });
+        let registration = Arc::new(RunHeartbeatRegistration {
+            abort_handle: handle.abort_handle(),
+            stopped_tx,
+        });
+        if let Ok(mut map) = self.leases.run_heartbeats.lock()
+            && let Some(previous) = map.insert(run_id, registration.clone())
+        {
+            previous.abort_handle.abort();
+        }
+        RunHeartbeatGuard {
+            lease: lease.clone(),
+            registration,
+            leases: self.leases.clone(),
         }
     }
 
@@ -1430,7 +1646,8 @@ impl Launcher {
         let workflow = request
             .workflow_coordinates()
             .map_err(|e| format!("the workflow coordinates are invalid: {e}"))?;
-        self.store
+        let lease = self
+            .store
             .create_run(
                 run_id,
                 caller_id,
@@ -1440,18 +1657,22 @@ impl Launcher {
                 service_driven,
                 workflow,
                 initiator_id,
+                &self.config.replica.id,
+                self.config.replica.lease_ttl(),
             )
             .await?;
         self.live.open(run_id);
+        let heartbeat = self.start_run_heartbeat(&lease);
         let failed = |error: String| {
             let store = self.store.clone();
             let live = self.live.clone();
+            let lease = lease.clone();
             async move {
                 // a launch-time failure owns its fresh run only when its
-                // finish lands: a stop that claimed the run first already
-                // closed the live channel and published
+                // finish lands: a stop or adoption that claimed the run
+                // first already closed the live channel and published
                 if store
-                    .finish(run_id, RunStatus::Failed, None, Some(&error))
+                    .finish(&lease, RunStatus::Failed, None, Some(&error))
                     .await
                     .unwrap_or(false)
                 {
@@ -1486,17 +1707,37 @@ impl Launcher {
                 .into());
             }
         };
-        self.store
-            .mark_minted(run_id, delegation.agent_id, delegation.delegation_id)
-            .await?;
+        match self
+            .store
+            .mark_minted(&lease, delegation.agent_id, delegation.delegation_id)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(format!(
+                    "the launch of `{}` lost ownership of the run before provisioning",
+                    entry.id
+                )
+                .into());
+            }
+            Err(error) => {
+                failed(error.to_string()).await;
+                return Err(error);
+            }
+        }
 
         // 2. the environment, created with the caller's token so the
         //    caller owns it (the NATS leg mints the create proof from the
         //    same token; the HTTP leg presents it as the bearer). No
         //    credential material ever rides into the environment
         //    (ADR-0021 §2): the agent reads nothing it could publish with.
-        let manifest = crate::config::profile_manifest(profile, run_id, caller_id)
-            .map_err(|e| format!("the profile's manifest is invalid: {e}"))?;
+        let manifest = match crate::config::profile_manifest(profile, run_id, caller_id) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                failed(error.to_string()).await;
+                return Err(format!("the profile's manifest is invalid: {error}").into());
+            }
+        };
         let env = match sandbox_leg.create_env(caller_token, &manifest).await {
             Ok(env) => env,
             Err(error) => {
@@ -1562,7 +1803,7 @@ impl Launcher {
                 };
                 match self
                     .store
-                    .mark_spawned(run_id, Some(env.env_id), Some(session_id))
+                    .mark_spawned(&lease, Some(env.env_id), Some(session_id))
                     .await
                 {
                     Ok(true) => {}
@@ -1607,11 +1848,12 @@ impl Launcher {
                 let agent_token = delegation.token.clone();
                 let workspace = request.workspace.clone();
                 tokio::spawn(async move {
+                    let _guard = heartbeat;
                     let result = match harness_leg {
                         HarnessLeg::Nats { .. } => {
                             monitor
                                 .monitor_ours_nats(
-                                    run_id,
+                                    &_guard,
                                     harness_leg,
                                     agent_token,
                                     session_id,
@@ -1633,7 +1875,7 @@ impl Launcher {
                             };
                             monitor
                                 .monitor_ours(
-                                    run_id,
+                                    &_guard,
                                     client,
                                     session_id,
                                     &prompt,
@@ -1710,7 +1952,7 @@ impl Launcher {
                 }
                 match self
                     .store
-                    .mark_spawned(run_id, Some(env.env_id), None)
+                    .mark_spawned(&lease, Some(env.env_id), None)
                     .await
                 {
                     Ok(true) => {}
@@ -1753,9 +1995,10 @@ impl Launcher {
                 let started = std::time::Instant::now();
                 let workspace = request.workspace.clone();
                 tokio::spawn(async move {
+                    let _guard = heartbeat;
                     if let Err(error) = monitor
                         .monitor_external(
-                            run_id,
+                            &_guard,
                             kind,
                             adapter,
                             events_rx,
@@ -1937,13 +2180,14 @@ impl Launcher {
     /// the artifact — and the exit finalizes the run.
     async fn monitor_external(
         &self,
-        run_id: Uuid,
+        heartbeat: &RunHeartbeatGuard,
         kind: HarnessKind,
         adapter: &'static dyn harnesses::HarnessAdapter,
         mut events: tokio::sync::mpsc::Receiver<ExecEvent>,
         started: std::time::Instant,
         workspace: Option<&WorkspaceSpec>,
     ) -> SharedResult<()> {
+        let run_id = heartbeat.lease().run_id;
         let mut seq = self.store.last_seq(run_id).await?;
         let mut raw_lines = Vec::new();
         let mut exit: Option<i32> = None;
@@ -1961,7 +2205,7 @@ impl Launcher {
                             seq += 1;
                             if self
                                 .record_or_finalize(
-                                    run_id,
+                                    heartbeat,
                                     seq,
                                     run_event,
                                     started,
@@ -1979,7 +2223,7 @@ impl Launcher {
                     seq += 1;
                     if self
                         .record_or_finalize(
-                            run_id,
+                            heartbeat,
                             seq,
                             RunEvent::new(RunEvent::LOG, serde_json::json!({ "stderr": text })),
                             started,
@@ -1995,7 +2239,7 @@ impl Launcher {
                     seq += 1;
                     if self
                         .record_or_finalize(
-                            run_id,
+                            heartbeat,
                             seq,
                             RunEvent::new(RunEvent::EXIT, serde_json::json!({ "code": code })),
                             started,
@@ -2015,7 +2259,7 @@ impl Launcher {
         match exit {
             Some(0) => self
                 .finalize(
-                    run_id,
+                    heartbeat,
                     RunStatus::Succeeded,
                     Some(0),
                     None,
@@ -2027,7 +2271,7 @@ impl Launcher {
                 .map(|_| ()),
             Some(code) => self
                 .finalize(
-                    run_id,
+                    heartbeat,
                     RunStatus::Failed,
                     Some(code),
                     Some(&format!("the harness exited with code {code}")),
@@ -2039,7 +2283,7 @@ impl Launcher {
                 .map(|_| ()),
             None => self
                 .finalize(
-                    run_id,
+                    heartbeat,
                     RunStatus::Failed,
                     None,
                     Some("the harness stream ended without an exit event"),
@@ -2056,12 +2300,13 @@ impl Launcher {
     /// recorded and broadcast as they arrive, then the finalize.
     async fn monitor_ours(
         &self,
-        run_id: Uuid,
+        heartbeat: &RunHeartbeatGuard,
         client: HarnessApiClient,
         session_id: Uuid,
         prompt: &str,
         workspace: Option<&WorkspaceSpec>,
     ) -> SharedResult<()> {
+        let run_id = heartbeat.lease().run_id;
         let started = std::time::Instant::now();
         let start_seq = self.store.last_seq(run_id).await?;
         let raw_lines: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
@@ -2076,17 +2321,21 @@ impl Launcher {
         let quota_notify = Arc::new(tokio::sync::Notify::new());
         let recorder_refusal = Arc::clone(&quota_refusal);
         let recorder_notify = Arc::clone(&quota_notify);
+        let recorder_lease = heartbeat.lease().clone();
         let mut seq = start_seq;
         // the recorder drains as events arrive: durable record plus live
-        // broadcast, in order — refused once the run closes underneath
+        // broadcast, in order — refused once the run closes or is fenced
         let recorder = tokio::spawn(async move {
             while let Some(event) = rx.recv().await {
                 seq += 1;
-                match store.append_event(run_id, seq, &event, &quota).await {
+                match store
+                    .append_event(&recorder_lease, seq, &event, &quota)
+                    .await
+                {
                     Ok(EventAppend::Appended) => {
                         live.publish(run_id, &SequencedEvent { seq, event });
                     }
-                    Ok(EventAppend::RefusedTerminal) => {} // the run is terminal: no more content
+                    Ok(EventAppend::RefusedTerminal | EventAppend::RefusedFenced) => break,
                     Ok(EventAppend::RefusedQuota(limit)) => {
                         if let Ok(mut slot) = recorder_refusal.lock() {
                             *slot =
@@ -2139,7 +2388,7 @@ impl Launcher {
             }
         };
         self.finalize(
-            run_id,
+            heartbeat,
             status,
             None,
             error.as_deref(),
@@ -2160,7 +2409,7 @@ impl Launcher {
     /// bearer crosses the bus.
     async fn monitor_ours_nats(
         &self,
-        run_id: Uuid,
+        heartbeat: &RunHeartbeatGuard,
         harness_leg: HarnessLeg,
         agent_token: String,
         session_id: Uuid,
@@ -2175,6 +2424,7 @@ impl Launcher {
         else {
             return Err("monitor_ours_nats called on a non-NATS leg".into());
         };
+        let run_id = heartbeat.lease().run_id;
         let started = std::time::Instant::now();
         let minter = Arc::new(crate::harnesses::nats::IamProofMinter::new(
             &iam_base,
@@ -2193,7 +2443,14 @@ impl Launcher {
                     seq += 1;
                     raw_lines.push(serde_json::to_string(&event).unwrap_or_default());
                     if self
-                        .record_or_finalize(run_id, seq, event, started, &mut raw_lines, workspace)
+                        .record_or_finalize(
+                            heartbeat,
+                            seq,
+                            event,
+                            started,
+                            &mut raw_lines,
+                            workspace,
+                        )
                         .await?
                     {
                         return Ok(());
@@ -2211,7 +2468,7 @@ impl Launcher {
             Err(error) => (RunStatus::Failed, Some(error.to_string())),
         };
         self.finalize(
-            run_id,
+            heartbeat,
             status,
             None,
             error.as_deref(),
@@ -2230,16 +2487,17 @@ impl Launcher {
     /// the caller fails the run explicitly, naming the limit.
     pub(crate) async fn record(
         &self,
-        run_id: Uuid,
+        lease: &RunLease,
         seq: i64,
         event: RunEvent,
     ) -> SharedResult<EventAppend> {
         let appended = self
             .store
-            .append_event(run_id, seq, &event, &self.config.events_quota)
+            .append_event(lease, seq, &event, &self.config.events_quota)
             .await?;
         if appended == EventAppend::Appended {
-            self.live.publish(run_id, &SequencedEvent { seq, event });
+            self.live
+                .publish(lease.run_id, &SequencedEvent { seq, event });
         }
         Ok(appended)
     }
@@ -2248,22 +2506,23 @@ impl Launcher {
     /// refusal fails the run explicitly — the terminal transition, the
     /// artifact upload of what was collected, the destroy and the
     /// completion event all ride the one finalize — and ends the monitor.
-    /// Never a silent drop, never a warning. Returns `true` when the run
-    /// was finalized and the monitor must stop.
+    /// A fenced refusal means another replica adopted the run, so this
+    /// monitor stops quietly without touching it. Returns `true` when the
+    /// monitor must stop.
     pub(crate) async fn record_or_finalize(
         &self,
-        run_id: Uuid,
+        heartbeat: &RunHeartbeatGuard,
         seq: i64,
         event: RunEvent,
         started: std::time::Instant,
         raw_lines: &mut Vec<String>,
         workspace: Option<&WorkspaceSpec>,
     ) -> SharedResult<bool> {
-        match self.record(run_id, seq, event).await? {
+        match self.record(heartbeat.lease(), seq, event).await? {
             EventAppend::RefusedQuota(limit) => {
                 let error = format!("run event quota exceeded ({})", limit.config_key());
                 self.finalize(
-                    run_id,
+                    heartbeat,
                     RunStatus::Failed,
                     None,
                     Some(&error),
@@ -2272,6 +2531,10 @@ impl Launcher {
                     workspace,
                 )
                 .await?;
+                Ok(true)
+            }
+            EventAppend::RefusedFenced => {
+                heartbeat.stop();
                 Ok(true)
             }
             _ => Ok(false),
@@ -2298,7 +2561,7 @@ impl Launcher {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn finalize(
         &self,
-        run_id: Uuid,
+        heartbeat: &RunHeartbeatGuard,
         status: RunStatus,
         exit_code: Option<i32>,
         error: Option<&str>,
@@ -2306,6 +2569,8 @@ impl Launcher {
         raw_lines: Vec<String>,
         workspace: Option<&WorkspaceSpec>,
     ) -> SharedResult<Option<RunRecord>> {
+        let lease = heartbeat.lease();
+        let run_id = lease.run_id;
         let mut status = status;
         let mut error = error.map(str::to_string);
         if status == RunStatus::Succeeded
@@ -2315,16 +2580,23 @@ impl Launcher {
             status = RunStatus::Failed;
             error = Some(format!("the change-set collect failed: {collect_error}"));
         }
-        // the terminal transition is first-writer-wins: a stop that raced
-        // the monitor claimed the run already — it drives the graceful
-        // session stop, the destroy and the publish, so the losing
-        // finalizer does none of it. It still closes its own live channel:
-        // the stop's close cannot reach this replica's.
-        if !self
+        // the terminal transition is first-writer-wins under the current
+        // epoch: a stop or adoption that claimed the run already drives
+        // the cleanup and the publish, so a losing or stale-epoch finalizer
+        // does none of it. It still closes its own live channel and stops
+        // its own heartbeat: the winner's close cannot reach this replica's.
+        // A failed store call keeps the live channel open so followers see
+        // the adopting peer's terminal close rather than an early EOF.
+        let finished = self
             .store
-            .finish(run_id, status, exit_code, error.as_deref())
-            .await?
-        {
+            .finish(lease, status, exit_code, error.as_deref())
+            .await;
+        heartbeat.stop();
+        let won = match finished {
+            Ok(won) => won,
+            Err(error) => return Err(error),
+        };
+        if !won {
             self.live.close(run_id);
             return Ok(None);
         }
@@ -2340,7 +2612,7 @@ impl Launcher {
             if let Some(env_id) = run.env_id {
                 // the environment dies with the run: nothing outlives the
                 // exit; the teardown credential is the launcher's own
-                self.destroy_run_env(run_id, env_id, None).await;
+                self.destroy_run_env(lease, env_id, None).await;
             }
             self.live.close(run_id);
             self.events
@@ -2540,7 +2812,15 @@ impl Launcher {
         run_id: Uuid,
         caller_token: Option<&str>,
     ) -> SharedResult<RunRecord> {
-        if !self.store.begin_stop(run_id).await? {
+        let Some(lease) = self
+            .store
+            .begin_stop(
+                run_id,
+                &self.config.replica.id,
+                self.config.replica.lease_ttl(),
+            )
+            .await?
+        else {
             // the losing stop: no such run, already terminal, or another
             // stop claimed it — the winner owns the cleanup, the caller
             // reads the record as it stands (or misses it)
@@ -2549,7 +2829,8 @@ impl Launcher {
                 .run(run_id)
                 .await?
                 .ok_or_else(|| format!("no run {run_id}").into());
-        }
+        };
+        let heartbeat = self.start_run_heartbeat(&lease);
         // read after the claim: a spawn that landed before the claim
         // recorded the environment (and the session) this stop must clean
         // up — and no spawn can land now, the claim holds the run in
@@ -2574,13 +2855,15 @@ impl Launcher {
         } else if let Some(session_id) = run.session_id {
             self.stop_harness_session(session_id).await;
         }
-        // from `stopping` only `stopped` may land: the transition is the
-        // stop's unless the store fails
-        if !self
+        // from `stopping` only `stopped` may land under this epoch: the
+        // transition is the stop's unless the store fails or another
+        // replica adopted the expired lease mid-stop
+        let finished = self
             .store
-            .finish(run_id, RunStatus::Stopped, None, Some("stopped by request"))
-            .await?
-        {
+            .finish(&lease, RunStatus::Stopped, None, Some("stopped by request"))
+            .await;
+        drop(heartbeat);
+        if !finished? {
             return self
                 .store
                 .run(run_id)
@@ -2588,7 +2871,7 @@ impl Launcher {
                 .ok_or_else(|| format!("no run {run_id}").into());
         }
         if let Some(env_id) = run.env_id {
-            self.destroy_run_env(run_id, env_id, caller_token).await;
+            self.destroy_run_env(&lease, env_id, caller_token).await;
         }
         self.live.close(run_id);
         let run = self
@@ -2706,10 +2989,11 @@ impl Launcher {
     /// goal state.
     async fn destroy_run_env(
         &self,
-        run_id: Uuid,
+        lease: &RunLease,
         env_id: Uuid,
         caller_token: Option<&str>,
     ) -> EnvDestroy {
+        let run_id = lease.run_id;
         let service_owned = self.store.env_service_owned(run_id).await.unwrap_or(false);
         let leg = self.sandbox_leg(service_owned);
         // A service-owned environment is cleaned with the launcher's service
@@ -2727,11 +3011,11 @@ impl Launcher {
         };
         match leg.destroy_env(token, env_id).await {
             Ok(()) => {
-                self.confirm_env_destroyed(run_id, env_id).await;
+                self.confirm_env_destroyed(lease, env_id).await;
                 EnvDestroy::Confirmed
             }
             Err(error) if env_already_gone(&error.to_string()) => {
-                self.confirm_env_destroyed(run_id, env_id).await;
+                self.confirm_env_destroyed(lease, env_id).await;
                 EnvDestroy::AlreadyGone
             }
             Err(error) => {
@@ -2746,43 +3030,84 @@ impl Launcher {
         }
     }
 
-    /// The destroy confirmation, best effort: a failed confirmation leaves
-    /// the marker unset and the sweep re-asks — a 404 then confirms.
-    async fn confirm_env_destroyed(&self, run_id: Uuid, env_id: Uuid) {
-        if let Err(error) = self.store.mark_env_destroyed(run_id).await {
-            tracing::warn!(
-                error = %error,
-                run = %run_id,
-                env = %env_id,
-                "confirming the environment destroy failed; the sweep re-asks"
-            );
+    /// The destroy confirmation under the current epoch, best effort: a
+    /// failed confirmation leaves the marker unset and the sweep re-asks —
+    /// a 404 then confirms; a stale epoch is refused in SQL.
+    async fn confirm_env_destroyed(&self, lease: &RunLease, env_id: Uuid) {
+        match self.store.mark_env_destroyed(lease).await {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::debug!(
+                    run = %lease.run_id,
+                    env = %env_id,
+                    "environment destroy confirmation skipped: the run was adopted by another epoch"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    run = %lease.run_id,
+                    env = %env_id,
+                    "confirming the environment destroy failed; the sweep re-asks"
+                );
+            }
         }
     }
 
-    /// The boot reconciler: the store is the source of truth a crashed
-    /// launcher resumes from. Every run left non-terminal by a dead
-    /// launcher process is closed — its harness can no longer be driven
-    /// (an exec-spawned one died with the launcher's exec stream; an ours
-    /// session lost its driver) — and the environment left behind is
-    /// destroyed. A run left in `stopping` closes as `stopped` (the stop
-    /// was claimed; only its terminal transition may land), every other
-    /// dangling run as `failed`. Then the sweep: terminal runs whose
-    /// environment destroy never confirmed are retried — the marker,
-    /// never a guess, decides, so a confirmed environment is never
-    /// destroyed twice and an environment the launcher's runs do not
-    /// reference is never touched.
+    /// The periodic reconciler: atomically claims ONLY non-terminal runs
+    /// whose owner lease is absent or expired — never another live
+    /// replica's active runs, and never this process's own active runs.
     ///
     /// # Errors
     ///
     /// Returns an error when the store cannot answer.
     pub async fn reconcile(&self) -> SharedResult<usize> {
-        let dangling = self.store.non_terminal().await?;
+        self.reconcile_claiming(false).await
+    }
+
+    /// The boot reconciler: in addition to expired leases, reclaims any
+    /// non-terminal runs of this same `replica.id` left by a dead previous
+    /// incarnation — only while this process holds the live
+    /// `launcher_replicas` claim proving no other live process uses this id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store cannot answer.
+    pub async fn reconcile_boot(&self) -> SharedResult<usize> {
+        self.reconcile_claiming(true).await
+    }
+
+    async fn reconcile_claiming(&self, include_own_incarnation: bool) -> SharedResult<usize> {
+        let boot_id = self
+            .leases
+            .replica_claim
+            .lock()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|claim| claim.boot_id))
+            .unwrap_or_else(Uuid::nil);
+        let active: Vec<Uuid> = self
+            .leases
+            .run_heartbeats
+            .lock()
+            .map(|map| map.keys().copied().collect())
+            .unwrap_or_default();
+        let claimed = self
+            .store
+            .claim_expired(
+                &self.config.replica.id,
+                self.config.replica.lease_ttl(),
+                include_own_incarnation,
+                boot_id,
+                &active,
+            )
+            .await?;
         let mut closed = 0;
-        for run in dangling {
+        for ClaimedRun { record: run, lease } in claimed {
+            let heartbeat = self.start_run_heartbeat(&lease);
             let env_gone = match run.env_id {
                 None => true,
                 Some(env_id) => !matches!(
-                    self.destroy_run_env(run.id, env_id, None).await,
+                    self.destroy_run_env(&lease, env_id, None).await,
                     EnvDestroy::Failed
                 ),
             };
@@ -2804,22 +3129,29 @@ impl Launcher {
             } else {
                 (
                     RunStatus::Failed,
-                    "the launcher restarted; destroying the environment failed and is retried at the next boot"
+                    "the launcher restarted; destroying the environment failed and is retried by the sweep"
                         .to_string(),
                 )
             };
-            if self
-                .store
-                .finish(run.id, status, None, Some(&reason))
-                .await?
-            {
+            let finished = self.store.finish(&lease, status, None, Some(&reason)).await;
+            drop(heartbeat);
+            if finished? {
                 self.live.close(run.id);
                 closed += 1;
             }
         }
         for pending in self.store.env_destroy_pending().await? {
-            self.destroy_run_env(pending.run_id, pending.env_id, None)
-                .await;
+            if let Some(lease) = self
+                .store
+                .claim_env_destroy(
+                    pending.run_id,
+                    &self.config.replica.id,
+                    self.config.replica.lease_ttl(),
+                )
+                .await?
+            {
+                self.destroy_run_env(&lease, pending.env_id, None).await;
+            }
         }
         Ok(closed)
     }

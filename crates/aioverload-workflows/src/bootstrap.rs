@@ -175,6 +175,7 @@ impl WorkflowsModule {
             app_name: self.config.engine.app_name.clone(),
             app_version: self.config.engine.app_version.clone(),
             database_url: self.config.db.url.clone(),
+            replica: self.config.replica.clone(),
         }
     }
 

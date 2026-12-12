@@ -1,0 +1,42 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Claim the unconfirmed environment destroy of one terminal run before\n-- touching the engine: either the run's current owner (retrying its own\n-- failed finalize/stop destroy) or any replica when the run holds no\n-- active lease (terminal runs clear lease_until, so a crashed finalizer's\n-- sweep is immediately adoptable). Bumps the epoch so a racing stale\n-- finalizer cannot confirm the destroy afterward.\nUPDATE runs\nSET owner_replica_id = $2,\n    fencing_epoch = fencing_epoch + 1,\n    lease_until = now() + $3 * interval '1 millisecond'\nWHERE id = $1\n  AND status IN ('succeeded', 'failed', 'stopped')\n  AND env_id IS NOT NULL\n  AND NOT env_destroyed\n  AND (owner_replica_id = $2 OR lease_until IS NULL OR lease_until <= now())\nRETURNING env_id, fencing_epoch\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "env_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "env_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "fencing_epoch",
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "fencing_epoch"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      true,
+      false
+    ]
+  },
+  "hash": "2574ad4c806087d122e29571b6d5a90ddc330d2452b697eeb88bef48a81d8cc4"
+}

@@ -35,7 +35,6 @@
 use std::sync::Arc;
 
 use aioverload_iam::authorizer::Authenticated;
-use aioverload_shared::tracing;
 use axum::Json;
 use axum::extract::Path;
 use axum::extract::State;
@@ -48,8 +47,6 @@ use axum::Router;
 use axum::extract::Query;
 use axum::routing::get;
 use axum::routing::post;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use serde::Deserialize;
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -57,13 +54,12 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::events::EnvEvents;
-use crate::exec::ExecEvent;
-use crate::exec::WorkspaceFile;
 use crate::manifest::Manifest;
 use crate::ops;
 use crate::orchestrator::EnvRecord;
 use crate::orchestrator::EnvSummary;
 use crate::orchestrator::Orchestrator;
+use crate::port::{ExecEventStream, LocalSandbox, SandboxCommandPort};
 use crate::runtime::RuntimeBackend;
 use crate::store::Store;
 use crate::toolsets::ToolsetEntry;
@@ -76,16 +72,25 @@ pub struct ErrorDto {
     pub error: String,
 }
 
-/// One API error mapped to a response: unknown environments are `404`,
-/// idempotence conflicts and in-flight duplicates are `409`, everything
-/// else `500` with the message.
+/// One API error mapped to a response: unauthenticated and unauthorized
+/// worker refusals stay `401` and `403`, unknown environments are `404`,
+/// idempotence conflicts and in-flight duplicates are `409`, a split
+/// `app-api` missing its private worker endpoint is `503`, everything else
+/// `500` with the message.
 #[derive(Debug)]
 pub enum ApiError {
+    /// The caller is not authenticated.
+    Unauthorized(String),
+    /// The caller is authenticated but not allowed.
+    Forbidden(String),
     /// No environment with this id exists.
     NotFound(String),
     /// The id exists with different content, or another instance is
     /// executing it right now.
     Conflict(String),
+    /// A required worker endpoint is unavailable (refused before any side
+    /// effect).
+    Unavailable(String),
     /// Any other failure, with its message.
     Internal(String),
 }
@@ -93,12 +98,23 @@ pub enum ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         match self {
+            ApiError::Unauthorized(message) => {
+                (StatusCode::UNAUTHORIZED, Json(ErrorDto { error: message })).into_response()
+            }
+            ApiError::Forbidden(message) => {
+                (StatusCode::FORBIDDEN, Json(ErrorDto { error: message })).into_response()
+            }
             ApiError::NotFound(message) => {
                 (StatusCode::NOT_FOUND, Json(ErrorDto { error: message })).into_response()
             }
             ApiError::Conflict(message) => {
                 (StatusCode::CONFLICT, Json(ErrorDto { error: message })).into_response()
             }
+            ApiError::Unavailable(message) => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(ErrorDto { error: message }),
+            )
+                .into_response(),
             ApiError::Internal(message) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorDto { error: message }),
@@ -133,17 +149,15 @@ pub fn map_error(error: Box<dyn std::error::Error + Send + Sync>) -> ApiError {
     }
 }
 
-/// The state every route handler works with.
+/// The state every route handler works with: the static toolset catalog
+/// plus the caller-context command port (local in-process on a co-located
+/// `api`+`worker` or standalone sandbox, worker-forwarding on a split
+/// `app-api`).
 pub struct AppState {
-    /// The backend-neutral runtime behind the read and sweep paths.
-    pub runtime: Arc<dyn RuntimeBackend>,
-    /// The Docker orchestrator driving the idempotent and streaming paths.
-    pub orchestrator: Orchestrator,
-    /// The lifecycle publisher.
-    pub events: EnvEvents,
-    /// The durable idempotence store: get-or-create and the command
-    /// journal, shared by every face.
-    pub store: Store,
+    /// The static toolset catalog (no engine dial required).
+    pub toolsets: Vec<ToolsetEntry>,
+    /// The sandbox command port executing the verified operations.
+    pub commands: Arc<dyn SandboxCommandPort>,
 }
 
 impl AppState {
@@ -153,7 +167,7 @@ impl AppState {
         Self::with_runtime(Arc::new(orchestrator.clone()), orchestrator, events, store)
     }
 
-    /// Assembles the state with an explicit runtime backend.
+    /// Assembles the state with an explicit local runtime backend.
     #[must_use]
     pub fn with_runtime(
         runtime: Arc<dyn RuntimeBackend>,
@@ -161,13 +175,41 @@ impl AppState {
         events: EnvEvents,
         store: Store,
     ) -> Self {
+        let toolsets = runtime.toolsets();
         AppState {
-            runtime,
-            orchestrator,
-            events,
-            store,
+            toolsets,
+            commands: Arc::new(LocalSandbox {
+                runtime,
+                orchestrator,
+                events,
+                store,
+            }),
         }
     }
+
+    /// Assembles the state over an explicit command port (e.g. the split
+    /// `app-api` worker-forwarding port).
+    #[must_use]
+    pub fn with_commands(
+        toolsets: Vec<ToolsetEntry>,
+        commands: Arc<dyn SandboxCommandPort>,
+    ) -> Self {
+        AppState { toolsets, commands }
+    }
+}
+
+/// Extracts the verified caller's bearer token from the `Authorization`
+/// header for the command port (proof minting or the worker HTTP exception;
+/// never persisted).
+fn bearer_of(headers: &axum::http::HeaderMap) -> Result<String, ApiError> {
+    let value = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| ApiError::Internal("the request carries no Authorization header".into()))?;
+    let token = value.strip_prefix("Bearer ").ok_or_else(|| {
+        ApiError::Internal("the Authorization header carries no bearer token".into())
+    })?;
+    Ok(token.trim().to_string())
 }
 
 /// The guarded `/v0` environment API: all seven routes when `read_only` is
@@ -270,6 +312,7 @@ pub struct CreateEnvParams {
 async fn create_env(
     State(state): State<Arc<AppState>>,
     Authenticated(caller): Authenticated,
+    headers: axum::http::HeaderMap,
     Query(params): Query<CreateEnvParams>,
     Json(manifest): Json<Manifest>,
 ) -> Result<(StatusCode, Json<EnvRecord>), ApiError> {
@@ -278,20 +321,13 @@ async fn create_env(
     // delegator: an environment an agent creates belongs to the
     // principal it acts for). Recorded on every resource's labels,
     // named by the attribute resolver at decision time.
-    let outcome = ops::create_env(
-        &state.store,
-        &state.orchestrator,
-        &manifest,
-        caller.id,
-        params.env_id,
-    )
-    .await
-    .map_err(ApiError::from)?;
+    let caller_token = bearer_of(&headers)?;
+    let outcome = state
+        .commands
+        .create_env(&caller_token, caller.id, &manifest, params.env_id)
+        .await?;
     let status = if outcome.was_executed() {
-        let record = outcome.into_inner();
-        state.events.created(&record).await;
-        state.events.ready(&record).await;
-        return Ok((StatusCode::CREATED, Json(record)));
+        StatusCode::CREATED
     } else {
         StatusCode::OK
     };
@@ -317,8 +353,12 @@ async fn create_env(
         }))
     )
 )]
-async fn list_envs(State(state): State<Arc<AppState>>) -> Result<Json<Vec<EnvSummary>>, ApiError> {
-    let envs = state.runtime.list_envs().await.map_err(map_error)?;
+async fn list_envs(
+    State(state): State<Arc<AppState>>,
+    headers: axum::http::HeaderMap,
+) -> Result<Json<Vec<EnvSummary>>, ApiError> {
+    let caller_token = bearer_of(&headers)?;
+    let envs = state.commands.list_envs(&caller_token).await?;
     Ok(Json(envs))
 }
 
@@ -346,9 +386,11 @@ async fn list_envs(State(state): State<Arc<AppState>>) -> Result<Json<Vec<EnvSum
 async fn read_env(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
 ) -> Result<Json<EnvRecord>, ApiError> {
     let id = env_id(id)?;
-    let record = state.runtime.inspect_env(id).await.map_err(map_error)?;
+    let caller_token = bearer_of(&headers)?;
+    let record = state.commands.read_env(&caller_token, id).await?;
     Ok(Json(record))
 }
 
@@ -384,15 +426,15 @@ async fn read_env(
 async fn destroy_env(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Query(params): Query<DestroyEnvParams>,
 ) -> Result<StatusCode, ApiError> {
     let id = env_id(id)?;
-    let outcome = ops::destroy(&state.store, &state.orchestrator, id, params.command_id)
-        .await
-        .map_err(ApiError::from)?;
-    if outcome.was_executed() {
-        state.events.destroyed(id, "destroyed by the API").await;
-    }
+    let caller_token = bearer_of(&headers)?;
+    state
+        .commands
+        .destroy_env(&caller_token, id, params.command_id)
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -449,93 +491,22 @@ pub struct ExecRequest {
 async fn exec_env(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<ExecRequest>,
 ) -> Result<Response, ApiError> {
     let id = env_id(id)?;
-    if request.cmd.is_empty() {
-        return Err(ApiError::Internal("the command must not be empty".into()));
-    }
-    let Some(command_id) = request.command_id else {
-        // the pre-idempotence path: stream directly, nothing journaled
-        let container = state
-            .orchestrator
-            .primary_container(id)
-            .await
-            .map_err(map_error)?;
-        let (sender, receiver) = tokio::sync::mpsc::channel::<ExecEvent>(64);
-        let runner = state.orchestrator.exec().clone();
-        let working_dir = request
-            .working_dir
-            .unwrap_or_else(|| crate::orchestrator::WORKSPACE_PATH.to_string());
-        tokio::spawn(async move {
-            if let Err(e) = runner
-                .run(&container, request.cmd, Some(&working_dir), sender.clone())
-                .await
-            {
-                tracing::warn!(error = %e, "the exec stream failed mid-flight");
-                let _ = sender.send(ExecEvent::Exit { code: -1 }).await;
-            }
-        });
-        return Ok(ndjson_response(receiver));
-    };
-
-    // the idempotent path: everything that can fail before the first byte
-    // is decided here, so the statuses are real
-    let (sender, receiver) = tokio::sync::mpsc::channel::<ExecEvent>(64);
-    match ops::begin_exec(
-        &state.store,
-        &state.orchestrator,
-        id,
-        command_id,
-        request.cmd,
-        request.working_dir,
-    )
-    .await
-    .map_err(ApiError::from)?
-    {
-        ops::ExecPlan::Replay(outcome) => {
-            tokio::spawn(async move {
-                if !outcome.stdout.is_empty() {
-                    let _ = sender
-                        .send(ExecEvent::Stdout {
-                            text: String::from_utf8_lossy(&outcome.stdout).into_owned(),
-                        })
-                        .await;
-                }
-                if !outcome.stderr.is_empty() {
-                    let _ = sender
-                        .send(ExecEvent::Stderr {
-                            text: String::from_utf8_lossy(&outcome.stderr).into_owned(),
-                        })
-                        .await;
-                }
-                let _ = sender
-                    .send(ExecEvent::Exit {
-                        code: outcome.exit_code,
-                    })
-                    .await;
-            });
-        }
-        ops::ExecPlan::Fresh(fresh) => {
-            tokio::spawn(async move {
-                if let Err(e) = ops::run_fresh(fresh, Some(sender.clone())).await {
-                    tracing::warn!(error = %e, "the idempotent exec failed mid-flight");
-                    let _ = sender.send(ExecEvent::Exit { code: -1 }).await;
-                }
-            });
-        }
-    }
-    Ok(ndjson_response(receiver))
+    let caller_token = bearer_of(&headers)?;
+    let stream = state.commands.exec_env(&caller_token, id, request).await?;
+    Ok(ndjson_response(stream))
 }
 
 /// The NDJSON streaming response of an exec: one [`ExecEvent`] per line.
-fn ndjson_response(receiver: tokio::sync::mpsc::Receiver<ExecEvent>) -> Response {
-    let stream = futures::stream::unfold(receiver, |mut receiver| async move {
-        receiver.recv().await.map(|event| {
-            let mut line = serde_json::to_vec(&event).unwrap_or_default();
-            line.push(b'\n');
-            (Ok::<Vec<u8>, std::io::Error>(line), receiver)
-        })
+fn ndjson_response(events: ExecEventStream) -> Response {
+    use futures::StreamExt;
+    let stream = events.map(|event| {
+        let mut line = serde_json::to_vec(&event).unwrap_or_default();
+        line.push(b'\n');
+        Ok::<Vec<u8>, std::io::Error>(line)
     });
     (
         StatusCode::OK,
@@ -625,85 +596,16 @@ pub struct CopyFilesResponse {
 async fn copy_files(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
     Json(request): Json<CopyFilesRequest>,
 ) -> Result<Json<CopyFilesResponse>, ApiError> {
     let id = env_id(id)?;
-    match request.direction {
-        CopyDirection::In => {
-            let mut files = Vec::with_capacity(request.files.len());
-            for file in &request.files {
-                let contents = BASE64.decode(&file.content_base64).map_err(|e| {
-                    ApiError::Internal(format!("invalid base64 for `{}`: {e}", file.path))
-                })?;
-                files.push(WorkspaceFile {
-                    path: file.path.clone(),
-                    contents,
-                });
-            }
-            let copied = match request.command_id {
-                Some(command_id) => {
-                    ops::copy_in(&state.store, &state.orchestrator, id, command_id, files)
-                        .await
-                        .map_err(ApiError::from)?
-                        .into_inner()
-                }
-                None => {
-                    let container = state
-                        .orchestrator
-                        .primary_container(id)
-                        .await
-                        .map_err(map_error)?;
-                    state
-                        .orchestrator
-                        .exec()
-                        .copy_in(&container, files)
-                        .await
-                        .map_err(map_error)?
-                }
-            };
-            Ok(Json(CopyFilesResponse {
-                copied: Some(copied),
-                files: Vec::new(),
-            }))
-        }
-        CopyDirection::Out => {
-            let files = match request.command_id {
-                Some(command_id) => ops::copy_out(
-                    &state.store,
-                    &state.orchestrator,
-                    id,
-                    command_id,
-                    request.paths,
-                )
-                .await
-                .map_err(ApiError::from)?
-                .into_inner(),
-                None => {
-                    let container = state
-                        .orchestrator
-                        .primary_container(id)
-                        .await
-                        .map_err(map_error)?;
-                    state
-                        .orchestrator
-                        .exec()
-                        .copy_out(&container, request.paths)
-                        .await
-                        .map_err(map_error)?
-                }
-            };
-            Ok(Json(CopyFilesResponse {
-                copied: None,
-                files: files
-                    .into_iter()
-                    .map(|file| FilePayload {
-                        path: file.path,
-                        content_base64: BASE64.encode(file.contents),
-                    })
-                    .collect(),
-            }))
-        }
-    }
+    let caller_token = bearer_of(&headers)?;
+    let response = state
+        .commands
+        .copy_files(&caller_token, id, request)
+        .await?;
+    Ok(Json(response))
 }
 
 /// Lists built-in and configured toolsets with their pinned versions.
@@ -728,12 +630,14 @@ async fn copy_files(
 async fn list_toolsets(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<Vec<ToolsetEntry>>, ApiError> {
-    Ok(Json(state.runtime.toolsets()))
+    Ok(Json(state.toolsets.clone()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64;
 
     #[test]
     fn api_errors_map_not_found_by_message() {

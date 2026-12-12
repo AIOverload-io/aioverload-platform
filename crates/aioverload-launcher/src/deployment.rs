@@ -41,7 +41,7 @@ use aioverload_shared::tracing;
 use aioverload_sandbox::manifest::BridgeSpec;
 use aioverload_shared::SharedResult;
 
-use crate::launch::{LaunchRequest, Launcher};
+use crate::launch::{LaunchRequest, Launcher, RunHeartbeatGuard};
 use crate::state::{DeploymentRecord, DeploymentShape, RunRecord};
 
 /// The deployment request: the shape and the D2 identity coordinate. The
@@ -111,7 +111,8 @@ impl Launcher {
         // the run enters the store first — the deployment's anchor. The
         // environment is created with the caller's credential, so the run
         // is caller-owned: the forced cleanup rides the HTTP org-admin leg.
-        self.store
+        let lease = self
+            .store
             .create_run(
                 run_id,
                 caller_id,
@@ -121,12 +122,15 @@ impl Launcher {
                 false,
                 None,
                 initiator_id,
+                &self.config.replica.id,
+                self.config.replica.lease_ttl(),
             )
             .await?;
         self.live.open(run_id);
+        let heartbeat = self.start_run_heartbeat(&lease);
 
         let result = self
-            .compose_deployment_inner(run_id, caller_token, caller_id, request, entry, profile)
+            .compose_deployment_inner(heartbeat, caller_token, caller_id, request, entry, profile)
             .await;
         match result {
             Ok(run) => Ok(run),
@@ -136,7 +140,7 @@ impl Launcher {
                 if self
                     .store
                     .finish(
-                        run_id,
+                        &lease,
                         crate::state::RunStatus::Failed,
                         None,
                         Some(&error.to_string()),
@@ -155,13 +159,15 @@ impl Launcher {
     /// session, record, monitor.
     async fn compose_deployment_inner(
         &self,
-        run_id: Uuid,
+        heartbeat: RunHeartbeatGuard,
         caller_token: &str,
         caller_id: Uuid,
         request: &LaunchRequest,
         entry: &crate::config::HarnessEntry,
         profile: &crate::config::HarnessProfile,
     ) -> SharedResult<RunRecord> {
+        let lease = heartbeat.lease().clone();
+        let run_id = lease.run_id;
         let spec = request
             .deployment
             .as_ref()
@@ -298,9 +304,18 @@ impl Launcher {
                 .await?;
 
             // the run enters `running`: the deployment is live
-            self.store
-                .mark_spawned(run_id, Some(env.env_id), session_id)
-                .await?;
+            if !self
+                .store
+                .mark_spawned(&lease, Some(env.env_id), session_id)
+                .await?
+            {
+                if let Ok(client) =
+                    aioverload_sandbox::SandboxClient::with_bearer_token(&self.sandbox_url, caller_token)
+                {
+                    let _ = client.destroy_env(env.env_id).await;
+                }
+                return Err("the deployment run was claimed by another owner mid-launch".into());
+            }
             let run = self
                 .store
                 .run(run_id)
@@ -308,21 +323,42 @@ impl Launcher {
                 .ok_or("the run vanished at its deployment")?;
             self.events.launched(&run).await;
 
-            // D2: the monitor drives the session with the deployment
-            // credential (held in memory for the monitor's lifetime, never
-            // persisted)
+            // A deployment is long-lived in both shapes: hold the lease
+            // heartbeat until a stop or another epoch closes/adopts the run
+            // — never just until D2's initial turn answers.
+            let mut stopped = heartbeat.wait_until_stopped();
             if let (DeploymentShape::D2, Some(d_token), Some(session_id)) =
                 (spec.shape, d_token, session_id)
             {
+                // D2: the monitor drives the initial prompt with the
+                // deployment credential (held in memory only, never
+                // persisted), then keeps the lease alive for bridge-relayed
+                // turns until the stop. An early monitor error leaves no
+                // driver behind, so it stops renewal for peer adoption.
                 let monitor = self.clone();
                 let prompt = request.prompt.clone();
                 tokio::spawn(async move {
-                    if let Err(error) = monitor
-                        .monitor_deployment(run_id, d_token, session_id, &prompt)
+                    let _guard = heartbeat;
+                    match monitor
+                        .monitor_deployment(&_guard, d_token, session_id, &prompt)
                         .await
                     {
-                        tracing::error!(error = %error, run = %run_id, "monitoring the deployment failed");
+                        Ok(()) => {
+                            let _ = stopped.wait_for(|stopped| *stopped).await;
+                        }
+                        Err(error) => {
+                            tracing::error!(error = %error, run = %run_id, "monitoring the deployment failed");
+                            _guard.stop();
+                        }
                     }
+                });
+            } else {
+                // D1 spawns no monitor task: the deployment stays `running`
+                // until `stop_plain` finishes it, so hold the guard until
+                // the run closes or another epoch adopts it.
+                tokio::spawn(async move {
+                    let _guard = heartbeat;
+                    let _ = stopped.wait_for(|stopped| *stopped).await;
                 });
             }
             Ok(run)
@@ -357,11 +393,12 @@ impl Launcher {
     /// a deployment that never served is failed and cleaned up.
     async fn monitor_deployment(
         &self,
-        run_id: Uuid,
+        heartbeat: &RunHeartbeatGuard,
         d_token: String,
         session_id: Uuid,
         prompt: &str,
     ) -> SharedResult<()> {
+        let run_id = heartbeat.lease().run_id;
         let bus = self
             .events
             .bus()
@@ -385,7 +422,7 @@ impl Launcher {
                     seq += 1;
                     raw_lines.push(serde_json::to_string(&event).unwrap_or_default());
                     if self
-                        .record_or_finalize(run_id, seq, event, started, &mut raw_lines, None)
+                        .record_or_finalize(heartbeat, seq, event, started, &mut raw_lines, None)
                         .await?
                     {
                         return Ok(());
@@ -405,7 +442,7 @@ impl Launcher {
             // deployment never carries a workspace (the launch refuses the
             // combination), so there is no change-set to collect.
             self.finalize(
-                run_id,
+                heartbeat,
                 crate::state::RunStatus::Failed,
                 None,
                 Some(&error),

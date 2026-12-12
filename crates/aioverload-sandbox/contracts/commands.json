@@ -352,6 +352,25 @@
         "type": "object",
         "additionalProperties": false
       }
+    },
+    {
+      "subject_filter": "sandbox.v0.env.*.cmd.inspect",
+      "verb": "inspect",
+      "action": "sandbox.envs.read",
+      "resource_kind": "SandboxEnv",
+      "who": {
+        "roles": [
+          "org-admin"
+        ],
+        "owner": true
+      },
+      "payload_schema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "InspectCommand",
+        "description": "The `inspect` read command payload: empty — the subject names the\nenvironment to inspect on the worker's runtime backend.",
+        "type": "object",
+        "additionalProperties": false
+      }
     }
   ]
 }

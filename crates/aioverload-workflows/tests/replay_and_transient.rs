@@ -119,6 +119,7 @@ async fn boot_engine(stack: &Stack, service_token: &str, version: &str) -> TestR
             app_name: "aioverload-workflows".into(),
             app_version: version.into(),
             database_url: stack.db_url.clone(),
+            replica: Default::default(),
         },
         deps,
     )

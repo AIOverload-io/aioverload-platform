@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- The delegation is minted: the agent principal and its record persist with\n-- the run, so a crashed launch can be reconciled against iam's introspection.\n-- Only the current (owner_replica_id, fencing_epoch) on a non-terminal run\n-- may record it; a fenced-out or closed launch writes nothing.\nUPDATE runs\nSET agent_id = $2, delegation_id = $3, updated_at = now()\nWHERE id = $1\n  AND owner_replica_id = $4\n  AND fencing_epoch = $5\n  AND status IN ('launching', 'running', 'stopping')\nRETURNING id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Uuid",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "4253e895daca201195696890a6e993738552c3f6d9794f26a6e446b8208488d8"
+}

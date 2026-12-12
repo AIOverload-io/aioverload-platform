@@ -13,7 +13,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use aioverload_launcher::config::EventsQuotaConfig;
-use aioverload_launcher::state::{EventAppend, QuotaLimit, RunEvent, RunStatus};
+use aioverload_launcher::state::{EventAppend, QuotaLimit, RunEvent, RunLease, RunStatus};
 
 /// The artifact suite's boot pattern: the real stack, nothing launches
 /// unless the scenario launches it.
@@ -59,9 +59,9 @@ fn payload_len(event: &RunEvent) -> i64 {
 }
 
 /// One seeded run, directly in the store.
-async fn seed_run(stack: &Stack) -> TestResult<Uuid> {
+async fn seed_run(stack: &Stack) -> TestResult<RunLease> {
     let run_id = Uuid::now_v7();
-    stack
+    let lease = stack
         .store
         .create_run(
             run_id,
@@ -72,9 +72,11 @@ async fn seed_run(stack: &Stack) -> TestResult<Uuid> {
             false,
             None,
             None,
+            "local",
+            Duration::from_secs(30),
         )
         .await?;
-    Ok(run_id)
+    Ok(lease)
 }
 
 /// The run's exact counters, read behind the store's back.
@@ -103,7 +105,8 @@ async fn the_run_event_quotas_hold() -> TestResult<()> {
 
 async fn boundaries(stack: &Stack) -> TestResult<()> {
     // --- 1. the count quota refuses at the exact boundary ---------------
-    let run_id = seed_run(stack).await?;
+    let lease = seed_run(stack).await?;
+    let run_id = lease.run_id;
     let quota = quota_with(3, i64::MAX, i64::MAX);
     let mut expected_bytes = 0;
     for n in 0..3 {
@@ -111,13 +114,13 @@ async fn boundaries(stack: &Stack) -> TestResult<()> {
         expected_bytes += payload_len(&event);
         let appended = stack
             .store
-            .append_event(run_id, n + 1, &event, &quota)
+            .append_event(&lease, n + 1, &event, &quota)
             .await?;
         assert_eq!(appended, EventAppend::Appended, "event {n} lands");
     }
     let refused = stack
         .store
-        .append_event(run_id, 4, &log_event("one too many"), &quota)
+        .append_event(&lease, 4, &log_event("one too many"), &quota)
         .await?;
     assert_eq!(refused, EventAppend::RefusedQuota(QuotaLimit::Events));
     assert_eq!(counters(stack, run_id).await?, (3, expected_bytes));
@@ -125,19 +128,20 @@ async fn boundaries(stack: &Stack) -> TestResult<()> {
     println!("1. the count quota refuses at the exact boundary");
 
     // --- 2. the payload cap refuses one oversized event -----------------
-    let run_id = seed_run(stack).await?;
+    let lease = seed_run(stack).await?;
+    let run_id = lease.run_id;
     let event = log_event("a perfectly ordinary event");
     let len = payload_len(&event);
     let appended = stack
         .store
-        .append_event(run_id, 1, &event, &quota_with(i64::MAX, len, i64::MAX))
+        .append_event(&lease, 1, &event, &quota_with(i64::MAX, len, i64::MAX))
         .await?;
     assert_eq!(appended, EventAppend::Appended, "exactly at the cap lands");
     let oversized = log_event("a perfectly ordinary event");
     let refused = stack
         .store
         .append_event(
-            run_id,
+            &lease,
             2,
             &oversized,
             &quota_with(i64::MAX, payload_len(&oversized) - 1, i64::MAX),
@@ -152,7 +156,8 @@ async fn boundaries(stack: &Stack) -> TestResult<()> {
     println!("2. the payload cap refuses one oversized event");
 
     // --- 3. the byte quota refuses at the exact boundary ----------------
-    let run_id = seed_run(stack).await?;
+    let lease = seed_run(stack).await?;
+    let run_id = lease.run_id;
     let first = log_event("the first");
     let second = log_event("the second");
     let exact = payload_len(&first) + payload_len(&second);
@@ -160,7 +165,7 @@ async fn boundaries(stack: &Stack) -> TestResult<()> {
     for (seq, event) in [&first, &second].into_iter().enumerate() {
         let appended = stack
             .store
-            .append_event(run_id, seq as i64 + 1, event, &quota)
+            .append_event(&lease, seq as i64 + 1, event, &quota)
             .await?;
         assert_eq!(
             appended,
@@ -170,30 +175,31 @@ async fn boundaries(stack: &Stack) -> TestResult<()> {
     }
     let refused = stack
         .store
-        .append_event(run_id, 3, &log_event("the third"), &quota)
+        .append_event(&lease, 3, &log_event("the third"), &quota)
         .await?;
     assert_eq!(refused, EventAppend::RefusedQuota(QuotaLimit::Bytes));
     assert_eq!(counters(stack, run_id).await?, (2, exact));
     println!("3. the byte quota refuses at the exact boundary");
 
     // --- 4. a terminal run refuses silently and keeps its counters ------
-    let run_id = seed_run(stack).await?;
+    let lease = seed_run(stack).await?;
+    let run_id = lease.run_id;
     let event = log_event("before the close");
     let appended = stack
         .store
-        .append_event(run_id, 1, &event, &EventsQuotaConfig::default())
+        .append_event(&lease, 1, &event, &EventsQuotaConfig::default())
         .await?;
     assert_eq!(appended, EventAppend::Appended);
     assert!(
         stack
             .store
-            .finish(run_id, RunStatus::Stopped, None, Some("done"))
+            .finish(&lease, RunStatus::Stopped, None, Some("done"))
             .await?
     );
     let refused = stack
         .store
         .append_event(
-            run_id,
+            &lease,
             2,
             &log_event("after the close"),
             &EventsQuotaConfig::default(),
@@ -208,14 +214,16 @@ async fn boundaries(stack: &Stack) -> TestResult<()> {
     println!("4. a terminal run refuses silently and keeps its counters");
 
     // --- 5. N parallel appends straddling the cap land exactly max ------
-    let run_id = seed_run(stack).await?;
+    let lease = seed_run(stack).await?;
+    let run_id = lease.run_id;
     let quota = quota_with(10, i64::MAX, i64::MAX);
     let mut tasks = Vec::new();
     for n in 0..20 {
         let store = stack.store.clone();
+        let lease = lease.clone();
         tasks.push(tokio::spawn(async move {
             store
-                .append_event(run_id, n + 1, &log_event(&format!("racer {n}")), &quota)
+                .append_event(&lease, n + 1, &log_event(&format!("racer {n}")), &quota)
                 .await
         }));
     }
@@ -289,9 +297,13 @@ async fn boundaries(stack: &Stack) -> TestResult<()> {
         .execute(&pool)
         .await?;
     }
-    sqlx::raw_sql(include_str!("../migrations/0009_event_quotas.sql"))
-        .execute(&pool)
-        .await?;
+    for migration in [
+        include_str!("../migrations/0009_event_quotas.sql"),
+        include_str!("../migrations/0010_initiator.sql"),
+        include_str!("../migrations/0011_run_owner_leases.sql"),
+    ] {
+        sqlx::raw_sql(migration).execute(&pool).await?;
+    }
     let scratch = aioverload_launcher::state::Store::new(pool);
     let row = sqlx::query("SELECT events_count, events_bytes FROM runs WHERE id = $1")
         .bind(legacy_run)
@@ -317,10 +329,19 @@ async fn boundaries(stack: &Stack) -> TestResult<()> {
         (0, 0),
         "a run without events keeps the zero default"
     );
-    // and the stream continues past the backfilled counters
+    // and the stream continues past the backfilled counters once the
+    // pre-0011 row (NULL owner/lease) is adopted under a fresh lease
+    let claimed = scratch
+        .claim_expired("local", Duration::from_secs(30), false, Uuid::now_v7(), &[])
+        .await?;
+    let legacy_lease = claimed
+        .into_iter()
+        .find(|claimed| claimed.record.id == legacy_run)
+        .expect("the pre-0011 run is reclaimable")
+        .lease;
     let event = log_event("after the upgrade");
     let appended = scratch
-        .append_event(legacy_run, 4, &event, &EventsQuotaConfig::default())
+        .append_event(&legacy_lease, 4, &event, &EventsQuotaConfig::default())
         .await?;
     assert_eq!(appended, EventAppend::Appended);
     let row = sqlx::query("SELECT events_count, events_bytes FROM runs WHERE id = $1")

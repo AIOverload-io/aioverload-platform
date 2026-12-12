@@ -78,6 +78,7 @@ impl WorkflowsService {
                 app_name: "aioverload-workflows".to_string(),
                 app_version: "0.1.0".to_string(),
                 database_url: db_url.to_string(),
+                replica: Default::default(),
             },
             deps.clone(),
         )
