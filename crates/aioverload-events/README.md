@@ -217,15 +217,16 @@ Credential rules:
   config (or stopping it), and scoped, IAM-issued nkeys credentials remain the
   platform path for principals.
 
-### The daemon config path: `BusConfig`
+### The module config path: `BusConfig`
 
-The standalone daemons (launcher, workflows, workitems, harness, sandbox,
-github-connector) embed one shared `bus::BusConfig` as their `[events]`
-section — `nats_url` plus the optional static identity `nats_user` /
-`nats_password` (or `nats_credentials_file`, never both) — so the pair
-validation, the secret redaction and the mapping onto named `BusOptions`
+The modules hosted by `aioverload-app` (launcher, workflows, workitems,
+sandbox, github-connector) and the separately deployed harness embed one
+shared `bus::BusConfig` as their `[events]` section — `nats_url` plus the
+optional static identity `nats_user` / `nats_password` (or
+`nats_credentials_file`, never both) — so the pair validation, the secret
+redaction and the mapping onto named `BusOptions`
 (`config.events.bus_options(SERVICE)`) live exactly once, here. The layered
-env names follow each daemon's prefix, e.g. `LAUNCHER_EVENTS__NATS_USER` /
+env names follow each module's prefix, e.g. `LAUNCHER_EVENTS__NATS_USER` /
 `LAUNCHER_EVENTS__NATS_PASSWORD`; iam-server's `[nats]` section maps its
 `url`/`user`/`password`/`credentials_file` onto the same type. An incomplete
 pair fails the service's boot validation before any connection is dialed.

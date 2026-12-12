@@ -1,6 +1,6 @@
 //! The factory acceptance (ADR-0026 §9, F1–F13): the Story → PR loop on the
 //! real in-workspace stack — Postgres, NATS, iam, workflows, launcher,
-//! sandbox, harness, workitems and the REAL github-connector binary — with
+//! sandbox, harness, workitems and the REAL github-connector module — with
 //! exactly two simulated externals: the model endpoint (the scripted fake
 //! model) and GitHub (the connectors suite's simulator, shared by path).
 //!

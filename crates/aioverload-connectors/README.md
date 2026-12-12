@@ -1,12 +1,12 @@
 # aioverload-connectors
 
 Vendor-boundary connectors for the AiOverload platform (ADR-0023): a
-vendor-neutral library plus vendor modules and independently deployable
-binaries. Connectors are vendor adapters, not orchestration — they run
-**out of process** from aioverload-workflows and speak only the guarded,
-journaled NATS action wire of aioverload-events. A connector never imports
-the orchestrator or its engine, and no agent ever sees a connector
-credential.
+vendor-neutral library plus official vendor modules hosted **in process** by
+[`aioverload-app`](../aioverload-app) (community/untrusted connectors stay
+out of process over guarded HTTP/NATS contracts). Connectors are vendor
+adapters, not orchestration — they speak only the guarded, journaled NATS
+action wire of aioverload-events. A connector never imports the
+orchestrator or its engine, and no agent ever sees a connector credential.
 
 The first vendor is **GitHub**: external issues are imported one way into
 the WorkItem world (ADR-0035 §6, ADR-0036) — on a catalog repository that
@@ -42,10 +42,11 @@ One crate, no plugin machinery:
   the App API client (RS256 App JWT, installation tokens, marker search,
   comment create), the import trigger family's payload mapping, and the
   `issue.comment` action.
-- `src/bin/github-connector.rs` — the independently deployable binary.
+- `src/bootstrap.rs` — the reusable `GithubConnectorModule` assembly and
+  worker lifecycle hosted by `aioverload-app`.
 
-Adding a vendor = one module + one binary + one manifest, with zero
-neutral-library change.
+Adding an official vendor = one module + one manifest hosted by the app,
+with zero neutral-library change.
 
 ## Safety rules (ADR-0022 C1–C8, unchanged)
 
@@ -84,9 +85,9 @@ lease-reclaim + marker adoption, and the deterministic outcome id.
 
 ## Configuration
 
-The binary loads layered configuration (defaults <- file <- env
-`GITHUB_CONNECTOR_` <- `--set`), validated at boot. Secrets arrive only
-through it:
+The app loads the connector's layered configuration (`[github]` in
+`app.toml`, env `GITHUB_CONNECTOR_`, `--set`), validated at boot. Secrets
+arrive only through it:
 
 - `GITHUB_CONNECTOR_GITHUB__PRIVATE_KEY` — the App's RS256 private key (PEM).
 - `GITHUB_CONNECTOR_GITHUB__WEBHOOK_SECRET` — the webhook HMAC secret.
@@ -310,10 +311,11 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo sqlx prepare --check                # against a migrated Postgres
 ```
 
-The acceptance composes the workflows service in process from its
-published library — the GitHub simulator is the only doubled external
-service; the workitems suite's `tests/import_ingress.rs` drives the TRUE
-delivery→item path against the real workitems service with this binary.
+The acceptance composes the workflows and github-connector modules in
+process over their real bootstraps — the GitHub simulator is the only
+doubled external service; the workitems suite's `tests/import_ingress.rs`
+drives the TRUE delivery→item path against the real workitems and
+github-connector modules.
 
 ## License
 

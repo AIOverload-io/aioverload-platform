@@ -297,7 +297,7 @@ executions and replayed verbatim by the reconciler's re-drives, and the
 external reference on the detail and list reads.
 
 The factory suite (`tests/factory.rs`, ADR-0026 §9 F1–F13) extends the
-stack with the REAL github-connector binary, the simulated GitHub (shared
+stack with the REAL github-connector module composed in process, the simulated GitHub (shared
 from the connectors' test support) and a real SeaweedFS container as the
 hand-off object store, and proves the whole Story → PR loop: the happy
 path with the `succeeded` ⇒ change-set ordering, the review-feedback

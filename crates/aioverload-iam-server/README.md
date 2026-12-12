@@ -1,9 +1,11 @@
 # aioverload-iam-server
 
-The deployable IAM API of the AiOverload platform: the only door in
-(token exchange), the authority every service verifies against. The core
-library lives in the sibling crate [`aioverload-iam`](../aioverload-iam)
-(principals, tokens, keys, Cedar, the guard); this crate is the service —
+The IAM domain library of the AiOverload platform, hosted in process by
+[`aioverload-app`](../aioverload-app): the only door in (token exchange),
+the authority every module and the harness verify against. The core library
+lives in the sibling crate [`aioverload-iam`](../aioverload-iam)
+(principals, tokens, keys, Cedar, the guard); this crate provides the
+assembly (`bootstrap::IamModule`), the guarded router and workers —
 SQL-first Postgres behind it, the audit trail in it, and the Cedar policy
 generator fed by route contracts.
 
@@ -110,14 +112,14 @@ DATABASE_URL=postgres://... cargo sqlx prepare
 ## Running
 
 ```sh
-# the service (layered config: serde defaults <- --config file <- IAM_ env <- --set)
-cargo run -p aioverload-iam-server -- --config iam.toml
+# run the hosting control plane (IAM_ env maps onto its [iam] section)
+cargo run -p aioverload-app -- --config crates/aioverload-app/config.example.toml
 
-# regenerate the committed contracts (CI mode) — writes the sibling iam crate's contracts/
-cargo run -p aioverload-iam-server -- --write-contracts
+# regenerate the committed contracts — writes the sibling iam crate's contracts/
+UPDATE_CONTRACTS=1 cargo test
 ```
 
-Day-one bootstrap: when no `org-admin` exists at boot, the service creates
+Day-one bootstrap: when no `org-admin` exists at boot, the app creates
 the human principal `admin` from `bootstrap.admin_password` (default
 documented in the config, loudly warned, change it in any real deployment).
 Token signing keys are config (`token.signing_key` /

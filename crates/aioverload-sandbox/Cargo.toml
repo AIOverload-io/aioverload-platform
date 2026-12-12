@@ -12,7 +12,6 @@ aioverload-events = { version = "0.1.0", path = "../aioverload-events" }
 aioverload-iam = { version = "0.1.0", path = "../aioverload-iam" }
 async-nats = "0.50"
 axum = { version = "0.8", features = ["json"] }
-clap = { version = "4", features = ["derive"] }
 base64 = "0.22"
 bollard = "0.20"
 bytes = "1"
@@ -35,7 +34,7 @@ sqlx = { version = "0.9.1", default-features = false, features = [
     "uuid",
 ] }
 tar = "0.4"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 utoipa = { version = "5", features = ["chrono", "uuid"] }
 uuid = { version = "1", features = ["v7", "serde"] }
 

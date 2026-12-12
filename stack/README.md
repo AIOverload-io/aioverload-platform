@@ -1,25 +1,32 @@
-# The standalone stack (ADR-0032, M1b + M2)
+# The local stack (ADR-0032, M1b + M2; ADR-0038/ADR-0039 M2 cutover)
 
-One Docker Compose stack running the platform's existing standalone daemons
-with authenticated NATS from the first boot: **postgres, nats, seaweedfs,
-iam-server, workitems, workflows, launcher, harness, sandbox,
-github-connector, portal** — plus the **API gateway** (Traefik OSS, M1b-R2),
-the twelve permanent containers, one process per container.
-Only the gateway publishes a host port, loopback-only. The bootstrap and
-the smoke are transient one-shots, never permanent containers.
+One Docker Compose stack running the platform's **single control-plane
+artifact** with authenticated NATS from the first boot: **postgres, nats,
+seaweedfs, `aioverload-app`, `aioverload-harness`** — plus the **API
+gateway** (Traefik OSS), the **six permanent containers**.
+
+`aioverload-app` runs both the `api` and `worker` roles in one process with
+every hosted module `active` (IAM, launcher, Flow workflows, Factory
+workitems, official GitHub connector, sandbox and the presentation-only
+Portal). Each domain keeps its own Postgres database, NATS identity/ACLs
+and guarded contracts; `app` is the only writer, consumer, reconciler, DBOS
+executor and GC/retention owner per domain. The standalone IAM, launcher,
+workflows, workitems, sandbox, github-connector and Portal containers are
+retired. Only the gateway publishes a host port, loopback-only. The
+bootstrap and the smoke are transient one-shots, never permanent containers.
 
 ## Prerequisites
 
-- Windows + Git Bash + Docker Desktop (the supported local target; the
-  sandbox mounts `/var/run/docker.sock` and runs as root — see "Limits").
+- Windows + Git Bash + Docker Desktop (the supported local target; `app`
+  mounts `/var/run/docker.sock` and runs as root — see "Limits").
 - `openssl`, `sed`, `curl` (Git Bash ships them), Docker Compose v2.
 - About 15 GB of free disk for the first image build.
 
 ## Quick start
 
 ```sh
-bash stack/up.sh      # phased boot: secrets -> infra -> iam -> identities -> daemons -> definitions
-bash stack/smoke.sh   # the replayable deployment smoke (ACLs, guards, audit, no-secret-logs)
+bash stack/up.sh      # phased boot: secrets -> infra -> app -> identities -> app+harness -> definitions -> gateway
+bash stack/smoke.sh   # the replayable deployment smoke (topology, ACLs, guards, workflow, sandbox, Portal, audit, no-secret-logs)
 bash stack/down.sh    # stops the stack, PRESERVES the volumes (never -v)
 ```
 
@@ -47,21 +54,25 @@ workitems live suite reads the same variable for its service-log scan.
 
 ## Layout
 
-- `Dockerfile` — one multi-stage build for all nine images (shared build
-  stage, BuildKit cache mounts, `cargo --locked`, non-root runtime except
-  the sandbox).
-- `compose.yml` — the twelve services plus the `bootstrap`/`smoke-*` one-shots
-  (compose profiles, started explicitly only).
+- `Dockerfile` — one multi-stage build for the three images (`app`,
+  `harness`, `bootstrap`; shared build stage, BuildKit cache mounts,
+  `cargo --locked`, non-root runtime except `app`).
+- `compose.yml` — the six permanent services plus the `bootstrap`/`smoke-*`
+  one-shots (compose profiles, started explicitly only).
 - `gateway/` — the Traefik static/dynamic configuration, the TLS overlay
   and its certificate document (see "The gateway").
-- `config/*.toml` — the committed, non-secret service configs (binds
-  `0.0.0.0` inside the private network; the 12h token TTL is visible in
-  `config/iam.toml`).
-- `nats/nats-server.conf.template` — the static per-service identities and
-  the exact ACL matrix, derived from the daemons' code (see the comments
+- `config/app.toml` — the committed, non-secret control-plane config (binds
+  `0.0.0.0:8960` inside the private network, `api` + `worker`, every module
+  `active`, co-located module URLs on `http://127.0.0.1:8960`, harness at
+  `http://harness:8910`, the 12h token TTL).
+- `config/harness.toml` — the separately deployed harness config (IAM and
+  sandbox tools both point at `http://app:8960`).
+- `nats/nats-server.conf.template` — the static per-module identities and
+  the exact ACL matrix, derived from the modules' code (see the comments
   in the file).
 - `postgres/initdb.sh` — first-boot creation of one user + one database
-  per service.
+  per domain (`iam`, `sandbox`, `harness`, `launcher`, `connectors`,
+  `workflows`, `workitems`).
 - `bootstrap/machines.json` — the four machine principals (data, baked
   into the bootstrap image).
 - `secrets-init.sh` — phase 0: generates `secrets/` ONCE and refuses to
@@ -70,44 +81,67 @@ workitems live suite reads the same variable for its service-log scan.
 - `smoke/` — the in-container proof scripts.
 - `secrets/` — generated, git-ignored, `0700`. **Never commit it.**
 
+## The boot sequence (`up.sh`)
+
+Because `aioverload-app` is the only HTTP face serving IAM's token
+exchange and principal administration, the phased boot is:
+
+1. **Secrets** — `secrets-init.sh` generates synthetic local secrets once.
+2. **Images** — `docker compose --profile bootstrap build`.
+3. **Infra** — `postgres`, `nats`, `seaweedfs` become healthy.
+4. **Control plane (bootstrap)** — `app` starts with placeholder service
+   tokens: it migrates all six domain stores, syncs the composite Cedar
+   policies, bootstraps the day-one `admin` and serves `/healthz` `200`.
+5. **Identities** — the `bootstrap` one-shot calls `http://app:8960` to
+   create/reuse the four machine principals, exchange their API keys for
+   service tokens (written to `secrets/env/*-service.token.env`), and
+   ensure the `artifacts` bucket on SeaweedFS.
+6. **App + harness** — `app` is recreated with the minted tokens, then the
+   separately deployed `harness` starts.
+7. **Definitions** — the `bootstrap` one-shot publishes `story-refinement`
+   and `story-implementation` through `http://app:8960` with the admin
+   token.
+8. **Gateway** — Traefik starts and routes to `http://app:8960`.
+
 ## The gateway (ADR-0032 §4)
 
 The gateway is the stack's sole public ingress: **Traefik OSS** (pinned
 `traefik:v3.6.25`), configured by static files — no Docker provider, no
 socket, no dashboard, no API, no plugin, no custom proxy code. It
 publishes the stack's only host port, loopback-only:
-`127.0.0.1:8080 -> :8080`.
+`127.0.0.1:8080 -> :8080`. Every router forwards to the single
+`aioverload-app` service (`http://app:8960`):
 
 - **The central webhook ingress** is exactly `POST /webhooks/github`. A
   `forwardAuth` middleware (v3.6: `forwardBody: true`,
   `preserveRequestMethod: true`, `maxBodySize: 1048576`,
-  `maxResponseBodySize: 1024`) first calls the connector's internal
+  `maxResponseBodySize: 1024`) first calls the app's internal
   `POST /webhooks/github/verify` with the raw body; a non-2xx answer (a
   forged or missing HMAC) is returned to the caller and the delivery
-  never reaches the connector's real route. A valid delivery is forwarded
+  never reaches the app's webhook route. A valid delivery is forwarded
   to `POST /webhooks/github`, which re-verifies the same HMAC before any
   ledger write — defense in depth. `/webhooks/github/verify` itself is
   never routed publicly (404).
-- **The fixed API prefixes** forward to the daemons:
+- **The fixed API prefixes** forward to the app's hosted module routers:
   `/v0/tokens/exchange`, `/v0/audit`, `/v0/delegations` and
-  `/v0/principals` to iam, `/v0/items` and `/v0/projects` to workitems,
-  `/v0/agents` to launcher, `/v0/executions` to workflows (`PathRegexp`
-  keeps the segment boundary: `/v0/itemsx` is not `/v0/items` — a plain
-  `PathPrefix` would forward it). The delegation door rides the gateway so
-  the human's assign-to-agent journey never leaves the public ingress, and
-  the principals door so the admin's user management rides the same way;
-  iam's strict-subset rule, the org-admin contracts and the Cedar guard
-  stay the only decisions. Authorization and the query string ride through
-  untouched: the services' IAM guards stay the only authorization layer,
-  and the gateway holds no credential — the webhook secret never enters
-  its container.
-- **The Portal routes** (M2): exactly `/` and `/assets/` forward to the
-  portal — static bytes behind a strict self-only CSP, no middleware, no
-  credential anywhere near it. The browser then calls the API prefixes
-  above same-origin with the caller's bearer.
+  `/v0/principals` (IAM), `/v0/items` and `/v0/projects` (workitems),
+  `/v0/agents` (launcher), `/v0/executions` (workflows) — one segment-aware
+  `PathRegexp` (`(/|$)`) keeps the boundary so `/v0/itemsx` is not
+  `/v0/items`. The delegation and principals doors ride the gateway so the
+  human's assign-to-agent journey and the admin's user management stay on
+  the public ingress; IAM's strict-subset rule, the org-admin contracts and
+  the Cedar guard stay the only decisions. Authorization and the query
+  string ride through untouched: the app's module guards stay the only
+  authorization layer, and the gateway holds no credential — the webhook
+  secret never enters its container.
+- **The Portal routes** (M2): exactly `/` and `/assets/` forward to
+  `app-api`'s Portal router — static bytes behind a strict self-only CSP,
+  no middleware, no credential anywhere near it. The browser then calls the
+  API prefixes above same-origin with the caller's bearer.
 - **Everything else is 404**: `/v0/definitions`, `/v0/envs`,
-  `/v0/sessions`, `/v0/harnesses`, unknown routes, and any method other
-  than POST on the webhook path.
+  `/v0/sessions`, `/v0/harnesses`, the app-private composite probes/docs
+  (`/healthz`, `/openapi.json`, `/v0/openapi/{module}`), unknown routes,
+  and any method other than POST on the webhook path.
 - **Limits**: one rate limit per class (webhook 10/s burst 30; API 100/s
   burst 200); request bodies buffered with a 2 MiB cap on the API routes
   (1 MiB at forwardAuth for the webhook); dial 5s and response-header 35s
@@ -137,20 +171,34 @@ posture, and the certificate never enters the committed tree.
 
 ## Secrets
 
-`secrets-init.sh` generates, once: the Postgres superuser and per-service
-database passwords, the seven per-service NATS passwords, the admin
+`secrets-init.sh` generates, once: the Postgres superuser and per-domain
+database passwords, the seven NATS passwords (`iam`, `sandbox`, `harness`,
+`launcher`, `workflows`, `workitems`, `github-connector`), the admin
 bootstrap password, the Ed25519 token signing keypair, the S3 credential
 pair and the GitHub webhook secret. It renders `secrets/nats-server.conf`
-from the committed template and writes one env file per service containing
-only what that service needs. The bootstrap state
-(`secrets/bootstrap/state.json`, the machine API keys with their ids) is
-mounted into no daemon — only the bootstrap one-shot reads it.
+from the committed template and writes three env files:
+
+- `secrets/env/iam.env` — the IAM database, NATS identity, token signing
+  keypair and day-one admin password;
+- `secrets/env/app.env` — the five hosted domain modules (sandbox,
+  launcher, workflows, workitems, github-connector), each with its own
+  database URL, NATS user/password, guard public key and S3/webhook
+  settings;
+- `secrets/env/harness.env` — the separately deployed harness only (its own
+  database, NATS identity, guard public key, S3 credentials and
+  `KIMI_API_KEY`).
+
+The bootstrap state (`secrets/bootstrap/state.json`, the machine API keys
+with their ids) is mounted into no daemon — only the bootstrap one-shot
+reads it. The minted service tokens land in
+`secrets/env/{workitems-service,workflows-service,github-connector-service,launcher-service}.token.env`,
+mounted only on `app`.
 
 The local admin login name lives in `secrets/bootstrap/admin-username`
 (written as `admin` at generation): the bootstrap and the smoke read it, so
 a rotated local admin keeps the tooling working — update the file when you
 rotate the local admin. The readers default to `admin` when the file is
-absent (secrets dirs that predate it).
+absent.
 
 When the committed NATS template changes (an ACL fix), re-render the
 running config WITHOUT regenerating any secret:
@@ -163,24 +211,25 @@ The bootstrap's one-shots (`bootstrap`, `smoke-http`) run as the host user
 on native Linux (`STACK_UID`/`STACK_GID`, defaulting to `id -u`/`id -g`,
 which the CI also sets explicitly) so a checkout's `0700` secrets dir stays
 writable/readable; on MSYS/Git Bash (Docker Desktop) the default uid is
-kept because the share maps host files for any container uid. The daemons
-never change — only the sandbox runs as root, for the Docker socket.
+kept because the share maps host files for any container uid. Only `app`
+runs as root (for the Docker socket); `harness` runs as `aioverload`.
 
 Optional inputs, never committed and never printed:
 
 - `KIMI_API_KEY` — copied into `secrets/env/harness.env` when set. Only
   the harness ever holds it. When unset, an empty placeholder is written:
   add the key to that file and `docker compose up -d --force-recreate
-  harness` before any agent run. No model call happens in R1.
+  harness` before any agent run. No model call happens in the deployment
+  smoke.
 - `AIOVERLOAD_GITHUB_APP_KEY_PATH` — the path of the GitHub App private
   key PEM, copied (never read aloud) to `secrets/github-app.pem`. When
-  unset, a throwaway RSA key is generated so the connector boots; it never
-  calls GitHub in R1.
+  unset, a throwaway RSA key is generated so the connector module boots; it
+  never calls GitHub in the deployment smoke.
 
 Note: `env_file` values are visible via `docker inspect` to anyone with
 local Docker access — the local-development posture, not a production one.
 The GitHub App key is the exception: it rides a mounted file and a
-container entrypoint export, so it stays out of `docker inspect`.
+container entrypoint export on `app`, so it stays out of `docker inspect`.
 
 ### Machine API keys and the orphan window
 
@@ -201,61 +250,84 @@ cannot be revoked — it is abandoned, never used again.
 `bootstrap/machines.json` also declares `admin_scopes`
 (`events.agent` + `events.run`): the identities phase grants them to the
 day-one admin idempotently. iam's strict-subset rule refuses a delegation
-from a principal holding no scopes, and the iam-server bootstrap grants the
+from a principal holding no scopes, and IAM's bootstrap grants the
 org-admin role alone — without this grant the human's assign-to-agent
 journey (the factory path) cannot start. The smoke proves the grant.
 
 ## Token TTL and rotation
 
-`config/iam.toml` sets `token.ttl_seconds = 43200` (12h) for THIS local
+`config/app.toml` sets `iam.token.ttl_seconds = 43200` (12h) for THIS local
 stack — a deliberate, visible posture that also bounds the local human
-admin login. The daemons hold their service tokens statically, so when
+admin login. The services hold their service tokens statically, so when
 they expire:
 
 ```sh
 bash stack/rotate-tokens.sh
 ```
 
-re-exchanges the stored machine API keys for fresh tokens (the bootstrap
-is idempotent) and recreates the four token-consuming daemons. There is no
-token manager; the API-key exchange/refresh follow-up is a recorded gap.
+re-exchanges the stored machine API keys for fresh tokens through
+`http://app:8960` (the bootstrap is idempotent) and recreates `app`. There
+is no token manager; the API-key exchange/refresh follow-up is a recorded
+gap.
 
 ## What the smoke proves
 
 `stack/smoke.sh` is replayable and asserts, against the live stack:
 
-- the twelve containers are healthy and exactly one host port is
-  published, loopback-only (the gateway's `127.0.0.1:8080`);
-- the seven NATS identities work (each service's own stream answers) and
-  are denied everywhere else (another service's stream, a foreign
-  subject), with a wrong password refused;
-- no daemon can publish COMMANDS to itself (an explicit `deny` over each
-  own-domain `.cmd.>` family), while the legitimate cross-service command
-  publishes (workitems → execution start, workflows → run stop / action
-  invoke) still pass — and the github-connector identity is confined to
-  exactly the import command: another workitems verb, a project command,
-  an execution start and the execution-reply subscription are all denied
-  (ADR-0036);
-- every guarded HTTP face answers 401 anonymously; the four minted service
-  tokens verify and are NOT org-admin (403 on iam's admin route); a
-  garbage token is 401;
+- the **six** permanent containers are healthy and **zero** standalone
+  daemon or Portal containers exist; exactly one host port is published,
+  loopback-only (the gateway's `127.0.0.1:8080`);
+- the seven NATS identities work (each module's own stream answers) and
+  are denied everywhere else (another module's stream, a foreign subject),
+  with a wrong password refused;
+- no module can publish COMMANDS to itself (an explicit `deny` over each
+  own-domain `.cmd.>` family); co-located `workitems → Flow` rides the
+  app's in-process guarded `LocalFlowCommands` port, so the `workitems`
+  NATS identity is **denied** both publishing an execution start and
+  subscribing execution replies, while workflows → run stop / action invoke,
+  workitems → its action outcome and github-connector → `import_external`
+  still pass;
+- the app-owned composite `GET /healthz` (`{"status":"ok"}`),
+  `GET /openapi.json` (covering every module's paths) and
+  `GET /v0/openapi/{iam,launcher,workflows,workitems,sandbox,connectors}`
+  answer `200` on the private face (`/v0/openapi/not-a-module` is `404`);
+- every guarded HTTP face on `app` and `harness` answers `401` anonymously;
+  the four minted service tokens verify and are NOT org-admin (`403` on
+  IAM's admin route); a garbage token is `401`;
 - `story-refinement` and `story-implementation` are published and listed
-  through the guarded workflows API;
-- iam's audit trail carries a denied decision from every daemon — the
-  per-service audit publish proof over the authenticated bus;
-- the gateway: an anonymous read via the gateway is a 401 and lands in the
-  audit trail; the admin exchange and an authenticated read ride the
-  gateway; `/v0/definitions`, `/v0/envs`, `/v0/sessions`,
-  `/v0/harnesses`, `/webhooks/github/verify` and unknown routes are 404; an
-  anonymous `POST /v0/delegations` is a 401 (routed AND guarded — the
-  human's delegation door), never a 404; the admin holds the delegation
-  scopes of `bootstrap/machines.json`; a forged webhook delivery is a 401
-  at forwardAuth and its delivery id never appears in the connector logs; a
-  signed ping acks 200 with no execution started;
-- the portal: `/` serves the page with the strict self-only CSP, the three
-  assets serve, unknown portal paths are 404, the anonymous API guards
-  stay intact beside the portal routes, and the portal container carries
-  no credential-shaped env var, no Docker socket and no secret mount;
+  through the app's guarded workflows API;
+- **real admin vs outsider behavior**: an admin-created project/Epic/Story
+  is readable by the admin and refused (`403`) to a disposable outsider on
+  item read, project read, transition, definition publish, sandbox exec and
+  sandbox destroy, with zero state change and denials audited;
+- **real workflow execution on the app's DBOS executor**: a published
+  approval workflow waits on its human gate, refuses the outsider (`403`),
+  accepts the assigned approver and reaches `completed` with the `gate`
+  step `approved`; a second execution is cancelled by its owner to
+  `cancelled`;
+- **real Docker sandbox lifecycle through `app`**: create (`201`), owner-gated
+  NDJSON `exec` (stdout + exit code 0), workspace file copy in/out with
+  exact byte round-trip, destroy (`204`), re-read `404`, and host-side
+  verification that the exact container, network and volume are gone;
+- **harness path**: `harness` is healthy, denies anonymous (`401`) and
+  outsider (`403`) session reads, and accepts the app's org-admin token
+  (backed by `http://app:8960` IAM) to a `404` unknown-session read;
+- iam's audit trail carries a denied decision from every module — the
+  per-module audit publish proof over the authenticated bus;
+- the gateway: an anonymous read via the gateway is a `401` and lands in
+  the audit trail; the admin exchange and an authenticated read ride the
+  gateway; `/v0/definitions`, `/v0/envs`, `/v0/sessions`, `/v0/harnesses`,
+  `/webhooks/github/verify`, `/healthz`, `/openapi.json`,
+  `/v0/openapi/iam` and unknown routes are `404`; an anonymous
+  `POST /v0/delegations` is a `401`; a forged webhook delivery is a `401`
+  at forwardAuth and its delivery id never appears in the app logs; a
+  signed ping acks `200` with no execution started;
+- the Portal served by `app-api`: `/` serves the page with the strict
+  self-only CSP, the three assets serve, unknown portal paths are `404`,
+  the anonymous API guards stay intact beside the portal routes, `app`
+  alone mounts the Docker socket (keeping the App PEM out of `docker
+  inspect`), and `harness` runs non-root with no socket and no other
+  domain's credentials;
 - no secret value appears in any container log — a scan over every
   credential-shaped env value (the Ed25519 signing key included), proven
   to bite by a synthetic marker planted in a throwaway container's log,
@@ -264,15 +336,15 @@ token manager; the API-key exchange/refresh follow-up is a recorded gap.
 
 ## The Portal (M2)
 
-The twelfth container is the presentation-only Portal (ADR-0032 §1):
-`crates/aioverload-portal` serves its own compiled-in assets — vanilla
-HTML/CSS/JS, no framework, no npm, no build step — with a strict self-only
-CSP, and answers 404 to everything else. It has **no database, no NATS, no
-object store, no token and no authorization logic**: the compose service
-carries no env file and no secret, and the smoke proves it. The browser
-holds the session token in the tab's `sessionStorage` and calls the
-guarded API prefixes same-origin through the gateway with the caller's
-bearer — the services' IAM guards stay the only authorization layer.
+The Portal (`crates/aioverload-portal`) is a presentation-only router
+served by `app-api` (ADR-0032 §1, ADR-0038): its compiled-in assets —
+vanilla HTML/CSS/JS, no framework, no npm, no build step — are served with
+a strict self-only CSP, and everything else under its routes is `404`. It
+opens **no database, no NATS, no object store, no token and no
+authorization logic of its own**: the browser holds the session token in
+the tab's `sessionStorage` and calls the guarded API prefixes same-origin
+through the gateway with the caller's bearer — the app's module IAM guards
+stay the only authorization layer.
 
 Open `http://127.0.0.1:8080/` once the stack is up. The UI covers the
 first journey: sign in (`POST /v0/tokens/exchange`), projects and
@@ -314,7 +386,7 @@ export IAM_TOKEN=$(curl -s -X POST http://127.0.0.1:8080/v0/tokens/exchange \
 # -e IAM_TOKEN forwards the EXPORTED variable WITHOUT putting it on a
 # command line (an unexported shell variable would not reach the container)
 docker compose -f compose.yml run --rm -e IAM_TOKEN bootstrap \
-  --server-url http://iam:8080 \
+  --server-url http://app:8960 \
   principals-create --kind human --name portal-tester \
   --password 'portal-m2-local-only-disposable' \
   --scopes events.agent,events.run
@@ -331,7 +403,7 @@ the name is taken — the account is then simply re-enabled (below).
 
 Disable it (e.g. before handing the machine over) and re-enable it — the
 CLI has no disable/enable subcommand yet, so these ride the existing
-guarded routes from inside the iam container:
+guarded routes from inside the `app` container:
 
 ```sh
 cd stack
@@ -340,12 +412,12 @@ export IAM_TOKEN=$(curl -s -X POST http://127.0.0.1:8080/v0/tokens/exchange \
   -H 'content-type: application/json' \
   -d "{\"username\":\"$ADMIN_USERNAME\",\"password\":\"$(cat secrets/bootstrap/admin-password)\"}" \
   | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
-TESTER_ID=$(docker compose -f compose.yml exec -T iam \
-  curl -s -H "Authorization: Bearer $IAM_TOKEN" http://127.0.0.1:8080/v0/principals \
+TESTER_ID=$(docker compose -f compose.yml exec -T app \
+  curl -s -H "Authorization: Bearer $IAM_TOKEN" http://127.0.0.1:8960/v0/principals \
   | sed -n 's/.*"id":"\([^"]*\)","kind":"human","name":"portal-tester".*/\1/p')
-docker compose -f compose.yml exec -T iam \
+docker compose -f compose.yml exec -T app \
   curl -s -X POST -H "Authorization: Bearer $IAM_TOKEN" \
-  "http://127.0.0.1:8080/v0/principals/$TESTER_ID/disable"   # or /enable
+  "http://127.0.0.1:8960/v0/principals/$TESTER_ID/disable"   # or /enable
 ```
 
 A disabled `portal-tester` fails the exchange with a 403 (its tokens die
@@ -422,7 +494,7 @@ Prerequisites:
   `powershell -NoProfile -Command "[Environment]::GetEnvironmentVariable('KIMI_API_KEY','User')"`
   written into the harness env file, and
   `cp /c/Users/<you>/Downloads/<app>.private-key.pem secrets/github-app.pem`,
-  then `docker compose -f stack/compose.yml up -d --force-recreate harness github-connector`;
+  then `docker compose -f stack/compose.yml up -d --force-recreate app harness`;
 - the `gh` CLI is authenticated (the verification/merge leg — its token is
   never read, and no pull request but the scenario's own is ever touched);
 - the local admin is the one `secrets/bootstrap/admin-username` names (the
@@ -474,24 +546,20 @@ signed ping stays the always-on webhook proof, and scenarios 1–4 drive the
 direct Story path. The Portal's browser-level acceptance is a separate
 recipe (the deployment smoke proves its HTTP surface; scenario 5 asserts
 the external-reference DATA the Portal renders, the rendering itself is
-unit-tested client-side and stays a manual browser recipe). The cancel
-scenario uses the admin reporter: the known gap of a non-admin human's
-direct launcher HTTP launch (its teardown token cannot destroy the
-caller-owned environment — the sandbox GC reaps it) is unchanged and not
-exercised here.
+unit-tested client-side and stays a manual browser recipe).
 
 ## Limits (honest, M1+M2)
 
 - **The Portal is presentation-only and local**: no database, no NATS, no
-  credential, no authorization logic — and no production claim. Its token
-  rides the tab's `sessionStorage` (XSS-readable in principle; the strict
-  CSP and textContent-only rendering are the mitigation), its run-output
-  read is a bounded poll of the launcher's non-standard JSON-per-blank-line
-  framing (not "fixed" here), and the real Kimi/GitHub Story→PR happy
-  path stays the opt-in live smoke below (R3). The gateway routes the
-  connector's webhook ingress, but no GitHub App points at the loopback —
-  deliveries arrive only when an operator tunnels one in, and the smoke
-  itself never calls GitHub or a model.
+  credential of its own, no authorization logic — and no production claim.
+  Its token rides the tab's `sessionStorage` (XSS-readable in principle;
+  the strict CSP and textContent-only rendering are the mitigation), its
+  run-output read is a bounded poll of the launcher's non-standard
+  JSON-per-blank-line framing (not "fixed" here), and the real Kimi/GitHub
+  Story→PR happy path stays the opt-in live smoke (R3 / M2b). The gateway
+  routes the connector's webhook ingress, but no GitHub App points at the
+  loopback — deliveries arrive only when an operator tunnels one in, and
+  the deployment smoke itself never calls GitHub or a model.
 - **The gateway is the local-development posture**: plain HTTP on the
   loopback by default (TLS is the opt-in overlay above), static
   credentials nowhere near it, and no production claim.
@@ -503,9 +571,9 @@ exercised here.
   the S3 credentials in the env files are real values the clients sign
   with, but the server does not verify them. The private Compose network
   is the only boundary — this is NOT a production posture.
-- **The sandbox runs as root and holds the Docker socket** — it is the
-  only service that does (ADR-0032 §5: no `--privileged`, the socket never
-  enters another service or an agent). On Docker Desktop the socket is
+- **The app runs as root and holds the Docker socket** — it is the only
+  container that does (ADR-0038 §4: no `--privileged`, the socket never
+  enters `harness` or an agent). On Docker Desktop the socket is
   root-owned, hence the root user; the local threat (a developer's own
   Docker daemon) is named, not hidden.
 - **The 12h token TTL** bounds both the services and the local human
@@ -516,9 +584,12 @@ exercised here.
   service-driven runs are owner-gated end to end. The residual gap: a
   human launching directly over the launcher HTTP face owns the
   environment, and the launcher's non-admin teardown token cannot destroy
-  it — the sandbox GC (24h) reaps it. The factory path (workflows → NATS
-  command face) is service-driven and unaffected.
+  it — the sandbox GC (24h) reaps it. The factory path (workflows →
+  launcher command face) is service-driven and unaffected.
 - **Token/key custody is local files** (`secrets/`, `0700`), not a KMS.
+- **Single-owner local posture, no HA claim**: one `app` process owns every
+  domain. Active-active HA (per-run leases/fencing, cross-replica replay,
+  transactional outbox, concurrent recovery) is M3+ work, not claimed here.
 
 ## Destroying the stack
 

@@ -339,7 +339,7 @@ pub struct ToolsConfig {
     /// catalog without them needs no sandbox at all).
     #[serde(default)]
     pub sandbox_transport: SandboxTransport,
-    /// The sandbox daemon's HTTP base URL, e.g. `http://127.0.0.1:8900` —
+    /// The hosting app's sandbox HTTP base URL, e.g. `http://127.0.0.1:8960` —
     /// required when `sandbox_transport = "http"`, unused otherwise.
     #[serde(default)]
     pub sandbox_url: Option<String>,

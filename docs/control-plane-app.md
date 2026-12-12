@@ -59,9 +59,8 @@ Concretely, in M1:
     while the verified human remains `owner_id`. `AgentDeployment`
     compositions are refused fail-closed on the split/DBOS path.
     Flow definition publish stays a synchronous local `Ops` store write;
-  - standalone binaries (retained only so `stack/Dockerfile` and existing
-    `CARGO_BIN_EXE_*` suites still build until M2 retires them) and
-    in-process test stacks pass the direct `Launcher` / `Ops` adapter.
+  - in-process test stacks pass the direct `Launcher` / `Ops` adapter (the
+    hosted standalone binaries were retired in the M2 cutover, ADR-0040).
 - **Deterministic launch arbitration and signal delivery.**
   `LaunchDefinedAgent` starts DBOS with `WorkflowIdReusePolicy::Reject`,
   re-reads DBOS's recorded input after `start_with` (and on
@@ -104,9 +103,9 @@ Concretely, in M1:
     duplicate replays the recorded reply identically. A Final executed `Err`
     maps to `CancelError::Refused`; a transient failure (`CommandFlow::Transient`)
     or a refused proof mint maps to `CancelError::Transport`.
-  - **Split `app-api` / `app-worker` and standalone daemons**: the existing
-    `StartClient` over guarded, journaled JetStream commands (≤ 60 s IAM
-    command proof, 5 s start/cancel bounds) is unchanged.
+  - **Split `app-api` / `app-worker`**: the existing `StartClient` over
+    guarded, journaled JetStream commands (≤ 60 s IAM command proof, 5 s
+    start/cancel bounds) is unchanged.
   - There is no `use_cases/factory.rs`, no fake `/v0/agent-definitions` or
     `/v0/tools` route, no MCP gateway, no Kubernetes backend and no M3/M4
     migration.
@@ -156,8 +155,9 @@ Every module defaults to **`passive`** (`modules.<name>.mode = "passive"`):
 M1/M2a claim **no active-active HA** (per-run leases/fencing, cross-replica
 live replay, same-transaction outbox and concurrent DBOS recovery are M3).
 M2a proves the simulated Story→PR vertical on **disposable snapshot
-databases** only; the live vendor run and the live single-owner cutover
-remain **M2b** (runbook below).
+databases**; M2b proves the live vendor vertical on `AIOverload-io/factory-smoke`
+(below); and the M2 cutover makes `aioverload-app` the single Compose owner
+with every module `active` (standalone entrypoints retired).
 
 ## Operating against disposable local infrastructure
 
@@ -188,12 +188,15 @@ remain **M2b** (runbook below).
 
 ## Stack healthchecks
 
-Because domain routers no longer serve `/healthz` or `/openapi.json`,
-`stack/compose.yml` probes the served face directly: guarded routes expect
-`401` from the IAM guard (proving the server is up and enforcing auth),
-the connector probes `POST /webhooks/github/verify` expecting `401`
-(missing HMAC), and the Portal probes `GET /` expecting `200`. The
-separately deployed `harness` keeps its own `/healthz`.
+Because domain routers no longer serve `/healthz` or `/openapi.json`, the
+`app` container's healthcheck probes the app-owned composite
+`GET http://127.0.0.1:8960/healthz` (which checks all six per-domain pools
+plus the NATS bus). The separately deployed `harness` probes its own
+`/healthz`, `gateway` runs `traefik healthcheck`, and `postgres`, `nats`
+and `seaweedfs` keep their native probes. The deployment smoke additionally
+asserts `/openapi.json`, every `/v0/openapi/{module}`, the guarded `401`
+faces, the real workflow/sandbox/harness journeys and zero standalone
+containers.
 
 ## M2a app-driven Story→PR acceptance (simulated vendors)
 
@@ -387,35 +390,49 @@ Docker checks confirmed `main` at `361497cbe5a3bf91a69a64727ae21432a58a5985`
 (tree `7c861f9631de28430d232f28d83d7d7e031e0bc8`), PRs #22/#24/#25 merged,
 PR #23 open, and **zero** residual test containers, networks or volumes.
 
-### Remaining out-of-scope items and single-owner cutover sequence (separate round)
+### M2 single-owner cutover (EXECUTED 2026-12-12)
 
-- **Not in M2b live scope:** the external-issue webhook leg (the GitHub App
-  webhook remains inactive; no vendor setting was changed), live cutover of
-  preserved Compose volumes (no `aioverload-stack_*` volumes exist on this
-  host), and retirement of the standalone entrypoints (kept until the
-  separate cutover round).
+The cutover completed the single-owner deployment on a fresh, isolated
+Compose project (`COMPOSE_PROJECT_NAME`) with synthetic local credentials
+only:
 
-1. **Snapshot per domain:** dump `iam`, `launcher`, `workflows`, `workitems`,
-   `sandbox`, `connectors` independently (`pg_dump`) into disposable
-   databases. Never merge schemas, run cross-domain SQL or edit applied
-   migrations.
-2. **Passive rehearsal:** boot `aioverload-app` against the restored snapshot
-   with every `modules.<name>.mode = "passive"`; verify `/healthz`,
-   `/openapi.json`, `/v0/openapi/{module}`, guarded reads and
-   `active_groups() == 0` (zero migrations, DBOS executors, consumers,
-   reconcilers, GC or audit subscriber writes).
-3. **Drain and stop legacy writers fully:** stop `workitems`, `workflows`,
-   `launcher`, `sandbox`, `github-connector`, `iam-server` and the standalone
-   `portal`; confirm zero non-terminal runs/environments, zero `PENDING` DBOS
-   workflows owned by legacy executors and zero active legacy JetStream
-   consumers.
-4. **Activate the single app owner:** start `aioverload-app` with
-   `roles.api = true`, `roles.worker = true` and `modules.<name>.mode =
-   "active"`; re-run migrations (no-op on current schema), publish/verify the
-   immutable workflow definitions, and run the authorized live suite against
-   `AIOverload-io/factory-smoke`.
-5. **Verify and retire:** confirm exactly one PR per attempt, full audit
-   trail, secret-free corpora and zero Docker residue; then, in a separate
-   clean-break commit (ADR-0040), remove the hosted crates' standalone
-   `src/main.rs` wrappers, their Compose services and the permanent Portal
-   container (Portal assets are served by `app-api`).
+- **Topology (`stack/compose.yml`):** six permanent containers —
+  `postgres`, `nats`, `seaweedfs`, `app`, `harness`, `gateway`. `app` runs
+  both `api` and `worker` with all six modules `active` (`stack/config/app.toml`)
+  and is the **only** container mounting `/var/run/docker.sock`. `harness`
+  runs non-root without the socket and calls the app's guarded sandbox API
+  at `http://app:8960`. The Portal is served by `app-api`; there is no
+  Portal container and no standalone IAM/launcher/workflows/workitems/
+  sandbox/github-connector container.
+- **Preserved per-domain boundaries:** each domain keeps its own database,
+  role, migrations and pool (`stack/postgres/initdb.sh`) and its own NATS
+  user/ACLs (`stack/nats/nats-server.conf.template`). Co-located
+  `workitems → Flow` rides `LocalFlowCommands`, so the `workitems` NATS
+  identity no longer publishes `workflows.v0.execution.*.cmd.>` or
+  subscribes `workflows.v0.execution.*.evt.reply`.
+- **Clean break (ADR-0040):** removed `iam-server/src/main.rs`,
+  `launcher/src/main.rs`, `workflows/src/main.rs`, `workitems/src/main.rs`,
+  `sandbox/src/main.rs`, `portal/src/main.rs`,
+  `connectors/src/bin/github-connector.rs` (plus Portal's dead daemon
+  config and the crates' now-unused `clap`/`signal` dependencies). Every
+  former `CARGO_BIN_EXE_*` test helper now composes the real module over
+  its production `bootstrap.rs` assembler in process, keeping crash/restart
+  semantics over real Postgres/NATS/S3.
+- **Proof:** `bash stack/up.sh && bash stack/smoke.sh` on a disposable
+  project — healthy app/harness/gateway, zero standalone containers, one
+  loopback port, NATS ACL matrix, composite `/healthz` + `/openapi.json` +
+  `/v0/openapi/{module}`, admin/outsider denials with audit, a real DBOS
+  workflow approval to `completed` and cancellation to `cancelled`, a real
+  Docker sandbox create/exec/file-round-trip/destroy with zero host
+  residue, the Portal HTTP surface through the gateway, and a container-log
+  secret scan. No live vendor scenario was rerun in the cutover round.
+- **Honest data posture:** no `aioverload-stack_*` volumes existed on the
+  host, so **no live-data migration or preserved-volume cutover is
+  claimed**. If preserved volumes ever exist elsewhere, the safe sequence
+  is: dump each domain independently (`pg_dump`), restore into a snapshot,
+  rehearse with every module `passive`, fully drain and stop legacy
+  writers, then start `aioverload-app` as the single `active` owner (never
+  merge schemas, run cross-domain SQL or edit applied migrations).
+
+Remaining out of scope: the external-issue webhook leg (the GitHub App
+webhook remains inactive; no vendor setting was changed) and M3–M7 work.

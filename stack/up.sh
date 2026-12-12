@@ -1,18 +1,21 @@
 #!/usr/bin/env bash
-# Boots the standalone stack in phases (ADR-0032 M1b):
+# Boots the local stack in phases (ADR-0032 M1b, ADR-0038/ADR-0039 M2
+# cutover):
 #   0. secrets        — generated once (secrets-init.sh refuses to overwrite)
 #   1. infra          — postgres, nats, seaweedfs
-#   2. iam            — the identity provider (migrates, bootstraps the admin)
-#   3. identities     — the bootstrap one-shot: machine principals, API keys,
-#                       service tokens, the artifacts bucket
-#   4. daemons        — sandbox, harness, launcher, workflows, workitems,
-#                       github-connector (their env exists only from phase 3)
+#   2. app (bootstrap)— the single control plane (api + worker) migrates the
+#                       six domain stores, syncs the composite Cedar
+#                       policies and bootstraps the day-one admin
+#   3. identities     — the bootstrap one-shot through the app's guarded
+#                       face: machine principals, API keys, service tokens,
+#                       the artifacts bucket
+#   4. app+harness    — recreate `app` with the minted service tokens and
+#                       start the separately deployed `harness`
 #   5. definitions    — the bootstrap one-shot: story-refinement and
-#                       story-implementation, published through the guarded
-#                       workflows API with the admin token
-#   6. portal+gateway — the Portal (M2, presentation-only) and the API
-#                       gateway (ADR-0032 §4), the sole published port,
-#                       after the daemons they route to
+#                       story-implementation, published through the app's
+#                       guarded workflows API with the admin token
+#   6. gateway        — the API gateway (ADR-0032 §4), the sole published
+#                       port, after the app it routes to
 #
 # The script is resumable: every phase is idempotent, so re-running it after
 # an interruption continues where the stack stands. It never recreates keys
@@ -51,21 +54,21 @@ fi
 echo "== phase 0.5: the images (cached when nothing changed) =="
 # --profile bootstrap: `docker compose build` alone skips the profiled
 # bootstrap service, so an iam-cli change would leave its image stale
-# while the daemons rebuild (agent-14 S2).
+# while the app rebuilds (agent-14 S2).
 "${COMPOSE[@]}" --profile bootstrap build
 
 echo "== phase 1: infra (postgres, nats, seaweedfs) =="
 "${COMPOSE[@]}" up -d --wait postgres nats seaweedfs
 
-echo "== phase 2: iam =="
-"${COMPOSE[@]}" up -d --wait iam
+echo "== phase 2: the control plane (migrations, Cedar policies, day-one admin) =="
+"${COMPOSE[@]}" up -d --wait app
 
 echo "== phase 3: identities (machine principals, tokens, bucket) =="
 # The admin login name rides a file so a rotated local admin keeps working
 # (default `admin` for secrets dirs that predate the file).
 ADMIN_USERNAME="$(cat secrets/bootstrap/admin-username 2>/dev/null || printf 'admin')"
 "${COMPOSE[@]}" run --rm bootstrap stack-bootstrap identities \
-    --iam-url http://iam:8080 \
+    --iam-url http://app:8960 \
     --admin-username "$ADMIN_USERNAME" \
     --admin-password-file /secrets/bootstrap/admin-password \
     --machines-file /opt/aioverload/machines.json \
@@ -74,19 +77,19 @@ ADMIN_USERNAME="$(cat secrets/bootstrap/admin-username 2>/dev/null || printf 'ad
     --s3-endpoint http://seaweedfs:8333 \
     --s3-bucket artifacts
 
-echo "== phase 4: the daemons (sandbox, harness, launcher, workflows, workitems, github-connector) =="
-"${COMPOSE[@]}" up -d --wait sandbox harness launcher workflows workitems github-connector
+echo "== phase 4: recreate the app with its service tokens, then the harness =="
+"${COMPOSE[@]}" up -d --force-recreate --wait app
+"${COMPOSE[@]}" up -d --wait harness
 
 echo "== phase 5: the workflow definitions =="
 "${COMPOSE[@]}" run --rm bootstrap stack-bootstrap definitions \
-    --iam-url http://iam:8080 \
+    --iam-url http://app:8960 \
     --admin-username "$ADMIN_USERNAME" \
     --admin-password-file /secrets/bootstrap/admin-password \
-    --workflows-url http://workflows:8903 \
+    --workflows-url http://app:8960 \
     --definitions-dir /opt/aioverload/definitions
 
-echo "== phase 6: the portal and the gateway =="
-"${COMPOSE[@]}" up -d --wait portal
+echo "== phase 6: the gateway =="
 "${COMPOSE[@]}" up -d --wait gateway
 
 echo "== the stack is up =="

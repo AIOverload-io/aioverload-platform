@@ -6,7 +6,7 @@
 //! (runbook §5), the in-flight cancel (runbook §7) and the empty
 //! change-set (runbook §8). Everything else — Postgres, NATS, iam,
 //! workflows, launcher, sandbox, harness, workitems, the REAL
-//! github-connector binary and the SeaweedFS hand-off — is the identical
+//! github-connector module and the SeaweedFS hand-off — is the identical
 //! stack the simulated factory suite drives.
 //!
 //! Hard rules:

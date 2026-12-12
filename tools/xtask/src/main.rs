@@ -1044,7 +1044,7 @@ mod tests {
         // control: a launcher change does NOT affect bridge
         let a = compute_affected(
             &ws,
-            &changed(&["crates/aioverload-launcher/src/main.rs"]),
+            &changed(&["crates/aioverload-launcher/src/lib.rs"]),
             &edges,
         );
         assert_eq!(a.crates, ["aioverload-launcher"]);

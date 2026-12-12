@@ -34,7 +34,7 @@
 //! # use aioverload_sandbox::manifest::{Manifest, NetworkPolicy, ResourceLimits};
 //! # async fn demo() -> SharedResult<()> {
 //! // the token comes from the iam service's token exchange
-//! let client = SandboxClient::with_bearer_token("http://127.0.0.1:8900", "v4.public...")?;
+//! let client = SandboxClient::with_bearer_token("http://127.0.0.1:8960", "v4.public...")?;
 //!
 //! let record = client.create_env(&Manifest {
 //!     name: "demo".into(),
@@ -109,7 +109,7 @@ pub struct SandboxClient {
 }
 
 impl SandboxClient {
-    /// A client for a daemon at `base_url` (e.g. `http://127.0.0.1:8900`).
+    /// A client for the hosting app's base URL (e.g. `http://127.0.0.1:8960`).
     ///
     /// # Errors
     ///

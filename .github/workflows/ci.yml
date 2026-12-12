@@ -37,15 +37,14 @@ jobs:
           cargo xtask affected --base "$base"
           echo "matrix=$(cargo xtask affected --base "$base" --format matrix)" >> "$GITHUB_OUTPUT"
           echo "sqlx_matrix=$(cargo xtask affected --base "$base" --format sqlx-matrix)" >> "$GITHUB_OUTPUT"
-          # The standalone-stack job is targeted: it runs when the stack,
-          # its bootstrap (the iam-cli), the connectors (the /verify
-          # forwardAuth contract with the gateway) or the portal (the
-          # twelfth container and the gateway's / routes) changed — never
-          # on every unrelated PR — and always on main (main stays the
-          # truth).
+          # The Compose stack job is targeted: it runs when the stack, the
+          # control plane (`aioverload-app`), any hosted module, the
+          # separately deployed harness or the bootstrap CLI changed — any
+          # crate under crates/ feeds the app image — and always on main
+          # (main stays the truth).
           if [ -z "$base" ]; then
             echo "stack=true" >> "$GITHUB_OUTPUT"
-          elif git diff --name-only "$base" HEAD | grep -qE '^(stack/|crates/aioverload-iam-cli/|crates/aioverload-connectors/|crates/aioverload-portal/)'; then
+          elif git diff --name-only "$base" HEAD | grep -qE '^(stack/|crates/)'; then
             echo "stack=true" >> "$GITHUB_OUTPUT"
           else
             echo "stack=false" >> "$GITHUB_OUTPUT"
@@ -194,10 +193,11 @@ jobs:
           cd "crates/${{ matrix.crate }}"
           cargo sqlx prepare --check
 
-  # The standalone Compose stack (ADR-0032 M1b): built and booted for real
-  # — images, authenticated NATS with exact ACLs, the phased bootstrap, the
-  # deployment smoke — only when the stack or its bootstrap changed (the
-  # `stack` output of the changes job), never on every unrelated PR. The
+  # The Compose stack (ADR-0032 M1b, ADR-0038/ADR-0039): built and booted
+  # for real — the single control-plane image, the separately deployed
+  # harness, authenticated NATS with exact ACLs, the phased bootstrap, the
+  # deployment smoke — only when the stack or a crate changed (the `stack`
+  # output of the changes job), never on unrelated tooling-only PRs. The
   # images build once through the shared BuildKit stage with a GHA cache.
   stack:
     needs: changes

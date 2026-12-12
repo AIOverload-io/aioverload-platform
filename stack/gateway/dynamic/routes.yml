@@ -1,36 +1,39 @@
-# The gateway's routes (ADR-0032 §4): the central webhook ingress, the
-# fixed API prefixes and the Portal (M2). Everything else answers 404 — no
-# router matches `/v0/definitions`, `/v0/envs`, `/v0/sessions`,
-# `/v0/harnesses`, `/webhooks/github/verify` or any unknown route. The
-# daemons' IAM guards stay the only authorization layer: Authorization and
-# the query string ride through untouched, and every decision is audited by
-# the services. The Portal is presentation-only: it receives no credential
-# and makes no decision — the browser's API calls ride the API prefixes
-# below with the caller's bearer.
+# The gateway's routes (ADR-0032 §4, ADR-0038/ADR-0039 M2 cutover): the
+# central webhook ingress, the fixed API prefixes and the Portal, ALL
+# served by the single `aioverload-app` face (`app:8960`). Everything else
+# answers 404 — no router matches `/v0/definitions`, `/v0/envs`,
+# `/v0/sessions`, `/v0/harnesses`, `/webhooks/github/verify`, the
+# app-private `/healthz`, `/openapi.json`, `/v0/openapi/{module}` or any
+# unknown route. The app's module IAM guards stay the only authorization
+# layer: Authorization and the query string ride through untouched, and
+# every decision is audited by the owning module. The Portal is
+# presentation-only: it receives no credential and makes no decision — the
+# browser calls the guarded prefixes below same-origin with the caller's
+# bearer.
 http:
   routers:
     # The central webhook ingress: exactly POST /webhooks/github. The
-    # connector's internal endpoint verifies the raw-body HMAC BEFORE the
-    # delivery is forwarded (forwardAuth); the webhook route re-verifies
-    # behind — defense in depth. A forged delivery never reaches the
-    # connector's real route.
+    # connector module's internal endpoint verifies the raw-body HMAC
+    # BEFORE the delivery is forwarded (forwardAuth); the webhook route
+    # re-verifies behind — defense in depth. A forged delivery never
+    # reaches the connector's real route.
     github-webhook:
       rule: "Path(`/webhooks/github`) && Method(`POST`)"
-      service: github-connector
+      service: app
       middlewares:
         - github-verify
         - webhook-rate-limit
 
-    # The Portal (M2): the index at exactly `/` and its compiled-in assets
-    # under `/assets/`. No middleware, no credential: the portal serves
-    # static bytes and the strict CSP; its own 404 covers anything else
+    # The Portal: the index at exactly `/` and its compiled-in assets under
+    # `/assets/`, served by `app-api`. No middleware, no credential: static
+    # bytes and the strict CSP; the portal's own 404 covers anything else
     # under those prefixes.
     portal-root:
       rule: "Path(`/`)"
-      service: portal
+      service: app
     portal-assets:
       rule: "PathPrefix(`/assets/`)"
-      service: portal
+      service: app
 
     # The fixed API prefixes, segment-aware by regular expression:
     # PathPrefix is a plain string prefix on Traefik 3.6 (/v0/itemsx would
@@ -40,30 +43,12 @@ http:
     # The delegation door rides too (M1-live): the human's assignment
     # journey creates its agent delegation through the gateway like every
     # other guarded call — the strict-subset rule and the Cedar contract
-    # stay iam's, the gateway only forwards. The principals door rides for
-    # the same reason (M3): the admin's user management (creating the human
-    # a denial scenario needs) is an org-admin-guarded call like any other.
-    iam-api:
-      rule: "PathRegexp(`^/v0/(tokens/exchange|audit|delegations|principals)(/|$)`)"
-      service: iam
-      middlewares:
-        - api-rate-limit
-        - api-buffering
-    workitems-api:
-      rule: "PathRegexp(`^/v0/(items|projects)(/|$)`)"
-      service: workitems
-      middlewares:
-        - api-rate-limit
-        - api-buffering
-    launcher-api:
-      rule: "PathRegexp(`^/v0/agents(/|$)`)"
-      service: launcher
-      middlewares:
-        - api-rate-limit
-        - api-buffering
-    workflows-api:
-      rule: "PathRegexp(`^/v0/executions(/|$)`)"
-      service: workflows
+    # stay IAM's, the gateway only forwards. The principals door rides for
+    # the same reason (M3): the admin's user management is an org-admin-
+    # guarded call like any other.
+    api:
+      rule: "PathRegexp(`^/v0/(tokens/exchange|audit|delegations|principals|items|projects|agents|executions)(/|$)`)"
+      service: app
       middlewares:
         - api-rate-limit
         - api-buffering
@@ -78,7 +63,7 @@ http:
     # gateway is the edge, client-supplied X-Forwarded-* are untrusted.
     github-verify:
       forwardAuth:
-        address: "http://github-connector:8904/webhooks/github/verify"
+        address: "http://app:8960/webhooks/github/verify"
         forwardBody: true
         preserveRequestMethod: true
         maxBodySize: 1048576
@@ -98,7 +83,7 @@ http:
         period: 1s
         burst: 200
     # Buffers the API request bodies with a 2 MiB cap, so a hostile
-    # content-length never streams unbounded into a daemon. Responses stay
+    # content-length never streams unbounded into the app. Responses stay
     # unbuffered and streamed (SSE, artifact Range reads).
     api-buffering:
       buffering:
@@ -106,27 +91,7 @@ http:
         memRequestBodyBytes: 1048576
 
   services:
-    github-connector:
+    app:
       loadBalancer:
         servers:
-          - url: "http://github-connector:8904"
-    iam:
-      loadBalancer:
-        servers:
-          - url: "http://iam:8080"
-    workitems:
-      loadBalancer:
-        servers:
-          - url: "http://workitems:8905"
-    launcher:
-      loadBalancer:
-        servers:
-          - url: "http://launcher:8950"
-    workflows:
-      loadBalancer:
-        servers:
-          - url: "http://workflows:8903"
-    portal:
-      loadBalancer:
-        servers:
-          - url: "http://portal:8920"
+          - url: "http://app:8960"

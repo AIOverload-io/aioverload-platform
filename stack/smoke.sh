@@ -1,20 +1,28 @@
 #!/usr/bin/env bash
-# The replayable deployment smoke of the standalone stack (ADR-0032 M1b,
-# extended for the M2 portal). Run after up.sh; safe to re-run. Proves,
+# The replayable deployment smoke of the local stack (ADR-0032 M1b,
+# ADR-0038/ADR-0039 M2 cutover). Run after up.sh; safe to re-run. Proves,
 # against the live stack:
 #
-#   1. the twelve permanent containers are healthy;
+#   1. the six permanent containers are healthy (postgres, nats, seaweedfs,
+#      app, harness, gateway) and ZERO standalone daemon/portal containers
+#      exist;
 #   2. exactly one host port is published, loopback-only (the gateway);
-#   3. the NATS ACL matrix holds (smoke/nats-acl.sh: per-service positive
-#      and negative proofs, wrong password refused);
-#   4. the guarded HTTP faces, the minted tokens, the definitions and the
-#      audit trail (smoke/http-audit.sh);
-#   5. the gateway: the fixed routes forward with the guards sovereign, the
-#      forbidden routes 404, a forged webhook dies at forwardAuth without
-#      reaching the connector, a signed ping acks without a business run;
-#   6. the portal: `/` and the assets serve with the strict CSP, unknown
-#      paths 404, the API guards stay intact, and the portal container
-#      holds no credential, no store and no socket;
+#   3. the NATS ACL matrix holds (smoke/nats-acl.sh: per-module positive
+#      and negative proofs, co-located workitems->Flow off the bus, wrong
+#      password refused);
+#   4. the app-owned composite /healthz, /openapi.json and
+#      /v0/openapi/{module}, the guarded HTTP faces, the minted tokens, the
+#      definitions, a real workflow approval + cancellation, a real Docker
+#      sandbox exec + file round-trip + teardown with zero host residue,
+#      the harness guarded path and the audit trail (smoke/http-audit.sh);
+#   5. the gateway: the fixed routes forward to the app with the guards
+#      sovereign, the forbidden/private routes 404, a forged webhook dies
+#      at forwardAuth without reaching the app's connector route, a signed
+#      ping acks without a business run;
+#   6. the Portal served by app-api: `/` and the assets serve with the
+#      strict CSP, unknown paths 404, the API guards stay intact, `app`
+#      alone mounts the Docker socket, and `harness` holds neither the
+#      socket nor any other domain's credentials;
 #   7. no secret value appears in any container log;
 #   8. git ignores the secrets directory.
 #
@@ -57,8 +65,8 @@ COMPOSE=(docker compose -f compose.yml)
 # unset, the default project is exactly the historical `aioverload-stack`.
 PROJECT_NAME="${COMPOSE_PROJECT_NAME:-aioverload-stack}"
 
-echo "== 1. the twelve permanent containers are healthy =="
-EXPECTED="postgres nats seaweedfs iam sandbox harness launcher workflows workitems github-connector portal gateway"
+echo "== 1. the six permanent containers are healthy and no standalone daemon exists =="
+EXPECTED="postgres nats seaweedfs app harness gateway"
 PS="$("${COMPOSE[@]}" ps --format '{{.Name}} {{.Status}}')"
 for name in $EXPECTED; do
     line="$(echo "$PS" | grep -F "$PROJECT_NAME-$name-" || true)"
@@ -71,6 +79,14 @@ for name in $EXPECTED; do
         *) echo "FAIL: $name is not healthy: $line"; exit 1 ;;
     esac
 done
+ALL_PS="$("${COMPOSE[@]}" ps -a --format '{{.Name}}')"
+for retired in iam sandbox launcher workflows workitems github-connector portal; do
+    if echo "$ALL_PS" | grep -qF "$PROJECT_NAME-$retired-"; then
+        echo "FAIL: retired standalone container $retired is present"
+        exit 1
+    fi
+done
+echo "ok: zero standalone daemon or portal containers exist"
 
 echo "== 2. exactly one host port is published, loopback-only (the gateway) =="
 PORTS="$("${COMPOSE[@]}" ps --format '{{.Name}} {{.Ports}}')"
@@ -92,8 +108,27 @@ esac
 echo "== 3. the NATS ACL proofs =="
 "${COMPOSE[@]}" run --rm smoke-nats
 
-echo "== 4. the HTTP, token, definitions and audit proofs =="
-"${COMPOSE[@]}" run --rm smoke-http
+echo "== 4. the HTTP, token, workflow, sandbox, harness and audit proofs =="
+if HTTP_OUT="$("${COMPOSE[@]}" run --rm smoke-http 2>&1)"; then
+    echo "$HTTP_OUT"
+else
+    rc=$?
+    echo "$HTTP_OUT"
+    exit "$rc"
+fi
+ENV_RESOURCES="$(echo "$HTTP_OUT" | sed -n 's/^SMOKE_ENV_RESOURCES //p' | tail -n 1)"
+if [ -z "$ENV_RESOURCES" ]; then
+    echo "FAIL: smoke-http did not report its sandbox resource names"
+    exit 1
+fi
+read -r ENV_CONTAINER ENV_NETWORK ENV_VOLUME <<< "$ENV_RESOURCES"
+if docker inspect "$ENV_CONTAINER" >/dev/null 2>&1 \
+    || docker network inspect "$ENV_NETWORK" >/dev/null 2>&1 \
+    || docker volume inspect "$ENV_VOLUME" >/dev/null 2>&1; then
+    echo "FAIL: sandbox resources survived teardown ($ENV_RESOURCES)"
+    exit 1
+fi
+echo "ok: the smoke sandbox container, network and volume are gone from Docker"
 
 echo "== 5. the gateway proofs (the loopback entrypoint) =="
 GW="http://127.0.0.1:8080"
@@ -105,15 +140,16 @@ code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' "$GW/v0/items/$ITEM_UUID")
 if [ "$code" = "401" ]; then echo "ok: anonymous /v0/items via the gateway -> 401"; else echo "FAIL: anonymous /v0/items via the gateway -> $code (want 401)"; exit 1; fi
 
 # 5.2 the routes the gateway must never serve -> 404 (no router matches;
-# the verify endpoint stays internal). `/` is NOT in this list: it serves
-# the portal (proven in section 6).
-for path in /v0/definitions /v0/envs /v0/sessions /v0/harnesses /webhooks/github/verify /no-such-route; do
+# the verify endpoint and the app-private composite probes/docs stay
+# internal). `/` is NOT in this list: it serves the portal (proven in
+# section 6).
+for path in /v0/definitions /v0/envs /v0/sessions /v0/harnesses /webhooks/github/verify /healthz /openapi.json /v0/openapi/iam /no-such-route; do
     code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' "$GW$path")
     if [ "$code" != "404" ]; then echo "FAIL: GET $path via the gateway -> $code (want 404)"; exit 1; fi
 done
 code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' -X POST "$GW/webhooks/github/verify")
 if [ "$code" != "404" ]; then echo "FAIL: POST /webhooks/github/verify via the gateway -> $code (want 404)"; exit 1; fi
-echo "ok: the forbidden and unknown routes -> 404"
+echo "ok: the forbidden, private and unknown routes -> 404"
 
 # 5.2b the segment-collision probes: a lookalike prefix is NOT forwarded
 # (the 404 is the gateway's — a forwarded collision would answer the
@@ -163,10 +199,11 @@ done
 if [ -n "$audited" ]; then echo "ok: the gateway-probe denial is audited"; else echo "FAIL: no workitems denial audited after the gateway probe"; exit 1; fi
 
 # 5.5 the webhook HMAC gates at forwardAuth: a forged delivery dies with a
-# 401 and never reaches the connector (its delivery id appears in no log);
-# a signed ping acks 200 without a ledger row, a workflow or a log line
-WEBHOOK_SECRET="$(grep '^GITHUB_CONNECTOR_GITHUB__WEBHOOK_SECRET=' secrets/env/github-connector.env | cut -d= -f2-)"
-if [ -z "$WEBHOOK_SECRET" ]; then echo "FAIL: no webhook secret in secrets/env/github-connector.env"; exit 1; fi
+# 401 and never reaches the app's webhook route (its delivery id appears in
+# no log); a signed ping acks 200 without a ledger row, a workflow or a log
+# line
+WEBHOOK_SECRET="$(grep '^GITHUB_CONNECTOR_GITHUB__WEBHOOK_SECRET=' secrets/env/app.env | cut -d= -f2-)"
+if [ -z "$WEBHOOK_SECRET" ]; then echo "FAIL: no webhook secret in secrets/env/app.env"; exit 1; fi
 PING_BODY='{"zen":"aioverload stack smoke"}'
 DELIVERY_BAD="smoke-bad-$(openssl rand -hex 8)"
 code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' -X POST "$GW/webhooks/github" \
@@ -193,16 +230,16 @@ if [ "$EXECS_AFTER" -ne "$EXECS_BEFORE" ]; then echo "FAIL: the signed ping move
 echo "ok: the signed ping started no workflow run"
 
 sleep 1
-CONNECTOR_LOGS="$("${COMPOSE[@]}" logs --no-color github-connector 2>&1)"
-if echo "$CONNECTOR_LOGS" | grep -qF "$DELIVERY_BAD"; then
-    echo "FAIL: the forged delivery id appears in the connector logs (it reached the connector)"
+APP_LOGS="$("${COMPOSE[@]}" logs --no-color app 2>&1)"
+if echo "$APP_LOGS" | grep -qF "$DELIVERY_BAD"; then
+    echo "FAIL: the forged delivery id appears in the app logs (it reached the webhook route)"
     exit 1
 fi
-if echo "$CONNECTOR_LOGS" | grep -qF "$DELIVERY_PING"; then
-    echo "FAIL: the ping delivery id appears in the connector logs"
+if echo "$APP_LOGS" | grep -qF "$DELIVERY_PING"; then
+    echo "FAIL: the ping delivery id appears in the app logs"
     exit 1
 fi
-echo "ok: neither delivery id appears in the connector logs"
+echo "ok: neither delivery id appears in the app logs"
 
 # 5.6 the gateway never logs credentials: a synthetic signature and bearer
 # ride one probe each; the log scan below must not find them
@@ -214,7 +251,7 @@ curl -s -o "$CURL_DEVNULL" -X POST "$GW/webhooks/github" \
     --data "$PING_BODY"
 curl -s -o "$CURL_DEVNULL" -H "Authorization: Bearer $SYNTH_BEARER" "$GW/v0/projects"
 
-echo "== 6. the portal: assets, CSP, 404s and the no-credential posture =="
+echo "== 6. the portal served by app-api, and the single-owner credential posture =="
 
 # 6.1 the index serves through the gateway with the strict CSP
 INDEX_HEADERS="$(curl -s -o "$CURL_DEVNULL" -D - "$GW/")"
@@ -250,27 +287,47 @@ echo "ok: the unknown portal paths -> 404"
 code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' "$GW/v0/projects")
 if [ "$code" = "401" ]; then echo "ok: anonymous /v0/projects via the gateway -> 401 (the guards stay sovereign)"; else echo "FAIL: anonymous /v0/projects via the gateway -> $code (want 401)"; exit 1; fi
 
-# 6.4 the portal container holds no credential, no store and no socket:
-# its env carries no credential-shaped variable and its mounts carry no
-# Docker socket and no secret file
-PORTAL_CONTAINER="$("${COMPOSE[@]}" ps --format '{{.Name}}' | grep -F "$PROJECT_NAME-portal-" || true)"
-if [ -z "$PORTAL_CONTAINER" ]; then echo "FAIL: the portal container is not running"; exit 1; fi
-PORTAL_ENV="$(docker inspect --format '{{json .Config.Env}}' "$PORTAL_CONTAINER")"
-if echo "$PORTAL_ENV" | grep -qE '(PASSWORD|TOKEN|SECRET|_KEY)'; then
-    echo "FAIL: the portal container carries a credential-shaped env var: $PORTAL_ENV"
+# 6.4 only `app` mounts the Docker socket; `harness` is non-root, has no
+# socket and holds no other domain's database URL, the token signing key or
+# the Postgres superuser password
+APP_CONTAINER="$("${COMPOSE[@]}" ps --format '{{.Name}}' | grep -F "$PROJECT_NAME-app-" || true)"
+HARNESS_CONTAINER="$("${COMPOSE[@]}" ps --format '{{.Name}}' | grep -F "$PROJECT_NAME-harness-" || true)"
+if [ -z "$APP_CONTAINER" ] || [ -z "$HARNESS_CONTAINER" ]; then
+    echo "FAIL: the app or harness container is not running"
     exit 1
 fi
-echo "ok: the portal env carries no credential"
-PORTAL_MOUNTS="$(docker inspect --format '{{json .Mounts}}' "$PORTAL_CONTAINER")"
-if echo "$PORTAL_MOUNTS" | grep -q 'docker.sock'; then
-    echo "FAIL: the portal mounts the Docker socket"
+for name in $EXPECTED; do
+    cid="$("${COMPOSE[@]}" ps --format '{{.Name}}' | grep -F "$PROJECT_NAME-$name-" || true)"
+    [ -n "$cid" ] || continue
+    mounts="$(docker inspect --format '{{json .Mounts}}' "$cid")"
+    if [ "$name" = "app" ]; then
+        if ! echo "$mounts" | grep -q 'docker.sock'; then
+            echo "FAIL: the app does not mount the Docker socket"
+            exit 1
+        fi
+        app_env="$(docker inspect --format '{{json .Config.Env}}' "$cid")"
+        if echo "$app_env" | grep -q 'PRIVATE KEY'; then
+            echo "FAIL: the GitHub App private key appears in the app's inspectable env"
+            exit 1
+        fi
+    elif echo "$mounts" | grep -q 'docker.sock'; then
+        echo "FAIL: $name mounts the Docker socket (only app may)"
+        exit 1
+    fi
+done
+echo "ok: the app alone mounts the Docker socket (and keeps the App PEM out of docker inspect)"
+
+HARNESS_USER="$(docker inspect --format '{{.Config.User}}' "$HARNESS_CONTAINER")"
+if [ "$HARNESS_USER" != "aioverload" ]; then
+    echo "FAIL: the harness runs as '$HARNESS_USER' instead of the non-root aioverload user"
     exit 1
 fi
-if echo "$PORTAL_MOUNTS" | grep -q '/run/secrets'; then
-    echo "FAIL: the portal mounts a secret"
+HARNESS_ENV="$(docker inspect --format '{{json .Config.Env}}' "$HARNESS_CONTAINER")"
+if echo "$HARNESS_ENV" | grep -qE '(IAM_TOKEN__SIGNING_KEY|IAM_BOOTSTRAP__ADMIN_PASSWORD|POSTGRES_PASSWORD|SANDBOX_DB__URL|LAUNCHER_DB__URL|WORKFLOWS_DB__URL|WORKITEMS_DB__URL|GITHUB_CONNECTOR_DB__URL|WEBHOOK_SECRET)'; then
+    echo "FAIL: the harness carries a control-plane credential outside its own boundary"
     exit 1
 fi
-echo "ok: the portal mounts no socket and no secret (its only mount is the committed config)"
+echo "ok: the harness is non-root and holds neither the socket nor any control-plane credential"
 
 echo "== 7. no secret value appears in any container log =="
 LOGS="$("${COMPOSE[@]}" logs --no-color 2>&1)"

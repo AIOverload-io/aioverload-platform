@@ -22,7 +22,7 @@ duplicating domain invariants:
   minting a fresh ≤ 60 s IAM command proof per call (same Cedar, owner
   resolution, audit, disabled check, deterministic ids, `command_journal`
   and reply subject, with no loopback HTTP or self-NATS), while split
-  processes and standalone daemons keep the JetStream `StartClient`;
+  processes keep the JetStream `StartClient`;
 - `aioverload-workflows` stays the only generic JSON workflow interpreter.
 
 ## Application use case: `LaunchDefinedAgent`
@@ -71,8 +71,9 @@ acceptance plus the correlated reply.
 
 ## Per-module `passive` / `active` mode
 
-Every hosted module defaults to **`passive`** (safe coexistence with the
-standalone daemons, which remain the current stack until M2):
+Every hosted module defaults to **`passive`** (safe store protection while
+another owner holds a live store; the M2 Compose stack sets every module to
+`active` because `app` is its single owner):
 
 - **`passive`**: no migrations, no Cedar sync writes, no admin bootstrap,
   no audit subscriber, no consumers, no DBOS executor/recovery, no boot
@@ -94,9 +95,11 @@ databases (current migrations + representative fixtures; no live data copy).
 **M2b** proves the same app-driven vertical against the **real Kimi endpoint
 and real GitHub App** on `AIOverload-io/factory-smoke`
 (`tests/live_factory.rs`, opt-in `#[ignore]`, 4/4 scenarios passed
-2026-12-12). The single-owner cutover and standalone entrypoint retirement
-remain a separate round — see `docs/control-plane-app.md` for the exact live
-commands, safety guarantees and cutover runbook.
+2026-12-12). The M2 single-owner cutover retired the hosted standalone
+entrypoints (`src/main.rs` wrappers and the `github-connector` bin): the
+Compose stack (`stack/`) runs one `app` process (`api` + `worker`, all
+modules `active`) plus the separately deployed `harness` — see
+`docs/control-plane-app.md` and `stack/README.md`.
 
 ## Runtime seam
 

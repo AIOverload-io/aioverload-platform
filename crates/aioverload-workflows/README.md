@@ -131,8 +131,9 @@ UPDATE_CONTRACTS=1 cargo test --lib
 # _sqlx_migrations history cannot hold both (see ci.yml).
 cargo sqlx prepare
 
-# the integration suites (real Postgres+NATS+IAM, the service binary killed
-# and restarted; bounded threads — the stacks are heavy)
+# the integration suites (real Postgres+NATS+IAM, the module composed in
+# process over bootstrap::WorkflowsModule, killed and restarted; bounded
+# threads — the stacks are heavy)
 cargo test --test api -- --test-threads=2
 cargo test --test scenarios -- --test-threads=2
 ```

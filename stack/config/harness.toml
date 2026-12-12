@@ -1,20 +1,21 @@
-# The harness daemon config of the standalone stack (non-secret values
-# only). Secrets arrive via the environment (secrets/env/harness.env):
-# db.url, events.nats_user/password, guard.token_public_key, s3 credentials
-# and KIMI_API_KEY (read by the model profile at session connect time).
+# The harness daemon config of the local stack (non-secret values only).
+# Secrets arrive via the environment (secrets/env/harness.env): db.url,
+# events.nats_user/password, guard.token_public_key, s3 credentials and
+# KIMI_API_KEY (read by the model profile at session connect time).
+# The harness is separately deployed and NEVER receives the Docker socket:
+# its sandbox tools call the control plane's guarded sandbox API.
 
 [http]
 bind = "0.0.0.0:8910"
 
 [guard]
-iam_url = "http://iam:8080"
+iam_url = "http://app:8960"
 
-# The harness's sandbox tools ride the sandbox HTTP API with the session
-# caller's bearer — the same shape the proven factory path used
-# (launcher->sandbox, launcher->harness and harness->sandbox are HTTP).
+# The harness's sandbox tools ride the app's guarded sandbox HTTP API with
+# the session caller's bearer.
 [tools]
 sandbox_transport = "http"
-sandbox_url = "http://sandbox:8900"
+sandbox_url = "http://app:8960"
 
 # The rollout session log lands in the shared artifacts bucket (its own
 # sessions/ prefix); the store is the platform SeaweedFS.
@@ -26,7 +27,7 @@ allow_http = true
 
 # The Kimi for Coding profile, through rig's openai dialect. The API key is
 # read from KIMI_API_KEY at session connect time and lives only in this
-# service's environment. No model call happens in R1.
+# service's environment. No model call happens in the deployment smoke.
 [[catalogs.models]]
 id = "kimi"
 description = "Kimi for Coding through rig's openai dialect"
