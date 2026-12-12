@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aioverload_events::bus::EventBus;
-use aioverload_events::command::{ProofMinter, command_subject};
+use aioverload_events::command::{BoxFuture, ProofMinter, command_subject};
 use aioverload_events::events::EventEnvelope;
 use aioverload_events::subject::Version;
 use aioverload_shared::SharedResult;
@@ -22,6 +22,48 @@ use crate::ids;
 pub const START_BOUND: Duration = Duration::from_secs(5);
 /// The cancel leg's bound: 5 s (ADR-0026 §7).
 pub const CANCEL_BOUND: Duration = Duration::from_secs(5);
+
+/// The typed outbound port from `workitems::ops` to Flow (ADR-0039 §1/§4):
+/// owned by the consuming workitems crate and wired by the hosting
+/// application. A co-located `aioverload-app` calls Flow's journaled command
+/// handler directly in process with the same deterministic envelope/command
+/// ids; standalone and split processes use [`StartClient`] over guarded,
+/// journaled JetStream commands.
+pub trait FlowCommandPort: Send + Sync {
+    /// The service credential used for delegation introspection on the NATS
+    /// command face.
+    fn service_token(&self) -> String;
+
+    /// Starts (or replays) one workflow execution under the deterministic
+    /// `execution_id`, `job_id`, `correlation_id` and start envelope id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the start is refused or its outcome is unknown.
+    fn start_workflow<'a>(
+        &'a self,
+        workflow: (String, u32),
+        execution_id: Uuid,
+        job_id: Uuid,
+        correlation_id: Uuid,
+        input: Value,
+        initiator_id: Uuid,
+    ) -> BoxFuture<'a, SharedResult<Uuid>>;
+
+    /// Cancels one execution under the given deterministic envelope id.
+    ///
+    /// # Errors
+    ///
+    /// [`CancelError::Refused`] when the cancel executed but was answered
+    /// Err (Final in the journal); [`CancelError::Transport`] when the
+    /// outcome is unknown.
+    fn cancel_execution<'a>(
+        &'a self,
+        execution_id: Uuid,
+        envelope_id: Uuid,
+        correlation_id: Uuid,
+    ) -> BoxFuture<'a, Result<(), CancelError>>;
+}
 
 /// Why a cancel did not settle (ADR-0026 §7) — the two cases the envelope
 /// discipline distinguishes.
@@ -76,108 +118,6 @@ impl StartClient {
         }
     }
 
-    /// The service token (the delegation introspection credential).
-    #[must_use]
-    pub fn service_token(&self) -> String {
-        self.service_token.clone()
-    }
-
-    /// Starts a workflow for one execution: the guarded, journaled start
-    /// command with the deterministic envelope id, awaited within
-    /// [`START_BOUND`]. A redelivery re-publishes the *same* envelope, and
-    /// the workflows journal deduplicates it. The `initiator_id` is the
-    /// item's persisted initiator — the reporter for a human-reported
-    /// item, the authenticated human assigner/decider for an imported one
-    /// (ADR-0035 §5) — derived server-side from the item row and the
-    /// verified actor, never from caller input, so the human the work is
-    /// for can read the execution and its runs through the members arm
-    /// (ADR-0012).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the publish fails, the reply does not correlate,
-    /// the start is refused, or the reply times out.
-    pub async fn start_workflow(
-        &self,
-        workflow: (String, u32),
-        execution_id: Uuid,
-        job_id: Uuid,
-        correlation_id: Uuid,
-        input: Value,
-        initiator_id: Uuid,
-    ) -> SharedResult<Uuid> {
-        let (name, version) = workflow;
-        let subject = command_subject(
-            "workflows",
-            Version::V0,
-            "execution",
-            execution_id.to_string(),
-            "start",
-        )?;
-        let payload = json!({
-            "name": name,
-            "version": version,
-            "execution_id": execution_id.to_string(),
-            "input": input,
-            "job_id": job_id,
-            "correlation_id": correlation_id,
-            "causation_id": correlation_id,
-            "initiator_id": initiator_id,
-        });
-        let mut envelope = EventEnvelope::new("workitems-service", payload);
-        envelope.id = ids::start_envelope_id(execution_id);
-        envelope.correlation_id = Some(correlation_id);
-        envelope.causation_id = Some(correlation_id);
-
-        let reply = self
-            .publish_and_await(&subject, &envelope, execution_id, START_BOUND)
-            .await?;
-        if let Some(error) = reply["outcome"]["Err"].as_str() {
-            return Err(format!("the start was refused: {error}").into());
-        }
-        Ok(execution_id)
-    }
-
-    /// Cancels one execution (ADR-0026 §7): the guarded, journaled cancel
-    /// command with the given envelope id — deterministic for the first
-    /// attempt and transport retries, fresh after an executed-but-Err'd
-    /// cancel — awaited within [`CANCEL_BOUND`]. The workitems service owns
-    /// the executions it started, so the owner-gated cancel passes.
-    ///
-    /// # Errors
-    ///
-    /// [`CancelError::Refused`] when the cancel executed but was answered
-    /// Err (Final in the journal); [`CancelError::Transport`] when no
-    /// correlated reply arrived.
-    pub async fn cancel_execution(
-        &self,
-        execution_id: Uuid,
-        envelope_id: Uuid,
-        correlation_id: Uuid,
-    ) -> Result<(), CancelError> {
-        let subject = command_subject(
-            "workflows",
-            Version::V0,
-            "execution",
-            execution_id.to_string(),
-            "cancel",
-        )
-        .map_err(|e| CancelError::Transport(e.to_string()))?;
-        // the cancel payload is empty — the subject names the execution
-        let mut envelope = EventEnvelope::new("workitems-service", json!({}));
-        envelope.id = envelope_id;
-        envelope.correlation_id = Some(correlation_id);
-        envelope.causation_id = Some(correlation_id);
-        let reply = self
-            .publish_and_await(&subject, &envelope, execution_id, CANCEL_BOUND)
-            .await
-            .map_err(|e| CancelError::Transport(e.to_string()))?;
-        if let Some(error) = reply["outcome"]["Err"].as_str() {
-            return Err(CancelError::Refused(error.to_string()));
-        }
-        Ok(())
-    }
-
     /// Publishes one command envelope with a fresh proof and awaits its
     /// correlated reply on the execution's reply channel within `bound`.
     async fn publish_and_await(
@@ -205,5 +145,85 @@ impl StartClient {
             return Err("the command reply does not correlate to the command".into());
         }
         Ok(reply.payload)
+    }
+}
+
+impl FlowCommandPort for StartClient {
+    fn service_token(&self) -> String {
+        self.service_token.clone()
+    }
+
+    fn start_workflow<'a>(
+        &'a self,
+        workflow: (String, u32),
+        execution_id: Uuid,
+        job_id: Uuid,
+        correlation_id: Uuid,
+        input: Value,
+        initiator_id: Uuid,
+    ) -> BoxFuture<'a, SharedResult<Uuid>> {
+        Box::pin(async move {
+            let (name, version) = workflow;
+            let subject = command_subject(
+                "workflows",
+                Version::V0,
+                "execution",
+                execution_id.to_string(),
+                "start",
+            )?;
+            let payload = json!({
+                "name": name,
+                "version": version,
+                "execution_id": execution_id.to_string(),
+                "input": input,
+                "job_id": job_id,
+                "correlation_id": correlation_id,
+                "causation_id": correlation_id,
+                "initiator_id": initiator_id,
+            });
+            let mut envelope = EventEnvelope::new("workitems-service", payload);
+            envelope.id = ids::start_envelope_id(execution_id);
+            envelope.correlation_id = Some(correlation_id);
+            envelope.causation_id = Some(correlation_id);
+
+            let reply = self
+                .publish_and_await(&subject, &envelope, execution_id, START_BOUND)
+                .await?;
+            if let Some(error) = reply["outcome"]["Err"].as_str() {
+                return Err(format!("the start was refused: {error}").into());
+            }
+            Ok(execution_id)
+        })
+    }
+
+    fn cancel_execution<'a>(
+        &'a self,
+        execution_id: Uuid,
+        envelope_id: Uuid,
+        correlation_id: Uuid,
+    ) -> BoxFuture<'a, Result<(), CancelError>> {
+        Box::pin(async move {
+            let subject = command_subject(
+                "workflows",
+                Version::V0,
+                "execution",
+                execution_id.to_string(),
+                "cancel",
+            )
+            .map_err(|e| CancelError::Transport(e.to_string()))?;
+            // the cancel payload is empty — the subject names the execution
+            let mut envelope = EventEnvelope::new("workitems-service", json!({}));
+            envelope.id = envelope_id;
+            envelope.correlation_id = Some(correlation_id);
+            envelope.causation_id = Some(correlation_id);
+            let reply = self
+                .publish_and_await(&subject, &envelope, execution_id, CANCEL_BOUND)
+                .await
+                .map_err(|e| CancelError::Transport(e.to_string()))?;
+            if let Some(error) = reply["outcome"]["Err"].as_str() {
+                return Err(CancelError::Refused(error.to_string()));
+            }
+            Ok(())
+        })
     }
 }

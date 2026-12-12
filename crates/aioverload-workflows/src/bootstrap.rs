@@ -223,18 +223,20 @@ impl WorkflowsModule {
         crate::http::router(state, self.guard_state.clone(), read_only)
     }
 
-    /// Starts the durable NATS command consumer (worker role, active only).
+    /// Builds the single guarded command pipeline (`CommandGuard` +
+    /// `CommandHandler`) shared by the durable NATS consumer and the
+    /// co-located control plane's in-process adapter. Starts no subscription.
     ///
     /// # Errors
     ///
-    /// Returns an error when the stream or consumer cannot start.
-    pub async fn start_command_consumer(
+    /// Returns any key, IAM URL or contract error.
+    pub fn command_pipeline(
         &self,
         ops: Arc<Ops>,
-    ) -> SharedResult<Option<JoinHandle<()>>> {
-        if !self.config.commands.enabled {
-            return Ok(None);
-        }
+    ) -> SharedResult<(
+        Arc<aioverload_events::command_guard::CommandGuard>,
+        Arc<commands::CommandHandler>,
+    )> {
         let read_timeouts = (
             Duration::from_millis(self.config.guard.iam_connect_timeout_ms),
             Duration::from_millis(self.config.guard.iam_timeout_ms),
@@ -258,6 +260,22 @@ impl WorkflowsModule {
             self.store.clone(),
             replies,
         ));
+        Ok((command_guard, handler))
+    }
+
+    /// Starts the durable NATS command consumer (worker role, active only).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the stream or consumer cannot start.
+    pub async fn start_command_consumer(
+        &self,
+        ops: Arc<Ops>,
+    ) -> SharedResult<Option<JoinHandle<()>>> {
+        if !self.config.commands.enabled {
+            return Ok(None);
+        }
+        let (command_guard, handler) = self.command_pipeline(ops)?;
         let durable = commands::serve_durable(
             command_guard,
             handler,

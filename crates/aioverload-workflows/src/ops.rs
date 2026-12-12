@@ -40,6 +40,10 @@ pub enum OpError {
     Conflict(String),
     /// The request is malformed.
     BadRequest(String),
+    /// A transient engine or dependency failure (start, signal, cancel or
+    /// approval delivery): never recorded as a Final command outcome, so a
+    /// redelivery of the same command id can heal once the engine recovers.
+    Transient(String),
     /// Any other failure.
     Internal(String),
 }
@@ -50,6 +54,7 @@ impl std::fmt::Display for OpError {
             OpError::NotFound(message) => write!(f, "{message}"),
             OpError::Conflict(message) => write!(f, "{message}"),
             OpError::BadRequest(message) => write!(f, "{message}"),
+            OpError::Transient(message) => write!(f, "{message}"),
             OpError::Internal(message) => write!(f, "{message}"),
         }
     }
@@ -59,6 +64,10 @@ impl std::error::Error for OpError {}
 
 fn internal(error: impl std::fmt::Display) -> OpError {
     OpError::Internal(error.to_string())
+}
+
+fn transient(error: impl std::fmt::Display) -> OpError {
+    OpError::Transient(error.to_string())
 }
 
 impl Ops {
@@ -104,11 +113,14 @@ impl Ops {
     }
 
     /// Starts an execution of a published definition; idempotent by
-    /// execution id.
+    /// execution id (canonical `jsonb`-ordered input hash, with a logical
+    /// equality fallback against DBOS's pinned input for legacy hashes).
     ///
     /// # Errors
     ///
-    /// Unknown definition, invalid input, conflict or engine failures.
+    /// Unknown definition or invalid input (`BadRequest`), a genuinely
+    /// different replay (`Conflict`), or a transient engine/approval-store
+    /// failure (`Transient`, reclaimable and never journaled as Final).
     pub async fn start_execution(
         &self,
         request: &StartExecutionRequest,
@@ -154,11 +166,8 @@ impl Ops {
                 "the job `{job_id}` already owns the execution `{existing}`; a new full-execution request creates a new job"
             )));
         }
-        let input_hash = aioverload_events::command::payload_hash(
-            serde_json::to_string(&request.input)
-                .map_err(|e| internal(format!("the input does not serialize: {e}")))?
-                .as_bytes(),
-        );
+        let input_hash = crate::canonical::canonical_input_hash(&request.input)
+            .map_err(|e| internal(format!("the input does not serialize: {e}")))?;
         let pinned = interpreter::pin_input(
             &self.store,
             &execution_id,
@@ -208,12 +217,34 @@ impl Ops {
                 .await
                 .map_err(internal)?
                 .ok_or_else(|| internal("the execution row vanished"))?;
+            if row.input_hash != input_hash {
+                // A stored hash may be noncanonical: written before canonical
+                // hashing, or produced from a `jsonb` round-trip whose key
+                // order or numeric notation differs from the inline value.
+                // Only DBOS's authoritative pinned input can prove the replay
+                // carries the same logical JSON — if no authoritative input
+                // exists (or it genuinely differs), fail closed with 409.
+                let recorded = self
+                    .engine
+                    .recorded_input(&execution_id)
+                    .await
+                    .map_err(transient)?
+                    .ok_or_else(|| {
+                        OpError::Conflict(format!(
+                            "the execution id `{execution_id}` exists with a different input hash and no authoritative engine input to compare"
+                        ))
+                    })?;
+                if !crate::canonical::logical_json_eq(&recorded, &request.input) {
+                    return Err(OpError::Conflict(format!(
+                        "the execution id `{execution_id}` exists with different content"
+                    )));
+                }
+            }
             // the initiator is part of the start's identity: a replay of the
             // same id naming a different initiator conflicts — never a
             // silent keep-first that would lend the members arm to whoever
             // came second
-            if row.input_hash != input_hash
-                || row.definition_name != definition.name
+            if row.definition_name != definition.name
                 || row.definition_version != definition.version as i32
                 || row.initiator_id != request.initiator_id
             {
@@ -224,12 +255,12 @@ impl Ops {
             // The replay path re-runs the idempotent steps, so a crash that
             // left the engine start or the approval registration undone is
             // healed by the redelivery.
-            self.engine.start(pinned).await.map_err(internal)?;
+            self.engine.start(pinned).await.map_err(transient)?;
             for (step_id, approver) in definition.approvals() {
                 self.store
                     .register_approval(&execution_id, &step_id, approver)
                     .await
-                    .map_err(internal)?;
+                    .map_err(transient)?;
             }
             return Ok(StartedExecution {
                 execution_id,
@@ -240,12 +271,12 @@ impl Ops {
         }
         // The engine start is idempotent by execution id (ReturnExisting),
         // so a redelivery never doubles the workflow.
-        self.engine.start(pinned).await.map_err(internal)?;
+        self.engine.start(pinned).await.map_err(transient)?;
         for (step_id, approver) in definition.approvals() {
             self.store
                 .register_approval(&execution_id, &step_id, approver)
                 .await
-                .map_err(internal)?;
+                .map_err(transient)?;
         }
         self.events
             .started(&ExecutionStarted {
@@ -307,7 +338,7 @@ impl Ops {
                 idempotency_key,
             )
             .await
-            .map_err(internal)
+            .map_err(transient)
     }
 
     /// Cancels an execution and its children — and, because cancelling the
@@ -350,9 +381,9 @@ impl Ops {
             .engine
             .execution(execution_id)
             .await
-            .map_err(internal)?
+            .map_err(transient)?
             .is_some_and(|record| record.status == "cancelled");
-        self.engine.cancel(execution_id).await.map_err(internal)?;
+        self.engine.cancel(execution_id).await.map_err(transient)?;
         // the engine's cancel is committed; the run stops are best-effort —
         // a stop for a run that never existed is a logged, harmless refusal
         // at the launcher, and a lost one leaves the run to its natural
@@ -368,7 +399,7 @@ impl Ops {
             .engine
             .execution(execution_id)
             .await
-            .map_err(internal)?;
+            .map_err(transient)?;
         if record
             .as_ref()
             .is_some_and(|record| record.status == "cancelled")
@@ -677,7 +708,7 @@ impl Ops {
                 Some(delivery_key.to_string()),
             )
             .await
-            .map_err(internal)
+            .map_err(transient)
     }
 
     /// The shared existence check.

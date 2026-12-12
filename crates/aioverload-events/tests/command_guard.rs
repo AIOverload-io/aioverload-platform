@@ -41,9 +41,9 @@ use aioverload_events::bus::EventBus;
 use aioverload_events::command::{
     self, BoxFuture, CommandAuditEvent, CommandAuditKind, CommandAuditSink, CommandAuthorization,
     CommandAuthorizer, CommandBegin, CommandContract, CommandDecision, CommandDelegation,
-    CommandRegistry, CommandReply, CommandWho, DelegationSource, IdempotencyStore, OwnerAttributes,
-    OwnerResolver, ProofMinter, ProofVerifier, PublisherClaims, PublisherKind, command_subject,
-    payload_hash,
+    CommandOutcome, CommandRegistry, CommandReply, CommandWho, DelegationSource, IdempotencyStore,
+    OwnerAttributes, OwnerResolver, ProofMinter, ProofVerifier, PublisherClaims, PublisherKind,
+    command_subject, payload_hash,
 };
 use aioverload_events::command_guard::{CommandGuard, CommandRequest};
 use aioverload_events::events::EventEnvelope;
@@ -2482,5 +2482,176 @@ async fn ownership_over_real_iam() -> TestResult {
     no_resolver.stop().await;
 
     stack.iam_server.abort();
+    Ok(())
+}
+
+/// A handler returning `TransientCommandError` leaves the reservation
+/// `Pending` (never a recorded Final `Err`), audits the transient failure,
+/// and lets a reclaimed redelivery succeed — while an ordinary domain error
+/// is still recorded as Final.
+#[tokio::test]
+async fn transient_handler_error_is_not_recorded_as_final_and_recovers() -> TestResult {
+    use aioverload_events::command_guard::{CommandFlow, TransientCommandError};
+
+    let stack = boot_stack().await?;
+    let kind = "envtrans";
+    let bus = EventBus::connect(stack.nats_url.as_str()).await?;
+    let audit = FanoutAudit::new(bus.clone(), "test-service");
+    let store = Arc::new(InMemoryStore::default());
+    let guard = CommandGuard::new(
+        CommandRegistry::new(contracts(kind))?,
+        Arc::new(IamProofVerifier {
+            verifier: TokenVerifier::from_public_key(&stack.public_key)?,
+        }),
+        Arc::new(IamDelegationSource {
+            base: stack.iam_base.clone(),
+            token: stack.admin_token.clone(),
+        }),
+        Arc::new(cedar_authorizer(kind)?),
+        audit.clone(),
+        store.clone(),
+        "test-service",
+    );
+
+    let (publisher_id, api_key) = stack
+        .create_machine("launcher-transient", &["events.sandbox"])
+        .await?;
+    let (publisher_token, _) = stack.exchange(json!({ "api_key": api_key })).await?;
+    let minter = IamProofMinter {
+        base: stack.iam_base.clone(),
+        token: publisher_token,
+    };
+    let subject = command_subject(
+        "sandbox",
+        Version::V0,
+        kind,
+        Uuid::now_v7().to_string(),
+        "exec",
+    )?;
+    let envelope = exec_envelope(Uuid::now_v7());
+    let command_id = envelope.id;
+    let payload = serde_json::to_vec(&envelope)?;
+    let proof = minter.mint(&subject, &payload_hash(&payload)).await?;
+    let mut headers = async_nats::HeaderMap::new();
+    headers.insert(command::PROOF_HEADER, proof.as_str());
+
+    let transient = guard
+        .process(
+            &subject.to_string(),
+            Some(&headers),
+            &payload,
+            &|_request: CommandRequest<ExecCommand>| async move {
+                Err::<ExecResponse, Box<dyn std::error::Error + Send + Sync>>(Box::new(
+                    TransientCommandError("the workflow engine is unavailable".to_string()),
+                ))
+            },
+        )
+        .await;
+    assert!(
+        matches!(transient, CommandFlow::Transient(_)),
+        "a transient handler failure returns CommandFlow::Transient"
+    );
+    assert!(
+        matches!(
+            store
+                .entries
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&command_id),
+            Some(StoreEntry::Pending(_))
+        ),
+        "the reservation stays Pending, never Completed"
+    );
+    assert!(audit.events().iter().any(|event| {
+        event.command_id == Some(command_id)
+            && event.kind == CommandAuditKind::Deny
+            && event.reason.contains("transient failure")
+            && event.reason.contains("the workflow engine is unavailable")
+    }));
+
+    // Reclaim the expired reservation and re-deliver the SAME envelope.
+    store
+        .entries
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(
+            command_id,
+            StoreEntry::Pending(std::time::Instant::now() - Duration::from_secs(60)),
+        );
+    let proof = minter.mint(&subject, &payload_hash(&payload)).await?;
+    headers.insert(command::PROOF_HEADER, proof.as_str());
+    let executions = AtomicUsize::new(0);
+    let recovered = guard
+        .process(
+            &subject.to_string(),
+            Some(&headers),
+            &payload,
+            &|request: CommandRequest<ExecCommand>| {
+                executions.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    Ok(ExecResponse {
+                        output: format!("ran {}", request.envelope.payload.command),
+                        executed_by: request.principal.id,
+                    })
+                }
+            },
+        )
+        .await;
+    assert!(matches!(recovered, CommandFlow::Final(_)));
+    assert_eq!(executions.load(Ordering::SeqCst), 1);
+    match store
+        .entries
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&command_id)
+    {
+        Some(StoreEntry::Completed(bytes)) => {
+            let reply: CommandReply<ExecResponse> = serde_json::from_slice(bytes)?;
+            assert_eq!(
+                reply.outcome,
+                CommandOutcome::Ok(ExecResponse {
+                    output: "ran pytest -q".to_string(),
+                    executed_by: publisher_id,
+                })
+            );
+        }
+        _ => panic!("the recovered delivery must complete the reservation"),
+    }
+
+    // An ordinary domain refusal is still a Final recorded outcome.
+    let final_subject = command_subject(
+        "sandbox",
+        Version::V0,
+        kind,
+        Uuid::now_v7().to_string(),
+        "exec",
+    )?;
+    let final_envelope = exec_envelope(Uuid::now_v7());
+    let final_payload = serde_json::to_vec(&final_envelope)?;
+    let final_proof = minter
+        .mint(&final_subject, &payload_hash(&final_payload))
+        .await?;
+    headers.insert(command::PROOF_HEADER, final_proof.as_str());
+    let refused = guard
+        .process(
+            &final_subject.to_string(),
+            Some(&headers),
+            &final_payload,
+            &|_request: CommandRequest<ExecCommand>| async move {
+                Err::<ExecResponse, Box<dyn std::error::Error + Send + Sync>>(
+                    "the request is invalid".into(),
+                )
+            },
+        )
+        .await;
+    assert!(matches!(refused, CommandFlow::Final(_)));
+    assert!(matches!(
+        store
+            .entries
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&final_envelope.id),
+        Some(StoreEntry::Completed(_))
+    ));
     Ok(())
 }

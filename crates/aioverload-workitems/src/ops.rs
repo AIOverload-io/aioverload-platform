@@ -27,7 +27,7 @@ use crate::contracts::{
 use crate::events::Events;
 use crate::guard::IamDelegationSource;
 use crate::ids;
-use crate::start::StartClient;
+use crate::start::FlowCommandPort;
 use crate::status;
 use crate::store::{ProjectIdTaken, Store};
 use crate::types;
@@ -108,9 +108,9 @@ pub struct Ops {
     pub audit: Arc<dyn aioverload_iam::audit::AuditSink>,
     /// The iam delegation introspection (the assignment validation).
     pub delegations: IamDelegationSource,
-    /// The workflows start/cancel client (the assignment → refinement
+    /// The app-wired Flow start/cancel port (the assignment → refinement
     /// workflow, the decide → implementation workflow, the cancel chain).
-    pub start: StartClient,
+    pub start: Arc<dyn FlowCommandPort>,
     /// The story-refinement workflow binding (name, version).
     pub story_workflow: (String, u32),
     /// The story-implementation workflow binding (name, version).
@@ -294,7 +294,7 @@ impl Ops {
         events: Events,
         audit: Arc<dyn aioverload_iam::audit::AuditSink>,
         delegations: IamDelegationSource,
-        start: StartClient,
+        start: Arc<dyn FlowCommandPort>,
         story_workflow: (String, u32),
         implementation_workflow: (String, u32),
     ) -> Arc<Self> {

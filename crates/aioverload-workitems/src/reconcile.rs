@@ -43,7 +43,7 @@ use uuid::Uuid;
 
 use crate::ids;
 use crate::ops::{CancelProgress, Ops};
-use crate::start::StartClient;
+use crate::start::FlowCommandPort;
 
 /// A small read client for the workflows execution face
 /// (`GET /v0/executions/{id}`), authenticated with the service token — an
@@ -137,8 +137,8 @@ pub enum ExecutionRead {
 pub struct Reconciler {
     /// The operations.
     ops: Arc<Ops>,
-    /// The workflows start client (the missing-start re-drive).
-    start: StartClient,
+    /// The app-wired Flow port (the missing-start re-drive).
+    start: Arc<dyn FlowCommandPort>,
     /// The workflows execution reader (the authoritative terminal read).
     executions: ExecutionReader,
     /// The story-refinement workflow binding.
@@ -152,7 +152,7 @@ impl Reconciler {
     #[must_use]
     pub fn new(
         ops: Arc<Ops>,
-        start: StartClient,
+        start: Arc<dyn FlowCommandPort>,
         executions: ExecutionReader,
         story_workflow: (String, u32),
         implementation_workflow: (String, u32),
@@ -333,16 +333,15 @@ impl Reconciler {
             ExecutionRead::NotFound => {
                 // the decide transaction committed with these ids but the
                 // start never landed: re-drive with the RECORDED ids, the
-                // SAME envelope and the attempt row's persisted input. The
-                // re-drive only ever fires on this NotFound arm — a fresh
-                // insert, where no execution exists to hash-compare
-                // against, so an existing execution's input-hash check is
-                // never bypassed (a same-envelope replay dedups at the
-                // workflows journal before any comparison). JSONB may
-                // reorder the input's keys on the round-trip; that is
-                // irrelevant on this path — the re-driven input is the same
-                // JSON value, never a reconstruction from the mutable item
-                // row
+                // SAME envelope and the attempt row's persisted input, never
+                // a reconstruction from the mutable item row. A concurrent
+                // inline start may still win the insert after the NotFound
+                // read: Flow hashes the canonical jsonb key order and falls
+                // back to comparing DBOS's pinned input by logical JSON
+                // equality, so the JSONB key-order round-trip replays instead
+                // of conflicting, while a genuinely different input still
+                // conflicts (a same-envelope duplicate also dedups in the
+                // workflows command journal).
                 let Some(job_id) = job_id else {
                     return Ok(());
                 };

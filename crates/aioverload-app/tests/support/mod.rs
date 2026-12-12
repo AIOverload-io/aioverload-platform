@@ -6,6 +6,8 @@
 
 #![allow(dead_code)]
 
+pub mod factory;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -581,6 +583,41 @@ pub async fn boot_harness(
 ) -> TestResult<TestHarness> {
     let model = FakeModel::start("fake-model").await?;
     infra.temp_dirs.push(model.rollout_dir.clone());
+    let (base, server, command_task) = serve_harness(
+        infra,
+        listener,
+        app_base,
+        model.profile(),
+        model.local_store()?,
+        aioverload_harness::agent_loop::TurnLimits {
+            max_turn_steps: 6,
+            max_context_tokens: 100_000,
+        },
+    )
+    .await?;
+    Ok(TestHarness {
+        base,
+        model,
+        server,
+        command_task,
+    })
+}
+
+/// Serves the real harness router and durable NATS command face over a
+/// caller-supplied model profile, rollout store and turn limits (shared by
+/// the scripted M1 launch suites and the M2 factory vertical).
+pub async fn serve_harness(
+    infra: &mut TestInfra,
+    listener: tokio::net::TcpListener,
+    app_base: &str,
+    profile: aioverload_harness::providers::ModelProfile,
+    rollout: Arc<dyn aioverload_shared::object_store::ObjectStore>,
+    turn_limits: aioverload_harness::agent_loop::TurnLimits,
+) -> TestResult<(
+    String,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+)> {
     let pool = aioverload_harness::session::connect(&infra.harness_db_url).await?;
     aioverload_harness::session::migrate(&pool).await?;
     let store = aioverload_harness::session::SessionStore::new(pool);
@@ -588,9 +625,7 @@ pub async fn boot_harness(
     let events = Arc::new(aioverload_harness::session::SessionEvents::connected(
         store.clone(),
         bus.clone(),
-        Some(aioverload_harness::session::RolloutLog::new(
-            model.local_store()?,
-        )),
+        Some(aioverload_harness::session::RolloutLog::new(rollout)),
         aioverload_harness::EventsQuotaConfig::default(),
     ));
     let catalog = aioverload_harness::tools::ToolCatalog::load_committed()?;
@@ -637,7 +672,7 @@ pub async fn boot_harness(
     );
     let models = Arc::new(aioverload_harness::providers::ModelRegistry::new(
         aioverload_harness::providers::ModelCatalog::load_committed()?
-            .with_extras(vec![model.profile()])?,
+            .with_extras(vec![profile])?,
     ));
     let state = Arc::new(aioverload_harness::http::AppState::new(
         store.clone(),
@@ -645,10 +680,7 @@ pub async fn boot_harness(
         registry,
         gate,
         models,
-        aioverload_harness::agent_loop::TurnLimits {
-            max_turn_steps: 6,
-            max_context_tokens: 100_000,
-        },
+        turn_limits,
     ));
     let replies = aioverload_harness::commands::ReplyPublisher::new(
         bus.clone(),
@@ -688,12 +720,7 @@ pub async fn boot_harness(
         )
         .await;
     });
-    Ok(TestHarness {
-        base: format!("http://{addr}"),
-        model,
-        server,
-        command_task,
-    })
+    Ok((format!("http://{addr}"), server, command_task))
 }
 
 /// The scripted OpenAI Responses API endpoint.
@@ -918,7 +945,7 @@ async fn wait_pg_ready(admin_url: &str) -> TestResult<()> {
     Err("the disposable Postgres never became ready".into())
 }
 
-async fn start_container(
+pub async fn start_container(
     docker: &bollard::Docker,
     name: &str,
     image: &str,

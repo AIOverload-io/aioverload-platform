@@ -90,7 +90,7 @@ impl From<OpError> for ApiError {
             OpError::NotFound(message) => ApiError::NotFound(message),
             OpError::Conflict(message) => ApiError::Conflict(message),
             OpError::BadRequest(message) => ApiError::BadRequest(message),
-            OpError::Internal(message) => ApiError::Internal(message),
+            OpError::Transient(message) | OpError::Internal(message) => ApiError::Internal(message),
         }
     }
 }

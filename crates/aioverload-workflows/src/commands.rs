@@ -749,6 +749,9 @@ impl CommandHandler {
         self.store
             .attach_reply_subject(command_id, &reply_subject.to_string())
             .await?;
+        // `CommandGuard::process` already reserved `command_id` in the
+        // journal before invoking this handler; dispatch directly and let
+        // the guard record the outcome.
         let outcome = self
             .dispatch(
                 &parts.kind,
@@ -759,6 +762,14 @@ impl CommandHandler {
                 &request.principal,
             )
             .await;
+        // A transient engine/dependency failure must never be recorded as a
+        // Final journal outcome: bubble the marker to `CommandGuard`, which
+        // leaves the reservation reclaimable and NAKs the durable delivery.
+        if let Err(crate::ops::OpError::Transient(reason)) = &outcome {
+            return Err(Box::new(
+                aioverload_events::command_guard::TransientCommandError(reason.clone()),
+            ));
+        }
         let reply = match &outcome {
             Ok(value) => json!({
                 "command_id": command_id,
@@ -766,11 +777,11 @@ impl CommandHandler {
             }),
             Err(error) => json!({
                 "command_id": command_id,
-                "outcome": { "Err": error },
+                "outcome": { "Err": error.to_string() },
             }),
         };
         self.replies.publish(&reply_subject, &reply).await;
-        outcome.map_err(Into::into)
+        outcome.map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
     }
 
     /// The per-verb dispatch onto the operation layer.
@@ -782,26 +793,28 @@ impl CommandHandler {
         command_id: Uuid,
         payload: serde_json::Value,
         principal: &aioverload_events::command::EffectivePrincipal,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<serde_json::Value, crate::ops::OpError> {
+        use crate::ops::OpError;
         let malformed = |verb: &str, e: serde_json::Error| {
-            format!("the `{verb}` command payload does not match its contract: {e}")
+            OpError::BadRequest(format!(
+                "the `{verb}` command payload does not match its contract: {e}"
+            ))
         };
         match (kind, verb) {
             ("definition", "publish") => {
                 let command: crate::contracts::PublishDefinitionRequest =
                     serde_json::from_value(payload).map_err(|e| malformed("publish", e))?;
                 if command.definition.name != resource_id {
-                    return Err(format!(
+                    return Err(OpError::BadRequest(format!(
                         "the subject names `{}` but the payload publishes `{}`",
                         resource_id, command.definition.name
-                    ));
+                    )));
                 }
                 let published = self
                     .ops
                     .publish_definition(&command.definition, principal.id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                serde_json::to_value(published).map_err(|e| e.to_string())
+                    .await?;
+                serde_json::to_value(published).map_err(|e| OpError::Internal(e.to_string()))
             }
             ("execution", "start") => {
                 let mut command: StartExecutionRequest =
@@ -809,9 +822,9 @@ impl CommandHandler {
                 if let Some(execution_id) = &command.execution_id
                     && execution_id != resource_id
                 {
-                    return Err(format!(
+                    return Err(OpError::BadRequest(format!(
                         "the subject names `{resource_id}` but the payload starts `{execution_id}`"
-                    ));
+                    )));
                 }
                 // anti-spoof: a non-null initiator is accepted only from a
                 // machine publisher (the owning services, bounded by proofs
@@ -821,46 +834,34 @@ impl CommandHandler {
                     && initiator != principal.id
                     && principal.kind != aioverload_events::command::PublisherKind::Machine
                 {
-                    return Err(
+                    return Err(OpError::BadRequest(
                         "the initiator_id must be the publisher's own id (only a machine publisher may name another)"
                             .to_string(),
-                    );
+                    ));
                 }
                 command.execution_id = Some(resource_id.to_string());
-                let started = self
-                    .ops
-                    .start_execution(&command, principal.id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                serde_json::to_value(started).map_err(|e| e.to_string())
+                let started = self.ops.start_execution(&command, principal.id).await?;
+                serde_json::to_value(started).map_err(|e| OpError::Internal(e.to_string()))
             }
             ("execution", "signal") => {
                 let command: SignalRequest =
                     serde_json::from_value(payload).map_err(|e| malformed("signal", e))?;
                 self.ops
                     .signal_execution(resource_id, &command, Some(command_id.to_string()))
-                    .await
-                    .map_err(|e| e.to_string())?;
+                    .await?;
                 Ok(json!({ "signalled": resource_id }))
             }
             ("execution", "cancel") => {
                 let _command: EmptyCommand =
                     serde_json::from_value(payload).map_err(|e| malformed("cancel", e))?;
-                self.ops
-                    .cancel_execution(resource_id)
-                    .await
-                    .map_err(|e| e.to_string())?;
+                self.ops.cancel_execution(resource_id).await?;
                 Ok(json!({ "cancelled": resource_id }))
             }
             ("execution", "get") => {
                 let _command: EmptyCommand =
                     serde_json::from_value(payload).map_err(|e| malformed("get", e))?;
-                let detail = self
-                    .ops
-                    .execution_detail(resource_id)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                serde_json::to_value(detail).map_err(|e| e.to_string())
+                let detail = self.ops.execution_detail(resource_id).await?;
+                serde_json::to_value(detail).map_err(|e| OpError::Internal(e.to_string()))
             }
             ("approval", "decide") => {
                 let command: crate::contracts::DecideCommand =
@@ -877,11 +878,12 @@ impl CommandHandler {
                         principal.id,
                         Some(command_id.to_string()),
                     )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                serde_json::to_value(decision).map_err(|e| e.to_string())
+                    .await?;
+                serde_json::to_value(decision).map_err(|e| OpError::Internal(e.to_string()))
             }
-            _ => Err(format!("no contract declares `{kind}.{verb}`")),
+            _ => Err(OpError::BadRequest(format!(
+                "no contract declares `{kind}.{verb}`"
+            ))),
         }
     }
 }

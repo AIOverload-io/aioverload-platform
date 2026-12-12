@@ -24,6 +24,7 @@
 #![deny(missing_docs)]
 
 pub mod config;
+pub mod flow;
 pub mod openapi;
 pub mod roles;
 pub mod use_cases;
@@ -125,8 +126,31 @@ impl App {
             WorkflowsModule::assemble_api(config.workflows.clone(), workflows_active).await?
         };
         let workflows_ops = workflows.ops(workflows_engine.clone());
+        let flow: Arc<dyn aioverload_workitems::start::FlowCommandPort> = if config.roles.api
+            && config.roles.worker
+            && workitems_active
+            && workflows_active
+        {
+            let service_token =
+                config.workflows.iam.service_token.clone().ok_or(
+                    "workflows.iam.service_token is required for the co-located Flow port",
+                )?;
+            let (guard, handler) = workflows.command_pipeline(workflows_ops.clone())?;
+            let minter = Arc::new(aioverload_workflows::commands::IamProofMinter::new(
+                &config.workflows.guard.iam_url,
+                service_token.clone(),
+            )?);
+            Arc::new(flow::LocalFlowCommands::new(
+                guard,
+                handler,
+                minter,
+                service_token,
+            ))
+        } else {
+            WorkitemsModule::jetstream_flow(&config.workitems, &workflows.bus, workitems_active)?
+        };
         let workitems =
-            WorkitemsModule::assemble(config.workitems.clone(), workitems_active).await?;
+            WorkitemsModule::assemble(config.workitems.clone(), workitems_active, flow).await?;
         let connectors =
             GithubConnectorModule::assemble(config.github.clone(), connectors_active).await?;
 

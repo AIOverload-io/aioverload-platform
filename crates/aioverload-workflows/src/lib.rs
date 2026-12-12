@@ -10,6 +10,7 @@
 
 pub mod agent;
 pub mod bootstrap;
+pub mod canonical;
 pub mod commands;
 pub mod config;
 pub mod contracts;
