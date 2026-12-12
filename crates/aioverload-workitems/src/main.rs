@@ -43,7 +43,9 @@ async fn main() {
 /// Everything after telemetry init, in startup order.
 async fn run(args: Args) -> SharedResult<()> {
     let config = WorkitemsConfig::load(args.common.config.as_deref(), &args.common.set)?;
-    let module = WorkitemsModule::assemble(config, true).await?;
+    let bus = aioverload_events::EventBus::connect(config.events.bus_options(SERVICE)?).await?;
+    let flow = WorkitemsModule::jetstream_flow(&config, &bus, true)?;
+    let module = WorkitemsModule::assemble(config, true, flow).await?;
     let workers = module.start_workers().await?;
     tracing::info!(
         stream = action::ACTION_STREAM,

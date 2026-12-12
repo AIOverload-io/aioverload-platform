@@ -17,6 +17,7 @@ aioverload-workflows = { version = "0.1.0", path = "../aioverload-workflows" }
 aioverload-workitems = { version = "0.1.0", path = "../aioverload-workitems" }
 aioverload-connectors = { version = "0.1.0", path = "../aioverload-connectors" }
 aioverload-portal = { version = "0.1.0", path = "../aioverload-portal" }
+async-nats = "0.50"
 axum = { version = "0.8", features = ["json"] }
 clap = { version = "4", features = ["derive"] }
 # Exact pin (ADR-0018 / ADR-0039 §1): typed durable application processes;
@@ -37,12 +38,21 @@ uuid = { version = "1", features = ["v7", "serde"] }
 
 [dev-dependencies]
 aioverload-harness = { version = "0.1.0", path = "../aioverload-harness" }
-async-nats = "0.50"
 bollard = "0.20"
 chrono = { version = "0.4", features = ["serde"] }
+flate2 = "1"
 futures = "0.3"
+# The shared GitHub simulator (`connectors/tests/support/github_sim.rs`,
+# included by path) builds signed App JWTs and gzipped tarballs.
+jsonwebtoken = { version = "12", default-features = false, features = [
+    "rust_crypto",
+    "use_pem",
+] }
 object_store = { version = "0.14", features = ["fs"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sha2 = "0.10"
+tar = "0.4"
 testcontainers = "0.27"
 testcontainers-modules = { version = "0.15", features = ["nats", "postgres"] }
 tower = { version = "0.5", features = ["util"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }

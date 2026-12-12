@@ -257,6 +257,40 @@ impl Engine {
         Ok(records.into_iter().next().map(engine_execution))
     }
 
+    /// Reads the pinned workflow input (`InterpretInput.input`) recorded by
+    /// DBOS for `execution_id` — the authoritative value a replay compares
+    /// against when the projection's `input_hash` differs (for example a
+    /// pre-canonicalization hash or a `jsonb` key-order round-trip).
+    ///
+    /// # Errors
+    ///
+    /// Returns the engine read error, or a parse error if the recorded
+    /// envelope does not match the interpreter's pinned input.
+    pub async fn recorded_input(&self, execution_id: &str) -> SharedResult<Option<Value>> {
+        let filter = dbos::sysdb::types::WorkflowFilter {
+            workflow_ids: vec![execution_id],
+            ..Default::default()
+        };
+        let records = match &self.handle {
+            Some(EngineHandle::Executor(dbos)) => dbos.list_workflows(&filter).await,
+            Some(EngineHandle::Reader(client)) => client.list_workflows(&filter).await,
+            None => return Ok(None),
+        }
+        .map_err(|e| format!("the engine could not read the input of `{execution_id}`: {e}"))?;
+        Ok(records
+            .into_iter()
+            .next()
+            .and_then(|record| record.input)
+            .map(|raw| {
+                serde_json::from_str::<InterpretInput>(&raw)
+                    .map(|pinned| pinned.input)
+                    .map_err(|e| {
+                        format!("the recorded input of `{execution_id}` does not parse: {e}")
+                    })
+            })
+            .transpose()?)
+    }
+
     /// The child executions of an execution (parallel branches,
     /// subworkflows), mapped off the engine types.
     ///

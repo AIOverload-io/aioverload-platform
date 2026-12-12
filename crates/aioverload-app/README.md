@@ -15,8 +15,15 @@ duplicating domain invariants:
   cache, Cedar baseline and OpenAPI baseline. There is no cross-domain SQL,
   no destructive database merge and no edit to applied migrations;
 - Story assignment/decision orchestration stays solely in
-  `workitems::ops` (no `use_cases/factory.rs`), and
-  `aioverload-workflows` stays the only generic JSON workflow interpreter.
+  `workitems::ops` (no `use_cases/factory.rs`), calling Flow through the
+  typed `workitems::start::FlowCommandPort`: `src/flow.rs`
+  (`LocalFlowCommands`) runs Flow's shared `CommandGuard::process` +
+  `CommandHandler` pipeline in process when `api` + `worker` are co-located,
+  minting a fresh ≤ 60 s IAM command proof per call (same Cedar, owner
+  resolution, audit, disabled check, deterministic ids, `command_journal`
+  and reply subject, with no loopback HTTP or self-NATS), while split
+  processes and standalone daemons keep the JetStream `StartClient`;
+- `aioverload-workflows` stays the only generic JSON workflow interpreter.
 
 ## Application use case: `LaunchDefinedAgent`
 
@@ -76,10 +83,20 @@ standalone daemons, which remain the current stack until M2):
   background workers. Only enable on an isolated/snapshot store or after
   the previous owner has fully drained and stopped (M2 cutover).
 
-`passive` is a one-time cutover mechanism, not an HA posture. **M1 does not
+`passive` is a one-time cutover mechanism, not an HA posture. **M1/M2 do not
 claim active-active HA** (per-run leases/fencing, cross-replica live replay,
-transactional outbox and concurrent recovery proofs are M3), nor does it
-claim Story→PR parity/cutover (M2).
+transactional outbox and concurrent recovery proofs are M3). **M2a** proves
+the simulated Story→PR vertical (`tests/factory.rs`: happy path, review
+retry, empty change-set, unauthorized/owner-only matrix + audit, mid-run
+cancel, idempotent redelivery, commit-before-start and mid-run crash/restart
+recovery, secret scans and zero Docker residue) over disposable snapshot
+databases (current migrations + representative fixtures; no live data copy).
+**M2b** proves the same app-driven vertical against the **real Kimi endpoint
+and real GitHub App** on `AIOverload-io/factory-smoke`
+(`tests/live_factory.rs`, opt-in `#[ignore]`, 4/4 scenarios passed
+2026-12-12). The single-owner cutover and standalone entrypoint retirement
+remain a separate round — see `docs/control-plane-app.md` for the exact live
+commands, safety guarantees and cutover runbook.
 
 ## Runtime seam
 

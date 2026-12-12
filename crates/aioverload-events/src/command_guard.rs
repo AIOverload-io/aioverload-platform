@@ -47,7 +47,11 @@
 //!    authority (the jti cache above and the transport's `Nats-Msg-Id` are
 //!    bounded shortcuts, never the mechanism);
 //! 9. the handler runs with the *verified* principal — never a payload
-//!    identity — and the outcome is recorded and answered.
+//!    identity — and the outcome is recorded and answered. A handler that
+//!    returns [`TransientCommandError`] (an unavailable dependency such as
+//!    the workflow engine) records **no** final outcome: the reservation
+//!    stays reclaimable and the durable delivery is NAK'd so the same
+//!    deterministic command id can heal once the dependency recovers.
 //!
 //! # Serving: one queue group, two transports
 //!
@@ -162,13 +166,49 @@ pub struct CommandGuard {
 
 /// What one processed command leaves behind: the reply bytes, and whether
 /// the outcome is final or transiently failed.
-enum CommandFlow {
-    /// Executed, replayed or denied for good: reply (core) or ack (stream).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandFlow {
+    /// Executed, replayed or denied for good: reply (core), ack (stream) or
+    /// return directly (in-process adapter).
     Final(Vec<u8>),
-    /// A source the decision needed failed: reply with the error (core) or
-    /// nak for redelivery (stream). The handler never ran.
+    /// A source the decision or handler needed failed: reply with the error
+    /// (core), nak for redelivery (stream) or surface a transient error
+    /// (in-process adapter). No final outcome was recorded.
     Transient(Vec<u8>),
 }
+
+impl CommandFlow {
+    /// Whether this outcome is final (`true`) or transient (`false`).
+    #[must_use]
+    pub fn is_final(&self) -> bool {
+        matches!(self, Self::Final(_))
+    }
+
+    /// Consumes the flow into its correlated reply bytes.
+    #[must_use]
+    pub fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Final(bytes) | Self::Transient(bytes) => bytes,
+        }
+    }
+}
+
+/// A transient dependency failure returned by a command handler (for
+/// example an unavailable workflow engine on start/cancel/signal or an
+/// approval delivery): the guard records **no** final outcome, so the
+/// reservation can be reclaimed and the command redelivered once the
+/// dependency recovers. Final domain refusals (`BadRequest`, `Conflict`,
+/// `NotFound`, anti-spoof) must return their ordinary error instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransientCommandError(pub String);
+
+impl std::fmt::Display for TransientCommandError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for TransientCommandError {}
 
 impl CommandGuard {
     /// Assembles the guard over its ports; `service` names the guarding
@@ -368,10 +408,13 @@ impl CommandGuard {
         Ok(())
     }
 
-    /// The full pipeline of one received command; see the [module
-    /// documentation](self). Every path is fail-closed, and the proof is
-    /// never logged.
-    async fn process<T, R, F, Fut>(
+    /// The full guarded pipeline of one received command; see the [module
+    /// documentation](self). Shared by [`Self::serve`], [`Self::serve_stream`]
+    /// and in-process application adapters (which mint the same IAM command
+    /// proof and pass the same headers and payload bytes; `process` itself
+    /// performs no transport I/O). Every path is fail-closed, and the proof
+    /// is never logged.
+    pub async fn process<T, R, F, Fut>(
         &self,
         raw_subject: &str,
         headers: Option<&HeaderMap>,
@@ -722,12 +765,26 @@ impl CommandGuard {
                         ))
                         .expect("a string error reply always serializes"),
                     },
-                    Err(error) => serde_json::to_vec(&crate::command::CommandReply::<
-                        serde_json::Value,
-                    >::err(
-                        command_id, error.to_string()
-                    ))
-                    .expect("a string error reply always serializes"),
+                    Err(error) => {
+                        if let Some(transient) = error.downcast_ref::<TransientCommandError>() {
+                            return self
+                                .transient(
+                                    &contract.action,
+                                    raw_subject,
+                                    Some(&claims),
+                                    Some(&resource),
+                                    transient.0.clone(),
+                                    command_id,
+                                    started,
+                                )
+                                .await;
+                        }
+                        serde_json::to_vec(&crate::command::CommandReply::<serde_json::Value>::err(
+                            command_id,
+                            error.to_string(),
+                        ))
+                        .expect("a string error reply always serializes")
+                    }
                 }
             }
             Err(error) => {

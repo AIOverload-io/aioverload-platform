@@ -350,7 +350,13 @@ async fn split_human_commands_keep_caller_identity_roles_and_journal_arbitration
         }))
         .send()
         .await?;
-    assert_eq!(started.status(), reqwest::StatusCode::CREATED);
+    let started_status = started.status();
+    let started_body = started.text().await.unwrap_or_default();
+    assert_eq!(
+        started_status,
+        reqwest::StatusCode::CREATED,
+        "{started_body}"
+    );
     let execution_owner: Uuid =
         sqlx::query_scalar("SELECT owner_id FROM executions WHERE execution_id = $1")
             .bind(two_waits.to_string())

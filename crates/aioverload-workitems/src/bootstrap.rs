@@ -26,7 +26,7 @@ use crate::http::AppState;
 use crate::openapi;
 use crate::ops::Ops;
 use crate::reconcile::{ExecutionReader, Reconciler, spawn as spawn_reconciler};
-use crate::start::StartClient;
+use crate::start::{FlowCommandPort, StartClient};
 use crate::store::Store;
 use crate::{SERVICE, action};
 
@@ -47,13 +47,48 @@ pub struct WorkitemsModule {
 }
 
 impl WorkitemsModule {
-    /// Assembles the module. When `migrate` is `false` (passive coexistence),
-    /// no migration runs against the store.
+    /// Builds the guarded, journaled JetStream Flow adapter used by the
+    /// standalone daemon and split `app-api` / `app-worker` processes. In
+    /// passive mode (`migrate = false`) a missing service credential stays
+    /// empty because no command can be published.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when an active module lacks its service credential
+    /// or the IAM URL is invalid.
+    pub fn jetstream_flow(
+        config: &WorkitemsConfig,
+        bus: &aioverload_events::EventBus,
+        migrate: bool,
+    ) -> SharedResult<Arc<dyn FlowCommandPort>> {
+        let service_token = match config.iam.service_token.clone() {
+            Some(token) => token,
+            None if !migrate => String::new(),
+            None => return Err("iam.service_token is required".into()),
+        };
+        let minter = Arc::new(commands::IamProofMinter::new(
+            &config.guard.iam_url,
+            service_token.clone(),
+        )?);
+        Ok(Arc::new(StartClient::new(
+            bus.clone(),
+            minter,
+            service_token,
+        )))
+    }
+
+    /// Assembles the module over the app-wired Flow `flow` port. When
+    /// `migrate` is `false` (passive coexistence), no migration runs against
+    /// the store.
     ///
     /// # Errors
     ///
     /// Returns any config, contract, store, bus or guard error.
-    pub async fn assemble(config: WorkitemsConfig, migrate: bool) -> SharedResult<Self> {
+    pub async fn assemble(
+        config: WorkitemsConfig,
+        migrate: bool,
+        flow: Arc<dyn FlowCommandPort>,
+    ) -> SharedResult<Self> {
         if migrate {
             config.validate()?;
         } else {
@@ -103,15 +138,6 @@ impl WorkitemsModule {
             .attributes(Some(owners)),
         );
 
-        let service_token = match config.iam.service_token.clone() {
-            Some(token) => token,
-            None if !migrate => String::new(),
-            None => return Err("iam.service_token is required".into()),
-        };
-        let minter = Arc::new(commands::IamProofMinter::new(
-            &config.guard.iam_url,
-            service_token.clone(),
-        )?);
         let ops = Ops::new(
             store.clone(),
             events,
@@ -121,7 +147,7 @@ impl WorkitemsModule {
                 read_timeouts.0,
                 read_timeouts.1,
             )?,
-            StartClient::new(bus.clone(), minter, service_token),
+            flow,
             (
                 config.story_workflow.name.clone(),
                 config.story_workflow.version,
@@ -162,12 +188,6 @@ impl WorkitemsModule {
             Duration::from_millis(self.config.guard.iam_connect_timeout_ms),
             Duration::from_millis(self.config.guard.iam_timeout_ms),
         );
-        let service_token = self
-            .config
-            .iam
-            .service_token
-            .clone()
-            .ok_or("iam.service_token is required")?;
         let command_replies = commands::ReplyPublisher::new(self.bus.clone(), SERVICE);
         let command_guard = Arc::new(commands::assemble_guard(
             guard::TokenVerifier::from_public_key(&self.config.guard.token_public_key)?,
@@ -210,16 +230,10 @@ impl WorkitemsModule {
         ));
         let action_task = action::serve(action_guard, action_handler, self.bus.clone()).await?;
 
+        let service_token = self.ops.start.service_token();
         let reconciler = Arc::new(Reconciler::new(
             self.ops.clone(),
-            StartClient::new(
-                self.bus.clone(),
-                Arc::new(commands::IamProofMinter::new(
-                    &self.config.guard.iam_url,
-                    service_token.clone(),
-                )?),
-                service_token.clone(),
-            ),
+            self.ops.start.clone(),
             ExecutionReader::new(&self.config.workflows.url, service_token),
             (
                 self.config.story_workflow.name.clone(),
