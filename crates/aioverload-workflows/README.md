@@ -32,11 +32,12 @@ token**: terminal `completed`/`failed`/`rejected`/`timed_out`/`cancelled`,
 non-terminal `running` (every live engine state — queued, claimed, waiting,
 sleeping — is the one word: the public face answers only "is it over, and
 how"; the engine's raw token stays in the technical `engine_status` field).
-A `workflows.v0.execution.completed` terminal fact is published for every
-terminal execution — naturally finished ones from the interpreter's last
-journaled step, engine-cancelled ones from the cancel handler (best-effort,
-deterministic `cancel_event_id`; the authoritative `GET /v0/executions/{id}`
-remains the truth).
+A `workflows.v0.execution.completed` terminal fact is committed to
+`workflows_outbox` for every terminal execution — naturally finished ones
+from the interpreter's last journaled step, engine-cancelled ones from the
+cancel handler under the deterministic `cancel_event_id` — and relayed
+at-least-once to the `WORKFLOWS_EVENTS` JetStream stream (the authoritative
+`GET /v0/executions/{id}` remains the truth).
 
 ## The seven step kinds (ADR-0018 §2)
 

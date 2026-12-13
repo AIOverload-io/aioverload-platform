@@ -72,9 +72,32 @@ pub struct Stack {
     pub _iam_server: tokio::task::JoinHandle<TestResult<()>>,
     /// The iam app state, for principal administration.
     pub iam_state: Arc<aioverload_iam_server::state::AppState>,
+    /// The worker outbox relays (`iam_outbox` and `workflows_outbox`).
+    relay_tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Keeps the relays' shutdown channels open until the stack drops.
+    _relay_shutdowns: Vec<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Drop for Stack {
+    fn drop(&mut self) {
+        for task in &self.relay_tasks {
+            task.abort();
+        }
+    }
 }
 
 impl Stack {
+    /// Stops the stack's background outbox relays so a test can drive
+    /// `OutboxRelay::pump_once` deterministically on its own.
+    pub async fn stop_relays(&mut self) {
+        for stop in self._relay_shutdowns.drain(..) {
+            let _ = stop.send(true);
+        }
+        for task in self.relay_tasks.drain(..) {
+            let _ = task.await;
+        }
+    }
+
     /// Exchanges credentials for a real token through iam's own door.
     pub async fn exchange(&self, body: Value) -> TestResult<(String, Uuid)> {
         let response = reqwest::Client::new()
@@ -249,7 +272,7 @@ pub async fn boot() -> TestResult<Stack> {
     let policies = Arc::new(aioverload_iam::policy::PolicyStore::new());
     let audit = Arc::new(ServerAudit::new(
         store.clone(),
-        Some(AuditPublisher::new(iam_bus, "iam")),
+        Some(AuditPublisher::new(iam_bus.clone(), "iam")),
     ));
     let state = Arc::new(IamState::new(
         config,
@@ -282,6 +305,18 @@ pub async fn boot() -> TestResult<Stack> {
             .await?;
     }
     aioverload_iam_server::spawn_audit_subscriber(state.clone());
+    aioverload_events::outbox::ensure_events_stream(&iam_bus, "IAM_AUDIT", &["iam.v0.audit.>"])
+        .await?;
+    let (iam_relay_stop, iam_relay_stopping) = tokio::sync::watch::channel(false);
+    let iam_relay = aioverload_events::outbox::spawn_relay(
+        aioverload_events::outbox::OutboxRelay::new(
+            state.store.clone(),
+            iam_bus,
+            "workflows-test-iam",
+        )
+        .with_poll_interval(Duration::from_millis(25)),
+        iam_relay_stopping,
+    );
     let iam_router = aioverload_iam_server::router(state.clone(), false)?;
     let iam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let iam_addr = iam_listener.local_addr()?;
@@ -316,6 +351,30 @@ pub async fn boot() -> TestResult<Stack> {
     // The doubles' journals and streams.
     let workflows_pool = sqlx::PgPool::connect(&db_url).await?;
     apply_double_schema(&workflows_pool).await?;
+    aioverload_workflows::store::migrate(&workflows_pool).await?;
+    let wf_bus = EventBus::connect(nats_url.as_str()).await?;
+    aioverload_events::outbox::ensure_events_stream(
+        &wf_bus,
+        "WORKFLOWS_EVENTS",
+        &[
+            "workflows.v0.execution.started",
+            "workflows.v0.execution.completed",
+        ],
+    )
+    .await?;
+    let (wf_relay_stop, wf_relay_stopping) = tokio::sync::watch::channel(false);
+    let wf_relay = aioverload_events::outbox::spawn_relay(
+        aioverload_events::outbox::OutboxRelay::new(
+            aioverload_workflows::store::Store::new(
+                workflows_pool.clone(),
+                Duration::from_secs(30),
+            ),
+            wf_bus,
+            "workflows-test-worker",
+        )
+        .with_poll_interval(Duration::from_millis(25)),
+        wf_relay_stopping,
+    );
     let connector = Arc::new(ConnectorDouble::new(workflows_pool.clone(), bus.clone()));
     let launcher = Arc::new(LauncherDouble::new(workflows_pool.clone(), bus.clone()));
     connector.spawn(&bus, &signing_public, &iam_base).await?;
@@ -335,6 +394,8 @@ pub async fn boot() -> TestResult<Stack> {
         launcher,
         _iam_server: iam_server,
         iam_state: state,
+        relay_tasks: vec![iam_relay, wf_relay],
+        _relay_shutdowns: vec![iam_relay_stop, wf_relay_stop],
     })
 }
 
@@ -512,7 +573,7 @@ fn double_guard(
             aioverload_iam::authorizer::Authorizer::new(policies),
         ))),
         Arc::new(CommandAuditBridge::new(
-            AuditPublisher::new(bus, service),
+            Arc::new(AuditPublisher::new(bus, service)),
             service,
         )),
         Arc::new(DoubleJournal { pool }),

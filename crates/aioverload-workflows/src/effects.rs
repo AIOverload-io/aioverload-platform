@@ -36,6 +36,8 @@ pub struct EffectDeps {
     pub minter: Arc<dyn ProofMinter>,
     /// Reads the launcher run record for the agent step's reconciliation.
     pub launcher: LauncherReader,
+    /// The workflows store, receiving the terminal `emit:outcome` outbox row.
+    pub store: crate::store::Store,
 }
 
 /// The launcher's run record as the agent step's reconciliation reads it —

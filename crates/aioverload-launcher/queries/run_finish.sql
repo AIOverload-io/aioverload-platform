@@ -13,4 +13,4 @@ WHERE id = $1
   AND owner_replica_id = $5
   AND fencing_epoch = $6
   AND (status IN ('launching', 'running') OR (status = 'stopping' AND $2 = 'stopped'))
-RETURNING id
+RETURNING id, session_id, agent_id, harness, env_id, started_at, created_at

@@ -19,6 +19,7 @@ use std::pin::Pin;
 
 use aioverload_events::EventBus;
 use aioverload_events::events::EventEnvelope;
+use aioverload_events::outbox::{OutboxEvent, OutboxStore};
 use aioverload_events::subject::{Subject, Version};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -193,6 +194,12 @@ impl AuditPublisher {
         &self.bus
     }
 
+    /// The emitting service name stamped as the envelope source.
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
     /// Publishes one audit event in the common envelope on its kind's subject.
     ///
     /// # Errors
@@ -209,6 +216,42 @@ impl AuditPublisher {
 impl AuditSink for AuditPublisher {
     fn audit<'a>(&'a self, event: &'a AuditEvent) -> BoxFuture<'a, SharedResult<()>> {
         Box::pin(async move { self.publish(event).await })
+    }
+}
+
+/// An [`AuditSink`] committing every guard audit fact into the owning
+/// domain's own transactional outbox (ADR-0039 §4): the guard still fails
+/// closed when the insert fails, while the domain's `worker` relay delivers
+/// the event to JetStream at-least-once under the deterministic
+/// [`AuditEvent::decision_id`].
+#[derive(Clone)]
+pub struct OutboxAuditSink<S> {
+    store: S,
+    source: String,
+}
+
+impl<S: OutboxStore> OutboxAuditSink<S> {
+    /// Wraps the domain's outbox store; `source` names the emitting service.
+    #[must_use]
+    pub fn new(store: S, source: impl Into<String>) -> Self {
+        Self {
+            store,
+            source: source.into(),
+        }
+    }
+}
+
+impl<S: OutboxStore> AuditSink for OutboxAuditSink<S> {
+    fn audit<'a>(&'a self, event: &'a AuditEvent) -> BoxFuture<'a, SharedResult<()>> {
+        Box::pin(async move {
+            let outbox = OutboxEvent::new(
+                Some(event.decision_id),
+                event.kind.subject()?,
+                self.source.clone(),
+                event,
+            )?;
+            self.store.enqueue(outbox).await
+        })
     }
 }
 

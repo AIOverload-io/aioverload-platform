@@ -34,7 +34,6 @@ use aioverload_workflows::contracts::{ExecutionStatus, StartExecutionRequest};
 use aioverload_workflows::definition::WorkflowDefinition;
 use aioverload_workflows::effects::EffectDeps;
 use aioverload_workflows::engine::{Engine, EngineConfig};
-use aioverload_workflows::events::Events;
 use aioverload_workflows::ops::Ops;
 use aioverload_workflows::store::Store;
 use common::*;
@@ -72,6 +71,7 @@ impl WorkflowsService {
                 &stack.launcher_base,
                 service_token,
             ),
+            store: store.clone(),
         });
         let engine = Engine::boot(
             &EngineConfig {
@@ -83,8 +83,7 @@ impl WorkflowsService {
             deps.clone(),
         )
         .await?;
-        let events = Events::connected(stack.bus.clone());
-        Ok(Ops::new(store, engine, events, deps))
+        Ok(Ops::new(store, engine, deps))
     }
 
     /// Simulates a workflows restart: the engine shuts down (the in-flight

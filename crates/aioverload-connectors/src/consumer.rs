@@ -23,7 +23,6 @@ use aioverload_events::command_guard::{CommandGuard, CommandRequest};
 use aioverload_events::events::EventEnvelope;
 use aioverload_events::stream::{ConsumerSpec, Retention, StreamSpec};
 use aioverload_events::subject::SubjectFilter;
-use aioverload_iam::audit::AuditPublisher;
 use aioverload_iam::authorizer::Authorizer;
 use aioverload_iam::token::TokenVerifier;
 use aioverload_shared::SharedResult;
@@ -251,7 +250,7 @@ pub fn assemble_guard(
     verifier: TokenVerifier,
     delegations: IamDelegationSource,
     authorizer: Arc<Authorizer>,
-    audit: AuditPublisher,
+    audit: std::sync::Arc<dyn aioverload_iam::audit::AuditSink>,
     store: ConnectorStore,
     bus: EventBus,
     service: &str,

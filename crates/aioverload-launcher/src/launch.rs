@@ -80,8 +80,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aioverload_events::EventBus;
-use aioverload_events::events::EventEnvelope;
-use aioverload_events::lifecycle;
 use aioverload_sandbox::SandboxClient;
 use aioverload_sandbox::exec::ExecEvent;
 use aioverload_shared::SharedResult;
@@ -703,79 +701,33 @@ impl std::fmt::Debug for ExchangedToken {
     }
 }
 
-/// The lifecycle publisher: `agent.v0.launched` and `run.v0.completed` on
-/// the backbone, best effort — the run is the source of truth, the events
-/// its broadcast (a NATS hiccup is warned, never fails a run).
+/// The launcher's event-bus handle: `agent.v0.launched` and
+/// `run.v0.completed` commit transactionally into the launcher's own
+/// outbox (`Store::mark_spawned`, `Store::finish`) and are relayed by the
+/// worker's [`aioverload_events::outbox::OutboxRelay`]; this handle carries
+/// the bus for the sandbox and harness NATS command legs.
 #[derive(Clone)]
 pub struct LauncherEvents {
     bus: Option<EventBus>,
 }
 
 impl LauncherEvents {
-    /// A publisher connected to the backbone.
+    /// A handle connected to the backbone.
     #[must_use]
     pub fn connected(bus: EventBus) -> Self {
         LauncherEvents { bus: Some(bus) }
     }
 
-    /// A publisher without a backbone (unit tests).
+    /// A handle without a backbone (unit tests).
     #[must_use]
     pub fn disabled() -> Self {
         LauncherEvents { bus: None }
     }
 
-    /// The bus the lifecycle events ride, when connected — the sandbox's
-    /// command leg shares it.
+    /// The bus the NATS command legs ride, when connected.
     #[must_use]
     pub fn bus(&self) -> Option<EventBus> {
         self.bus.clone()
-    }
-
-    /// Publishes `agent.v0.launched`.
-    pub async fn launched(&self, run: &RunRecord) {
-        let payload = lifecycle::AgentLaunched {
-            agent_id: run.agent_id.unwrap_or_else(Uuid::now_v7),
-            env_id: run.env_id,
-            harness: run.harness.clone(),
-            launched_by: run.owner_id,
-            metadata: crate::state::run_metadata(run),
-        };
-        self.publish(&lifecycle::AGENT_LAUNCHED, payload).await;
-    }
-
-    /// Publishes `run.v0.completed`.
-    pub async fn completed(&self, run: &RunRecord, duration_ms: Option<u64>) {
-        let payload = lifecycle::RunCompleted {
-            run_id: run.id,
-            session_id: run.session_id,
-            agent_id: run.agent_id,
-            outcome: match run.status {
-                RunStatus::Succeeded => lifecycle::RunOutcome::Succeeded,
-                _ => lifecycle::RunOutcome::Failed,
-            },
-            exit_code: run.exit_code,
-            duration_ms,
-            metadata: crate::state::run_metadata(run),
-        };
-        self.publish(&lifecycle::RUN_COMPLETED, payload).await;
-    }
-
-    /// One payload on one lifecycle subject, best effort.
-    async fn publish<T: Serialize>(&self, spec: &lifecycle::LifecycleEventSpec, payload: T) {
-        let Some(bus) = &self.bus else {
-            return;
-        };
-        let Ok(subject) = spec.subject() else {
-            return;
-        };
-        let envelope = EventEnvelope::new(SERVICE, payload);
-        if let Err(e) = bus.publish(&subject, &envelope).await {
-            tracing::warn!(
-                error = %e,
-                subject = spec.subject,
-                "failed to publish a lifecycle event (the run is the source of truth)"
-            );
-        }
     }
 }
 
@@ -1843,7 +1795,6 @@ impl Launcher {
                     .run(run_id)
                     .await?
                     .ok_or("the run vanished at its spawn")?;
-                self.events.launched(&run).await;
                 let prompt = request.prompt.clone();
                 let agent_token = delegation.token.clone();
                 let workspace = request.workspace.clone();
@@ -1991,20 +1942,11 @@ impl Launcher {
                     .run(run_id)
                     .await?
                     .ok_or("the run vanished at its spawn")?;
-                self.events.launched(&run).await;
-                let started = std::time::Instant::now();
                 let workspace = request.workspace.clone();
                 tokio::spawn(async move {
                     let _guard = heartbeat;
                     if let Err(error) = monitor
-                        .monitor_external(
-                            &_guard,
-                            kind,
-                            adapter,
-                            events_rx,
-                            started,
-                            workspace.as_ref(),
-                        )
+                        .monitor_external(&_guard, kind, adapter, events_rx, workspace.as_ref())
                         .await
                     {
                         tracing::error!(error = %error, run = %run_id, "monitoring the run failed");
@@ -2184,7 +2126,6 @@ impl Launcher {
         kind: HarnessKind,
         adapter: &'static dyn harnesses::HarnessAdapter,
         mut events: tokio::sync::mpsc::Receiver<ExecEvent>,
-        started: std::time::Instant,
         workspace: Option<&WorkspaceSpec>,
     ) -> SharedResult<()> {
         let run_id = heartbeat.lease().run_id;
@@ -2208,7 +2149,6 @@ impl Launcher {
                                     heartbeat,
                                     seq,
                                     run_event,
-                                    started,
                                     &mut raw_lines,
                                     workspace,
                                 )
@@ -2226,7 +2166,6 @@ impl Launcher {
                             heartbeat,
                             seq,
                             RunEvent::new(RunEvent::LOG, serde_json::json!({ "stderr": text })),
-                            started,
                             &mut raw_lines,
                             workspace,
                         )
@@ -2242,7 +2181,6 @@ impl Launcher {
                             heartbeat,
                             seq,
                             RunEvent::new(RunEvent::EXIT, serde_json::json!({ "code": code })),
-                            started,
                             &mut raw_lines,
                             workspace,
                         )
@@ -2263,7 +2201,6 @@ impl Launcher {
                     RunStatus::Succeeded,
                     Some(0),
                     None,
-                    started,
                     raw_lines,
                     workspace,
                 )
@@ -2275,7 +2212,6 @@ impl Launcher {
                     RunStatus::Failed,
                     Some(code),
                     Some(&format!("the harness exited with code {code}")),
-                    started,
                     raw_lines,
                     workspace,
                 )
@@ -2287,7 +2223,6 @@ impl Launcher {
                     RunStatus::Failed,
                     None,
                     Some("the harness stream ended without an exit event"),
-                    started,
                     raw_lines,
                     workspace,
                 )
@@ -2307,7 +2242,6 @@ impl Launcher {
         workspace: Option<&WorkspaceSpec>,
     ) -> SharedResult<()> {
         let run_id = heartbeat.lease().run_id;
-        let started = std::time::Instant::now();
         let start_seq = self.store.last_seq(run_id).await?;
         let raw_lines: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<RunEvent>();
@@ -2392,7 +2326,6 @@ impl Launcher {
             status,
             None,
             error.as_deref(),
-            started,
             raw_lines,
             workspace,
         )
@@ -2425,7 +2358,6 @@ impl Launcher {
             return Err("monitor_ours_nats called on a non-NATS leg".into());
         };
         let run_id = heartbeat.lease().run_id;
-        let started = std::time::Instant::now();
         let minter = Arc::new(crate::harnesses::nats::IamProofMinter::new(
             &iam_base,
             &agent_token,
@@ -2443,14 +2375,7 @@ impl Launcher {
                     seq += 1;
                     raw_lines.push(serde_json::to_string(&event).unwrap_or_default());
                     if self
-                        .record_or_finalize(
-                            heartbeat,
-                            seq,
-                            event,
-                            started,
-                            &mut raw_lines,
-                            workspace,
-                        )
+                        .record_or_finalize(heartbeat, seq, event, &mut raw_lines, workspace)
                         .await?
                     {
                         return Ok(());
@@ -2472,7 +2397,6 @@ impl Launcher {
             status,
             None,
             error.as_deref(),
-            started,
             raw_lines,
             workspace,
         )
@@ -2514,7 +2438,6 @@ impl Launcher {
         heartbeat: &RunHeartbeatGuard,
         seq: i64,
         event: RunEvent,
-        started: std::time::Instant,
         raw_lines: &mut Vec<String>,
         workspace: Option<&WorkspaceSpec>,
     ) -> SharedResult<bool> {
@@ -2526,7 +2449,6 @@ impl Launcher {
                     RunStatus::Failed,
                     None,
                     Some(&error),
-                    started,
                     std::mem::take(raw_lines),
                     workspace,
                 )
@@ -2542,9 +2464,10 @@ impl Launcher {
     }
 
     /// The terminal phase: for a workspace run, collect the change-set
-    /// BEFORE any success commit (ADR-0026 §3), then upload the artifacts,
-    /// finish the run, destroy the environment, close the live channel,
-    /// emit `run.v0.completed`.
+    /// BEFORE any success commit (ADR-0026 §3), then commit the terminal
+    /// transition and its `run.v0.completed` outbox row in one transaction,
+    /// upload the artifacts, destroy the environment and close the live
+    /// channel.
     ///
     /// The ordering is the invariant: today's `store.finish` commits the
     /// terminal state before the log upload, which is fine for logs but
@@ -2558,14 +2481,12 @@ impl Launcher {
     /// success finish lose, and the already-uploaded artifact is then an
     /// orphan — cleanable by the bucket's lifecycle policy, and harmless
     /// because a change-set key is only surfaced from a `succeeded` record.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn finalize(
         &self,
         heartbeat: &RunHeartbeatGuard,
         status: RunStatus,
         exit_code: Option<i32>,
         error: Option<&str>,
-        started: std::time::Instant,
         raw_lines: Vec<String>,
         workspace: Option<&WorkspaceSpec>,
     ) -> SharedResult<Option<RunRecord>> {
@@ -2615,9 +2536,6 @@ impl Launcher {
                 self.destroy_run_env(lease, env_id, None).await;
             }
             self.live.close(run_id);
-            self.events
-                .completed(run, Some(started.elapsed().as_millis() as u64))
-                .await;
         }
         Ok(run)
     }
@@ -2879,7 +2797,6 @@ impl Launcher {
             .run(run_id)
             .await?
             .ok_or_else(|| format!("no run {run_id}"))?;
-        self.events.completed(&run, None).await;
         Ok(run)
     }
 
@@ -3669,10 +3586,10 @@ mod tests {
         assert!(live.subscribe(run_id).is_none());
     }
 
-    /// The lifecycle payloads compose from a run record.
-    #[tokio::test]
-    async fn lifecycle_payloads_compose_from_run_records() {
-        let events = LauncherEvents::disabled();
+    /// The lifecycle outbox payloads compose from a run record without
+    /// carrying the prompt.
+    #[test]
+    fn lifecycle_payloads_compose_from_run_records() -> SharedResult<()> {
         let run = RunRecord {
             id: Uuid::now_v7(),
             owner_id: Uuid::now_v7(),
@@ -3694,8 +3611,30 @@ mod tests {
             workflow_execution_id: None,
             step_execution_id: None,
         };
-        // best effort with no bus: completes, never panics
-        events.launched(&run).await;
-        events.completed(&run, Some(1200)).await;
+        let launched = crate::outbox::launched_event(&run)?;
+        assert_eq!(launched.subject.to_string(), "agent.v0.launched");
+        assert_eq!(
+            launched.id,
+            crate::outbox::launched_event_id(run.id),
+            "the launched event id is deterministic per run"
+        );
+        let completed = crate::outbox::completed_event(
+            run.id,
+            run.session_id,
+            run.agent_id,
+            run.status,
+            run.exit_code,
+            Some(1200),
+            &run.harness,
+            run.env_id,
+        )?;
+        assert_eq!(completed.subject.to_string(), "run.v0.completed");
+        assert_eq!(completed.envelope.payload["outcome"], "succeeded");
+        assert_eq!(completed.envelope.payload["duration_ms"], 1200);
+        assert!(
+            !launched.envelope_json()?.to_string().contains("\"prompt\""),
+            "no prompt enters the lifecycle payload"
+        );
+        Ok(())
     }
 }

@@ -92,11 +92,12 @@ pub async fn run_agent(
     envelope.correlation_id = Some(correlation_id);
     envelope.causation_id = Some(step_execution_id);
 
-    // Subscribe to the completion event before publishing (core NATS — the
-    // launcher publishes lifecycle events best-effort on the backbone, the
-    // run record its source of truth). The terminal semantics come from the
-    // run's completion, never from create-accepted; a refusal or a lost
-    // create surfaces as no completion, an honest retryable timeout.
+    // Subscribe to the completion event before publishing (a live core NATS
+    // subscription on the subject the launcher's outbox relay publishes to
+    // JetStream; the run record stays the source of truth). The terminal
+    // semantics come from the run's completion, never from create-accepted;
+    // a refusal or a lost create surfaces as no completion, an honest
+    // retryable timeout.
     let mut completions = deps
         .bus
         .client()
@@ -107,13 +108,14 @@ pub async fn run_agent(
         .publish_command(&subject, &envelope, deps.minter.as_ref())
         .await?;
 
-    // The completion: the canonical lifecycle event is the fast path, but it
-    // is best-effort core NATS — a completion that lands between attempts or
-    // during a workflows restart is missed. The launcher's run record is
-    // authoritative, so every attempt reconciles against it (an ordinary
-    // service-token read, never a command proof): after the deterministic
-    // create is republished, and again whenever the bounded event wait
-    // expires, the run record is read and a terminal record ends the step.
+    // The completion: the canonical lifecycle event is the fast path, but
+    // this live core NATS subscription only sees publishes made while it is
+    // connected — a completion during a workflows restart is missed. The
+    // launcher's run record is authoritative, so every attempt reconciles
+    // against it (an ordinary service-token read, never a command proof):
+    // after the deterministic create is republished, and again whenever the
+    // bounded event wait expires, the run record is read and a terminal
+    // record ends the step.
     let deadline = std::time::Instant::now() + timeout;
     loop {
         if let Some(view) = deps.launcher.run(run_id).await

@@ -88,6 +88,7 @@ pub mod manifest;
 pub mod openapi;
 pub mod ops;
 pub mod orchestrator;
+pub mod outbox;
 pub mod port;
 pub mod runtime;
 pub mod services;

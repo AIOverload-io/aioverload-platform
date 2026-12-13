@@ -321,7 +321,6 @@ impl Launcher {
                 .run(run_id)
                 .await?
                 .ok_or("the run vanished at its deployment")?;
-            self.events.launched(&run).await;
 
             // A deployment is long-lived in both shapes: hold the lease
             // heartbeat until a stop or another epoch closes/adopts the run
@@ -410,7 +409,6 @@ impl Launcher {
         let client = crate::harnesses::nats::HarnessCommandClient::new(bus, minter)
             .with_source(crate::launch::SERVICE)
             .with_timeout(self.config.harness_api.message_timeout());
-        let started = std::time::Instant::now();
         let reply = client
             .send_message(session_id, Uuid::now_v7(), prompt)
             .await;
@@ -422,7 +420,7 @@ impl Launcher {
                     seq += 1;
                     raw_lines.push(serde_json::to_string(&event).unwrap_or_default());
                     if self
-                        .record_or_finalize(heartbeat, seq, event, started, &mut raw_lines, None)
+                        .record_or_finalize(heartbeat, seq, event, &mut raw_lines, None)
                         .await?
                     {
                         return Ok(());
@@ -446,7 +444,6 @@ impl Launcher {
                 crate::state::RunStatus::Failed,
                 None,
                 Some(&error),
-                started,
                 raw_lines,
                 None,
             )

@@ -2,9 +2,10 @@
 //! the Cedar policy store, the audit publisher and the rate limiter.
 //!
 //! Everything the handlers, the guard and the boot sequence share lives here,
-//! behind one `Arc`. The audit sink is the fan-out: persist in Postgres
-//! (durable, fails closed with the guard), publish on the bus (best effort,
-//! warned on failure) — so the trail survives a NATS outage while the
+//! behind one `Arc`. The audit sink commits `audit_events` and the
+//! `iam_outbox` row in one Postgres transaction (durable, fails closed with
+//! the guard); the worker's outbox relay then publishes to `iam.v0.audit.*`
+//! on JetStream at-least-once — so the trail survives a NATS outage and the
 //! platform still gets its events.
 
 use std::net::IpAddr;
@@ -16,7 +17,6 @@ use aioverload_iam::authorizer::Authorizer;
 use aioverload_iam::policy::PolicyStore;
 use aioverload_iam::token::TokenAuthority;
 use aioverload_shared::SharedResult;
-use aioverload_shared::tracing;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 
@@ -615,8 +615,10 @@ impl Config {
     }
 }
 
-/// The audit sink of the IAM service: durable persistence first, best-effort
-/// publication second.
+/// The audit sink of the IAM service: persists the durable trail AND its
+/// `iam_outbox` row in one Postgres transaction (ADR-0039 §4). The worker's
+/// outbox relay publishes committed rows to JetStream at-least-once under
+/// the deterministic `decision_id`.
 #[derive(Clone)]
 pub struct ServerAudit {
     store: Store,
@@ -624,8 +626,8 @@ pub struct ServerAudit {
 }
 
 impl ServerAudit {
-    /// A sink persisting into the store and publishing through the optional
-    /// bus publisher.
+    /// A sink persisting into the store, enqueueing bus publication in the
+    /// same transaction when a bus publisher is configured.
     #[must_use]
     pub fn new(store: Store, publisher: Option<AuditPublisher>) -> Self {
         ServerAudit { store, publisher }
@@ -641,19 +643,20 @@ impl ServerAudit {
 impl AuditSink for ServerAudit {
     fn audit<'a>(&'a self, event: &'a AuditEvent) -> BoxFuture<'a, SharedResult<()>> {
         Box::pin(async move {
-            // The durable trail first: a failure here fails the guard closed.
-            self.store.insert_audit(event).await?;
-            if let Some(publisher) = &self.publisher
-                && let Err(error) = publisher.publish(event).await
-            {
-                tracing::warn!(
-                    kind = ?event.kind,
-                    decision_id = %event.decision_id,
-                    error = %error,
-                    "the audit event persisted but could not be published on the bus"
-                );
-            }
-            Ok(())
+            let outbox = match &self.publisher {
+                Some(publisher) => Some(aioverload_events::outbox::OutboxEvent::new(
+                    Some(event.decision_id),
+                    event.kind.subject()?,
+                    publisher.source(),
+                    event,
+                )?),
+                None => None,
+            };
+            // The durable trail and its outbox row commit together: a
+            // failure here fails the guard closed.
+            self.store
+                .insert_audit_with_outbox(event, outbox.as_ref())
+                .await
         })
     }
 }

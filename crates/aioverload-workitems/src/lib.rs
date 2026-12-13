@@ -18,6 +18,7 @@ pub mod http;
 pub mod ids;
 pub mod openapi;
 pub mod ops;
+pub mod outbox;
 pub mod reconcile;
 pub mod start;
 pub mod status;

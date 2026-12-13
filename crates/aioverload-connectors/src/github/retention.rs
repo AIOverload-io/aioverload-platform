@@ -1,13 +1,17 @@
 //! The github connector's snapshot retention (ADR-0027 §5, the §4 shape):
 //! destructive, disabled by default, honest about its crash windows.
 //!
-//! One loop on the sandbox GC pattern — strictly sequential (never
-//! concurrent with itself), bounded (`batch_size` per pass), honestly
-//! logged, and never crashing or blocking the service: a pass's error is
-//! logged, counted, and retried at the next pass. There is no startup
-//! sweep — the first pass runs after one full interval, so a boot never
-//! destroys data. With the default config nothing spawns at all and no
-//! row or object is ever deleted.
+//! One single-executor-per-tick loop across worker replicas
+//! (`connector_scheduled_ticks`, with lease heartbeats while a pass runs).
+//! Within one pass the snapshot sweep and the orphan sweep run
+//! **independently** — a failure in the first never skips the second, each
+//! failure increments `retention_errors_total{class}` (`snapshot`,
+//! `orphans`), and the pass returns an error when either failed so the tick
+//! is released for retry. Passes are bounded (`batch_size` per pass),
+//! honestly logged, and never crash or block the service. There is no
+//! startup sweep — the first pass runs after one full interval, so a boot
+//! never destroys data. With the default config nothing spawns at all and
+//! no row or object is ever deleted.
 //!
 //! The sweep is tombstone-first, in three idempotent steps: tombstone the
 //! expired rows (first-writer-wins), delete their objects idempotently —
@@ -298,6 +302,63 @@ pub async fn sweep_orphans(
     Ok(deleted)
 }
 
+/// Runs one snapshot + orphan pass: both sweeps always execute even when
+/// the first fails, each pass completion and per-class failure is logged
+/// and counted (`retention_errors_total{class="snapshot"|"orphans"}`), and
+/// the pass returns an error when either sweep failed so the scheduled tick
+/// is released for retry.
+///
+/// # Errors
+///
+/// Returns the first sweep's error (after both sweeps ran and recorded
+/// their metrics).
+pub async fn run_retention_pass(
+    store: &ConnectorStore,
+    objects: &Arc<dyn ObjectStore>,
+    config: &RetentionConfig,
+    now: DateTime<Utc>,
+) -> SharedResult<()> {
+    let mut first_error = None;
+    match sweep_snapshots(store, objects, config, now).await {
+        Ok(report) if !report.is_quiet() => {
+            tracing::info!(
+                tombstoned = report.tombstoned,
+                objects_deleted = report.objects_deleted,
+                object_errors = report.object_errors,
+                rows_hard_deleted = report.rows_hard_deleted,
+                "retention: the snapshot sweep pass finished"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            instruments()
+                .errors
+                .add(1, &[KeyValue::new("class", "snapshot")]);
+            tracing::warn!(
+                error = %error,
+                "retention: the snapshot sweep failed; the next pass retries"
+            );
+            first_error = Some(error);
+        }
+    }
+    if let Err(error) = sweep_orphans(store, objects, config, now).await {
+        instruments()
+            .errors
+            .add(1, &[KeyValue::new("class", "orphans")]);
+        tracing::warn!(
+            error = %error,
+            "retention: the orphan sweep failed; the next pass retries"
+        );
+        if first_error.is_none() {
+            first_error = Some(error);
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
 /// The running retention loop's handle: signal and join on shutdown.
 pub struct RetentionLoops {
     shutdown: watch::Sender<bool>,
@@ -314,18 +375,32 @@ impl RetentionLoops {
         store: ConnectorStore,
         objects: Option<Arc<dyn ObjectStore>>,
         config: RetentionConfig,
+        owner: String,
     ) -> Self {
         let (shutdown, _) = watch::channel(false);
         let mut handles = Vec::new();
         if config.enabled && config.interval_secs > 0 {
             match objects {
                 Some(objects) => {
-                    handles.push(tokio::spawn(snapshot_loop(
-                        store,
-                        objects,
-                        config,
+                    let interval = std::time::Duration::from_secs(config.interval_secs.max(1));
+                    let task_store = store.clone();
+                    let sweep_store = store.clone();
+                    handles.push(aioverload_events::ticks::spawn_periodic(
+                        task_store,
+                        "connector.snapshot_retention",
+                        owner,
+                        interval,
+                        interval,
+                        false,
                         shutdown.subscribe(),
-                    )));
+                        move || {
+                            let store = sweep_store.clone();
+                            let objects = objects.clone();
+                            async move {
+                                run_retention_pass(&store, &objects, &config, Utc::now()).await
+                            }
+                        },
+                    ));
                 }
                 None => {
                     tracing::warn!(
@@ -349,59 +424,6 @@ impl RetentionLoops {
         let _ = self.shutdown.send(true);
         for handle in self.handles {
             let _ = handle.await;
-        }
-    }
-}
-
-/// The snapshot + orphan loop: one pass per interval, strictly
-/// sequential, errors logged and retried next pass — never fatal.
-async fn snapshot_loop(
-    store: ConnectorStore,
-    objects: Arc<dyn ObjectStore>,
-    config: RetentionConfig,
-    mut stopping: watch::Receiver<bool>,
-) {
-    // a sane floor so a misconfigured tiny interval cannot spin
-    let interval = std::time::Duration::from_secs(config.interval_secs.max(1));
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep(interval) => {
-                let now = Utc::now();
-                match sweep_snapshots(&store, &objects, &config, now).await {
-                    Ok(report) if !report.is_quiet() => {
-                        tracing::info!(
-                            tombstoned = report.tombstoned,
-                            objects_deleted = report.objects_deleted,
-                            object_errors = report.object_errors,
-                            rows_hard_deleted = report.rows_hard_deleted,
-                            "retention: the snapshot sweep pass finished"
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        instruments()
-                            .errors
-                            .add(1, &[KeyValue::new("class", "snapshot")]);
-                        tracing::warn!(
-                            error = %error,
-                            "retention: the snapshot sweep failed; the next pass retries"
-                        );
-                    }
-                }
-                match sweep_orphans(&store, &objects, &config, now).await {
-                    Ok(_) => {}
-                    Err(error) => {
-                        instruments()
-                            .errors
-                            .add(1, &[KeyValue::new("class", "orphans")]);
-                        tracing::warn!(
-                            error = %error,
-                            "retention: the orphan sweep failed; the next pass retries"
-                        );
-                    }
-                }
-            }
-            _ = stopping.changed() => break,
         }
     }
 }

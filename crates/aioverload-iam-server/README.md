@@ -70,9 +70,12 @@ cut, pushed to the account's revocations list.
 
 Every decision and issuance — allow, deny, delegated, revoked — is an
 audit event on `iam.v0.audit.*` in the common envelope of
-[`aioverload-events`](../aioverload-events). The server persists every
-event in Postgres first (durable; the guard fails closed when it cannot)
-and publishes on the bus second (best effort). A subscriber on
+[`aioverload-events`](../aioverload-events). The server commits the
+`audit_events` row and its `iam_outbox` row in the same Postgres
+transaction (durable; the guard fails closed when it cannot), and the
+worker's outbox relay publishes it to the `IAM_AUDIT` JetStream stream
+at-least-once (deduplicated by event id within the stream's 15-minute
+window). A durable JetStream consumer (`iam-audit-writer`) on
 `iam.v0.audit.>` persists other services' audit events into the same
 queryable store behind `GET /v0/audit`.
 

@@ -96,7 +96,7 @@ impl GithubConnectorModule {
             verifier,
             delegations,
             authorizer,
-            aioverload_iam::audit::AuditPublisher::new(bus.clone(), SERVICE),
+            Arc::new(aioverload_iam::OutboxAuditSink::new(store.clone(), SERVICE)),
             store.clone(),
             bus.clone(),
             SERVICE,
@@ -195,14 +195,26 @@ impl GithubConnectorModule {
             Some(s3) => Some(Arc::new(s3.client()?)),
             None => None,
         };
+        let owner = format!("{SERVICE}/{}", uuid::Uuid::now_v7().simple());
+        let (outbox_shutdown, outbox_stopping) = tokio::sync::watch::channel(false);
+        let outbox_task = aioverload_events::outbox::spawn_relay(
+            aioverload_events::outbox::OutboxRelay::new(
+                self.store.clone(),
+                self.bus.clone(),
+                owner.clone(),
+            ),
+            outbox_stopping,
+        );
         let retention_loops =
-            RetentionLoops::start(self.store.clone(), objects, self.config.retention);
+            RetentionLoops::start(self.store.clone(), objects, self.config.retention, owner);
         tracing::info!(
             stream = actions::ACTION_STREAM,
             durable = actions::ACTION_DURABLE,
             "serving the github action face"
         );
         Ok(GithubConnectorWorkers {
+            outbox_shutdown,
+            outbox_task,
             action_task,
             retention_loops,
         })
@@ -211,14 +223,19 @@ impl GithubConnectorModule {
 
 /// The background workers of an active GitHub connector module.
 pub struct GithubConnectorWorkers {
+    outbox_shutdown: tokio::sync::watch::Sender<bool>,
+    outbox_task: JoinHandle<()>,
     action_task: JoinHandle<()>,
     retention_loops: RetentionLoops,
 }
 
 impl GithubConnectorWorkers {
-    /// Stops the retention loop between sweeps and aborts the consumer.
+    /// Stops the retention loop and outbox relay between passes and aborts
+    /// the consumer.
     pub async fn shutdown(self) {
+        let _ = self.outbox_shutdown.send(true);
         self.retention_loops.shutdown().await;
+        let _ = self.outbox_task.await;
         self.action_task.abort();
     }
 }

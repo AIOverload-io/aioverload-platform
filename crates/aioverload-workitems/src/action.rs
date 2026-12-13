@@ -314,7 +314,7 @@ pub fn assemble_guard(
     verifier: aioverload_iam::token::TokenVerifier,
     delegations: crate::guard::IamDelegationSource,
     authorizer: Arc<aioverload_iam::authorizer::Authorizer>,
-    audit: aioverload_iam::audit::AuditPublisher,
+    audit: std::sync::Arc<dyn aioverload_iam::audit::AuditSink>,
     store: Store,
     bus: EventBus,
     service: &str,

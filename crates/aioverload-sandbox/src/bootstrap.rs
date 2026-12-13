@@ -11,7 +11,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aioverload_iam::audit::{AuditPublisher, AuditSink};
+use aioverload_events::outbox::{OutboxRelay, ensure_events_stream};
+use aioverload_events::ticks::spawn_periodic;
+use aioverload_iam::OutboxAuditSink;
+use aioverload_iam::audit::AuditSink;
 use aioverload_iam::authorizer::Authorizer;
 use aioverload_shared::SharedResult;
 use aioverload_shared::tracing;
@@ -20,7 +23,6 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::config::SandboxConfig;
-use crate::events::EnvEvents;
 use crate::guard;
 use crate::http::AppState;
 use crate::openapi;
@@ -41,14 +43,14 @@ pub struct SandboxModule {
     pub store: Store,
     /// The local Docker/Podman runtime backend.
     pub runtime: DockerRuntime,
-    /// The lifecycle event publisher.
-    pub events: EnvEvents,
     /// The connected event bus.
     pub bus: aioverload_events::EventBus,
     /// The Cedar authorizer shared by the HTTP and NATS guards.
     pub authorizer: Arc<Authorizer>,
     /// The HTTP guard state.
     pub guard_state: Arc<guard::GuardState>,
+    /// The transactional-outbox audit sink shared by the HTTP and NATS guards.
+    pub audit: Arc<dyn AuditSink>,
 }
 
 impl SandboxModule {
@@ -84,13 +86,13 @@ impl SandboxModule {
         }
         let store = Store::new(pool);
         let bus = aioverload_events::EventBus::connect(config.events.bus_options(SERVICE)?).await?;
-        let events = EnvEvents::connected(bus.clone());
 
         let (schema, policies) = guard::committed_cedar()?;
         let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
         policy_store.reload(&schema, &policies)?;
         let authorizer = Arc::new(Authorizer::new(policy_store));
-        let audit: Arc<dyn AuditSink> = Arc::new(AuditPublisher::new(bus.clone(), guard::SERVICE));
+        let audit: Arc<dyn AuditSink> =
+            Arc::new(OutboxAuditSink::new(store.clone(), guard::SERVICE));
         let verifier = guard::TokenVerifier::from_public_key(&config.guard.token_public_key)?;
         let read_timeouts = (
             Duration::from_millis(config.guard.iam_connect_timeout_ms),
@@ -113,7 +115,7 @@ impl SandboxModule {
                 principals,
                 delegations,
                 authorizer.clone(),
-                audit,
+                audit.clone(),
                 Vec::new(),
             )
             .attributes(Some(Arc::new(runtime.orchestrator().clone()))),
@@ -123,10 +125,10 @@ impl SandboxModule {
             config,
             store,
             runtime,
-            events,
             bus,
             authorizer,
             guard_state,
+            audit,
         })
     }
 
@@ -136,7 +138,6 @@ impl SandboxModule {
         Arc::new(AppState::with_runtime(
             Arc::new(self.runtime.clone()),
             self.runtime.orchestrator().clone(),
-            self.events.clone(),
             self.store.clone(),
         ))
     }
@@ -185,8 +186,6 @@ impl SandboxModule {
             Duration::from_millis(self.config.guard.iam_connect_timeout_ms),
             Duration::from_millis(self.config.guard.iam_timeout_ms),
         );
-        let audit: Arc<dyn AuditSink> =
-            Arc::new(AuditPublisher::new(self.bus.clone(), guard::SERVICE));
         let verifier = guard::TokenVerifier::from_public_key(&self.config.guard.token_public_key)?;
         let principals = guard::IamPrincipalSource::new(
             &self.config.guard.iam_url,
@@ -205,7 +204,7 @@ impl SandboxModule {
                 principals,
                 delegations,
                 self.authorizer.clone(),
-                audit,
+                self.audit.clone(),
                 Vec::new(),
             )
             .attributes(Some(Arc::new(crate::store::StoreOwners(
@@ -214,31 +213,46 @@ impl SandboxModule {
         ))
     }
 
-    /// Arms the label-based garbage collector and the durable NATS command
-    /// consumer. Never called in `passive` mode or on an `api`-only process.
+    /// Arms the single-executor label-based garbage collector, the outbox
+    /// relay and the durable NATS command consumer. Never called in
+    /// `passive` mode or on an `api`-only process.
     ///
     /// # Errors
     ///
-    /// Returns an error when the command stream or consumer cannot start.
+    /// Returns an error when the stream or command consumer cannot start.
     pub async fn start_workers(&self) -> SharedResult<SandboxWorkers> {
+        let owner = format!("{SERVICE}/{}", uuid::Uuid::now_v7().simple());
+        let (gc_shutdown, gc_stopping) = watch::channel(false);
         let gc = if self.config.gc.interval_secs > 0 {
             let runtime = self.runtime.clone();
             let max_age = Duration::from_secs(self.config.gc.max_age_secs);
             let interval = Duration::from_secs(self.config.gc.interval_secs.max(1));
-            let (shutdown, mut stopping) = watch::channel(false);
-            let handle = tokio::spawn(async move {
-                sweep(&runtime, max_age).await;
-                loop {
-                    tokio::select! {
-                        _ = tokio::time::sleep(interval) => sweep(&runtime, max_age).await,
-                        _ = stopping.changed() => break,
+            Some(spawn_periodic(
+                self.store.clone(),
+                "sandbox.gc",
+                owner.clone(),
+                interval,
+                interval,
+                true,
+                gc_stopping,
+                move || {
+                    let runtime = runtime.clone();
+                    async move {
+                        sweep(&runtime, max_age).await;
+                        Ok(())
                     }
-                }
-            });
-            Some((shutdown, handle))
+                },
+            ))
         } else {
             None
         };
+
+        ensure_events_stream(&self.bus, "SANDBOX_EVENTS", &["sandbox.v0.env.*"]).await?;
+        let (outbox_shutdown, outbox_stopping) = watch::channel(false);
+        let outbox = aioverload_events::outbox::spawn_relay(
+            OutboxRelay::new(self.store.clone(), self.bus.clone(), owner),
+            outbox_stopping,
+        );
 
         let commands = if self.config.commands.enabled {
             let read_timeouts = (
@@ -254,17 +268,15 @@ impl SandboxModule {
                     read_timeouts.1,
                 )?,
                 self.authorizer.clone(),
-                AuditPublisher::new(self.bus.clone(), guard::SERVICE),
+                self.audit.clone(),
                 self.store.clone(),
                 self.runtime.orchestrator().clone(),
-                replies.clone(),
+                replies,
                 guard::SERVICE,
             ));
             let handler = Arc::new(crate::commands::CommandHandler::new(
                 self.store.clone(),
                 self.runtime.orchestrator().clone(),
-                self.events.clone(),
-                replies,
             ));
             let durable = crate::commands::serve_durable(
                 command_guard,
@@ -284,28 +296,39 @@ impl SandboxModule {
             None
         };
 
-        Ok(SandboxWorkers { gc, commands })
+        Ok(SandboxWorkers {
+            gc_shutdown,
+            gc,
+            outbox_shutdown,
+            outbox,
+            commands,
+        })
     }
 }
 
 /// The background workers of an active sandbox module.
 pub struct SandboxWorkers {
-    gc: Option<(watch::Sender<bool>, JoinHandle<()>)>,
+    gc_shutdown: watch::Sender<bool>,
+    gc: Option<JoinHandle<()>>,
+    outbox_shutdown: watch::Sender<bool>,
+    outbox: JoinHandle<()>,
     commands: Option<JoinHandle<()>>,
 }
 
 impl SandboxWorkers {
-    /// Stops the command consumer and drains the garbage collector between
-    /// sweeps, never mid-destroy.
+    /// Stops the command consumer, outbox relay and garbage collector
+    /// between sweeps, never mid-destroy.
     pub async fn shutdown(self) {
+        let _ = self.outbox_shutdown.send(true);
+        let _ = self.gc_shutdown.send(true);
         if let Some(task) = self.commands {
             task.abort();
         }
-        if let Some((shutdown, handle)) = self.gc {
-            let _ = shutdown.send(true);
-            if let Err(error) = handle.await {
-                tracing::warn!(error = %error, "the garbage collector did not stop cleanly");
-            }
+        let _ = self.outbox.await;
+        if let Some(handle) = self.gc
+            && let Err(error) = handle.await
+        {
+            tracing::warn!(error = %error, "the garbage collector did not stop cleanly");
         }
     }
 }

@@ -22,8 +22,6 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use aioverload_events::events::EventEnvelope;
-use aioverload_events::subject::Version;
 use dbos::{DBOS, Error, StartOptions, StepOptions, WorkflowRef};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -299,8 +297,9 @@ async fn interpret(
     Ok(outcome)
 }
 
-/// Publishes the `workflows.v0.execution.completed` lifecycle event as the
-/// execution's last journaled step — replay-safe (recorded once).
+/// Commits the `workflows.v0.execution.completed` outbox row as the
+/// execution's last journaled step — replay-safe (recorded once, and
+/// idempotent on the deterministic completion event id).
 async fn emit_completed(
     input: &InterpretInput,
     outcome: &ExecutionOutcome,
@@ -313,28 +312,23 @@ async fn emit_completed(
         correlation_id: input.correlation_id,
         causation_id: input.causation_id,
     };
-    let subject =
-        aioverload_events::subject::Subject::new("workflows", Version::V0, "execution.completed")
-            .map_err(|e| Error::Application(StepFailure(format!("the completion subject: {e}"))))?;
-    let bus = deps.bus.clone();
+    let store = deps.store.clone();
     let completion_id = ids::completion_event_id(&input.execution_id);
     let status = outcome.status;
     let execution_id = input.execution_id.clone();
     dbos::step("emit:outcome", move || {
-        let bus = bus.clone();
+        let store = store.clone();
         let payload = payload.clone();
-        let subject = subject.clone();
         let execution_id = execution_id.clone();
         async move {
-            let mut envelope = EventEnvelope::new("workflows-service", payload);
-            envelope.id = completion_id;
-            bus.publish(&subject, &envelope)
-                .await
+            let event = crate::outbox::completed_event(completion_id, &payload)
                 .map_err(|e| StepFailure(format!("the completion event failed: {e}")))?;
-            // the terminal line follows the publish, inside the journaled step:
-            // a recovered workflow replays the recorded result and never repeats
-            // it, and a publish that failed and was retried logged nothing — a
-            // retry is not a new terminal fact
+            aioverload_events::outbox::OutboxStore::enqueue(&store, event)
+                .await
+                .map_err(|e| StepFailure(format!("the completion outbox insert failed: {e}")))?;
+            // the terminal line follows the durable outbox insert, inside the
+            // journaled step: a recovered workflow replays the recorded result
+            // and never repeats it
             crate::events::log_terminal(&execution_id, status);
             Ok(())
         }

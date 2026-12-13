@@ -85,32 +85,43 @@ pub async fn purge_batch(
     Ok(deleted)
 }
 
-/// Spawns the audit retention loop when it is opted in — strictly
-/// sequential, the first pass after one full interval (a boot never
-/// destroys data). With the default config (the switch off) nothing
-/// spawns; an interval of `0` disables the loop entirely. The loop dies
-/// with the process, like the policy reload loop.
+/// Spawns the single-executor-per-tick audit retention loop when it is
+/// opted in — one replica executes each interval bucket across the fleet,
+/// and the first pass runs after one full interval (a boot never destroys
+/// data). With the default config (the switch off) nothing spawns; an
+/// interval of `0` disables the loop entirely.
 pub fn spawn_loop(
     store: Store,
+    owner: String,
     config: AuditRetentionConfig,
+    shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Option<tokio::task::JoinHandle<()>> {
     if !config.enabled || config.interval_secs == 0 {
         return None;
     }
-    Some(tokio::spawn(async move {
-        // a sane floor so a misconfigured tiny interval cannot spin
-        let interval = std::time::Duration::from_secs(config.interval_secs.max(1));
-        loop {
-            tokio::time::sleep(interval).await;
-            if let Err(error) = purge_batch(&store, &config, Utc::now()).await {
-                instruments()
-                    .errors
-                    .add(1, &[KeyValue::new("class", "audit")]);
-                tracing::warn!(
-                    error = %error,
-                    "retention: the audit purge failed; the next pass retries"
-                );
+    let interval = std::time::Duration::from_secs(config.interval_secs.max(1));
+    let task_store = store.clone();
+    let sweep_store = store.clone();
+    Some(aioverload_events::ticks::spawn_periodic(
+        task_store,
+        "iam.audit_retention",
+        owner,
+        interval,
+        interval,
+        false,
+        shutdown,
+        move || {
+            let store = sweep_store.clone();
+            async move {
+                purge_batch(&store, &config, Utc::now())
+                    .await
+                    .inspect_err(|_| {
+                        instruments()
+                            .errors
+                            .add(1, &[KeyValue::new("class", "audit")]);
+                    })?;
+                Ok(())
             }
-        }
-    }))
+        },
+    ))
 }

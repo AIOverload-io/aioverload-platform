@@ -1,0 +1,105 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- A terminal transition: succeeded, failed or stopped, with the exit code\n-- and the error the pipeline ended with. Only the current\n-- (owner_replica_id, fencing_epoch) on a non-terminal run can transition,\n-- and from `stopping` only the claiming stop's `stopped` may land: the\n-- monitor's racing finalize and any stale-epoch owner are refused, so\n-- exactly one terminal transition ever happens and its winner owns the\n-- cleanup. A terminal run holds no active lease (`lease_until = NULL`).\nUPDATE runs\nSET status = $2, exit_code = $3, error = $4,\n    lease_until = NULL,\n    finished_at = now(), updated_at = now()\nWHERE id = $1\n  AND owner_replica_id = $5\n  AND fencing_epoch = $6\n  AND (status IN ('launching', 'running') OR (status = 'stopping' AND $2 = 'stopped'))\nRETURNING id, session_id, agent_id, harness, env_id, started_at, created_at\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "session_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "session_id"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "agent_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "agent_id"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "harness",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "harness"
+          }
+        }
+      },
+      {
+        "ordinal": 4,
+        "name": "env_id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "env_id"
+          }
+        }
+      },
+      {
+        "ordinal": 5,
+        "name": "started_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "started_at"
+          }
+        }
+      },
+      {
+        "ordinal": 6,
+        "name": "created_at",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "runs",
+            "name": "created_at"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Int4",
+        "Text",
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      false,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "f391609cfe8a11d744e8b8b9b15d16e18993ac3f651bf94736c754d2ebf77bd1"
+}

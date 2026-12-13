@@ -458,15 +458,30 @@ impl Reconciler {
     }
 }
 
-/// Spawns the reconciler's periodic sweep.
-pub fn spawn(reconciler: Arc<Reconciler>, interval: Duration) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(interval);
-        loop {
-            ticker.tick().await;
-            if let Err(error) = reconciler.sweep().await {
-                tracing::warn!(error = %error, "the reconciler sweep failed");
+/// Spawns the reconciler's periodic sweep as a single-executor-per-tick job
+/// across all worker replicas sharing the workitems store.
+pub fn spawn(
+    store: crate::store::Store,
+    reconciler: Arc<Reconciler>,
+    owner: String,
+    interval: Duration,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    aioverload_events::ticks::spawn_periodic(
+        store,
+        "workitems.reconcile",
+        owner,
+        interval,
+        interval,
+        false,
+        shutdown,
+        move || {
+            let reconciler = reconciler.clone();
+            async move {
+                reconciler.sweep().await.map_err(|error| {
+                    format!("the workitems reconcile sweep failed: {error}").into()
+                })
             }
-        }
-    })
+        },
+    )
 }

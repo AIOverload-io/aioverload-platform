@@ -998,8 +998,24 @@ impl Store {
     ///
     /// Returns an error when the insert fails.
     pub async fn insert_audit(&self, event: &aioverload_iam::AuditEvent) -> SharedResult<()> {
+        self.insert_audit_with_outbox(event, None).await
+    }
+
+    /// Persists one audit event AND its `iam.v0.audit.*` outbox row in the
+    /// same transaction, so a committed audit decision is never lost before
+    /// publication.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the transaction fails.
+    pub async fn insert_audit_with_outbox(
+        &self,
+        event: &aioverload_iam::AuditEvent,
+        outbox: Option<&aioverload_events::outbox::OutboxEvent>,
+    ) -> SharedResult<()> {
         let context = serde_json::to_value(&event.context)
             .map_err(|e| format!("the audit context cannot be serialized: {e}"))?;
+        let mut tx = self.pool.begin().await?;
         sqlx::query_file!(
             "queries/audit_insert.sql",
             event.decision_id,
@@ -1012,9 +1028,13 @@ impl Store {
             event.source,
             context,
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| format!("failed to persist the audit event: {e}"))?;
+        if let Some(outbox) = outbox {
+            crate::outbox::enqueue_in(&mut tx, outbox).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 

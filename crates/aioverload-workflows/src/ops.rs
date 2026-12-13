@@ -9,12 +9,11 @@ use uuid::Uuid;
 use aioverload_shared::tracing;
 
 use crate::contracts::{
-    ApprovalDecision, DecideApprovalRequest, ExecutionDetail, ExecutionStarted, ExecutionView,
-    PublishedDefinition, SignalRequest, StartExecutionRequest, StartedExecution,
+    ApprovalDecision, DecideApprovalRequest, ExecutionDetail, ExecutionView, PublishedDefinition,
+    SignalRequest, StartExecutionRequest, StartedExecution,
 };
 use crate::definition::WorkflowDefinition;
 use crate::engine::{self, Engine};
-use crate::events::Events;
 use crate::interpreter;
 use crate::store::Store;
 
@@ -24,8 +23,6 @@ pub struct Ops {
     pub store: Store,
     /// The engine boundary.
     pub engine: Engine,
-    /// The lifecycle events publisher.
-    pub events: Events,
     /// The effect deps the cancel's run stops publish with (ADR-0026 §7) —
     /// the same bus and service proof the interpreter's effects use.
     deps: Arc<crate::effects::EffectDeps>,
@@ -73,16 +70,10 @@ fn transient(error: impl std::fmt::Display) -> OpError {
 impl Ops {
     /// Assembles the operations over shared state.
     #[must_use]
-    pub fn new(
-        store: Store,
-        engine: Engine,
-        events: Events,
-        deps: Arc<crate::effects::EffectDeps>,
-    ) -> Arc<Self> {
+    pub fn new(store: Store, engine: Engine, deps: Arc<crate::effects::EffectDeps>) -> Arc<Self> {
         Arc::new(Ops {
             store,
             engine,
-            events,
             deps,
         })
     }
@@ -278,19 +269,8 @@ impl Ops {
                 .await
                 .map_err(transient)?;
         }
-        self.events
-            .started(&ExecutionStarted {
-                execution_id: execution_id.clone(),
-                name: definition.name.clone(),
-                version: definition.version,
-                owner_id: starter,
-                job_id: request.job_id,
-                correlation_id,
-                causation_id,
-            })
-            .await;
-        // the acceptance line sits with the started event: the fresh-claim path
-        // is the one that created an execution, and it publishes exactly once
+        // the acceptance line sits with the started outbox commit: the
+        // fresh-claim path is the one that created an execution, once
         tracing::info!(
             execution_id = %execution_id,
             definition = %definition.name,
@@ -354,29 +334,30 @@ impl Ops {
     /// out only on a raw `cancelled` status: an execution that completed or
     /// failed on its own publishes nothing here (its own outcome event is
     /// already the truth), while a real cancel — or its re-drive — reads
-    /// back `cancelled` and (re-)publishes the SAME deterministic envelope,
-    /// which subscribers deduplicate. The terminal line follows the first
-    /// arrival only: the status is read before the cancel, and an execution
-    /// already `cancelled` re-publishes without logging again — a retry is
-    /// not a new terminal fact. Best-effort, like every lifecycle
-    /// event — the interpreter's journaled `emit:outcome` step cannot run
-    /// for an interrupted body (a `dbos::step` exists only inside a live
-    /// workflow), so the handler-side publish is the only place the fact
-    /// can come from; a crash between the engine's committed cancel and the
-    /// publish loses the event, and the authoritative
-    /// `GET /v0/executions/{id}` remains the truth (the reconciler heals
-    /// on it, never on this event).
+    /// back `cancelled` and enqueues the SAME deterministic `cancel_event_id`
+    /// (`ON CONFLICT (id) DO NOTHING`, so a re-drive adds no duplicate row).
+    /// The terminal line follows the first arrival only: the status is read
+    /// before the cancel, and an execution already `cancelled` does not log
+    /// again — a retry is not a new terminal fact. Like every lifecycle
+    /// event, the fact is enqueued in `workflows_outbox` under the
+    /// deterministic `cancel_event_id` and relayed at-least-once — the
+    /// interpreter's journaled `emit:outcome` step cannot run for an
+    /// interrupted body (a `dbos::step` exists only inside a live workflow),
+    /// so the handler-side outbox write is the only place the fact can come
+    /// from; the authoritative `GET /v0/executions/{id}` remains the truth
+    /// (the reconciler heals on it, never on this event).
     ///
     /// # Errors
     ///
-    /// Unknown execution, engine failures, or a failed read of the engine's
-    /// record — the status read before the cancel and the re-read after it.
+    /// Unknown execution, engine failures, a failed read of the engine's
+    /// record, or a transient projection/outbox failure while recording the
+    /// terminal fact (`OpError::Transient` — never a Final command outcome,
+    /// so a redelivery or caller retry heals via `cancel_event_id`).
     pub async fn cancel_execution(&self, execution_id: &str) -> Result<(), OpError> {
         self.require_execution(execution_id).await?;
-        // the pre-cancel status is what the terminal line is gated on: a
-        // retried or re-driven cancel re-publishes the same deterministic
-        // envelope, but an execution already `cancelled` has no new terminal
-        // fact to log — one extra engine read, next to the post-cancel one
+        // the pre-cancel status is what the terminal line is gated on: an
+        // execution already `cancelled` has no new terminal fact to log —
+        // one extra engine read, next to the post-cancel one
         let was_cancelled = self
             .engine
             .execution(execution_id)
@@ -391,10 +372,9 @@ impl Ops {
         self.stop_agent_runs(execution_id).await;
         // `cancel_all` on an already-terminal execution is a successful
         // no-op, so the terminal fact is gated on the re-read record: only
-        // a raw `cancelled` status earns the publish — a real cancel or its
-        // re-drive re-publishes the SAME deterministic envelope, which
-        // subscribers deduplicate; a naturally completed or failed
-        // execution publishes nothing contradictory
+        // a raw `cancelled` status earns the outbox write — idempotent on
+        // `cancel_event_id`; a naturally completed or failed execution
+        // publishes nothing contradictory
         let record = self
             .engine
             .execution(execution_id)
@@ -404,55 +384,59 @@ impl Ops {
             .as_ref()
             .is_some_and(|record| record.status == "cancelled")
         {
-            // the publish repeats (the envelope is deterministic and the
-            // subscribers deduplicate); the terminal line does not
-            self.publish_cancelled(execution_id, !was_cancelled).await;
+            // the outbox insert deduplicates a re-drive on `cancel_event_id`;
+            // the terminal line does not repeat
+            self.publish_cancelled(execution_id, !was_cancelled).await?;
         }
         Ok(())
     }
 
-    /// Publishes the cancel path's terminal fact (F6): best-effort, with the
-    /// correlation chain of the execution's projection row. Called only once
-    /// the engine's re-read record shows the raw `cancelled` status.
+    /// Enqueues the cancel path's terminal fact (F6) in `workflows_outbox`
+    /// under the deterministic `cancel_event_id`, with the correlation chain
+    /// of the execution's projection row. Called only once the engine's
+    /// re-read record shows the raw `cancelled` status.
     ///
-    /// `log` is the caller's honesty flag, not the publish's: the publish is
-    /// deterministic and idempotent, so a retried or re-driven cancel must
-    /// send the same envelope again, but the terminal *line* is a fact of the
-    /// cancel that moved the execution — it is emitted only when this call
-    /// was that cancel.
-    async fn publish_cancelled(&self, execution_id: &str, log: bool) {
+    /// `log` is the caller's honesty flag, not the publish's: the enqueue is
+    /// idempotent on `cancel_event_id`, so a retried or re-driven cancel
+    /// re-attempts the same insert (`ON CONFLICT (id) DO NOTHING`), but the
+    /// terminal *line* is emitted only when this call was the cancel that
+    /// moved the execution.
+    ///
+    /// # Errors
+    ///
+    /// [`OpError::Transient`] when the projection read or the outbox enqueue
+    /// fails, so the caller/NAK retry heals the missing fact;
+    /// [`OpError::Internal`] when the projection row vanished after
+    /// `require_execution` or the payload cannot be built (invariant errors,
+    /// never silently retried as transient).
+    async fn publish_cancelled(&self, execution_id: &str, log: bool) -> Result<(), OpError> {
         if log {
             // the terminal line first: the status is a fact whether or not the
             // projection row is still readable for the event's causal chain
             crate::events::log_terminal(execution_id, crate::contracts::OutcomeStatus::Cancelled);
         }
-        let row = match self.store.get_execution(execution_id).await {
-            Ok(Some(row)) => row,
-            Ok(None) => {
-                tracing::warn!(
-                    %execution_id,
-                    "the cancelled execution's projection row vanished; its terminal event is skipped"
-                );
-                return;
-            }
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    %execution_id,
-                    "the cancelled execution's projection row could not be read; its terminal event is skipped"
-                );
-                return;
-            }
+        let row = self
+            .store
+            .get_execution(execution_id)
+            .await
+            .map_err(transient)?
+            .ok_or_else(|| {
+                internal(format!(
+                    "the cancelled execution `{execution_id}` lost its projection row"
+                ))
+            })?;
+        let payload = crate::contracts::ExecutionCompleted {
+            execution_id: execution_id.to_string(),
+            status: crate::contracts::OutcomeStatus::Cancelled,
+            error: None,
+            correlation_id: row.correlation_id,
+            causation_id: row.causation_id,
         };
-        self.events
-            .cancelled(&crate::contracts::ExecutionCompleted {
-                execution_id: execution_id.to_string(),
-                status: crate::contracts::OutcomeStatus::Cancelled,
-                error: None,
-                correlation_id: row.correlation_id,
-                causation_id: row.causation_id,
-            })
-            .await;
+        let event =
+            crate::outbox::completed_event(crate::ids::cancel_event_id(execution_id), &payload)
+                .map_err(internal)?;
+        use aioverload_events::outbox::OutboxStore;
+        self.store.enqueue(event).await.map_err(transient)
     }
 
     /// Publishes `launcher.v0.run.<run_id>.cmd.stop` for every agent step

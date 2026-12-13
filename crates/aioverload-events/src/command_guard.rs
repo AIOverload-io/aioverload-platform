@@ -47,11 +47,14 @@
 //!    authority (the jti cache above and the transport's `Nats-Msg-Id` are
 //!    bounded shortcuts, never the mechanism);
 //! 9. the handler runs with the *verified* principal — never a payload
-//!    identity — and the outcome is recorded and answered. A handler that
-//!    returns [`TransientCommandError`] (an unavailable dependency such as
-//!    the workflow engine) records **no** final outcome: the reservation
-//!    stays reclaimable and the durable delivery is NAK'd so the same
-//!    deterministic command id can heal once the dependency recovers.
+//!    identity — and the outcome is recorded in the service's idempotence
+//!    store first, then published via `IdempotencyStore::publish_recorded`
+//!    (so a reply can never escape before its journal row is durable). A
+//!    handler that returns [`TransientCommandError`] (an unavailable
+//!    dependency such as the workflow engine) records **no** final outcome:
+//!    the reservation stays reclaimable and the durable delivery is NAK'd
+//!    so the same deterministic command id can heal once the dependency
+//!    recovers.
 //!
 //! # Serving: one queue group, two transports
 //!
@@ -729,6 +732,17 @@ impl CommandGuard {
             Ok(CommandBegin::Replay(outcome)) => {
                 self.jti_learn(&claims.token_id, &outcome);
                 self.audit_replay(&claims, &subject, command_id).await;
+                if let Err(error) = self
+                    .store
+                    .publish_recorded(command_id, &subject, &outcome)
+                    .await
+                {
+                    tracing::warn!(
+                        error = %error,
+                        command_id = %command_id,
+                        "the replayed command reply could not be published"
+                    );
+                }
                 return CommandFlow::Final(outcome);
             }
             Ok(CommandBegin::InProgress) => {
@@ -817,6 +831,17 @@ impl CommandGuard {
                     started,
                 )
                 .await;
+        }
+        if let Err(error) = self
+            .store
+            .publish_recorded(command_id, &subject, &outcome)
+            .await
+        {
+            tracing::warn!(
+                error = %error,
+                command_id = %command_id,
+                "the recorded command reply could not be published; a redelivery replays it"
+            );
         }
         self.jti_learn(&claims.token_id, &outcome);
         CommandLine {

@@ -79,12 +79,15 @@ struct Stack {
     _containers: Containers,
     _server: tokio::task::JoinHandle<()>,
     _iam_server: tokio::task::JoinHandle<TestResult<()>>,
+    _iam_relay: tokio::task::JoinHandle<()>,
+    _iam_relay_stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl Drop for Stack {
     fn drop(&mut self) {
         self._server.abort();
         self._iam_server.abort();
+        self._iam_relay.abort();
     }
 }
 
@@ -131,10 +134,8 @@ async fn stack() -> TestResult<Stack> {
     config.validate()?;
 
     let authority = Arc::new(authority);
-    let publisher = AuditPublisher::new(
-        aioverload_events::EventBus::connect(nats_url.as_str()).await?,
-        SERVICE_NAME,
-    );
+    let iam_bus = aioverload_events::EventBus::connect(nats_url.as_str()).await?;
+    let publisher = AuditPublisher::new(iam_bus.clone(), SERVICE_NAME);
     let tokens = authority.clone();
     let policies = Arc::new(aioverload_iam::policy::PolicyStore::new());
     let audit = Arc::new(ServerAudit::new(iam_store.clone(), Some(publisher)));
@@ -189,6 +190,18 @@ async fn stack() -> TestResult<Stack> {
     }
     // iam persists every OTHER service's audit events off the bus
     aioverload_iam_server::spawn_audit_subscriber(iam_state.clone());
+    aioverload_events::outbox::ensure_events_stream(&iam_bus, "IAM_AUDIT", &["iam.v0.audit.>"])
+        .await?;
+    let (iam_relay_stop, iam_relay_stopping) = tokio::sync::watch::channel(false);
+    let iam_relay = aioverload_events::outbox::spawn_relay(
+        aioverload_events::outbox::OutboxRelay::new(
+            iam_state.store.clone(),
+            iam_bus,
+            "harness-guard-test-iam",
+        )
+        .with_poll_interval(Duration::from_millis(25)),
+        iam_relay_stopping,
+    );
     let iam_router = aioverload_iam_server::router(iam_state.clone(), false)?;
     let iam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let iam_addr = iam_listener.local_addr()?;
@@ -297,6 +310,8 @@ async fn stack() -> TestResult<Stack> {
         _containers: containers,
         _server: server,
         _iam_server: iam_server,
+        _iam_relay: iam_relay,
+        _iam_relay_stop: iam_relay_stop,
     };
     // the admin's real token through iam's own door
     stack.admin = stack.exchange_password("admin", &admin_password).await?;

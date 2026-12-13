@@ -1,162 +1,114 @@
-//! Environment lifecycle events on the event backbone.
+//! Environment lifecycle events on the event backbone (ADR-0013, ADR-0039 §4).
 //!
 //! Every environment emits the canonical lifecycle events of the platform —
 //! `env.created`, `env.ready`, `env.destroyed` — on the versioned subjects
-//! `sandbox.v0.env.*`, in the shared envelope, through [`aioverload_events`].
-//! Other services react to environments without polling.
-//!
-//! Publishing is *best effort by design*: the environment is the source of
-//! truth, the events are its broadcast. A NATS hiccup logs a warning and
-//! never fails the environment operation that triggered the event — the
-//! daemon's NATS connection is optional ([`EnvEvents::disabled`]), so a
-//! sandbox without an event backbone still works.
-//!
-//! The payloads are the canonical ones from [`aioverload_events::lifecycle`]:
-//! [`EnvCreated`](aioverload_events::lifecycle::EnvCreated),
-//! [`EnvReady`](aioverload_events::lifecycle::EnvReady) and
-//! [`EnvDestroyed`](aioverload_events::lifecycle::EnvDestroyed).
+//! `sandbox.v0.env.*`, in the shared envelope. The events commit as
+//! transactional outbox rows in the **same** Postgres transaction as the
+//! environment's creation (`Store::complete_create`) or destroy
+//! (`Store::complete_destroy`), and the worker's
+//! [`aioverload_events::outbox::OutboxRelay`] delivers them to JetStream
+//! at-least-once under deterministic per-environment event ids.
 
-use aioverload_events::EventBus;
-use aioverload_events::events::EventEnvelope;
+use std::collections::BTreeMap;
+
+use aioverload_events::SharedResult;
 use aioverload_events::lifecycle;
-use aioverload_events::subject::Subject;
-use aioverload_shared::tracing;
+use aioverload_events::outbox::OutboxEvent;
+use uuid::Uuid;
 
 use crate::orchestrator::EnvRecord;
 
-/// The source name the sandbox daemon emits events as.
-pub const SOURCE: &str = "sandbox-service";
+/// Namespace for deterministic sandbox lifecycle event ids (UUIDv5).
+const NS_SANDBOX_EVENT: Uuid = Uuid::from_u128(0x708192a3_b4c5_40a1_b2c3_d4e5f6071829);
 
-/// The lifecycle publisher of the sandbox daemon.
-#[derive(Clone)]
-pub struct EnvEvents {
-    bus: Option<EventBus>,
-    source: String,
+/// The deterministic `sandbox.v0.env.created` event id of one environment.
+#[must_use]
+pub fn created_event_id(env_id: Uuid) -> Uuid {
+    Uuid::new_v5(&NS_SANDBOX_EVENT, format!("{env_id}/created").as_bytes())
 }
 
-impl EnvEvents {
-    /// A publisher connected to the event backbone.
-    #[must_use]
-    pub fn connected(bus: EventBus) -> Self {
-        EnvEvents {
-            bus: Some(bus),
-            source: SOURCE.to_string(),
-        }
-    }
-
-    /// A publisher without a backbone: events become debug logs. The daemon
-    /// works without NATS; environments do not require it.
-    #[must_use]
-    pub fn disabled() -> Self {
-        EnvEvents {
-            bus: None,
-            source: SOURCE.to_string(),
-        }
-    }
-
-    /// Whether events are actually published.
-    #[must_use]
-    pub fn is_enabled(&self) -> bool {
-        self.bus.is_some()
-    }
-
-    /// Publishes `sandbox.v0.env.created`: the environment was accepted and
-    /// its id minted.
-    ///
-    /// # Errors
-    ///
-    /// Never fails the caller: publish problems are logged, not propagated.
-    pub async fn created(&self, env: &EnvRecord) {
-        let payload = lifecycle::EnvCreated {
-            env_id: env.env_id,
-            name: env.name.clone(),
-            image: env
-                .toolsets
-                .first()
-                .map(|toolset| toolset.image.clone())
-                .unwrap_or_default(),
-            metadata: env_metadata(env),
-        };
-        self.publish_spec(&lifecycle::ENV_CREATED, payload).await;
-    }
-
-    /// Publishes `sandbox.v0.env.ready`: the environment finished booting,
-    /// its services are up.
-    ///
-    /// # Errors
-    ///
-    /// Never fails the caller: publish problems are logged, not propagated.
-    pub async fn ready(&self, env: &EnvRecord) {
-        let payload = lifecycle::EnvReady {
-            env_id: env.env_id,
-            services: env
-                .services
-                .iter()
-                .map(|service| service.service.clone())
-                .collect(),
-            metadata: env_metadata(env),
-        };
-        self.publish_spec(&lifecycle::ENV_READY, payload).await;
-    }
-
-    /// Publishes `sandbox.v0.env.destroyed`: the environment is torn down.
-    ///
-    /// # Errors
-    ///
-    /// Never fails the caller: publish problems are logged, not propagated.
-    pub async fn destroyed(&self, env_id: uuid::Uuid, reason: &str) {
-        let payload = lifecycle::EnvDestroyed {
-            env_id,
-            reason: Some(reason.to_string()),
-            metadata: std::collections::BTreeMap::new(),
-        };
-        self.publish_spec(&lifecycle::ENV_DESTROYED, payload).await;
-    }
-
-    /// Publishes one payload on the subject of one lifecycle spec, best
-    /// effort.
-    async fn publish_spec<T: serde::Serialize>(
-        &self,
-        spec: &lifecycle::LifecycleEventSpec,
-        payload: T,
-    ) {
-        let subject = match spec.subject() {
-            Ok(subject) => subject,
-            Err(e) => {
-                // unreachable in practice: the events crate's own tests pin
-                // the registry subjects — but a broken registry must never
-                // panic the daemon
-                tracing::error!(
-                    error = %e,
-                    subject = spec.subject,
-                    "the lifecycle registry declares an invalid subject; skipping the event"
-                );
-                return;
-            }
-        };
-        self.publish(&subject, payload).await;
-    }
-
-    /// Publishes one payload on one subject, best effort.
-    async fn publish<T: serde::Serialize>(&self, subject: &Subject, payload: T) {
-        let Some(bus) = &self.bus else {
-            tracing::debug!(subject = %subject, "lifecycle event skipped: no event bus configured");
-            return;
-        };
-        let envelope = EventEnvelope::new(self.source.clone(), payload);
-        if let Err(e) = bus.publish(subject, &envelope).await {
-            tracing::warn!(
-                error = %e,
-                subject = %subject,
-                "failed to publish a lifecycle event (the environment operation itself succeeded)"
-            );
-        }
-    }
+/// The deterministic `sandbox.v0.env.ready` event id of one environment.
+#[must_use]
+pub fn ready_event_id(env_id: Uuid) -> Uuid {
+    Uuid::new_v5(&NS_SANDBOX_EVENT, format!("{env_id}/ready").as_bytes())
 }
 
-/// The environment metadata every lifecycle payload carries.
-fn env_metadata(env: &EnvRecord) -> std::collections::BTreeMap<String, String> {
-    let mut metadata = std::collections::BTreeMap::new();
+/// The deterministic `sandbox.v0.env.destroyed` event id of one environment.
+#[must_use]
+pub fn destroyed_event_id(env_id: Uuid) -> Uuid {
+    Uuid::new_v5(&NS_SANDBOX_EVENT, format!("{env_id}/destroyed").as_bytes())
+}
+
+/// Builds the `sandbox.v0.env.created` outbox event.
+///
+/// # Errors
+///
+/// Returns an error when the payload does not serialize.
+pub fn created_event(env: &EnvRecord) -> SharedResult<OutboxEvent> {
+    let payload = lifecycle::EnvCreated {
+        env_id: env.env_id,
+        name: env.name.clone(),
+        image: env
+            .toolsets
+            .first()
+            .map(|toolset| toolset.image.clone())
+            .unwrap_or_default(),
+        metadata: env_metadata(env),
+    };
+    OutboxEvent::new(
+        Some(created_event_id(env.env_id)),
+        lifecycle::ENV_CREATED.subject()?,
+        crate::bootstrap::SERVICE,
+        &payload,
+    )
+}
+
+/// Builds the `sandbox.v0.env.ready` outbox event.
+///
+/// # Errors
+///
+/// Returns an error when the payload does not serialize.
+pub fn ready_event(env: &EnvRecord) -> SharedResult<OutboxEvent> {
+    let payload = lifecycle::EnvReady {
+        env_id: env.env_id,
+        services: env
+            .services
+            .iter()
+            .map(|service| service.service.clone())
+            .collect(),
+        metadata: env_metadata(env),
+    };
+    OutboxEvent::new(
+        Some(ready_event_id(env.env_id)),
+        lifecycle::ENV_READY.subject()?,
+        crate::bootstrap::SERVICE,
+        &payload,
+    )
+}
+
+/// Builds the `sandbox.v0.env.destroyed` outbox event.
+///
+/// # Errors
+///
+/// Returns an error when the payload does not serialize.
+pub fn destroyed_event(env_id: Uuid, reason: &str) -> SharedResult<OutboxEvent> {
+    let payload = lifecycle::EnvDestroyed {
+        env_id,
+        reason: Some(reason.to_string()),
+        metadata: BTreeMap::new(),
+    };
+    OutboxEvent::new(
+        Some(destroyed_event_id(env_id)),
+        lifecycle::ENV_DESTROYED.subject()?,
+        crate::bootstrap::SERVICE,
+        &payload,
+    )
+}
+
+/// The environment metadata every lifecycle payload carries — non-secret
+/// coordinates only, never toolset env or bridge specs.
+fn env_metadata(env: &EnvRecord) -> BTreeMap<String, String> {
+    let mut metadata = BTreeMap::new();
     metadata.insert("name".into(), env.name.clone());
     metadata.insert("owner".into(), env.owner.clone());
     metadata.insert("network".into(), env.network.name.clone());
@@ -170,7 +122,7 @@ mod tests {
 
     fn env() -> EnvRecord {
         EnvRecord {
-            env_id: uuid::Uuid::now_v7(),
+            env_id: Uuid::now_v7(),
             name: "demo".into(),
             owner: "launcher".into(),
             created_at: chrono::Utc::now(),
@@ -186,14 +138,19 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn disabled_publishing_never_fails_and_reports_disabled() {
-        let events = EnvEvents::disabled();
-        assert!(!events.is_enabled());
-        // these complete without a bus and without panicking
+    #[test]
+    fn lifecycle_outbox_events_compose_without_secrets() -> SharedResult<()> {
         let record = env();
-        events.created(&record).await;
-        events.ready(&record).await;
+        let created = created_event(&record)?;
+        assert_eq!(created.subject.to_string(), "sandbox.v0.env.created");
+        assert_eq!(created.id, created_event_id(record.env_id));
+        let ready = ready_event(&record)?;
+        assert_eq!(ready.subject.to_string(), "sandbox.v0.env.ready");
+        assert_eq!(ready.id, ready_event_id(record.env_id));
+        let destroyed = destroyed_event(record.env_id, "destroyed by the API")?;
+        assert_eq!(destroyed.subject.to_string(), "sandbox.v0.env.destroyed");
+        assert_eq!(destroyed.id, destroyed_event_id(record.env_id));
+        Ok(())
     }
 
     #[test]

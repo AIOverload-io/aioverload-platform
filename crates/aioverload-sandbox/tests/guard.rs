@@ -34,7 +34,6 @@ use std::time::Duration;
 use base64::Engine;
 
 use aioverload_sandbox::SandboxClient;
-use aioverload_sandbox::events::EnvEvents;
 use aioverload_sandbox::guard;
 use aioverload_sandbox::http::AppState;
 use aioverload_sandbox::manifest::{Manifest, NetworkPolicy, ResourceLimits};
@@ -66,6 +65,7 @@ async fn start_container(
     image: &str,
     container_port: &str,
     env: Vec<String>,
+    cmd: Vec<String>,
 ) -> TestResult<Container> {
     use bollard::models::{ContainerCreateBody, HostConfig, PortBinding};
     let options = bollard::query_parameters::CreateContainerOptionsBuilder::default()
@@ -74,6 +74,7 @@ async fn start_container(
     let config = ContainerCreateBody {
         image: Some(image.into()),
         env: Some(env),
+        cmd: (!cmd.is_empty()).then_some(cmd),
         labels: Some(
             [(
                 aioverload_sandbox::isolation::LABEL_MANAGED.to_string(),
@@ -193,6 +194,10 @@ struct Stack {
     daemon: tokio::task::JoinHandle<TestResult<()>>,
     /// The iam server task.
     iam_server: tokio::task::JoinHandle<TestResult<()>>,
+    /// The worker's outbox relay draining `iam_outbox` to `IAM_AUDIT`.
+    relay_task: tokio::task::JoinHandle<()>,
+    /// Keeps the relay's shutdown channel open until teardown.
+    _relay_shutdown: tokio::sync::watch::Sender<bool>,
     /// The environments the test created, for teardown.
     envs: Vec<Uuid>,
     /// The platform signing authority the iam server was booted with —
@@ -242,6 +247,7 @@ impl Stack {
         }
         self.daemon.abort();
         self.iam_server.abort();
+        self.relay_task.abort();
         for container in &self.containers {
             remove_container(&self.docker, &container.name).await;
         }
@@ -294,6 +300,7 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
         "postgres:16-alpine",
         "5432/tcp",
         vec!["POSTGRES_PASSWORD=postgres".into()],
+        vec![],
     )
     .await?;
     started.push(postgres);
@@ -303,6 +310,7 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
         "nats:2.12.4",
         "4222/tcp",
         vec![],
+        vec!["-js".into()],
     )
     .await?;
     started.push(nats);
@@ -386,10 +394,8 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
     config.nats.url = Some(nats_url.clone());
     config.validate()?;
 
-    let publisher = aioverload_iam::audit::AuditPublisher::new(
-        aioverload_events::EventBus::connect(nats_url.as_str()).await?,
-        SERVICE_NAME,
-    );
+    let iam_bus = aioverload_events::EventBus::connect(nats_url.as_str()).await?;
+    let publisher = aioverload_iam::audit::AuditPublisher::new(iam_bus.clone(), SERVICE_NAME);
     let tokens = Arc::new(authority);
     let policies = Arc::new(aioverload_iam::policy::PolicyStore::new());
     let audit = Arc::new(ServerAudit::new(store.clone(), Some(publisher)));
@@ -428,6 +434,18 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
     // iam persists every OTHER service's audit events off the bus —
     // this service's decisions land on iam's queryable trail through it
     aioverload_iam_server::spawn_audit_subscriber(state.clone());
+    aioverload_events::outbox::ensure_events_stream(&iam_bus, "IAM_AUDIT", &["iam.v0.audit.>"])
+        .await?;
+    let (relay_shutdown, relay_stopping) = tokio::sync::watch::channel(false);
+    let relay_task = aioverload_events::outbox::spawn_relay(
+        aioverload_events::outbox::OutboxRelay::new(
+            state.store.clone(),
+            iam_bus,
+            "sandbox-guard-test-iam",
+        )
+        .with_poll_interval(Duration::from_millis(25)),
+        relay_stopping,
+    );
     let iam_router = aioverload_iam_server::router(state.clone(), false)?;
     let iam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let iam_addr = iam_listener.local_addr()?;
@@ -444,7 +462,6 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
 
     // --- the sandbox daemon, the guarded router over the same bus -----
     let bus = aioverload_events::EventBus::connect(nats_url.as_str()).await?;
-    let events = EnvEvents::connected(bus.clone());
     let orchestrator = Orchestrator::connect(
         ToolsetCatalog::with_extras(Vec::new())?,
         ServiceCatalog::with_extras(Vec::new())?,
@@ -483,7 +500,7 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
     // guard before any handler logic — the anti-bypass proof
     let graft = axum::Router::<Arc<AppState>>::new()
         .route("/v0/undeclared", axum::routing::get(|| async { "never" }));
-    let app_state = Arc::new(AppState::new(orchestrator.clone(), events, sandbox_store));
+    let app_state = Arc::new(AppState::new(orchestrator.clone(), sandbox_store));
     let sandbox_router =
         aioverload_sandbox::http::router_with_extra(app_state, guard_state, false, graft);
     let daemon_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -510,6 +527,8 @@ async fn boot_stack(docker: &bollard::Docker, started: &mut Vec<Container>) -> T
         containers: std::mem::take(started),
         daemon,
         iam_server,
+        relay_task,
+        _relay_shutdown: relay_shutdown,
         envs: Vec::new(),
         authority: tokens.clone(),
         db_url: db_url.clone(),

@@ -13,18 +13,20 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aioverload_iam::audit::{AuditPublisher, AuditSink};
+use aioverload_events::outbox::{OutboxRelay, ensure_events_stream};
+use aioverload_iam::OutboxAuditSink;
+use aioverload_iam::audit::AuditSink;
 use aioverload_iam::authorizer::Authorizer;
 use aioverload_shared::SharedResult;
 use aioverload_shared::tracing;
 use axum::Router;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::SERVICE;
 use crate::commands::{self, WorkflowCommandPort};
 use crate::config::WorkflowsConfig;
 use crate::engine::{Engine, EngineConfig};
-use crate::events::Events;
 use crate::guard;
 use crate::http::AppState;
 use crate::interpreter::InterpreterDeps;
@@ -48,6 +50,10 @@ pub struct WorkflowsModule {
     pub guard_state: Arc<guard::GuardState>,
     /// The service proof minter.
     pub minter: Arc<commands::IamProofMinter>,
+    /// The transactional-outbox audit sink shared by the HTTP and NATS guards.
+    pub audit: Arc<dyn AuditSink>,
+    /// The worker's outbox relay handle, when this is a worker module.
+    outbox_worker: Option<(watch::Sender<bool>, JoinHandle<()>)>,
 }
 
 impl WorkflowsModule {
@@ -65,13 +71,12 @@ impl WorkflowsModule {
             Store::new(pool, Duration::from_secs(30))
         };
         let bus = aioverload_events::EventBus::connect(config.events.bus_options(SERVICE)?).await?;
-        let events = Events::connected(bus.clone());
 
         let (schema, policies) = guard::committed_cedar()?;
         let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
         policy_store.reload(&schema, &policies)?;
         let authorizer = Arc::new(Authorizer::new(policy_store));
-        let audit: Arc<dyn AuditSink> = Arc::new(AuditPublisher::new(bus.clone(), SERVICE));
+        let audit: Arc<dyn AuditSink> = Arc::new(OutboxAuditSink::new(store.clone(), SERVICE));
         let verifier = guard::TokenVerifier::from_public_key(&config.guard.token_public_key)?;
         let read_timeouts = (
             Duration::from_millis(config.guard.iam_connect_timeout_ms),
@@ -95,7 +100,7 @@ impl WorkflowsModule {
                 principals,
                 delegations,
                 authorizer.clone(),
-                audit,
+                audit.clone(),
                 Vec::new(),
             )
             .attributes(Some(owners)),
@@ -119,8 +124,8 @@ impl WorkflowsModule {
             bus: bus.clone(),
             minter: minter.clone(),
             launcher: crate::effects::LauncherReader::new(&config.launcher.url, service_token),
+            store: store.clone(),
         });
-        let _ = events;
         Ok(Self {
             config,
             store,
@@ -129,17 +134,44 @@ impl WorkflowsModule {
             authorizer,
             guard_state,
             minter,
+            audit,
+            outbox_worker: None,
         })
     }
 
-    /// Assembles and boots the worker engine (DBOS executor + recovery).
+    /// Stops the worker's outbox relay, if one was started.
+    pub async fn shutdown_workers(&mut self) {
+        if let Some((shutdown, handle)) = self.outbox_worker.take() {
+            let _ = shutdown.send(true);
+            let _ = handle.await;
+        }
+    }
+
+    /// Assembles and boots the worker engine (DBOS executor + recovery) and
+    /// the domain's outbox relay.
     ///
     /// # Errors
     ///
     /// Returns any config, store, bus, guard or engine boot error.
     pub async fn assemble_worker(config: WorkflowsConfig) -> SharedResult<(Self, Engine)> {
-        let module = Self::base(config, true).await?;
+        let owner = format!("{}/{}", config.replica.id, uuid::Uuid::now_v7().simple());
+        let mut module = Self::base(config, true).await?;
         module.ensure_effects_stream().await?;
+        ensure_events_stream(
+            &module.bus,
+            "WORKFLOWS_EVENTS",
+            &[
+                "workflows.v0.execution.started",
+                "workflows.v0.execution.completed",
+            ],
+        )
+        .await?;
+        let (outbox_shutdown, outbox_stopping) = watch::channel(false);
+        let outbox_relay = aioverload_events::outbox::spawn_relay(
+            OutboxRelay::new(module.store.clone(), module.bus.clone(), owner),
+            outbox_stopping,
+        );
+        module.outbox_worker = Some((outbox_shutdown, outbox_relay));
         let engine = Engine::boot(&module.engine_config(), module.deps.clone()).await?;
         Ok((module, engine))
     }
@@ -203,12 +235,7 @@ impl WorkflowsModule {
     /// Builds the shared operation layer over `engine`.
     #[must_use]
     pub fn ops(&self, engine: Engine) -> Arc<Ops> {
-        Ops::new(
-            self.store.clone(),
-            engine,
-            Events::connected(self.bus.clone()),
-            self.deps.clone(),
-        )
+        Ops::new(self.store.clone(), engine, self.deps.clone())
     }
 
     /// The guarded `/v0` router: `read_only` mounts only the read routes.
@@ -251,16 +278,12 @@ impl WorkflowsModule {
                 read_timeouts.1,
             )?,
             self.authorizer.clone(),
-            AuditPublisher::new(self.bus.clone(), SERVICE),
-            self.store.clone(),
-            replies.clone(),
-            SERVICE,
-        ));
-        let handler = Arc::new(commands::CommandHandler::new(
-            ops,
+            self.audit.clone(),
             self.store.clone(),
             replies,
+            SERVICE,
         ));
+        let handler = Arc::new(commands::CommandHandler::new(ops, self.store.clone()));
         Ok((command_guard, handler))
     }
 

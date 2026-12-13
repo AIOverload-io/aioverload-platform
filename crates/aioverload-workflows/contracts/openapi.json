@@ -1078,7 +1078,7 @@
       },
       "ExecutionCompleted": {
         "type": "object",
-        "description": "The `workflows.v0.execution.completed` lifecycle event payload: the\nterminal outcome of an execution. Naturally finished executions publish\nit from the interpreter's last journaled step; an engine-cancelled\nexecution publishes it from the cancel handler with\n`status = cancelled` (F6) under the deterministic `cancel_event_id` —\nbest-effort, like every lifecycle event: a crash between the engine's\ncommitted cancel and the publish loses the fact, and the authoritative\n`GET /v0/executions/{id}` remains the truth (the workitems reconciler\nheals on it, never on this event).",
+        "description": "The `workflows.v0.execution.completed` lifecycle event payload: the\nterminal outcome of an execution. Naturally finished executions commit\nit to `workflows_outbox` from the interpreter's last journaled step; an\nengine-cancelled execution commits it from the cancel handler with\n`status = cancelled` (F6) under the deterministic `cancel_event_id`.\nThe worker's outbox relay delivers it at-least-once, and the\nauthoritative `GET /v0/executions/{id}` remains the truth (the\nworkitems reconciler heals on it, never on this event).",
         "required": [
           "execution_id",
           "status",

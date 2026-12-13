@@ -121,9 +121,10 @@ impl IamModule {
         crate::router(self.state.clone(), read_only)
     }
 
-    /// Arms the policy hot-reload loop, the platform audit subscriber and
-    /// the opt-in audit retention loop. Active worker role only.
-    pub fn start_workers(&self) -> IamWorkers {
+    /// Arms the policy hot-reload loop, the platform audit subscriber, the
+    /// IAM outbox relay and the single-executor audit retention loop.
+    /// Active worker role only.
+    pub async fn start_workers(&self) -> SharedResult<IamWorkers> {
         let state = self.state.clone();
         let reload = tokio::spawn(async move {
             let interval = Duration::from_secs(state.config.policy.reload_seconds.max(1));
@@ -134,35 +135,71 @@ impl IamModule {
                 }
             }
         });
+        let owner = format!("{SERVICE_NAME}/{}", Uuid::now_v7().simple());
+        let (outbox_shutdown, outbox_stopping) = tokio::sync::watch::channel(false);
+        let outbox = match self.state.audit.publisher() {
+            Some(publisher) => {
+                aioverload_events::outbox::ensure_events_stream(
+                    publisher.bus(),
+                    "IAM_AUDIT",
+                    &["iam.v0.audit.>"],
+                )
+                .await?;
+                Some(aioverload_events::outbox::spawn_relay(
+                    aioverload_events::outbox::OutboxRelay::new(
+                        self.state.store.clone(),
+                        publisher.bus().clone(),
+                        owner.clone(),
+                    ),
+                    outbox_stopping,
+                ))
+            }
+            None => None,
+        };
         let audit_subscriber = crate::spawn_audit_subscriber(self.state.clone());
+        let (retention_shutdown, retention_stopping) = tokio::sync::watch::channel(false);
         let retention = crate::audit_retention::spawn_loop(
             self.state.store.clone(),
+            owner,
             self.state.config.audit_retention,
+            retention_stopping,
         );
-        IamWorkers {
+        Ok(IamWorkers {
             reload,
+            outbox_shutdown,
+            outbox,
             audit_subscriber,
+            retention_shutdown,
             retention,
-        }
+        })
     }
 }
 
 /// The background workers of an active IAM module.
 pub struct IamWorkers {
     reload: JoinHandle<()>,
+    outbox_shutdown: tokio::sync::watch::Sender<bool>,
+    outbox: Option<JoinHandle<()>>,
     audit_subscriber: Option<JoinHandle<()>>,
+    retention_shutdown: tokio::sync::watch::Sender<bool>,
     retention: Option<JoinHandle<()>>,
 }
 
 impl IamWorkers {
-    /// Stops the background loops.
-    pub fn shutdown(self) {
+    /// Stops the background loops, draining the outbox relay and retention
+    /// pass between batches.
+    pub async fn shutdown(self) {
+        let _ = self.outbox_shutdown.send(true);
+        let _ = self.retention_shutdown.send(true);
         self.reload.abort();
         if let Some(task) = self.audit_subscriber {
             task.abort();
         }
+        if let Some(task) = self.outbox {
+            let _ = task.await;
+        }
         if let Some(task) = self.retention {
-            task.abort();
+            let _ = task.await;
         }
     }
 }

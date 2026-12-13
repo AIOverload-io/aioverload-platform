@@ -555,6 +555,10 @@ pub struct IamParts {
     pub signing_public: String,
     /// The org-admin token.
     pub admin: Token,
+    /// The worker's outbox relay draining `iam_outbox` to `IAM_AUDIT`.
+    pub iam_relay: tokio::task::JoinHandle<()>,
+    /// Keeps the relay's shutdown channel open.
+    pub iam_relay_stop: tokio::sync::watch::Sender<bool>,
 }
 
 /// Boots iam and its database. `token_ttl_seconds` is the minted tokens'
@@ -584,10 +588,8 @@ pub async fn boot_iam(datastores: &Datastores, token_ttl_seconds: u64) -> TestRe
     config.validate()?;
 
     let authority = Arc::new(authority);
-    let publisher = aioverload_iam::audit::AuditPublisher::new(
-        EventBus::connect(datastores.service_bus_options()?).await?,
-        SERVICE_NAME,
-    );
+    let iam_bus = EventBus::connect(datastores.service_bus_options()?).await?;
+    let publisher = aioverload_iam::audit::AuditPublisher::new(iam_bus.clone(), SERVICE_NAME);
     let tokens = authority.clone();
     let policies = Arc::new(aioverload_iam::policy::PolicyStore::new());
     let audit = Arc::new(ServerAudit::new(store.clone(), Some(publisher)));
@@ -624,6 +626,18 @@ pub async fn boot_iam(datastores: &Datastores, token_ttl_seconds: u64) -> TestRe
             .await?;
     }
     aioverload_iam_server::spawn_audit_subscriber(state.clone());
+    aioverload_events::outbox::ensure_events_stream(&iam_bus, "IAM_AUDIT", &["iam.v0.audit.>"])
+        .await?;
+    let (iam_relay_stop, iam_relay_stopping) = tokio::sync::watch::channel(false);
+    let iam_relay = aioverload_events::outbox::spawn_relay(
+        aioverload_events::outbox::OutboxRelay::new(
+            state.store.clone(),
+            iam_bus,
+            "workitems-itest-iam",
+        )
+        .with_poll_interval(Duration::from_millis(25)),
+        iam_relay_stopping,
+    );
     let iam_router = aioverload_iam_server::router(state.clone(), false)?;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
@@ -657,6 +671,8 @@ pub async fn boot_iam(datastores: &Datastores, token_ttl_seconds: u64) -> TestRe
         authority,
         signing_public,
         admin,
+        iam_relay,
+        iam_relay_stop,
     })
 }
 
@@ -692,7 +708,6 @@ pub async fn boot_real_sandbox(
     datastores: &Datastores,
 ) -> TestResult<(ServedRouter, tokio::task::JoinHandle<()>)> {
     let bus = EventBus::connect(datastores.service_bus_options()?).await?;
-    let events = aioverload_sandbox::events::EnvEvents::connected(bus.clone());
     let orchestrator = aioverload_sandbox::orchestrator::Orchestrator::connect(
         aioverload_sandbox::toolsets::ToolsetCatalog::with_extras(Vec::new())?,
         aioverload_sandbox::services::ServiceCatalog::with_extras(Vec::new())?,
@@ -731,7 +746,6 @@ pub async fn boot_real_sandbox(
     );
     let app_state = Arc::new(aioverload_sandbox::http::AppState::new(
         orchestrator.clone(),
-        events.clone(),
         idem_store.clone(),
     ));
     let served = serve_router(aioverload_sandbox::http::router(
@@ -740,27 +754,26 @@ pub async fn boot_real_sandbox(
         false,
     ))
     .await?;
+    let replies = aioverload_sandbox::commands::ReplyPublisher::new(
+        bus.clone(),
+        aioverload_sandbox::guard::SERVICE,
+    );
     let command_guard = Arc::new(aioverload_sandbox::commands::assemble_guard(
         aioverload_sandbox::guard::TokenVerifier::from_public_key(&iam.signing_public)?,
         aioverload_sandbox::guard::IamDelegationSource::new(&iam.iam_base, timeouts.0, timeouts.1)?,
         authorizer,
-        aioverload_iam::audit::AuditPublisher::new(bus.clone(), aioverload_sandbox::guard::SERVICE),
-        idem_store.clone(),
-        orchestrator.clone(),
-        aioverload_sandbox::commands::ReplyPublisher::new(
+        Arc::new(aioverload_iam::audit::AuditPublisher::new(
             bus.clone(),
             aioverload_sandbox::guard::SERVICE,
-        ),
+        )),
+        idem_store.clone(),
+        orchestrator.clone(),
+        replies,
         aioverload_sandbox::guard::SERVICE,
     ));
     let command_handler = Arc::new(aioverload_sandbox::commands::CommandHandler::new(
         idem_store,
         orchestrator,
-        events,
-        aioverload_sandbox::commands::ReplyPublisher::new(
-            bus.clone(),
-            aioverload_sandbox::guard::SERVICE,
-        ),
     ));
     let command_task = aioverload_sandbox::commands::serve_durable(
         command_guard,
@@ -1001,6 +1014,10 @@ pub async fn boot_launcher(
     let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
     policy_store.reload(&schema, &policies)?;
     let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
+    let replies = aioverload_launcher::commands::ReplyPublisher::new(
+        bus.clone(),
+        aioverload_launcher::guard::SERVICE,
+    );
     let command_guard = Arc::new(aioverload_launcher::commands::assemble_guard(
         aioverload_launcher::guard::TokenVerifier::from_public_key(signing_public)?,
         aioverload_launcher::guard::IamDelegationSource::new(
@@ -1009,24 +1026,17 @@ pub async fn boot_launcher(
             read_timeouts.1,
         )?,
         authorizer,
-        aioverload_iam::audit::AuditPublisher::new(
+        Arc::new(aioverload_iam::audit::AuditPublisher::new(
             bus.clone(),
             aioverload_launcher::guard::SERVICE,
-        ),
+        )),
         launcher_store,
-        aioverload_launcher::commands::ReplyPublisher::new(
-            bus.clone(),
-            aioverload_launcher::guard::SERVICE,
-        ),
+        replies,
         aioverload_launcher::guard::SERVICE,
     ));
     let handler = Arc::new(aioverload_launcher::commands::CommandHandler::new(
         launcher.clone(),
         command_token,
-        aioverload_launcher::commands::ReplyPublisher::new(
-            bus.clone(),
-            aioverload_launcher::guard::SERVICE,
-        ),
     ));
     let command_task = aioverload_launcher::commands::serve_durable(
         command_guard,
@@ -1293,6 +1303,8 @@ pub struct IntegratedStack {
     pub authority: Arc<TokenAuthority>,
     /// The serve tasks.
     pub tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Keeps the outbox relays' shutdown channels open until drop.
+    pub _relay_shutdowns: Vec<tokio::sync::watch::Sender<bool>>,
 }
 
 /// Wraps a `TestResult` task as a unit task for the shared teardown vec.
@@ -1581,6 +1593,22 @@ pub async fn boot_integrated_stack(
     .await?;
 
     let bus = EventBus::connect(datastores.service_bus_options()?).await?;
+    aioverload_events::outbox::ensure_events_stream(
+        &bus,
+        "LAUNCHER_EVENTS",
+        &["agent.v0.>", "run.v0.>"],
+    )
+    .await?;
+    let (launcher_relay_stop, launcher_relay_stopping) = tokio::sync::watch::channel(false);
+    let launcher_relay = aioverload_events::outbox::spawn_relay(
+        aioverload_events::outbox::OutboxRelay::new(
+            launcher_store.clone(),
+            bus.clone(),
+            "workitems-itest-launcher",
+        )
+        .with_poll_interval(Duration::from_millis(25)),
+        launcher_relay_stopping,
+    );
     let workflows_pool = sqlx::PgPool::connect(&datastores.workflows_db_url).await?;
     let workitems_pool = sqlx::PgPool::connect(&datastores.workitems_db_url).await?;
     Ok(IntegratedStack {
@@ -1613,7 +1641,10 @@ pub async fn boot_integrated_stack(
             unit_task(daemon),
             command_task,
             unit_task(iam.iam_server),
+            iam.iam_relay,
+            launcher_relay,
         ],
+        _relay_shutdowns: vec![iam.iam_relay_stop, launcher_relay_stop],
     })
 }
 
@@ -2175,6 +2206,10 @@ pub async fn respawn_launcher_command_face(
     let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
     policy_store.reload(&schema, &policies)?;
     let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
+    let replies = aioverload_launcher::commands::ReplyPublisher::new(
+        bus.clone(),
+        aioverload_launcher::guard::SERVICE,
+    );
     let command_guard = Arc::new(aioverload_launcher::commands::assemble_guard(
         aioverload_launcher::guard::TokenVerifier::from_public_key(signing_public)?,
         aioverload_launcher::guard::IamDelegationSource::new(
@@ -2183,24 +2218,17 @@ pub async fn respawn_launcher_command_face(
             read_timeouts.1,
         )?,
         authorizer,
-        aioverload_iam::audit::AuditPublisher::new(
+        Arc::new(aioverload_iam::audit::AuditPublisher::new(
             bus.clone(),
             aioverload_launcher::guard::SERVICE,
-        ),
+        )),
         launcher_store.clone(),
-        aioverload_launcher::commands::ReplyPublisher::new(
-            bus.clone(),
-            aioverload_launcher::guard::SERVICE,
-        ),
+        replies,
         aioverload_launcher::guard::SERVICE,
     ));
     let handler = Arc::new(aioverload_launcher::commands::CommandHandler::new(
         launcher,
         launcher_config.sandbox.service_token.clone(),
-        aioverload_launcher::commands::ReplyPublisher::new(
-            bus.clone(),
-            aioverload_launcher::guard::SERVICE,
-        ),
     ));
     let command_task = aioverload_launcher::commands::serve_durable(
         command_guard,
@@ -2551,6 +2579,22 @@ async fn boot_factory_stack_with(
         }
     };
     let bus = EventBus::connect(datastores.service_bus_options()?).await?;
+    aioverload_events::outbox::ensure_events_stream(
+        &bus,
+        "LAUNCHER_EVENTS",
+        &["agent.v0.>", "run.v0.>"],
+    )
+    .await?;
+    let (launcher_relay_stop, launcher_relay_stopping) = tokio::sync::watch::channel(false);
+    let launcher_relay = aioverload_events::outbox::spawn_relay(
+        aioverload_events::outbox::OutboxRelay::new(
+            launcher_store.clone(),
+            bus.clone(),
+            "workitems-factory-launcher",
+        )
+        .with_poll_interval(Duration::from_millis(25)),
+        launcher_relay_stopping,
+    );
     let workflows_pool = sqlx::PgPool::connect(&datastores.workflows_db_url).await?;
     let workitems_pool = sqlx::PgPool::connect(&datastores.workitems_db_url).await?;
     let stack = IntegratedStack {
@@ -2582,7 +2626,10 @@ async fn boot_factory_stack_with(
             harness_command_task,
             unit_task(daemon),
             unit_task(iam.iam_server),
+            iam.iam_relay,
+            launcher_relay,
         ],
+        _relay_shutdowns: vec![iam.iam_relay_stop, launcher_relay_stop],
     };
     let connector_token = stack
         .create_machine("github-connector", &["events.sandbox"])

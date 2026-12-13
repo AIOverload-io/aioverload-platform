@@ -33,6 +33,7 @@ pub mod guard;
 pub mod ids;
 pub mod import;
 pub mod ingress;
+pub mod outbox;
 pub mod store;
 
 pub use aioverload_shared::SharedResult;

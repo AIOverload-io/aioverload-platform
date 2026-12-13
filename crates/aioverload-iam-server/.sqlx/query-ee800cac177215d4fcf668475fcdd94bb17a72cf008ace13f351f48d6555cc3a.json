@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Mark one claimed row published only after JetStream's PublishAck, and only\r\n-- while this batch's claim_id still owns it.\r\nUPDATE iam_outbox\r\nSET published_at = now(),\r\n    lease_until = NULL\r\nWHERE id = $1\r\n  AND claim_id = $2\r\n  AND published_at IS NULL\r\nRETURNING id\r\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "iam_outbox",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "ee800cac177215d4fcf668475fcdd94bb17a72cf008ace13f351f48d6555cc3a"
+}

@@ -66,6 +66,7 @@ pub mod harnesses;
 pub mod http;
 pub mod launch;
 pub mod openapi;
+pub mod outbox;
 pub mod retention;
 pub mod state;
 

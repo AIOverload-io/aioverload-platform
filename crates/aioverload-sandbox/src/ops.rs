@@ -864,9 +864,10 @@ pub async fn destroy(
     let Some(command_id) = command_id else {
         return match orchestrator.destroy_env(env_id).await {
             Ok(()) => {
-                if let Err(e) = store.delete_env(env_id).await {
-                    tracing::warn!(%env_id, error = %e, "cleaning the creation row failed");
-                }
+                store
+                    .complete_destroy(env_id, None, "destroyed by the API")
+                    .await
+                    .map_err(internal)?;
                 log_destroyed(env_id);
                 Ok(OpOutcome::Executed(()))
             }
@@ -906,10 +907,9 @@ pub async fn destroy(
         BeginCommand::Fresh => match orchestrator.destroy_env(env_id).await {
             Ok(()) => {
                 store
-                    .complete_command(command_id, &serde_json::json!({ "destroyed": true }))
+                    .complete_destroy(env_id, Some(command_id), "destroyed")
                     .await
                     .map_err(internal)?;
-                store.delete_env(env_id).await.map_err(internal)?;
                 log_destroyed(env_id);
                 Ok(OpOutcome::Executed(()))
             }

@@ -59,11 +59,18 @@ struct Api {
     _nats: Option<ContainerAsync<Nats>>,
     /// The server task's join handle.
     server: tokio::task::JoinHandle<TestResult<()>>,
+    /// The outbox relay publishing committed audit events to JetStream.
+    outbox_relay: Option<tokio::task::JoinHandle<()>>,
+    /// Keeps the relay's shutdown channel open for the test's lifetime.
+    _outbox_shutdown: Option<tokio::sync::watch::Sender<bool>>,
 }
 
 impl Drop for Api {
     fn drop(&mut self) {
         self.server.abort();
+        if let Some(relay) = &self.outbox_relay {
+            relay.abort();
+        }
     }
 }
 
@@ -177,6 +184,30 @@ async fn start_api_with(
             .await?;
     }
 
+    let (outbox_relay, outbox_shutdown) = match state.audit.publisher() {
+        Some(publisher) => {
+            aioverload_events::outbox::ensure_events_stream(
+                publisher.bus(),
+                "IAM_AUDIT",
+                &["iam.v0.audit.>"],
+            )
+            .await?;
+            let (shutdown, stopping) = tokio::sync::watch::channel(false);
+            (
+                Some(aioverload_events::outbox::spawn_relay(
+                    aioverload_events::outbox::OutboxRelay::new(
+                        store.clone(),
+                        publisher.bus().clone(),
+                        "iam-api-test",
+                    )
+                    .with_poll_interval(Duration::from_millis(25)),
+                    stopping,
+                )),
+                Some(shutdown),
+            )
+        }
+        None => (None, None),
+    };
     if nats_url.is_some() {
         aioverload_iam_server::spawn_audit_subscriber(state.clone());
     }
@@ -200,6 +231,8 @@ async fn start_api_with(
         _postgres: postgres,
         _nats: nats,
         server,
+        outbox_relay,
+        _outbox_shutdown: outbox_shutdown,
     };
 
     // Sign in as the bootstrap admin.
@@ -1068,14 +1101,24 @@ async fn the_audit_trail_persists_and_the_bus_carries_it() -> TestResult {
         .send()
         .await?;
 
-    // The deny is on the bus.
-    let received = tokio::time::timeout(Duration::from_secs(10), events.next())
-        .await
-        .expect("an audit event arrives within 10s")
-        .expect("the stream stays open")
-        .expect("the event parses");
-    assert_eq!(received.subject.to_string(), "iam.v0.audit.deny");
-    let envelope: EventEnvelope<AuditEvent> = received.envelope;
+    // The deny is on the bus (the relay may still be flushing the bootstrap
+    // admin's sign-in allow committed inside `start_api_with`).
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let envelope: EventEnvelope<AuditEvent> = loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            remaining > Duration::ZERO,
+            "an audit deny arrives within 10s"
+        );
+        let received = tokio::time::timeout(remaining, events.next())
+            .await
+            .expect("an audit deny arrives within 10s")
+            .expect("the stream stays open")
+            .expect("the event parses");
+        if received.subject.to_string() == "iam.v0.audit.deny" {
+            break received.envelope;
+        }
+    };
     assert_eq!(envelope.payload.action, "iam.route.authentication");
     assert_eq!(envelope.source, SERVICE_NAME);
 

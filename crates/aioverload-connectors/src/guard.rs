@@ -15,7 +15,7 @@ use aioverload_events::command::{
     ProofVerifier, PublisherClaims, PublisherKind,
 };
 use aioverload_events::subject::Subject;
-use aioverload_iam::audit::{AuditEvent, AuditKind, AuditPublisher};
+use aioverload_iam::audit::{AuditEvent, AuditKind};
 use aioverload_iam::authorizer::{AuthContext, Authorizer, Resource};
 use aioverload_iam::principal::{Principal, PrincipalKind};
 use aioverload_iam::token::TokenVerifier;
@@ -253,18 +253,21 @@ impl CommandAuthorizer for CedarCommandAuthorizer {
 /// the platform's single trail — an allow that cannot be audited is
 /// withdrawn by the guard.
 pub struct CommandAuditBridge {
-    /// The iam audit publisher.
-    publisher: AuditPublisher,
+    /// The audit sink (the connector's transactional outbox sink).
+    sink: std::sync::Arc<dyn aioverload_iam::audit::AuditSink>,
     /// The guarding service name.
     service: String,
 }
 
 impl CommandAuditBridge {
-    /// Wraps the audit publisher.
+    /// Wraps the audit sink.
     #[must_use]
-    pub fn new(publisher: AuditPublisher, service: impl Into<String>) -> Self {
+    pub fn new(
+        sink: std::sync::Arc<dyn aioverload_iam::audit::AuditSink>,
+        service: impl Into<String>,
+    ) -> Self {
         CommandAuditBridge {
-            publisher,
+            sink,
             service: service.into(),
         }
     }
@@ -295,7 +298,7 @@ impl CommandAuditSink for CommandAuditBridge {
             if let Some(delegation_id) = event.delegation_id {
                 audit = audit.with_context("delegation_id", delegation_id.to_string());
             }
-            self.publisher.publish(&audit).await
+            self.sink.audit(&audit).await
         })
     }
 }

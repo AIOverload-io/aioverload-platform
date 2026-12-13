@@ -291,7 +291,7 @@ async fn m2a_happy_story_to_pr_on_snapshot_with_colocated_port_and_single_owner(
     .await?;
     let bus = aioverload_events::EventBus::connect(infra.infra.nats_url.as_str()).await?;
     assert_eq!(
-        jetstream_subject_count(&bus, "workflows.v0.execution.").await?,
+        jetstream_subject_count(&bus, "workflows.v0.execution.*.cmd.").await?,
         0,
         "co-located workitems→Flow must not ride self-NATS"
     );

@@ -100,7 +100,7 @@ use aioverload_events::command::{
 use aioverload_events::command_guard::{CommandGuard, CommandRequest};
 use aioverload_events::subject::{Subject, Version};
 use aioverload_events::{EventBus, EventEnvelope, SharedResult};
-use aioverload_iam::audit::{AuditEvent, AuditKind, AuditPublisher};
+use aioverload_iam::audit::{AuditEvent, AuditKind, AuditSink};
 use aioverload_iam::authorizer::{AuthContext, Authorizer, Resource};
 use aioverload_iam::principal::{Principal, PrincipalKind};
 use aioverload_shared::tracing;
@@ -287,10 +287,14 @@ pub fn reply_subject(run_id: Uuid) -> SharedResult<Subject> {
     Subject::new(DOMAIN, Version::V0, format!("run.{run_id}.evt.reply"))
 }
 
-/// The publisher of the correlated reply channel. Best-effort by design:
-/// the store stays the authority — a lost reply event is recovered by
-/// redelivering the same envelope (the replay republishes it). The proof
-/// is never part of a reply event.
+/// The stateless publisher of the correlated reply channel. Replies are
+/// published ONLY by `StoreIdempotency::publish_recorded`, after
+/// `CommandGuard` has durably recorded the journal outcome (or read an
+/// already-durable replay) and resolved the target `run_id` from the
+/// committed journal row — never by the handler before the journal write,
+/// and with no in-memory binding map to leak or share. Best-effort: the
+/// store stays the authority, so a redelivery republishes a lost reply. The
+/// proof is never part of a reply event.
 #[derive(Clone)]
 pub struct ReplyPublisher {
     /// The bus the replies ride.
@@ -309,21 +313,20 @@ impl ReplyPublisher {
         }
     }
 
-    /// Publishes one recorded reply on its run's reply subject, correlated
-    /// by the reply's command id. Failures are logged and dropped — a
-    /// redelivery of the envelope replays the reply.
-    pub async fn publish(&self, run_id: Uuid, reply: &serde_json::Value) {
+    /// Publishes one durably recorded reply on `run_id`'s reply subject,
+    /// correlated by `command_id`. Failures are logged and dropped — a
+    /// redelivery of the envelope replays the reply from the journal.
+    pub async fn publish_recorded(
+        &self,
+        run_id: Uuid,
+        command_id: Uuid,
+        reply: &serde_json::Value,
+    ) {
         let Ok(subject) = reply_subject(run_id) else {
             return;
         };
         let mut envelope = EventEnvelope::new(self.source.clone(), reply.clone());
-        if let Some(command_id) = reply
-            .get("command_id")
-            .and_then(|id| id.as_str())
-            .and_then(|id| Uuid::parse_str(id).ok())
-        {
-            envelope = envelope.with_correlation_id(command_id);
-        }
+        envelope = envelope.with_correlation_id(command_id);
         if let Err(error) = self.bus.publish(&subject, &envelope).await {
             tracing::warn!(
                 error = %error,
@@ -488,18 +491,18 @@ impl CommandAuthorizer for CedarCommandAuthorizer {
 /// the platform's single trail — an allow that cannot be audited is
 /// withdrawn by the guard, exactly like an HTTP allow.
 pub struct CommandAuditBridge {
-    /// The iam audit publisher (the same bus the HTTP guard audits on).
-    publisher: AuditPublisher,
+    /// The audit sink (the same domain outbox sink the HTTP guard uses).
+    sink: std::sync::Arc<dyn AuditSink>,
     /// The guarding service name.
     service: String,
 }
 
 impl CommandAuditBridge {
-    /// Wraps the audit publisher.
+    /// Wraps the audit sink.
     #[must_use]
-    pub fn new(publisher: AuditPublisher, service: impl Into<String>) -> Self {
+    pub fn new(sink: std::sync::Arc<dyn AuditSink>, service: impl Into<String>) -> Self {
         CommandAuditBridge {
-            publisher,
+            sink,
             service: service.into(),
         }
     }
@@ -533,7 +536,7 @@ impl CommandAuditSink for CommandAuditBridge {
             if let Some(delegation_id) = event.delegation_id {
                 audit = audit.with_context("delegation_id", delegation_id.to_string());
             }
-            self.publisher.publish(&audit).await
+            self.sink.audit(&audit).await
         })
     }
 }
@@ -566,8 +569,7 @@ impl IdempotencyStore for StoreIdempotency {
         Box::pin(async move {
             match self.store.envelope_begin(command_id).await? {
                 EnvelopeBegin::Fresh => Ok(CommandBegin::Fresh),
-                EnvelopeBegin::Replay { run_id, reply } => {
-                    self.replies.publish(run_id, &reply).await;
+                EnvelopeBegin::Replay { reply, .. } => {
                     Ok(CommandBegin::Replay(serde_json::to_vec(&reply).map_err(
                         |e| format!("the recorded reply of {command_id} does not serialize: {e}"),
                     )?))
@@ -587,6 +589,38 @@ impl IdempotencyStore for StoreIdempotency {
                 format!("the command reply of {command_id} does not parse for recording: {e}")
             })?;
             self.store.record_reply(command_id, &reply).await
+        })
+    }
+
+    fn publish_recorded<'a>(
+        &'a self,
+        command_id: Uuid,
+        subject: &'a Subject,
+        outcome: &'a [u8],
+    ) -> command::BoxFuture<'a, SharedResult<()>> {
+        Box::pin(async move {
+            let reply: serde_json::Value = serde_json::from_slice(outcome)
+                .map_err(|e| format!("the recorded reply of {command_id} does not parse: {e}"))?;
+            // The committed journal row is authoritative (`stop` takes a free
+            // command id); a pre-journal refusal falls back to the verified
+            // command subject's run id — no in-memory binding map exists.
+            let journaled = self.store.envelope_run_id(command_id).await?;
+            let run_id = match journaled {
+                Some(run_id) => Some(run_id),
+                None => command::parse_command_subject(subject)
+                    .and_then(|parts| Uuid::parse_str(&parts.resource_id).ok()),
+            };
+            let Some(run_id) = run_id else {
+                tracing::warn!(
+                    %command_id,
+                    "neither the journal nor the command subject named a run for the recorded reply"
+                );
+                return Ok(());
+            };
+            self.replies
+                .publish_recorded(run_id, command_id, &reply)
+                .await;
+            Ok(())
         })
     }
 }
@@ -635,8 +669,6 @@ pub struct CommandHandler {
     /// publisher's credential never crosses the bus — see the module
     /// documentation).
     service_token: Option<String>,
-    /// The correlated reply channel.
-    replies: ReplyPublisher,
     /// The optional application run port: when set by a hosting control
     /// plane, verified commands drive the application's durable launch
     /// process with the subject's deterministic run id.
@@ -646,11 +678,10 @@ pub struct CommandHandler {
 impl CommandHandler {
     /// Assembles the handler.
     #[must_use]
-    pub fn new(launcher: Launcher, service_token: Option<String>, replies: ReplyPublisher) -> Self {
+    pub fn new(launcher: Launcher, service_token: Option<String>) -> Self {
         CommandHandler {
             launcher,
             service_token,
-            replies,
             port: None,
         }
     }
@@ -663,11 +694,13 @@ impl CommandHandler {
         self
     }
 
-    /// Handles one verified command: dispatches it, then publishes the
-    /// reply — ok and honest error alike — on the correlated channel, so a
-    /// client waiting on `launcher.v0.run.<id>.evt.reply` always gets its
-    /// answer. (Guard-level denials never reach the handler: they are
-    /// audited, and the client's bounded wait times out honestly.)
+    /// Handles one verified command by dispatching it. Once the guard
+    /// records the outcome in the journal, `StoreIdempotency::publish_recorded`
+    /// publishes the reply — ok and honest error alike — on
+    /// `launcher.v0.run.<id>.evt.reply` resolved from that committed row, so
+    /// a client waiting on the channel always gets its answer. (Guard-level
+    /// denials never reach the handler: they are audited, and the client's
+    /// bounded wait times out honestly.)
     ///
     /// # Errors
     ///
@@ -696,17 +729,6 @@ impl CommandHandler {
                 &request.principal,
             )
             .await;
-        let reply = match &outcome {
-            Ok(value) => serde_json::json!({
-                "command_id": command_id,
-                "outcome": { "Ok": value },
-            }),
-            Err(error) => serde_json::json!({
-                "command_id": command_id,
-                "outcome": { "Err": error },
-            }),
-        };
-        self.replies.publish(run_id, &reply).await;
         outcome.map_err(Into::into)
     }
 
@@ -1043,7 +1065,7 @@ pub fn assemble_guard(
     verifier: TokenVerifier,
     delegations: IamDelegationSource,
     authorizer: Arc<Authorizer>,
-    audit: AuditPublisher,
+    audit: Arc<dyn AuditSink>,
     store: Store,
     replies: ReplyPublisher,
     service: &str,
