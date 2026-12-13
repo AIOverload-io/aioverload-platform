@@ -11,11 +11,14 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aioverload_iam::audit::{AuditPublisher, AuditSink};
+use aioverload_events::outbox::{OutboxRelay, ensure_events_stream};
+use aioverload_iam::OutboxAuditSink;
+use aioverload_iam::audit::AuditSink;
 use aioverload_iam::authorizer::Authorizer;
 use aioverload_shared::SharedResult;
 use aioverload_shared::tracing;
 use axum::Router;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::commands;
@@ -44,6 +47,8 @@ pub struct WorkitemsModule {
     pub authorizer: Arc<Authorizer>,
     /// The HTTP guard state.
     pub guard_state: Arc<guard::GuardState>,
+    /// The transactional-outbox audit sink shared by the HTTP and NATS guards.
+    pub audit: Arc<dyn AuditSink>,
 }
 
 impl WorkitemsModule {
@@ -102,13 +107,13 @@ impl WorkitemsModule {
             Store::new(pool, Duration::from_secs(45))
         };
         let bus = aioverload_events::EventBus::connect(config.events.bus_options(SERVICE)?).await?;
-        let events = Events::connected(bus.clone());
+        let events = Events::connected(store.clone());
 
         let (schema, policies) = guard::committed_cedar()?;
         let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
         policy_store.reload(&schema, &policies)?;
         let authorizer = Arc::new(Authorizer::new(policy_store));
-        let audit: Arc<dyn AuditSink> = Arc::new(AuditPublisher::new(bus.clone(), SERVICE));
+        let audit: Arc<dyn AuditSink> = Arc::new(OutboxAuditSink::new(store.clone(), SERVICE));
         let verifier = guard::TokenVerifier::from_public_key(&config.guard.token_public_key)?;
         let read_timeouts = (
             Duration::from_millis(config.guard.iam_connect_timeout_ms),
@@ -141,7 +146,7 @@ impl WorkitemsModule {
         let ops = Ops::new(
             store.clone(),
             events,
-            audit,
+            audit.clone(),
             guard::IamDelegationSource::new(
                 &config.guard.iam_url,
                 read_timeouts.0,
@@ -165,6 +170,7 @@ impl WorkitemsModule {
             ops,
             authorizer,
             guard_state,
+            audit,
         })
     }
 
@@ -188,6 +194,24 @@ impl WorkitemsModule {
             Duration::from_millis(self.config.guard.iam_connect_timeout_ms),
             Duration::from_millis(self.config.guard.iam_timeout_ms),
         );
+        let owner = format!("{SERVICE}/{}", uuid::Uuid::now_v7().simple());
+        ensure_events_stream(
+            &self.bus,
+            "WORKITEMS_EVENTS",
+            &[
+                "workitems.v0.item.*",
+                "workitems.v0.project.*",
+                "workitems.v0.proposal.*",
+                "workitems.v0.implementation.*",
+            ],
+        )
+        .await?;
+        let (outbox_shutdown, outbox_stopping) = watch::channel(false);
+        let outbox_task = aioverload_events::outbox::spawn_relay(
+            OutboxRelay::new(self.store.clone(), self.bus.clone(), owner.clone()),
+            outbox_stopping,
+        );
+
         let command_replies = commands::ReplyPublisher::new(self.bus.clone(), SERVICE);
         let command_guard = Arc::new(commands::assemble_guard(
             guard::TokenVerifier::from_public_key(&self.config.guard.token_public_key)?,
@@ -197,15 +221,14 @@ impl WorkitemsModule {
                 read_timeouts.1,
             )?,
             self.authorizer.clone(),
-            AuditPublisher::new(self.bus.clone(), SERVICE),
+            self.audit.clone(),
             self.store.clone(),
-            command_replies.clone(),
+            command_replies,
             SERVICE,
         ));
         let command_handler = Arc::new(commands::CommandHandler::new(
             self.ops.clone(),
             self.store.clone(),
-            command_replies,
         ));
         let command_task =
             commands::serve_durable(command_guard, command_handler, self.bus.clone()).await?;
@@ -218,7 +241,7 @@ impl WorkitemsModule {
                 read_timeouts.1,
             )?,
             self.authorizer.clone(),
-            AuditPublisher::new(self.bus.clone(), SERVICE),
+            self.audit.clone(),
             self.store.clone(),
             self.bus.clone(),
             SERVICE,
@@ -244,15 +267,23 @@ impl WorkitemsModule {
                 self.config.implementation_workflow.version,
             ),
         ));
+        let reconcile_interval = Duration::from_secs(self.config.reconcile.interval_secs);
+        let (reconcile_shutdown, reconcile_stopping) = watch::channel(false);
         let reconcile_task = spawn_reconciler(
+            self.store.clone(),
             reconciler,
-            Duration::from_secs(self.config.reconcile.interval_secs),
+            owner,
+            reconcile_interval,
+            reconcile_stopping,
         );
-        tracing::info!("the workitems consumers and reconciler are armed");
+        tracing::info!("the workitems consumers, outbox relay and reconciler are armed");
 
         Ok(WorkitemsWorkers {
+            outbox_shutdown,
+            outbox_task,
             command_task,
             action_task,
+            reconcile_shutdown,
             reconcile_task,
         })
     }
@@ -260,16 +291,22 @@ impl WorkitemsModule {
 
 /// The background workers of an active workitems module.
 pub struct WorkitemsWorkers {
+    outbox_shutdown: watch::Sender<bool>,
+    outbox_task: JoinHandle<()>,
     command_task: JoinHandle<()>,
     action_task: JoinHandle<()>,
+    reconcile_shutdown: watch::Sender<bool>,
     reconcile_task: JoinHandle<()>,
 }
 
 impl WorkitemsWorkers {
-    /// Aborts the consumers and the reconciler.
-    pub fn shutdown(self) {
+    /// Aborts the consumers and drains the outbox relay and reconciler.
+    pub async fn shutdown(self) {
+        let _ = self.outbox_shutdown.send(true);
+        let _ = self.reconcile_shutdown.send(true);
         self.command_task.abort();
         self.action_task.abort();
-        self.reconcile_task.abort();
+        let _ = self.outbox_task.await;
+        let _ = self.reconcile_task.await;
     }
 }

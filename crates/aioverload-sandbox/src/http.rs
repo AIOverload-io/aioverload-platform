@@ -53,7 +53,6 @@ use utoipa::ToSchema;
 
 use uuid::Uuid;
 
-use crate::events::EnvEvents;
 use crate::manifest::Manifest;
 use crate::ops;
 use crate::orchestrator::EnvRecord;
@@ -163,8 +162,8 @@ pub struct AppState {
 impl AppState {
     /// Assembles the state over the local Docker orchestrator.
     #[must_use]
-    pub fn new(orchestrator: Orchestrator, events: EnvEvents, store: Store) -> Self {
-        Self::with_runtime(Arc::new(orchestrator.clone()), orchestrator, events, store)
+    pub fn new(orchestrator: Orchestrator, store: Store) -> Self {
+        Self::with_runtime(Arc::new(orchestrator.clone()), orchestrator, store)
     }
 
     /// Assembles the state with an explicit local runtime backend.
@@ -172,7 +171,6 @@ impl AppState {
     pub fn with_runtime(
         runtime: Arc<dyn RuntimeBackend>,
         orchestrator: Orchestrator,
-        events: EnvEvents,
         store: Store,
     ) -> Self {
         let toolsets = runtime.toolsets();
@@ -181,7 +179,6 @@ impl AppState {
             commands: Arc::new(LocalSandbox {
                 runtime,
                 orchestrator,
-                events,
                 store,
             }),
         }

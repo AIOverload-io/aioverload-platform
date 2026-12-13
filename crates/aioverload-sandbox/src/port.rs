@@ -28,7 +28,6 @@ use uuid::Uuid;
 use crate::bootstrap::SERVICE;
 use crate::client::{CommandClient, IamProofMinter};
 use crate::commands::CommandFile;
-use crate::events::EnvEvents;
 use crate::exec::{ExecEvent, WorkspaceFile};
 use crate::http::{
     ApiError, CopyDirection, CopyFilesRequest, CopyFilesResponse, ExecRequest, FilePayload,
@@ -109,8 +108,6 @@ pub struct LocalSandbox {
     pub runtime: Arc<dyn RuntimeBackend>,
     /// The Docker orchestrator driving idempotent and streaming operations.
     pub orchestrator: Orchestrator,
-    /// The lifecycle publisher.
-    pub events: EnvEvents,
     /// The durable get-or-create and command journal.
     pub store: Store,
 }
@@ -128,15 +125,11 @@ impl SandboxCommandPort for LocalSandbox {
                 ops::create_env(&self.store, &self.orchestrator, manifest, caller_id, env_id)
                     .await
                     .map_err(ApiError::from)?;
-            let executed = outcome.was_executed();
-            let record = outcome.into_inner();
-            if executed {
-                self.events.created(&record).await;
-                self.events.ready(&record).await;
-                Ok(OpOutcome::Executed(record))
+            Ok(if outcome.was_executed() {
+                OpOutcome::Executed(outcome.into_inner())
             } else {
-                Ok(OpOutcome::Replayed(record))
-            }
+                OpOutcome::Replayed(outcome.into_inner())
+            })
         })
     }
 
@@ -162,12 +155,9 @@ impl SandboxCommandPort for LocalSandbox {
         command_id: Option<Uuid>,
     ) -> BoxFuture<'a, Result<(), ApiError>> {
         Box::pin(async move {
-            let outcome = ops::destroy(&self.store, &self.orchestrator, env_id, command_id)
+            ops::destroy(&self.store, &self.orchestrator, env_id, command_id)
                 .await
                 .map_err(ApiError::from)?;
-            if outcome.was_executed() {
-                self.events.destroyed(env_id, "destroyed by the API").await;
-            }
             Ok(())
         })
     }

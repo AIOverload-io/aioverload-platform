@@ -120,6 +120,8 @@ struct Stack {
     admin: Token,
     /// The iam server task.
     iam_server: tokio::task::JoinHandle<SharedResult<()>>,
+    /// Keeps the IAM outbox relay's shutdown channel open until drop.
+    _iam_relay_stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl Drop for Stack {
@@ -217,10 +219,8 @@ impl Stack {
         config.validate()?;
 
         let authority = Arc::new(authority);
-        let publisher = AuditPublisher::new(
-            aioverload_events::EventBus::connect(nats_url.as_str()).await?,
-            SERVICE_NAME,
-        );
+        let iam_bus = aioverload_events::EventBus::connect(nats_url.as_str()).await?;
+        let publisher = AuditPublisher::new(iam_bus.clone(), SERVICE_NAME);
         let tokens = authority.clone();
         let policies = Arc::new(aioverload_iam::policy::PolicyStore::new());
         let audit = Arc::new(ServerAudit::new(iam_store.clone(), Some(publisher)));
@@ -271,6 +271,18 @@ impl Stack {
                 .await?;
         }
         aioverload_iam_server::spawn_audit_subscriber(iam_state.clone());
+        aioverload_events::outbox::ensure_events_stream(&iam_bus, "IAM_AUDIT", &["iam.v0.audit.>"])
+            .await?;
+        let (iam_relay_stop, iam_relay_stopping) = tokio::sync::watch::channel(false);
+        let iam_relay = aioverload_events::outbox::spawn_relay(
+            aioverload_events::outbox::OutboxRelay::new(
+                iam_state.store.clone(),
+                iam_bus,
+                "harness-cmd-test-iam",
+            )
+            .with_poll_interval(Duration::from_millis(25)),
+            iam_relay_stopping,
+        );
         let iam_router = aioverload_iam_server::router(iam_state.clone(), false)?;
         let iam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let iam_addr = iam_listener.local_addr()?;
@@ -360,7 +372,7 @@ impl Stack {
             guard::SERVICE,
         ));
         let handler = Arc::new(CommandHandler::new(state.clone(), replies));
-        let mut tasks = Vec::new();
+        let mut tasks = vec![iam_relay];
         if serve {
             tasks.push(
                 commands::serve_durable(
@@ -388,6 +400,7 @@ impl Stack {
                 principal_id: Uuid::now_v7(),
             },
             iam_server,
+            _iam_relay_stop: iam_relay_stop,
         };
         stack.admin = stack.exchange_password("admin", &admin_password).await?;
         Ok(stack)

@@ -953,6 +953,27 @@ pub trait IdempotencyStore: Send + Sync {
         command_id: Uuid,
         outcome: &'a [u8],
     ) -> BoxFuture<'a, SharedResult<()>>;
+
+    /// Publishes a durably recorded outcome on the command's correlated
+    /// reply channel. [`crate::command_guard::CommandGuard`] calls this ONLY
+    /// after `complete` persisted a fresh outcome or `begin` returned an
+    /// already-durable `Replay` — never before the journal holds the reply,
+    /// and never twice for one delivery. `subject` is the verified command
+    /// subject of this delivery, so implementations can resolve the reply
+    /// target from their committed journal row first and fall back to the
+    /// subject's resource id for verbs that keep no command-journal row.
+    ///
+    /// Best-effort by contract: the journal stays the authority, so an
+    /// implementation logs a failed publish rather than failing the command
+    /// (a later redelivery replays the recorded reply).
+    fn publish_recorded<'a>(
+        &'a self,
+        _command_id: Uuid,
+        _subject: &'a crate::subject::Subject,
+        _outcome: &'a [u8],
+    ) -> BoxFuture<'a, SharedResult<()>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 impl EventBus {

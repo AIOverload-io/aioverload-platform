@@ -29,7 +29,7 @@ use crate::guard::IamDelegationSource;
 use crate::ids;
 use crate::start::FlowCommandPort;
 use crate::status;
-use crate::store::{ProjectIdTaken, Store};
+use crate::store::Store;
 use crate::types;
 
 /// Why an operation refused.
@@ -370,6 +370,7 @@ impl Ops {
             .map_err(|e| OpError::BadRequest(e.to_string()))?;
         let id = request.id.unwrap_or_else(Uuid::now_v7);
         let initial = status::initial_status(&request.type_name);
+        let mut tx = self.store.pool().begin().await.map_err(internal)?;
         sqlx::query_file!(
             "queries/item_insert.sql",
             id,
@@ -385,13 +386,14 @@ impl Ops {
             // gate above proved it stands and is live
             request.project_id
         )
-        .execute(self.store.pool())
+        .execute(&mut *tx)
         .await
         // a same-id create has no existence read in front of it (the id
         // is the identity): the primary key IS the gate — the M4-noted
         // twin of the project NIT, retry-safe, answered as a conflict
         .map_err(|e| duplicate_id_conflict(e, "work item", id))?;
-        self.record_activity(
+        Self::record_activity_in(
+            &mut tx,
             id,
             "created",
             Some(reporter),
@@ -399,12 +401,17 @@ impl Ops {
         )
         .await?;
         self.events
-            .item_created(&crate::contracts::ItemCreated {
-                work_item_id: id,
-                type_name: request.type_name.clone(),
-                reporter_id: reporter,
-            })
-            .await;
+            .item_created_in(
+                &mut tx,
+                &crate::contracts::ItemCreated {
+                    work_item_id: id,
+                    type_name: request.type_name.clone(),
+                    reporter_id: reporter,
+                },
+            )
+            .await
+            .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         self.store
             .item(id)
             .await
@@ -639,6 +646,7 @@ impl Ops {
         let seq = item.assignment_seq + 1;
         let job_id = ids::job_id(id, seq);
         let execution_id = job_id;
+        let mut tx = self.store.pool().begin().await.map_err(internal)?;
         let updated = sqlx::query_file!(
             "queries/item_assign.sql",
             id,
@@ -650,7 +658,7 @@ impl Ops {
             "ready",
             analysis_initiator
         )
-        .execute(self.store.pool())
+        .execute(&mut *tx)
         .await
         .map_err(internal)?
         .rows_affected();
@@ -659,13 +667,27 @@ impl Ops {
                 "the item was assigned concurrently; retry to replay".to_string(),
             ));
         }
-        self.record_activity(
+        Self::record_activity_in(
+            &mut tx,
             id,
             "assigned",
             Some(actor),
             json!({ "assignee_id": request.assignee_id, "delegation_id": request.delegation_id, "assignment_seq": seq, "job_id": job_id }),
         )
         .await?;
+        self.events
+            .item_assigned_in(
+                &mut tx,
+                &ItemAssigned {
+                    work_item_id: id,
+                    assignee_id: request.assignee_id,
+                    assignment_seq: seq,
+                    job_id,
+                },
+            )
+            .await
+            .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         // publish the refinement start (the workflows journal dedups the envelope)
         self.start
             .start_workflow(
@@ -683,14 +705,6 @@ impl Ops {
             )
             .await
             .map_err(|e| OpError::Internal(format!("the refinement start failed: {e}")))?;
-        self.events
-            .item_assigned(&ItemAssigned {
-                work_item_id: id,
-                assignee_id: request.assignee_id,
-                assignment_seq: seq,
-                job_id,
-            })
-            .await;
         self.get_item(id).await
     }
 
@@ -942,13 +956,14 @@ impl Ops {
         request: &DecideRequest,
         to: &str,
     ) -> Result<WorkItem, OpError> {
+        let mut tx = self.store.pool().begin().await.map_err(internal)?;
         let updated = sqlx::query_file!(
             "queries/item_transition.sql",
             item.id,
             to,
             item.status.clone()
         )
-        .execute(self.store.pool())
+        .execute(&mut *tx)
         .await
         .map_err(internal)?
         .rows_affected();
@@ -957,7 +972,8 @@ impl Ops {
                 "the item changed concurrently; retry".to_string(),
             ));
         }
-        self.record_activity(
+        Self::record_activity_in(
+            &mut tx,
             item.id,
             "decided",
             Some(actor),
@@ -965,12 +981,17 @@ impl Ops {
         )
         .await?;
         self.events
-            .item_status_changed(&ItemStatusChanged {
-                work_item_id: item.id,
-                from: item.status.clone(),
-                to: to.to_string(),
-            })
-            .await;
+            .item_status_changed_in(
+                &mut tx,
+                &ItemStatusChanged {
+                    work_item_id: item.id,
+                    from: item.status.clone(),
+                    to: to.to_string(),
+                },
+            )
+            .await
+            .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         self.get_item(item.id).await
     }
 
@@ -1091,6 +1112,17 @@ impl Ops {
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
+        self.events
+            .item_status_changed_in(
+                &mut tx,
+                &ItemStatusChanged {
+                    work_item_id: item.id,
+                    from: item.status.clone(),
+                    to: "implementing".to_string(),
+                },
+            )
+            .await
+            .map_err(internal)?;
         tx.commit().await.map_err(internal)?;
         // publish the implementation start (the workflows journal dedups
         // the envelope); a failure leaves the committed state to the
@@ -1106,13 +1138,6 @@ impl Ops {
             )
             .await
             .map_err(|e| OpError::Internal(format!("the implementation start failed: {e}")))?;
-        self.events
-            .item_status_changed(&ItemStatusChanged {
-                work_item_id: item.id,
-                from: item.status.clone(),
-                to: "implementing".to_string(),
-            })
-            .await;
         self.get_item(item.id).await
     }
 
@@ -1164,13 +1189,14 @@ impl Ops {
                 item.status, request.to, item.type_name
             )));
         }
+        let mut tx = self.store.pool().begin().await.map_err(internal)?;
         let updated = sqlx::query_file!(
             "queries/item_transition.sql",
             id,
             request.to.clone(),
             item.status.clone()
         )
-        .execute(self.store.pool())
+        .execute(&mut *tx)
         .await
         .map_err(internal)?
         .rows_affected();
@@ -1179,7 +1205,8 @@ impl Ops {
                 "the item changed concurrently; retry".to_string(),
             ));
         }
-        self.record_activity(
+        Self::record_activity_in(
+            &mut tx,
             id,
             "status_changed",
             Some(actor),
@@ -1187,12 +1214,17 @@ impl Ops {
         )
         .await?;
         self.events
-            .item_status_changed(&ItemStatusChanged {
-                work_item_id: id,
-                from: item.status.clone(),
-                to: request.to.clone(),
-            })
-            .await;
+            .item_status_changed_in(
+                &mut tx,
+                &ItemStatusChanged {
+                    work_item_id: id,
+                    from: item.status.clone(),
+                    to: request.to.clone(),
+                },
+            )
+            .await
+            .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         // the cancel chain (ADR-0026 §7): the status is committed; the
         // cancel drives inline, best-effort — the sweep carries any failure
         if request.to == "cancelled" {
@@ -1374,14 +1406,18 @@ impl Ops {
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
-        tx.commit().await.map_err(internal)?;
         self.events
-            .proposal_recorded(&ProposalRecorded {
-                work_item_id: params.work_item_id,
-                proposal_id,
-                effect_id,
-            })
-            .await;
+            .proposal_recorded_in(
+                &mut tx,
+                &ProposalRecorded {
+                    work_item_id: params.work_item_id,
+                    proposal_id,
+                    effect_id,
+                },
+            )
+            .await
+            .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         let proposals = self
             .store
             .proposals(params.work_item_id)
@@ -1428,16 +1464,20 @@ impl Ops {
             .await
             .map_err(internal)?;
         }
-        tx.commit().await.map_err(internal)?;
         if updated == 1 {
             self.events
-                .item_status_changed(&ItemStatusChanged {
-                    work_item_id: id,
-                    from: "in_progress".to_string(),
-                    to: "ready".to_string(),
-                })
-                .await;
+                .item_status_changed_in(
+                    &mut tx,
+                    &ItemStatusChanged {
+                        work_item_id: id,
+                        from: "in_progress".to_string(),
+                        to: "ready".to_string(),
+                    },
+                )
+                .await
+                .map_err(internal)?;
         }
+        tx.commit().await.map_err(internal)?;
         Ok(())
     }
 
@@ -1529,33 +1569,41 @@ impl Ops {
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
-        tx.commit().await.map_err(internal)?;
         if transitioned == 1 {
             self.events
-                .item_status_changed(&ItemStatusChanged {
-                    work_item_id: params.work_item_id,
-                    from: "implementing".to_string(),
-                    to: "pr_review".to_string(),
-                })
-                .await;
+                .item_status_changed_in(
+                    &mut tx,
+                    &ItemStatusChanged {
+                        work_item_id: params.work_item_id,
+                        from: "implementing".to_string(),
+                        to: "pr_review".to_string(),
+                    },
+                )
+                .await
+                .map_err(internal)?;
         }
+        self.events
+            .implementation_recorded_in(
+                &mut tx,
+                &crate::contracts::ImplementationRecorded {
+                    work_item_id: params.work_item_id,
+                    attempt_id: known.id,
+                    effect_id,
+                    run_id: params.run_id,
+                    pr_provider: params.provider.clone(),
+                    pr_url: params.url.clone(),
+                    pr_ref: params.pr_ref.clone(),
+                },
+            )
+            .await
+            .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         let attempt = self
             .store
             .attempt(params.work_item_id, effect_id)
             .await
             .map_err(internal)?
             .ok_or_else(|| OpError::Internal("the completed attempt is missing".to_string()))?;
-        self.events
-            .implementation_recorded(&crate::contracts::ImplementationRecorded {
-                work_item_id: attempt.work_item_id,
-                attempt_id: attempt.id,
-                effect_id,
-                run_id: params.run_id,
-                pr_provider: params.provider.clone(),
-                pr_url: params.url.clone(),
-                pr_ref: params.pr_ref.clone(),
-            })
-            .await;
         Ok(attempt)
     }
 
@@ -1595,16 +1643,20 @@ impl Ops {
             .await
             .map_err(internal)?;
         }
-        tx.commit().await.map_err(internal)?;
         if updated == 1 {
             self.events
-                .item_status_changed(&ItemStatusChanged {
-                    work_item_id: id,
-                    from: "implementing".to_string(),
-                    to: "in_review".to_string(),
-                })
-                .await;
+                .item_status_changed_in(
+                    &mut tx,
+                    &ItemStatusChanged {
+                        work_item_id: id,
+                        from: "implementing".to_string(),
+                        to: "in_review".to_string(),
+                    },
+                )
+                .await
+                .map_err(internal)?;
         }
+        tx.commit().await.map_err(internal)?;
         Ok(())
     }
 
@@ -1618,6 +1670,21 @@ impl Ops {
     ) -> Result<(), OpError> {
         sqlx::query_file!("queries/activity_insert.sql", id, kind, actor, detail)
             .execute(self.store.pool())
+            .await
+            .map_err(internal)?;
+        Ok(())
+    }
+
+    /// Appends one activity row inside `tx`.
+    async fn record_activity_in(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        id: Uuid,
+        kind: &str,
+        actor: Option<Uuid>,
+        detail: Value,
+    ) -> Result<(), OpError> {
+        sqlx::query_file!("queries/activity_insert.sql", id, kind, actor, detail)
+            .execute(&mut **tx)
             .await
             .map_err(internal)?;
         Ok(())
@@ -1702,13 +1769,6 @@ impl Ops {
             .try_create_imported_story(id, epic_id, project_id, upsert, actor)
             .await?
         {
-            self.events
-                .item_created(&crate::contracts::ItemCreated {
-                    work_item_id: id,
-                    type_name: "story".to_string(),
-                    reporter_id: actor,
-                })
-                .await;
             return self.get_item(id).await;
         }
         self.apply_external_update(id, upsert, actor).await
@@ -1820,14 +1880,18 @@ impl Ops {
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
-        tx.commit().await.map_err(internal)?;
         self.events
-            .item_created(&crate::contracts::ItemCreated {
-                work_item_id: epic_id,
-                type_name: "epic".to_string(),
-                reporter_id: machine,
-            })
-            .await;
+            .item_created_in(
+                &mut tx,
+                &crate::contracts::ItemCreated {
+                    work_item_id: epic_id,
+                    type_name: "epic".to_string(),
+                    reporter_id: machine,
+                },
+            )
+            .await
+            .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         Ok(epic_id)
     }
 
@@ -1904,6 +1968,17 @@ impl Ops {
         .execute(&mut *tx)
         .await
         .map_err(internal)?;
+        self.events
+            .item_created_in(
+                &mut tx,
+                &crate::contracts::ItemCreated {
+                    work_item_id: id,
+                    type_name: "story".to_string(),
+                    reporter_id: machine,
+                },
+            )
+            .await
+            .map_err(internal)?;
         tx.commit().await.map_err(internal)?;
         Ok(true)
     }
@@ -2143,29 +2218,39 @@ impl Ops {
             }
             return Ok((existing, false));
         }
-        let project = match self
-            .store
-            .create_project(id, &request.name, &request.description, actor)
-            .await
-        {
-            Ok(project) => project,
-            // the take-race (the M3 NIT): a concurrent create committed
-            // the id between the pre-read above and this insert —
-            // retry-safe, so the replay-or-conflict answer is a conflict
-            // here, never a 500 (the loser replays the command)
-            Err(error) if error.downcast_ref::<ProjectIdTaken>().is_some() => {
+        let mut tx = self.store.pool().begin().await.map_err(internal)?;
+        let inserted = sqlx::query_file!(
+            "queries/project_insert.sql",
+            id,
+            request.name,
+            request.description,
+            actor
+        )
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = inserted {
+            if error
+                .as_database_error()
+                .is_some_and(|db| db.is_unique_violation())
+            {
                 return Err(OpError::Conflict(format!(
                     "the project `{id}` already stands under a taken id; a concurrent create won it — replay the command for the idempotent answer"
                 )));
             }
-            Err(error) => return Err(internal(error)),
-        };
+            return Err(internal(error));
+        }
         self.events
-            .project_created(&ProjectCreated {
-                project_id: id,
-                owner_id: project.owner_id,
-            })
-            .await;
+            .project_created_in(
+                &mut tx,
+                &ProjectCreated {
+                    project_id: id,
+                    owner_id: actor,
+                },
+            )
+            .await
+            .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
+        let project = self.project(id).await?;
         Ok((project, true))
     }
 
@@ -2301,14 +2386,20 @@ impl Ops {
                 project.status
             )));
         }
-        let updated = self
-            .store
-            .set_project_status(id, to, expected)
+        let mut tx = self.store.pool().begin().await.map_err(internal)?;
+        let updated = sqlx::query_file!("queries/project_set_status.sql", id, to, expected)
+            .execute(&mut *tx)
             .await
-            .map_err(internal)?;
+            .map_err(|e| {
+                internal(format!(
+                    "failed to set the status of the project `{id}`: {e}"
+                ))
+            })?
+            .rows_affected()
+            == 1;
         if !updated {
-            // the race was lost: the settled state replays, anything else
-            // conflicts
+            // the race was lost: the settled state replays (the winner's
+            // transaction already recorded the event), anything else conflicts
             let standing = self.project(id).await?;
             if standing.status != to {
                 return Err(OpError::Conflict(
@@ -2318,12 +2409,17 @@ impl Ops {
             return Ok(standing);
         }
         self.events
-            .project_status_changed(&ProjectStatusChanged {
-                project_id: id,
-                from: expected.to_string(),
-                to: to.to_string(),
-            })
-            .await;
+            .project_status_changed_in(
+                &mut tx,
+                &ProjectStatusChanged {
+                    project_id: id,
+                    from: expected.to_string(),
+                    to: to.to_string(),
+                },
+            )
+            .await
+            .map_err(internal)?;
+        tx.commit().await.map_err(internal)?;
         self.project(id).await
     }
 
@@ -2380,16 +2476,36 @@ impl Ops {
         {
             return Ok((self.project_detail(id).await?, false));
         }
-        self.store
-            .add_project_member(id, request.principal_id, actor)
+        let mut tx = self.store.pool().begin().await.map_err(internal)?;
+        let inserted = sqlx::query_file!(
+            "queries/project_member_insert.sql",
+            id,
+            request.principal_id,
+            actor
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            internal(format!(
+                "failed to add the member `{}` to the project `{id}`: {e}",
+                request.principal_id
+            ))
+        })?
+        .rows_affected();
+        if inserted == 0 {
+            return Ok((self.project_detail(id).await?, false));
+        }
+        self.events
+            .project_member_added_in(
+                &mut tx,
+                &ProjectMemberAdded {
+                    project_id: id,
+                    principal_id: request.principal_id,
+                },
+            )
             .await
             .map_err(internal)?;
-        self.events
-            .project_member_added(&ProjectMemberAdded {
-                project_id: id,
-                principal_id: request.principal_id,
-            })
-            .await;
+        tx.commit().await.map_err(internal)?;
         Ok((self.project_detail(id).await?, true))
     }
 
@@ -2407,19 +2523,35 @@ impl Ops {
         request: &RemoveProjectMemberRequest,
     ) -> Result<((Project, Vec<ProjectMember>, Vec<ProjectRepository>), bool), OpError> {
         self.project(id).await?;
-        let removed = self
-            .store
-            .remove_project_member(id, request.principal_id)
-            .await
-            .map_err(internal)?;
+        let mut tx = self.store.pool().begin().await.map_err(internal)?;
+        let removed = sqlx::query_file!(
+            "queries/project_member_remove.sql",
+            id,
+            request.principal_id
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            internal(format!(
+                "failed to remove the member `{}` from the project `{id}`: {e}",
+                request.principal_id
+            ))
+        })?
+        .rows_affected()
+            == 1;
         if removed {
             self.events
-                .project_member_removed(&ProjectMemberRemoved {
-                    project_id: id,
-                    principal_id: request.principal_id,
-                })
-                .await;
+                .project_member_removed_in(
+                    &mut tx,
+                    &ProjectMemberRemoved {
+                        project_id: id,
+                        principal_id: request.principal_id,
+                    },
+                )
+                .await
+                .map_err(internal)?;
         }
+        tx.commit().await.map_err(internal)?;
         Ok((self.project_detail(id).await?, removed))
     }
 
@@ -2456,24 +2588,40 @@ impl Ops {
         {
             return Ok((self.project_detail(id).await?, false));
         }
-        self.store
-            .add_project_repository(
-                id,
-                &request.key,
-                &request.provider,
-                request.external_ref.as_deref(),
-                request.url.as_deref(),
-                actor,
+        let mut tx = self.store.pool().begin().await.map_err(internal)?;
+        let inserted = sqlx::query_file!(
+            "queries/project_repository_insert.sql",
+            id,
+            request.key,
+            request.provider,
+            request.external_ref,
+            request.url,
+            actor
+        )
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            internal(format!(
+                "failed to register the repository `{}` on the project `{id}`: {e}",
+                request.key
+            ))
+        })?
+        .rows_affected();
+        if inserted == 0 {
+            return Ok((self.project_detail(id).await?, false));
+        }
+        self.events
+            .project_repository_registered_in(
+                &mut tx,
+                &ProjectRepositoryRegistered {
+                    project_id: id,
+                    key: request.key.clone(),
+                    provider: request.provider.clone(),
+                },
             )
             .await
             .map_err(internal)?;
-        self.events
-            .project_repository_registered(&ProjectRepositoryRegistered {
-                project_id: id,
-                key: request.key.clone(),
-                provider: request.provider.clone(),
-            })
-            .await;
+        tx.commit().await.map_err(internal)?;
         Ok((self.project_detail(id).await?, true))
     }
 
@@ -2492,19 +2640,31 @@ impl Ops {
         request: &RemoveProjectRepositoryRequest,
     ) -> Result<((Project, Vec<ProjectMember>, Vec<ProjectRepository>), bool), OpError> {
         self.project(id).await?;
-        let removed = self
-            .store
-            .remove_project_repository(id, &request.key)
+        let mut tx = self.store.pool().begin().await.map_err(internal)?;
+        let removed = sqlx::query_file!("queries/project_repository_remove.sql", id, request.key)
+            .execute(&mut *tx)
             .await
-            .map_err(internal)?;
+            .map_err(|e| {
+                internal(format!(
+                    "failed to remove the repository reference `{}` of the project `{id}`: {e}",
+                    request.key
+                ))
+            })?
+            .rows_affected()
+            == 1;
         if removed {
             self.events
-                .project_repository_removed(&ProjectRepositoryRemoved {
-                    project_id: id,
-                    key: request.key.clone(),
-                })
-                .await;
+                .project_repository_removed_in(
+                    &mut tx,
+                    &ProjectRepositoryRemoved {
+                        project_id: id,
+                        key: request.key.clone(),
+                    },
+                )
+                .await
+                .map_err(internal)?;
         }
+        tx.commit().await.map_err(internal)?;
         Ok((self.project_detail(id).await?, removed))
     }
 }

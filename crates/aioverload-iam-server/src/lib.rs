@@ -17,6 +17,7 @@ pub mod db;
 pub mod deployment_credentials;
 pub mod http;
 pub mod openapi;
+pub mod outbox;
 pub mod policy_gen;
 pub mod state;
 
@@ -181,12 +182,14 @@ pub async fn reload_policies(state: &AppState) -> SharedResult<()> {
     state.policies.reload(&schema, &policies)
 }
 
-/// Subscribes to the platform audit subjects (`iam.v0.audit.>`) and persists
-/// every *other* service's audit events — the store behind `GET /v0/audit`.
-/// This service's own events are already persisted by [`state::ServerAudit`] before
-/// they are published, so their bus echo is skipped: no double write, no
-/// misleading warn. No-op when NATS is not configured: the trail then
-/// persists this service's own decisions only.
+/// Consumes the platform audit stream (`IAM_AUDIT`, `iam.v0.audit.>`) through
+/// a shared durable JetStream consumer and persists every *other* service's
+/// audit events — the store behind `GET /v0/audit`. Multiple IAM workers
+/// share the durable consumer (competing pull consumers, at-least-once), and
+/// `audit_insert.sql`'s `ON CONFLICT (id) DO NOTHING` makes redeliveries
+/// idempotent. This service's own events already committed with their
+/// `iam_outbox` row, so their echo is acked without a second write. No-op
+/// when NATS is not configured.
 pub fn spawn_audit_subscriber(
     state: std::sync::Arc<AppState>,
 ) -> Option<tokio::task::JoinHandle<()>> {
@@ -201,6 +204,13 @@ pub fn spawn_audit_subscriber(
     let bus = publisher.bus().clone();
     let store = state.store.clone();
     Some(tokio::spawn(async move {
+        if let Err(error) =
+            aioverload_events::outbox::ensure_events_stream(&bus, "IAM_AUDIT", &["iam.v0.audit.>"])
+                .await
+        {
+            aioverload_shared::tracing::error!(error = %error, "the IAM_AUDIT stream could not be ensured");
+            return;
+        }
         let filter = match aioverload_events::subject::SubjectFilter::new("iam.v0.audit.>") {
             Ok(filter) => filter,
             Err(error) => {
@@ -208,46 +218,66 @@ pub fn spawn_audit_subscriber(
                 return;
             }
         };
-        let mut events = match bus.subscribe::<aioverload_iam::AuditEvent>(&filter).await {
+        let stream = match bus.jetstream().get_stream("IAM_AUDIT").await {
+            Ok(stream) => stream,
+            Err(error) => {
+                aioverload_shared::tracing::warn!(error = %error, "the IAM_AUDIT stream could not be opened");
+                return;
+            }
+        };
+        let consumer = match stream
+            .durable_consumer(&aioverload_events::stream::ConsumerSpec::new(
+                "iam-audit-writer",
+                Some(filter),
+            ))
+            .await
+        {
+            Ok(consumer) => consumer,
+            Err(error) => {
+                aioverload_shared::tracing::warn!(error = %error, "the audit durable consumer failed to start");
+                return;
+            }
+        };
+        let mut events = match consumer.messages::<aioverload_iam::AuditEvent>().await {
             Ok(events) => events,
             Err(error) => {
-                aioverload_shared::tracing::warn!(error = %error, "the audit subscription failed to start");
+                aioverload_shared::tracing::warn!(error = %error, "the audit pull failed to start");
                 return;
             }
         };
         aioverload_shared::tracing::info!(
-            "subscribed to iam.v0.audit.> to persist the platform audit trail"
+            "consuming IAM_AUDIT (iam.v0.audit.>) to persist the platform audit trail"
         );
         while let Some(received) = events.next().await {
             match received {
-                Ok(received) => {
-                    let event = received.envelope.payload;
-                    // This service persists its own events before publishing
-                    // them (the guard fails closed otherwise), so its own
-                    // bus echo is already on the trail: skip it instead of
-                    // writing it twice. Foreign events — other services'
-                    // decisions — are the subscriber's actual work, and the
-                    // idempotent insert covers their echoes and redeliveries.
+                Ok(message) => {
+                    let event = &message.envelope.payload;
                     if event.source == crate::state::SERVICE_NAME {
-                        aioverload_shared::tracing::trace!(
-                            decision_id = %event.decision_id,
-                            "skipping this service's own audit echo"
-                        );
+                        let _ = message.ack().await;
                         continue;
                     }
-                    match store.insert_audit(&event).await {
-                        Ok(()) => {}
+                    match store.insert_audit(event).await {
+                        Ok(()) => {
+                            if let Err(error) = message.ack().await {
+                                aioverload_shared::tracing::warn!(error = %error, "an audit ack failed; the event will be redelivered idempotently");
+                            }
+                        }
                         Err(error) => {
                             aioverload_shared::tracing::warn!(
                                 error = %error,
                                 decision_id = %event.decision_id,
-                                "an audit event could not be persisted"
+                                "an audit event could not be persisted; it will be redelivered"
                             );
                         }
                     }
                 }
                 Err(error) => {
-                    aioverload_shared::tracing::warn!(error = %error, "an audit event could not be parsed");
+                    aioverload_shared::tracing::warn!(error = %error, "an audit message could not be parsed");
+                    if let Some(malformed) = error.malformed()
+                        && let Err(skip_error) = malformed.skip().await
+                    {
+                        aioverload_shared::tracing::warn!(error = %skip_error, "skipping a malformed audit message failed");
+                    }
                 }
             }
         }

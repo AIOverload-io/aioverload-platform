@@ -316,14 +316,13 @@ pub struct ExecutionStarted {
 }
 
 /// The `workflows.v0.execution.completed` lifecycle event payload: the
-/// terminal outcome of an execution. Naturally finished executions publish
-/// it from the interpreter's last journaled step; an engine-cancelled
-/// execution publishes it from the cancel handler with
-/// `status = cancelled` (F6) under the deterministic `cancel_event_id` —
-/// best-effort, like every lifecycle event: a crash between the engine's
-/// committed cancel and the publish loses the fact, and the authoritative
-/// `GET /v0/executions/{id}` remains the truth (the workitems reconciler
-/// heals on it, never on this event).
+/// terminal outcome of an execution. Naturally finished executions commit
+/// it to `workflows_outbox` from the interpreter's last journaled step; an
+/// engine-cancelled execution commits it from the cancel handler with
+/// `status = cancelled` (F6) under the deterministic `cancel_event_id`.
+/// The worker's outbox relay delivers it at-least-once, and the
+/// authoritative `GET /v0/executions/{id}` remains the truth (the
+/// workitems reconciler heals on it, never on this event).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, ToSchema)]
 pub struct ExecutionCompleted {
     /// The execution id.

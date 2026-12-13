@@ -1,13 +1,19 @@
 //! The launcher's data retention (ADR-0027 §4 and §6): destructive,
 //! disabled by default, honest about its crash windows.
 //!
-//! Two loops on the sandbox GC pattern — strictly sequential (never
-//! concurrent with themselves), bounded (`batch_size` per pass), honestly
-//! logged, and never crashing or blocking the service: a pass's error is
-//! logged, counted, and retried at the next pass. There is no startup
-//! sweep — the first pass runs after one full interval, so a boot never
-//! destroys data. With the default config nothing spawns at all and no
-//! row or object is ever deleted.
+//! Each loop elects a single executor per tick across all worker replicas
+//! through `launcher_scheduled_ticks` (with lease heartbeats while a pass
+//! runs), so replicas never sweep concurrently; a failed pass releases its
+//! tick for immediate retry, and a crashed owner's tick is reclaimed after
+//! lease expiry. Within one pass the artifact sweep and the orphan sweep
+//! run **independently** — a failure in the first never skips the second,
+//! each failure increments `retention_errors_total{class}` (`artifacts`,
+//! `orphans`, `run-event-rows`), and the pass returns an error when either
+//! failed so the tick retries. Passes are bounded (`batch_size` per pass),
+//! honestly logged, and never crash or block the service. There is no
+//! startup sweep — the first pass runs after one full interval, so a boot
+//! never destroys data. With the default config nothing spawns at all and
+//! no row or object is ever deleted.
 //!
 //! - the **artifact sweep** (`[retention]`): per class, tombstone the
 //!   expired artifacts of terminal runs (first-writer-wins), delete their
@@ -305,6 +311,84 @@ pub async fn sweep_run_events(
     Ok(deleted)
 }
 
+/// Runs one artifact + orphan pass: both sweeps always execute even when
+/// the first fails, each pass completion and per-class failure is logged
+/// and counted (`retention_errors_total{class="artifacts"|"orphans"}`), and
+/// the pass returns an error when either sweep failed so the scheduled tick
+/// is released for retry.
+///
+/// # Errors
+///
+/// Returns the first sweep's error (after both sweeps ran and recorded
+/// their metrics).
+pub async fn run_retention_pass(
+    store: &Store,
+    artifacts: &Artifacts,
+    config: &RetentionConfig,
+    now: DateTime<Utc>,
+) -> SharedResult<()> {
+    let mut first_error = None;
+    match sweep_artifacts(store, artifacts, config, now).await {
+        Ok(report) if !report.is_quiet() => {
+            tracing::info!(
+                tombstoned = ?report.tombstoned,
+                objects_deleted = report.objects_deleted,
+                object_errors = report.object_errors,
+                rows_hard_deleted = report.rows_hard_deleted,
+                "retention: the artifact sweep pass finished"
+            );
+        }
+        Ok(_) => {}
+        Err(error) => {
+            instruments()
+                .errors
+                .add(1, &[KeyValue::new("class", "artifacts")]);
+            tracing::warn!(
+                error = %error,
+                "retention: the artifact sweep failed; the next pass retries"
+            );
+            first_error = Some(error);
+        }
+    }
+    if let Err(error) = sweep_orphans(store, artifacts, config, now).await {
+        instruments()
+            .errors
+            .add(1, &[KeyValue::new("class", "orphans")]);
+        tracing::warn!(
+            error = %error,
+            "retention: the orphan sweep failed; the next pass retries"
+        );
+        if first_error.is_none() {
+            first_error = Some(error);
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Runs one run-event purge pass, counting and logging a failed pass under
+/// `retention_errors_total{class="run-event-rows"}` before returning the
+/// error so the scheduled tick is released for retry.
+async fn run_run_events_pass(
+    store: &Store,
+    config: &EventsRetentionConfig,
+    now: DateTime<Utc>,
+) -> SharedResult<()> {
+    if let Err(error) = sweep_run_events(store, config, now).await {
+        instruments()
+            .errors
+            .add(1, &[KeyValue::new("class", "run-event-rows")]);
+        tracing::warn!(
+            error = %error,
+            "retention: the run-event purge failed; the next pass retries"
+        );
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// The running retention loops' handle: signal and join on shutdown.
 pub struct RetentionLoops {
     shutdown: watch::Sender<bool>,
@@ -322,18 +406,32 @@ impl RetentionLoops {
         artifacts: Option<Artifacts>,
         retention: RetentionConfig,
         events_retention: EventsRetentionConfig,
+        owner: String,
     ) -> Self {
         let (shutdown, _) = watch::channel(false);
         let mut handles = Vec::new();
         if retention.enabled && retention.interval_secs > 0 {
             match artifacts {
                 Some(artifacts) => {
-                    handles.push(tokio::spawn(artifact_loop(
-                        store.clone(),
-                        artifacts,
-                        retention,
+                    let interval = std::time::Duration::from_secs(retention.interval_secs.max(1));
+                    let task_store = store.clone();
+                    let sweep_store = store.clone();
+                    handles.push(aioverload_events::ticks::spawn_periodic(
+                        task_store,
+                        "launcher.retention.artifacts",
+                        owner.clone(),
+                        interval,
+                        interval,
+                        false,
                         shutdown.subscribe(),
-                    )));
+                        move || {
+                            let store = sweep_store.clone();
+                            let artifacts = artifacts.clone();
+                            async move {
+                                run_retention_pass(&store, &artifacts, &retention, Utc::now()).await
+                            }
+                        },
+                    ));
                 }
                 None => {
                     tracing::warn!(
@@ -343,11 +441,20 @@ impl RetentionLoops {
             }
         }
         if events_retention.enabled && events_retention.interval_secs > 0 {
-            handles.push(tokio::spawn(event_loop(
-                store,
-                events_retention,
+            let interval = std::time::Duration::from_secs(events_retention.interval_secs.max(1));
+            handles.push(aioverload_events::ticks::spawn_periodic(
+                store.clone(),
+                "launcher.retention.run_events",
+                owner,
+                interval,
+                interval,
+                false,
                 shutdown.subscribe(),
-            )));
+                move || {
+                    let store = store.clone();
+                    async move { run_run_events_pass(&store, &events_retention, Utc::now()).await }
+                },
+            ));
         }
         RetentionLoops { shutdown, handles }
     }
@@ -364,85 +471,6 @@ impl RetentionLoops {
         let _ = self.shutdown.send(true);
         for handle in self.handles {
             let _ = handle.await;
-        }
-    }
-}
-
-/// The artifact + orphan loop: one pass per interval, strictly
-/// sequential, errors logged and retried next pass — never fatal.
-async fn artifact_loop(
-    store: Store,
-    artifacts: Artifacts,
-    config: RetentionConfig,
-    mut stopping: watch::Receiver<bool>,
-) {
-    // a sane floor so a misconfigured tiny interval cannot spin
-    let interval = std::time::Duration::from_secs(config.interval_secs.max(1));
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep(interval) => {
-                let now = Utc::now();
-                match sweep_artifacts(&store, &artifacts, &config, now).await {
-                    Ok(report) if !report.is_quiet() => {
-                        tracing::info!(
-                            tombstoned = ?report.tombstoned,
-                            objects_deleted = report.objects_deleted,
-                            object_errors = report.object_errors,
-                            rows_hard_deleted = report.rows_hard_deleted,
-                            "retention: the artifact sweep pass finished"
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        instruments()
-                            .errors
-                            .add(1, &[KeyValue::new("class", "artifacts")]);
-                        tracing::warn!(
-                            error = %error,
-                            "retention: the artifact sweep failed; the next pass retries"
-                        );
-                    }
-                }
-                match sweep_orphans(&store, &artifacts, &config, now).await {
-                    Ok(_) => {}
-                    Err(error) => {
-                        instruments()
-                            .errors
-                            .add(1, &[KeyValue::new("class", "orphans")]);
-                        tracing::warn!(
-                            error = %error,
-                            "retention: the orphan sweep failed; the next pass retries"
-                        );
-                    }
-                }
-            }
-            _ = stopping.changed() => break,
-        }
-    }
-}
-
-/// The run-event purge loop: one bounded batch per interval, strictly
-/// sequential, errors logged and retried next pass — never fatal.
-async fn event_loop(
-    store: Store,
-    config: EventsRetentionConfig,
-    mut stopping: watch::Receiver<bool>,
-) {
-    let interval = std::time::Duration::from_secs(config.interval_secs.max(1));
-    loop {
-        tokio::select! {
-            _ = tokio::time::sleep(interval) => {
-                if let Err(error) = sweep_run_events(&store, &config, Utc::now()).await {
-                    instruments()
-                        .errors
-                        .add(1, &[KeyValue::new("class", "run-event-rows")]);
-                    tracing::warn!(
-                        error = %error,
-                        "retention: the run-event purge failed; the next pass retries"
-                    );
-                }
-            }
-            _ = stopping.changed() => break,
         }
     }
 }

@@ -174,6 +174,8 @@ async fn spawn_face_instance(stack: &Stack) -> TestResult<tokio::task::JoinHandl
     let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
     policy_store.reload(&schema, &policies)?;
     let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
+    let replies =
+        commands::ReplyPublisher::new(stack.bus.clone(), aioverload_launcher::guard::SERVICE);
     let guard = Arc::new(aioverload_launcher::commands::assemble_guard(
         aioverload_launcher::guard::TokenVerifier::from_public_key(&stack.signing_public)?,
         aioverload_launcher::guard::IamDelegationSource::new(
@@ -182,19 +184,18 @@ async fn spawn_face_instance(stack: &Stack) -> TestResult<tokio::task::JoinHandl
             Duration::from_secs(5),
         )?,
         authorizer,
-        aioverload_iam::audit::AuditPublisher::new(
+        Arc::new(aioverload_iam::audit::AuditPublisher::new(
             stack.bus.clone(),
             aioverload_launcher::guard::SERVICE,
-        ),
+        )),
         stack.store.clone(),
-        commands::ReplyPublisher::new(stack.bus.clone(), aioverload_launcher::guard::SERVICE),
+        replies,
         aioverload_launcher::guard::SERVICE,
     ));
     let launcher = build_launcher(stack, Some(stack.admin.token.clone()))?;
     let handler = Arc::new(CommandHandler::new(
         launcher,
         Some(stack.admin.token.clone()),
-        commands::ReplyPublisher::new(stack.bus.clone(), aioverload_launcher::guard::SERVICE),
     ));
     commands::serve_durable(
         guard,
@@ -526,6 +527,8 @@ async fn fail_closed_scenario(stack: &Stack) -> TestResult<()> {
     let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
     policy_store.reload(&schema, &policies)?;
     let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
+    let replies =
+        commands::ReplyPublisher::new(stack.bus.clone(), aioverload_launcher::guard::SERVICE);
     let guard = Arc::new(aioverload_launcher::commands::assemble_guard(
         aioverload_launcher::guard::TokenVerifier::from_public_key(&stack.signing_public)?,
         aioverload_launcher::guard::IamDelegationSource::new(
@@ -534,19 +537,18 @@ async fn fail_closed_scenario(stack: &Stack) -> TestResult<()> {
             Duration::from_secs(5),
         )?,
         authorizer,
-        aioverload_iam::audit::AuditPublisher::new(
+        Arc::new(aioverload_iam::audit::AuditPublisher::new(
             stack.bus.clone(),
             aioverload_launcher::guard::SERVICE,
-        ),
+        )),
         broken_store,
-        commands::ReplyPublisher::new(stack.bus.clone(), aioverload_launcher::guard::SERVICE),
+        replies,
         aioverload_launcher::guard::SERVICE,
     ));
     let launcher = build_launcher(stack, Some(stack.admin.token.clone()))?;
     let handler = Arc::new(CommandHandler::new(
         launcher,
         Some(stack.admin.token.clone()),
-        commands::ReplyPublisher::new(stack.bus.clone(), aioverload_launcher::guard::SERVICE),
     ));
     let core = commands::serve_core(guard, handler, stack.bus.clone(), commands::DEFAULT_GROUP);
     let run_id = Uuid::now_v7();
@@ -593,6 +595,8 @@ async fn fail_closed_scenario(stack: &Stack) -> TestResult<()> {
     let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
     policy_store.reload(&schema, &policies)?;
     let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
+    let replies =
+        commands::ReplyPublisher::new(stack.bus.clone(), aioverload_launcher::guard::SERVICE);
     let guard = aioverload_events::command_guard::CommandGuard::new(
         commands::registry()?,
         Arc::new(commands::IamProofVerifier::new(
@@ -609,7 +613,7 @@ async fn fail_closed_scenario(stack: &Stack) -> TestResult<()> {
         Arc::new(DeadAudit),
         Arc::new(commands::StoreIdempotency::new(
             stack.store.clone(),
-            commands::ReplyPublisher::new(stack.bus.clone(), aioverload_launcher::guard::SERVICE),
+            replies,
         )),
         aioverload_launcher::guard::SERVICE,
     )
@@ -620,7 +624,6 @@ async fn fail_closed_scenario(stack: &Stack) -> TestResult<()> {
     let handler = Arc::new(CommandHandler::new(
         launcher,
         Some(stack.admin.token.clone()),
-        commands::ReplyPublisher::new(stack.bus.clone(), aioverload_launcher::guard::SERVICE),
     ));
     let core = commands::serve_core(
         Arc::new(guard),
@@ -725,7 +728,7 @@ async fn leg_scenario(stack: &Stack, model: &common::FakeModel) -> TestResult<()
     let reply = wait_for_reply(stack, run_id).await?;
     let env_id: Uuid = reply["outcome"]["Ok"]["env_id"]
         .as_str()
-        .expect("the env id")
+        .unwrap_or_else(|| panic!("the NATS launch failed: {reply}"))
         .parse()?;
 
     // the environment really exists on the engine — the NATS create worked
@@ -753,5 +756,146 @@ async fn leg_scenario(stack: &Stack, model: &common::FakeModel) -> TestResult<()
     }
     assert!(gone, "the NATS destroy left nothing on the engine");
     println!("the NATS sandbox leg: one environment, created and destroyed, no leak");
+    Ok(())
+}
+
+/// M3b review fix: when `record_reply` fails after the operation committed,
+/// no reply escapes before the journal write and no in-memory binding is
+/// leaked; the redelivery resolves the target run from the committed
+/// `run_commands` row and publishes exactly one correlated reply.
+#[tokio::test]
+async fn a_failed_reply_record_publishes_nothing_and_redelivery_heals_from_the_journal()
+-> TestResult<()> {
+    use futures::StreamExt;
+
+    let docker = bollard::Docker::connect_with_defaults()
+        .map_err(|e| format!("no container engine: {e}"))?
+        .negotiate_version()
+        .await
+        .map_err(|e| format!("no engine version: {e}"))?;
+    let mut started: Vec<Container> = Vec::new();
+    let stack = match boot_stack(&docker, &mut started, None, true).await {
+        Ok(stack) => stack,
+        Err(error) => {
+            for container in &started {
+                remove_container(&docker, &container.name).await;
+            }
+            return Err(error);
+        }
+    };
+    let scenario: TestResult<()> = async {
+        let alice = stack.exchange_password(ALICE_NAME, ALICE_PASSWORD).await?;
+        let alice_minter = minter(&stack, &alice.token);
+        stack
+            .stubs
+            .hold_turns
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let run_id = Uuid::now_v7();
+        let mut replies = stack
+            .bus
+            .client()
+            .subscribe(commands::reply_subject(run_id)?.to_string())
+            .await?;
+
+        sqlx::raw_sql(
+            "CREATE TABLE test_reply_faults (name text PRIMARY KEY);
+             CREATE OR REPLACE FUNCTION fail_reply_record_once() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF NEW.reply IS NOT NULL AND OLD.reply IS NULL
+                    AND EXISTS (SELECT 1 FROM test_reply_faults WHERE name = 'fail_record_reply') THEN
+                     RAISE EXCEPTION 'injected record_reply failure';
+                 END IF;
+                 RETURN NEW;
+             END;
+             $$;
+             CREATE TRIGGER test_fail_reply_record BEFORE UPDATE OF reply ON run_commands
+                 FOR EACH ROW EXECUTE FUNCTION fail_reply_record_once();
+             INSERT INTO test_reply_faults (name) VALUES ('fail_record_reply');",
+        )
+        .execute(stack.store.pool())
+        .await?;
+
+        let mut envelope = EventEnvelope::new(
+            "command-tests",
+            json!({ "harness": "ours", "prompt": "reply after journal only" }),
+        );
+        envelope.id = run_id;
+        envelope = envelope.with_correlation_id(run_id);
+        publish_durable(&stack, &alice_minter, "create", run_id, &envelope).await?;
+
+        let mut committed_unreplied = false;
+        for _ in 0..100 {
+            let row: Option<(String, Option<Value>)> =
+                sqlx::query_as("SELECT status, reply FROM run_commands WHERE command_id = $1")
+                    .bind(run_id)
+                    .fetch_optional(stack.store.pool())
+                    .await?;
+            if let Some((status, None)) = row
+                && status == "completed"
+            {
+                committed_unreplied = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            committed_unreplied,
+            "the operation committed while its reply record was rejected"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), replies.next())
+                .await
+                .is_err(),
+            "no reply escapes when record_reply failed"
+        );
+
+        sqlx::query("DELETE FROM test_reply_faults WHERE name = 'fail_record_reply'")
+            .execute(stack.store.pool())
+            .await?;
+        republish_raw(&stack, &alice_minter, "create", run_id, &envelope).await?;
+
+        let message = tokio::time::timeout(Duration::from_secs(10), replies.next())
+            .await
+            .map_err(|_| "the redelivery published no correlated reply")?
+            .expect("the reply subscription stays open");
+        let reply_envelope: EventEnvelope<Value> = serde_json::from_slice(&message.payload)?;
+        assert_eq!(reply_envelope.correlation_id, Some(run_id));
+        assert_eq!(
+            reply_envelope.payload["outcome"]["Ok"]["id"],
+            json!(run_id.to_string()),
+            "the redelivery rebuilt and published the committed reply from the journal"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), replies.next())
+                .await
+                .is_err(),
+            "exactly one correlated reply was published"
+        );
+        let recorded_result: Option<Value> =
+            sqlx::query_scalar("SELECT result FROM run_commands WHERE command_id = $1")
+                .bind(run_id)
+                .fetch_one(stack.store.pool())
+                .await?;
+        assert_eq!(
+            recorded_result.as_ref(),
+            reply_envelope.payload["outcome"].get("Ok"),
+            "the committed journal row holds the authoritative result the reply was rebuilt from"
+        );
+        let replayed = stack
+            .store
+            .envelope_begin(run_id)
+            .await?;
+        assert!(
+            matches!(replayed, aioverload_launcher::state::EnvelopeBegin::Replay { run_id: id, .. } if id == run_id),
+            "every later redelivery replays from the committed journal with no leaked in-memory state"
+        );
+        Ok(())
+    }
+    .await;
+    let names: Vec<String> = stack.containers.iter().map(|c| c.name.clone()).collect();
+    let torn_down = stack.teardown().await;
+    scenario?;
+    torn_down?;
+    assert_containers_gone(&docker, &names).await;
     Ok(())
 }

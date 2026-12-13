@@ -32,7 +32,7 @@ use aioverload_events::command::{
 use aioverload_events::command_guard::{CommandGuard, CommandRequest};
 use aioverload_events::events::EventEnvelope;
 use aioverload_events::subject::{Subject, Version};
-use aioverload_iam::audit::{AuditEvent, AuditKind, AuditPublisher};
+use aioverload_iam::audit::{AuditEvent, AuditKind, AuditSink};
 use aioverload_iam::authorizer::{AuthContext, Authorizer, Resource};
 use aioverload_iam::principal::{Principal, PrincipalKind};
 use aioverload_iam::token::TokenVerifier;
@@ -443,18 +443,18 @@ impl CommandAuthorizer for CedarCommandAuthorizer {
 /// the platform's single trail — an allow that cannot be audited is
 /// withdrawn by the guard, exactly like an HTTP allow.
 pub struct CommandAuditBridge {
-    /// The iam audit publisher (the same bus the HTTP guard audits on).
-    publisher: AuditPublisher,
+    /// The audit sink (the same domain outbox sink the HTTP guard uses).
+    sink: std::sync::Arc<dyn AuditSink>,
     /// The guarding service name.
     service: String,
 }
 
 impl CommandAuditBridge {
-    /// Wraps the audit publisher.
+    /// Wraps the audit sink.
     #[must_use]
-    pub fn new(publisher: AuditPublisher, service: impl Into<String>) -> Self {
+    pub fn new(sink: std::sync::Arc<dyn AuditSink>, service: impl Into<String>) -> Self {
         CommandAuditBridge {
-            publisher,
+            sink,
             service: service.into(),
         }
     }
@@ -488,7 +488,7 @@ impl CommandAuditSink for CommandAuditBridge {
             if let Some(delegation_id) = event.delegation_id {
                 audit = audit.with_context("delegation_id", delegation_id.to_string());
             }
-            self.publisher.publish(&audit).await
+            self.sink.audit(&audit).await
         })
     }
 }
@@ -518,16 +518,7 @@ impl IdempotencyStore for FaceIdempotency {
         Box::pin(async move {
             match self.store.begin(command_id).await? {
                 CommandBegin::Fresh => Ok(CommandBegin::Fresh),
-                CommandBegin::Replay(outcome) => {
-                    if let Some(reply_subject) = self.store.reply_subject_of(command_id).await?
-                        && let Ok(subject) =
-                            aioverload_events::subject::Subject::parse(&reply_subject)
-                        && let Ok(reply) = serde_json::from_slice::<serde_json::Value>(&outcome)
-                    {
-                        self.replies.publish(&subject, &reply).await;
-                    }
-                    Ok(CommandBegin::Replay(outcome))
-                }
+                CommandBegin::Replay(outcome) => Ok(CommandBegin::Replay(outcome)),
                 CommandBegin::InProgress => Ok(CommandBegin::InProgress),
             }
         })
@@ -539,6 +530,23 @@ impl IdempotencyStore for FaceIdempotency {
         outcome: &'a [u8],
     ) -> command::BoxFuture<'a, SharedResult<()>> {
         Box::pin(async move { self.store.complete(command_id, outcome).await })
+    }
+
+    fn publish_recorded<'a>(
+        &'a self,
+        command_id: Uuid,
+        _subject: &'a aioverload_events::subject::Subject,
+        outcome: &'a [u8],
+    ) -> command::BoxFuture<'a, SharedResult<()>> {
+        Box::pin(async move {
+            if let Some(reply_subject) = self.store.reply_subject_of(command_id).await?
+                && let Ok(subject) = aioverload_events::subject::Subject::parse(&reply_subject)
+                && let Ok(reply) = serde_json::from_slice::<serde_json::Value>(outcome)
+            {
+                self.replies.publish(&subject, &reply).await;
+            }
+            Ok(())
+        })
     }
 }
 
@@ -713,19 +721,13 @@ pub struct CommandHandler {
     ops: Arc<Ops>,
     /// The store (the reply-subject attachment).
     store: Store,
-    /// The correlated reply channel.
-    replies: ReplyPublisher,
 }
 
 impl CommandHandler {
     /// Assembles the handler.
     #[must_use]
-    pub fn new(ops: Arc<Ops>, store: Store, replies: ReplyPublisher) -> Self {
-        CommandHandler {
-            ops,
-            store,
-            replies,
-        }
+    pub fn new(ops: Arc<Ops>, store: Store) -> Self {
+        CommandHandler { ops, store }
     }
 
     /// Handles one verified command: dispatches it, then publishes the
@@ -770,17 +772,6 @@ impl CommandHandler {
                 aioverload_events::command_guard::TransientCommandError(reason.clone()),
             ));
         }
-        let reply = match &outcome {
-            Ok(value) => json!({
-                "command_id": command_id,
-                "outcome": { "Ok": value },
-            }),
-            Err(error) => json!({
-                "command_id": command_id,
-                "outcome": { "Err": error.to_string() },
-            }),
-        };
-        self.replies.publish(&reply_subject, &reply).await;
         outcome.map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
     }
 
@@ -1272,7 +1263,7 @@ pub fn assemble_guard(
     verifier: TokenVerifier,
     delegations: IamDelegationSource,
     authorizer: Arc<Authorizer>,
-    audit: AuditPublisher,
+    audit: std::sync::Arc<dyn AuditSink>,
     store: Store,
     replies: ReplyPublisher,
     service: &str,

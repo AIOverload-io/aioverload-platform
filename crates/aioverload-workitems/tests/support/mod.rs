@@ -189,6 +189,20 @@ pub struct Stack {
     pub iam_state: Arc<aioverload_iam_server::state::AppState>,
     /// The iam server task.
     pub _iam_server: tokio::task::JoinHandle<TestResult<()>>,
+    /// The worker's outbox relay draining `iam_outbox` to `IAM_AUDIT`.
+    _iam_relay: RelayGuard,
+    /// Keeps the relay's shutdown channel open until the stack drops.
+    _iam_relay_stop: tokio::sync::watch::Sender<bool>,
+}
+
+/// Aborts a background relay when its owning test stack drops (without
+/// putting a `Drop` impl on `Stack` itself, whose `teardown` moves fields).
+pub struct RelayGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for RelayGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 impl Stack {
@@ -430,7 +444,7 @@ pub async fn boot_base() -> TestResult<Stack> {
     let policies = Arc::new(aioverload_iam::policy::PolicyStore::new());
     let audit = Arc::new(ServerAudit::new(
         store.clone(),
-        Some(AuditPublisher::new(iam_bus, "iam")),
+        Some(AuditPublisher::new(iam_bus.clone(), "iam")),
     ));
     let state = Arc::new(IamState::new(
         config,
@@ -464,6 +478,18 @@ pub async fn boot_base() -> TestResult<Stack> {
             .await?;
     }
     aioverload_iam_server::spawn_audit_subscriber(state.clone());
+    aioverload_events::outbox::ensure_events_stream(&iam_bus, "IAM_AUDIT", &["iam.v0.audit.>"])
+        .await?;
+    let (iam_relay_stop, iam_relay_stopping) = tokio::sync::watch::channel(false);
+    let iam_relay = aioverload_events::outbox::spawn_relay(
+        aioverload_events::outbox::OutboxRelay::new(
+            state.store.clone(),
+            iam_bus,
+            "workitems-test-iam",
+        )
+        .with_poll_interval(Duration::from_millis(25)),
+        iam_relay_stopping,
+    );
     let iam_router = aioverload_iam_server::router(state.clone(), false)?;
     let iam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let iam_addr = iam_listener.local_addr()?;
@@ -511,6 +537,8 @@ pub async fn boot_base() -> TestResult<Stack> {
         bus,
         iam_state: state,
         _iam_server: iam_server,
+        _iam_relay: RelayGuard(iam_relay),
+        _iam_relay_stop: iam_relay_stop,
     })
 }
 
@@ -524,6 +552,8 @@ pub struct WorkflowsService {
     pub base: String,
     /// The serve tasks.
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// Keeps the outbox relay's shutdown channel open until drop.
+    _relay_stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl WorkflowsService {
@@ -556,7 +586,6 @@ impl WorkflowsService {
         use aioverload_workflows::commands;
         use aioverload_workflows::config::WorkflowsConfig;
         use aioverload_workflows::engine::{Engine, EngineConfig};
-        use aioverload_workflows::events::Events;
         use aioverload_workflows::guard;
         use aioverload_workflows::http::AppState;
         use aioverload_workflows::interpreter::InterpreterDeps;
@@ -576,7 +605,6 @@ impl WorkflowsService {
         aioverload_workflows::openapi::check()?;
 
         let store = Store::connect_and_migrate(&config.db.url, Duration::from_secs(30)).await?;
-        let events = Events::connected(bus.clone());
 
         let (schema, policies) = guard::committed_cedar()?;
         let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
@@ -629,6 +657,7 @@ impl WorkflowsService {
                 &config.launcher.url,
                 service_token.to_string(),
             ),
+            store: store.clone(),
         });
         let engine = Engine::boot(
             &EngineConfig {
@@ -653,21 +682,17 @@ impl WorkflowsService {
             )
             .await?;
 
-        let ops = Ops::new(store.clone(), engine, events.clone(), deps);
+        let ops = Ops::new(store.clone(), engine, deps);
         let command_guard = Arc::new(commands::assemble_guard(
             guard::TokenVerifier::from_public_key(&config.guard.token_public_key)?,
             command_delegations,
             authorizer.clone(),
-            AuditPublisher::new(bus.clone(), "workflows-service"),
+            Arc::new(AuditPublisher::new(bus.clone(), "workflows-service")),
             store.clone(),
             commands::ReplyPublisher::new(bus.clone(), "workflows-service"),
             "workflows-service",
         ));
-        let handler = Arc::new(commands::CommandHandler::new(
-            ops.clone(),
-            store.clone(),
-            commands::ReplyPublisher::new(bus.clone(), "workflows-service"),
-        ));
+        let handler = Arc::new(commands::CommandHandler::new(ops.clone(), store.clone()));
         let command_task = commands::serve_durable(
             command_guard,
             handler,
@@ -678,7 +703,7 @@ impl WorkflowsService {
         .await?;
 
         let commands: Arc<dyn aioverload_workflows::commands::WorkflowCommandPort> = ops.clone();
-        let state = Arc::new(AppState::new(ops, store, commands));
+        let state = Arc::new(AppState::new(ops, store.clone(), commands));
         let router = aioverload_workflows::http::router(state, guard_state, false);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let addr = listener.local_addr()?;
@@ -690,9 +715,30 @@ impl WorkflowsService {
             .await;
         });
 
+        aioverload_events::outbox::ensure_events_stream(
+            &bus,
+            "WORKFLOWS_EVENTS",
+            &[
+                "workflows.v0.execution.started",
+                "workflows.v0.execution.completed",
+            ],
+        )
+        .await?;
+        let (relay_stop, relay_stopping) = tokio::sync::watch::channel(false);
+        let relay_task = aioverload_events::outbox::spawn_relay(
+            aioverload_events::outbox::OutboxRelay::new(
+                store.clone(),
+                bus.clone(),
+                "workitems-test-workflows",
+            )
+            .with_poll_interval(Duration::from_millis(25)),
+            relay_stopping,
+        );
+
         Ok(WorkflowsService {
             base: format!("http://{addr}"),
-            tasks: vec![command_task, http_task],
+            tasks: vec![command_task, http_task, relay_task],
+            _relay_stop: relay_stop,
         })
     }
 }
@@ -876,7 +922,7 @@ impl WorkitemsProc {
     pub async fn kill(&mut self) {
         self.http_task.abort();
         if let Some(workers) = self.workers.take() {
-            workers.shutdown();
+            workers.shutdown().await;
         }
     }
 }
@@ -884,9 +930,9 @@ impl WorkitemsProc {
 impl Drop for WorkitemsProc {
     fn drop(&mut self) {
         self.http_task.abort();
-        if let Some(workers) = self.workers.take() {
-            workers.shutdown();
-        }
+        // dropping the workers closes their shutdown watch senders, which
+        // stops the reconciler and outbox relay at their next yield point
+        drop(self.workers.take());
     }
 }
 

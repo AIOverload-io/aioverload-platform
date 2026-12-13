@@ -12,8 +12,11 @@
 //!
 //! `passive` (the default per-module mode) is strictly the one-time M1–M2
 //! store data-protection gate: a passive module starts zero workers and
-//! mounts only explicitly read-only HTTP routes. No active-active HA is
-//! claimed in M1.
+//! mounts only explicitly read-only HTTP routes. M3 adds per-run owner
+//! leases/fencing (`0011`), same-transaction domain outboxes relayed to
+//! JetStream at-least-once, and single-executor-per-tick SQL leases for
+//! periodic jobs; the full 2+2 `app-api`/`app-worker` Compose crash/failover
+//! gate remains a separate M3b round.
 
 pub use crate::config::{ModuleMode, ModulesConfig, RolesConfig};
 
@@ -56,7 +59,7 @@ impl AppWorkers {
             workers.shutdown().await;
         }
         if let Some(workers) = self.workitems {
-            workers.shutdown();
+            workers.shutdown().await;
         }
         if let Some(task) = self.workflows_command {
             task.abort();
@@ -68,7 +71,7 @@ impl AppWorkers {
             workers.shutdown().await;
         }
         if let Some(workers) = self.iam {
-            workers.shutdown();
+            workers.shutdown().await;
         }
     }
 }

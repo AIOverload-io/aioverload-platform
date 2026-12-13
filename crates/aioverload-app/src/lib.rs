@@ -245,7 +245,7 @@ impl App {
             workers.sandbox = Some(self.sandbox.start_workers().await?);
         }
         if self.config.modules.iam.mode.is_active() {
-            workers.iam = Some(self.iam.start_workers());
+            workers.iam = Some(self.iam.start_workers().await?);
         }
         Ok(workers)
     }
@@ -379,9 +379,10 @@ impl App {
         Ok(result?)
     }
 
-    /// Drains workers and DBOS executors cleanly.
-    pub async fn shutdown(self, workers: AppWorkers) {
+    /// Drains workers, outbox relays and DBOS executors cleanly.
+    pub async fn shutdown(mut self, workers: AppWorkers) {
         workers.shutdown().await;
+        self.workflows.shutdown_workers().await;
         if let Some(launch) = &self.launch {
             launch.shutdown().await;
         }

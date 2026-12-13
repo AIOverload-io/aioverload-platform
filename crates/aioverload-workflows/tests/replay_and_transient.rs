@@ -19,7 +19,6 @@ use aioverload_workflows::commands::{self, CommandHandler, IamProofMinter, Reply
 use aioverload_workflows::contracts::StartExecutionRequest;
 use aioverload_workflows::definition::WorkflowDefinition;
 use aioverload_workflows::engine::{Engine, EngineConfig};
-use aioverload_workflows::events::Events;
 use aioverload_workflows::interpreter::InterpreterDeps;
 use aioverload_workflows::ops::{OpError, Ops};
 use aioverload_workflows::store::Store;
@@ -66,13 +65,9 @@ async fn wire_in_process(
             "http://127.0.0.1:1",
             service_token,
         ),
+        store: Store::new(stack.pool.clone(), Duration::from_secs(30)),
     });
-    let ops = Ops::new(
-        store.clone(),
-        engine.clone(),
-        Events::connected(stack.bus.clone()),
-        deps,
-    );
+    let ops = Ops::new(store.clone(), engine.clone(), deps);
     let (schema, policies) = aioverload_workflows::guard::committed_cedar()?;
     let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
     policy_store.reload(&schema, &policies)?;
@@ -87,14 +82,14 @@ async fn wire_in_process(
                 Duration::from_secs(5),
             )?,
             authorizer,
-            AuditPublisher::new(stack.bus.clone(), SERVICE),
+            Arc::new(AuditPublisher::new(stack.bus.clone(), SERVICE)),
             store.clone(),
             replies.clone(),
             SERVICE,
         )
         .with_nak_delay(nak_delay),
     );
-    let handler = Arc::new(CommandHandler::new(ops.clone(), store.clone(), replies));
+    let handler = Arc::new(CommandHandler::new(ops.clone(), store.clone()));
     Ok(InProcess {
         store,
         ops,
@@ -113,6 +108,7 @@ async fn boot_engine(stack: &Stack, service_token: &str, version: &str) -> TestR
             "http://127.0.0.1:1",
             service_token,
         ),
+        store: Store::new(stack.pool.clone(), Duration::from_secs(30)),
     });
     Engine::boot(
         &EngineConfig {

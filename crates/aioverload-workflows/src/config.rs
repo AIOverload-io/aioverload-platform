@@ -59,8 +59,9 @@ pub struct WorkflowsConfig {
 pub struct LauncherConfig {
     /// The launcher HTTP base URL, e.g. `http://127.0.0.1:8901`. The agent
     /// step reads the authoritative run record here (`GET /v0/agents/{id}`)
-    /// with the service token, reconciling a completion the best-effort core
-    /// event may have missed. Required when agent steps run.
+    /// with the service token, reconciling a completion the live core NATS
+    /// subscription may have missed while disconnected. Required when agent
+    /// steps run.
     #[serde(default)]
     pub url: String,
 }

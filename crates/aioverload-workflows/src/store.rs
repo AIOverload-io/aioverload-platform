@@ -250,6 +250,7 @@ impl Store {
     ///
     /// Returns the database error.
     pub async fn insert_execution(&self, insert: &ExecutionInsert) -> SharedResult<bool> {
+        let mut tx = self.pool.begin().await?;
         let inserted = sqlx::query_file!(
             "queries/execution_insert.sql",
             insert.execution_id,
@@ -262,7 +263,7 @@ impl Store {
             insert.input_hash,
             insert.initiator_id
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| {
             format!(
@@ -270,7 +271,12 @@ impl Store {
                 insert.execution_id
             )
         })?;
-        Ok(inserted.is_some())
+        if inserted.is_none() {
+            return Ok(false);
+        }
+        crate::outbox::enqueue_in(&mut tx, &crate::outbox::started_event(insert)?).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// Loads the execution projection row.

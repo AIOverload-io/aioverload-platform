@@ -1,0 +1,31 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Claim one deterministic scheduled tick: first writer wins, or an expired\r\n-- uncompleted claim is reclaimed. A completed tick never matches again.\r\nINSERT INTO sandbox_scheduled_ticks (job_name, tick_id, owner_replica_id, lease_until, attempts)\r\nVALUES ($1, $2, $3, now() + $4 * interval '1 millisecond', 1)\r\nON CONFLICT (job_name, tick_id) DO UPDATE\r\nSET owner_replica_id = EXCLUDED.owner_replica_id,\r\n    lease_until = EXCLUDED.lease_until,\r\n    attempts = sandbox_scheduled_ticks.attempts + 1\r\nWHERE sandbox_scheduled_ticks.completed_at IS NULL\r\n  AND (\r\n      sandbox_scheduled_ticks.lease_until <= now()\r\n      OR sandbox_scheduled_ticks.owner_replica_id = EXCLUDED.owner_replica_id\r\n  )\r\nRETURNING job_name\r\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sandbox_scheduled_ticks",
+            "name": "job_name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Text",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "6063499bedb20d793a99ad1c7f9339a83e5c62aadd08c67d2516a88a13421319"
+}

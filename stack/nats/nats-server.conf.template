@@ -43,17 +43,31 @@ jetstream {
 
 authorization {
   users: [
-    # iam-server: the audit trail's publisher and its only subscriber.
+    # iam-server: the audit trail's publisher, its durable IAM_AUDIT
+    # consumer and its outbox relay.
     { user: iam, password: "__IAM_NATS_PASSWORD__", permissions: {
-        publish: ["iam.v0.audit.>"],
-        subscribe: ["iam.v0.audit.>"] } },
+        publish: [
+          "iam.v0.audit.>",
+          "$JS.API.STREAM.INFO.IAM_AUDIT",
+          "$JS.API.STREAM.CREATE.IAM_AUDIT",
+          "$JS.API.CONSUMER.INFO.IAM_AUDIT.>",
+          "$JS.API.CONSUMER.CREATE.IAM_AUDIT",
+          "$JS.API.CONSUMER.CREATE.IAM_AUDIT.>",
+          "$JS.API.CONSUMER.DURABLE.CREATE.IAM_AUDIT.>",
+          "$JS.API.CONSUMER.MSG.NEXT.IAM_AUDIT.>",
+          "$JS.ACK.IAM_AUDIT.>"
+        ],
+        subscribe: ["iam.v0.audit.>", "_INBOX.>"] } },
 
-    # sandbox: env lifecycle + command replies; the SANDBOX_CMD stream.
+    # sandbox: env lifecycle + command replies; the SANDBOX_CMD stream and
+    # the SANDBOX_EVENTS outbox stream.
     { user: sandbox, password: "__SANDBOX_NATS_PASSWORD__", permissions: {
         publish: {
           allow: [
             "sandbox.v0.>",
             "iam.v0.audit.>",
+            "$JS.API.STREAM.INFO.SANDBOX_EVENTS",
+            "$JS.API.STREAM.CREATE.SANDBOX_EVENTS",
             "$JS.API.STREAM.INFO.SANDBOX_CMD",
             "$JS.API.STREAM.CREATE.SANDBOX_CMD",
             "$JS.API.CONSUMER.INFO.SANDBOX_CMD.>",
@@ -94,6 +108,8 @@ authorization {
             "agent.v0.>",
             "run.v0.>",
             "iam.v0.audit.>",
+            "$JS.API.STREAM.INFO.LAUNCHER_EVENTS",
+            "$JS.API.STREAM.CREATE.LAUNCHER_EVENTS",
             "$JS.API.STREAM.INFO.LAUNCHER_CMD",
             "$JS.API.STREAM.CREATE.LAUNCHER_CMD",
             "$JS.API.CONSUMER.INFO.LAUNCHER_CMD.>",
@@ -120,6 +136,8 @@ authorization {
             "workflows.v0.action.*.*.cmd.>",
             "launcher.v0.run.*.cmd.>",
             "iam.v0.audit.>",
+            "$JS.API.STREAM.INFO.WORKFLOWS_EVENTS",
+            "$JS.API.STREAM.CREATE.WORKFLOWS_EVENTS",
             "$JS.API.STREAM.INFO.WORKFLOWS_CMD",
             "$JS.API.STREAM.CREATE.WORKFLOWS_CMD",
             "$JS.API.CONSUMER.INFO.WORKFLOWS_CMD.>",
@@ -152,6 +170,8 @@ authorization {
             "workitems.v0.>",
             "workflows.v0.action.workitems.*.evt.completed",
             "iam.v0.audit.>",
+            "$JS.API.STREAM.INFO.WORKITEMS_EVENTS",
+            "$JS.API.STREAM.CREATE.WORKITEMS_EVENTS",
             "$JS.API.STREAM.INFO.WORKITEMS_CMD",
             "$JS.API.STREAM.CREATE.WORKITEMS_CMD",
             "$JS.API.STREAM.UPDATE.WORKITEMS_CMD",

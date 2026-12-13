@@ -515,28 +515,29 @@ async fn cancellation_publishes_the_terminal_fact() -> TestResult {
     );
     assert_eq!(fact.envelope.payload.error, None);
 
-    // a re-driven cancel of the really-cancelled execution re-publishes the
-    // SAME deterministic envelope: the engine's record still reads
-    // `cancelled`, so the fact goes out again under the same id, which
-    // subscribers deduplicate by
+    // a re-driven cancel of the really-cancelled execution is idempotent on
+    // the transactional outbox: `cancel_event_id` is already committed (and
+    // relayed at-least-once by the worker), so the retry enqueues no second
+    // row and publishes no duplicate fact
     wired
         .admin
         .post(&format!("/v0/executions/{execution_id}/cancel"), &json!({}))
         .await?;
-    let refact = tokio::time::timeout(std::time::Duration::from_secs(10), facts.next())
-        .await
-        .map_err(|_| "the re-driven cancel republished no terminal fact")?
-        .ok_or("the lifecycle subscription ended")?
-        .map_err(|e| format!("the republished terminal fact did not parse: {e}"))?;
+    let (outbox_rows,): (i64,) = sqlx::query_as(
+        "SELECT count(*) FROM workflows_outbox WHERE id = $1 AND published_at IS NOT NULL",
+    )
+    .bind(aioverload_workflows::ids::cancel_event_id(&execution_id))
+    .fetch_one(&wired.stack.pool)
+    .await?;
     assert_eq!(
-        refact.envelope.id,
-        aioverload_workflows::ids::cancel_event_id(&execution_id),
-        "the re-driven cancel republishes the SAME deterministic id"
+        outbox_rows, 1,
+        "the re-driven cancel keeps one published outbox row for cancel_event_id"
     );
-    assert_eq!(
-        refact.envelope.payload.status,
-        aioverload_workflows::contracts::OutcomeStatus::Cancelled,
-        "the republished terminal fact's status is cancelled"
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(500), facts.next())
+            .await
+            .is_err(),
+        "the re-driven cancel publishes no duplicate terminal fact"
     );
     println!("CANCEL FACT OK: {execution_id}");
     Ok(())

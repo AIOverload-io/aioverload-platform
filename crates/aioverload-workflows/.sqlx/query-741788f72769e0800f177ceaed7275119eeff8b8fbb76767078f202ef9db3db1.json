@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Enqueue one non-secret event in the domain's own outbox (idempotent on event id).\r\nINSERT INTO workflows_outbox (id, subject, envelope, created_at)\r\nVALUES ($1, $2, $3, $4)\r\nON CONFLICT (id) DO NOTHING\r\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Jsonb",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "741788f72769e0800f177ceaed7275119eeff8b8fbb76767078f202ef9db3db1"
+}

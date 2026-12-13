@@ -222,14 +222,20 @@ struct Stack {
     orchestrator: Orchestrator,
     /// The idempotence store.
     store: Store,
-    /// The lifecycle publisher.
-    events: aioverload_sandbox::events::EnvEvents,
     /// The shared Cedar authorizer.
     authorizer: Arc<aioverload_iam::authorizer::Authorizer>,
     /// iam's public token key (b64), for composing more guards.
     signing_public: String,
     /// The serving tasks of the instances started so far.
     tasks: Vec<tokio::task::JoinHandle<()>>,
+    /// The worker's outbox relay draining `sandbox_outbox` to JetStream.
+    relay_task: tokio::task::JoinHandle<()>,
+    /// Keeps the relay's shutdown channel open until the stack drops.
+    _relay_shutdown: tokio::sync::watch::Sender<bool>,
+    /// The worker's outbox relay draining `iam_outbox` to `IAM_AUDIT`.
+    iam_relay_task: tokio::task::JoinHandle<()>,
+    /// Keeps the IAM relay's shutdown channel open until the stack drops.
+    _iam_relay_shutdown: tokio::sync::watch::Sender<bool>,
     /// The environments to destroy at teardown.
     envs: Vec<Uuid>,
     /// The org-admin token.
@@ -345,10 +351,8 @@ impl Stack {
         config.exchange.rate_limit_per_minute = 100;
         config.nats.url = Some(nats_url.clone());
         config.validate()?;
-        let publisher = aioverload_iam::audit::AuditPublisher::new(
-            EventBus::connect(nats_url.as_str()).await?,
-            SERVICE_NAME,
-        );
+        let iam_bus = EventBus::connect(nats_url.as_str()).await?;
+        let publisher = aioverload_iam::audit::AuditPublisher::new(iam_bus.clone(), SERVICE_NAME);
         let policies = Arc::new(aioverload_iam::policy::PolicyStore::new());
         let iam_audit = Arc::new(ServerAudit::new(iam_store.clone(), Some(publisher)));
         let state = Arc::new(IamState::new(
@@ -380,6 +384,18 @@ impl Stack {
                 .await?;
         }
         aioverload_iam_server::spawn_audit_subscriber(state.clone());
+        aioverload_events::outbox::ensure_events_stream(&iam_bus, "IAM_AUDIT", &["iam.v0.audit.>"])
+            .await?;
+        let (iam_relay_shutdown, iam_relay_stopping) = tokio::sync::watch::channel(false);
+        let iam_relay_task = aioverload_events::outbox::spawn_relay(
+            aioverload_events::outbox::OutboxRelay::new(
+                iam_store.clone(),
+                iam_bus,
+                "sandbox-commands-test-iam",
+            )
+            .with_poll_interval(Duration::from_millis(25)),
+            iam_relay_stopping,
+        );
         let iam_router = aioverload_iam_server::router(state.clone(), false)?;
         let iam_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let iam_addr = iam_listener.local_addr()?;
@@ -400,7 +416,6 @@ impl Stack {
                 .with_request_timeout(Duration::from_secs(30)),
         )
         .await?;
-        let events = aioverload_sandbox::events::EnvEvents::connected(bus.clone());
         let orchestrator =
             Orchestrator::connect(ToolsetCatalog::builtins(), ServiceCatalog::builtins()).await?;
         let store = Store::connect_and_migrate(&store_url).await?;
@@ -409,6 +424,26 @@ impl Stack {
         policy_store.reload(&schema, &cedar_policies)?;
         let authorizer = Arc::new(aioverload_iam::authorizer::Authorizer::new(policy_store));
 
+        aioverload_events::outbox::ensure_events_stream(
+            &bus,
+            "SANDBOX_EVENTS",
+            &[
+                "sandbox.v0.env.created",
+                "sandbox.v0.env.ready",
+                "sandbox.v0.env.destroyed",
+            ],
+        )
+        .await?;
+        let (relay_shutdown, relay_stopping) = tokio::sync::watch::channel(false);
+        let relay_task = aioverload_events::outbox::spawn_relay(
+            aioverload_events::outbox::OutboxRelay::new(
+                store.clone(),
+                bus.clone(),
+                "sandbox-commands-test",
+            )
+            .with_poll_interval(Duration::from_millis(25)),
+            relay_stopping,
+        );
         let mut stack = Stack {
             docker,
             containers,
@@ -418,10 +453,13 @@ impl Stack {
             bus,
             orchestrator,
             store,
-            events,
             authorizer,
             signing_public,
             tasks: Vec::new(),
+            relay_task,
+            _relay_shutdown: relay_shutdown,
+            iam_relay_task,
+            _iam_relay_shutdown: iam_relay_shutdown,
             envs: Vec::new(),
             admin: Token {
                 token: String::new(),
@@ -450,8 +488,6 @@ impl Stack {
         let handler = Arc::new(CommandHandler::new(
             store.clone(),
             self.orchestrator.clone(),
-            self.events.clone(),
-            commands::ReplyPublisher::new(self.bus.clone(), aioverload_sandbox::guard::SERVICE),
         ));
         let durable = commands::serve_durable(
             guard,
@@ -473,8 +509,6 @@ impl Stack {
         let handler = Arc::new(CommandHandler::new(
             store.clone(),
             self.orchestrator.clone(),
-            self.events.clone(),
-            commands::ReplyPublisher::new(self.bus.clone(), aioverload_sandbox::guard::SERVICE),
         ));
         let core = commands::serve_core(guard, handler, self.bus.clone(), commands::DEFAULT_GROUP);
         self.tasks.push(core);
@@ -498,10 +532,10 @@ impl Stack {
         .expect("the iam delegation source builds");
         let audit = audit.unwrap_or_else(|| {
             Arc::new(commands::CommandAuditBridge::new(
-                aioverload_iam::audit::AuditPublisher::new(
+                Arc::new(aioverload_iam::audit::AuditPublisher::new(
                     self.bus.clone(),
                     aioverload_sandbox::guard::SERVICE,
-                ),
+                )),
                 aioverload_sandbox::guard::SERVICE,
             ))
         });
@@ -638,6 +672,8 @@ impl Drop for Stack {
         for task in &self.tasks {
             task.abort();
         }
+        self.relay_task.abort();
+        self.iam_relay_task.abort();
         self.iam_server.abort();
         let containers: Vec<String> = self
             .containers
@@ -1413,8 +1449,6 @@ async fn instances_share_the_group_and_the_durable_recovers() -> TestResult<()> 
     let broken_handler = Arc::new(CommandHandler::new(
         broken_store.clone(),
         stack.orchestrator.clone(),
-        stack.events.clone(),
-        commands::ReplyPublisher::new(stack.bus.clone(), aioverload_sandbox::guard::SERVICE),
     ));
     let broken_durable = commands::serve_durable(
         broken_guard,
@@ -1512,8 +1546,6 @@ async fn a_failing_store_or_audit_never_executes() -> TestResult<()> {
     let handler = Arc::new(CommandHandler::new(
         broken_store.clone(),
         stack.orchestrator.clone(),
-        stack.events.clone(),
-        commands::ReplyPublisher::new(stack.bus.clone(), aioverload_sandbox::guard::SERVICE),
     ));
     let core = commands::serve_core(guard, handler, stack.bus.clone(), commands::DEFAULT_GROUP);
     let refused = stack
@@ -1554,8 +1586,6 @@ async fn a_failing_store_or_audit_never_executes() -> TestResult<()> {
     let handler = Arc::new(CommandHandler::new(
         stack.store.clone(),
         stack.orchestrator.clone(),
-        stack.events.clone(),
-        commands::ReplyPublisher::new(stack.bus.clone(), aioverload_sandbox::guard::SERVICE),
     ));
     let core = commands::serve_core(guard, handler, stack.bus.clone(), commands::DEFAULT_GROUP);
     let refused = stack
@@ -1953,5 +1983,110 @@ async fn a_secret_bearing_manifest_never_reaches_the_bus() -> TestResult<()> {
             .await?;
     assert!(row.is_none(), "the rejected create wrote no row: {row:?}");
     assert_eq!(stack.containers_of(bypass_env).await?, 0);
+    Ok(())
+}
+
+/// M3b review fix: guard and handler share no in-memory reply state. When
+/// `record_reply` fails after the operation committed, no reply escapes;
+/// once the fault clears, the retry resolves the target environment from
+/// the committed `commands` row and publishes exactly one correlated reply.
+#[tokio::test]
+async fn reply_publication_resolves_the_committed_journal_without_shared_state() -> TestResult<()> {
+    let mut stack = Stack::boot(Face::CoreOnly).await?;
+    let owner = stack
+        .create_principal("owner", "reply-journal-pass", &["events.sandbox"])
+        .await?;
+    let minter = stack.minter(&owner);
+    let env_id = Uuid::now_v7();
+    let mut manifest = manifest("reply-journal");
+    manifest.owner = owner.principal_id.to_string();
+    let create = EventEnvelope::new("command-tests", json!({ "manifest": manifest }));
+    stack
+        .bus
+        .request_command::<_, Value, _>(&subject("create", env_id), &create, &minter)
+        .await?;
+    stack.envs.push(env_id);
+
+    let exec_id = Uuid::now_v7();
+    let mut replies = stack
+        .bus
+        .client()
+        .subscribe(commands::reply_subject(env_id)?.to_string())
+        .await?;
+    sqlx::raw_sql(
+        "CREATE TABLE test_reply_faults (name text PRIMARY KEY);
+         CREATE OR REPLACE FUNCTION fail_reply_record_once() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+             IF NEW.reply IS NOT NULL AND OLD.reply IS NULL
+                AND EXISTS (SELECT 1 FROM test_reply_faults WHERE name = 'fail_record_reply') THEN
+                 RAISE EXCEPTION 'injected record_reply failure';
+             END IF;
+             RETURN NEW;
+         END;
+         $$;
+         CREATE TRIGGER test_fail_reply_record BEFORE UPDATE OF reply ON commands
+             FOR EACH ROW EXECUTE FUNCTION fail_reply_record_once();
+         INSERT INTO test_reply_faults (name) VALUES ('fail_record_reply');",
+    )
+    .execute(stack.store.pool())
+    .await?;
+
+    let mut exec = EventEnvelope::new(
+        "command-tests",
+        json!({ "cmd": ["sh", "-c", "echo once >> /workspace/reply.txt"] }),
+    );
+    exec.id = exec_id;
+    let refused = stack
+        .bus
+        .request_command::<_, Value, _>(&subject("exec", env_id), &exec, &minter)
+        .await;
+    assert!(
+        refused.is_err()
+            && refused
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("could not be recorded"),
+        "the failed record_reply surfaces as transient: {refused:?}"
+    );
+    let row: (String, Option<Value>) =
+        sqlx::query_as("SELECT status, reply FROM commands WHERE command_id = $1")
+            .bind(exec_id)
+            .fetch_one(stack.store.pool())
+            .await?;
+    assert_eq!(row.0, "completed", "the exec committed before record_reply");
+    assert_eq!(row.1, None, "the rejected reply was not recorded");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), replies.next())
+            .await
+            .is_err(),
+        "no correlated reply escapes when record_reply failed"
+    );
+
+    sqlx::query("DELETE FROM test_reply_faults WHERE name = 'fail_record_reply'")
+        .execute(stack.store.pool())
+        .await?;
+    let retried = stack
+        .bus
+        .request_command::<_, Value, _>(&subject("exec", env_id), &exec, &minter)
+        .await?;
+    assert_eq!(
+        retried["exit_code"],
+        json!(0),
+        "the retry replays the committed result: {retried}"
+    );
+    let message = tokio::time::timeout(Duration::from_secs(5), replies.next())
+        .await
+        .map_err(|_| "the retry published no correlated reply")?
+        .expect("the reply subscription stays open");
+    let reply_envelope: EventEnvelope<Value> = serde_json::from_slice(&message.payload)?;
+    assert_eq!(reply_envelope.correlation_id, Some(exec_id));
+    assert_eq!(reply_envelope.payload["outcome"]["Ok"], retried);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), replies.next())
+            .await
+            .is_err(),
+        "exactly one correlated reply was published"
+    );
     Ok(())
 }

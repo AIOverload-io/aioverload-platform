@@ -11,11 +11,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aioverload_iam::audit::{AuditPublisher, AuditSink};
+use aioverload_events::outbox::{OutboxRelay, ensure_events_stream};
+use aioverload_events::ticks::spawn_periodic;
+use aioverload_iam::OutboxAuditSink;
+use aioverload_iam::audit::AuditSink;
 use aioverload_iam::authorizer::Authorizer;
 use aioverload_shared::SharedResult;
 use aioverload_shared::tracing;
 use axum::Router;
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
 use crate::artifacts::Artifacts;
@@ -45,6 +49,8 @@ pub struct LauncherModule {
     pub authorizer: Arc<Authorizer>,
     /// The HTTP guard state.
     pub guard_state: Arc<guard::GuardState>,
+    /// The transactional-outbox audit sink shared by the HTTP and NATS guards.
+    pub audit: Arc<dyn AuditSink>,
 }
 
 impl LauncherModule {
@@ -77,7 +83,8 @@ impl LauncherModule {
         let policy_store = Arc::new(aioverload_iam::policy::PolicyStore::new());
         policy_store.reload(&schema, &policies)?;
         let authorizer = Arc::new(Authorizer::new(policy_store));
-        let audit: Arc<dyn AuditSink> = Arc::new(AuditPublisher::new(bus.clone(), guard::SERVICE));
+        let audit: Arc<dyn AuditSink> =
+            Arc::new(OutboxAuditSink::new(store.clone(), guard::SERVICE));
         let verifier = guard::TokenVerifier::from_public_key(&config.guard.token_public_key)?;
         let read_timeouts = (
             Duration::from_millis(config.iam.connect_timeout_ms),
@@ -94,7 +101,7 @@ impl LauncherModule {
                 principals,
                 delegations,
                 authorizer.clone(),
-                audit,
+                audit.clone(),
                 Vec::new(),
             )
             .attributes(Some(Arc::new(guard::RunAttributeResolver::new(
@@ -119,6 +126,7 @@ impl LauncherModule {
             launcher,
             authorizer,
             guard_state,
+            audit,
         })
     }
 
@@ -148,31 +156,50 @@ impl LauncherModule {
                 "the boot reconciler closed reclaimable runs left by a dead launcher owner"
             );
         }
+        let owner = format!(
+            "{}/{}",
+            self.config.replica.id,
+            uuid::Uuid::now_v7().simple()
+        );
         let reconcile_launcher = self.launcher.clone();
         let reconcile_interval = self.config.replica.heartbeat_interval();
-        let reconcile_task = tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(reconcile_interval).await;
-                match reconcile_launcher.reconcile().await {
-                    Ok(0) => {}
-                    Ok(closed) => {
+        let (reconcile_shutdown, reconcile_stopping) = watch::channel(false);
+        let reconcile_task = spawn_periodic(
+            self.store.clone(),
+            "launcher.reconcile",
+            owner.clone(),
+            reconcile_interval,
+            reconcile_interval,
+            false,
+            reconcile_stopping,
+            move || {
+                let launcher = reconcile_launcher.clone();
+                async move {
+                    let closed = launcher.reconcile().await?;
+                    if closed > 0 {
                         tracing::info!(
                             runs = closed,
                             "the periodic reconciler reclaimed expired runs"
                         );
                     }
-                    Err(error) => {
-                        tracing::warn!(error = %error, "the periodic launcher reconcile failed");
-                    }
+                    Ok(())
                 }
-            }
-        });
+            },
+        );
+
+        ensure_events_stream(&self.bus, "LAUNCHER_EVENTS", &["agent.v0.>", "run.v0.>"]).await?;
+        let (outbox_shutdown, outbox_stopping) = watch::channel(false);
+        let outbox_task = aioverload_events::outbox::spawn_relay(
+            OutboxRelay::new(self.store.clone(), self.bus.clone(), owner.clone()),
+            outbox_stopping,
+        );
 
         let retention_loops = RetentionLoops::start(
             self.store.clone(),
             self.launcher.artifacts.clone(),
             self.config.retention,
             self.config.events_retention,
+            owner,
         );
         if retention_loops.is_active() {
             tracing::info!("the launcher retention loops are armed (opt-in, ADR-0027)");
@@ -192,15 +219,14 @@ impl LauncherModule {
                     read_timeouts.1,
                 )?,
                 self.authorizer.clone(),
-                AuditPublisher::new(self.bus.clone(), guard::SERVICE),
+                self.audit.clone(),
                 self.store.clone(),
-                replies.clone(),
+                replies,
                 guard::SERVICE,
             ));
             let handler = commands::CommandHandler::new(
                 self.launcher.clone(),
                 self.config.sandbox.service_token.clone(),
-                replies,
             )
             .with_port(port);
             let durable = commands::serve_durable(
@@ -224,7 +250,10 @@ impl LauncherModule {
         Ok(LauncherWorkers {
             launcher: self.launcher.clone(),
             retention_loops,
+            reconcile_shutdown,
             reconcile_task,
+            outbox_shutdown,
+            outbox_task,
             command_task,
         })
     }
@@ -234,18 +263,25 @@ impl LauncherModule {
 pub struct LauncherWorkers {
     launcher: Launcher,
     retention_loops: RetentionLoops,
+    reconcile_shutdown: watch::Sender<bool>,
     reconcile_task: JoinHandle<()>,
+    outbox_shutdown: watch::Sender<bool>,
+    outbox_task: JoinHandle<()>,
     command_task: Option<JoinHandle<()>>,
 }
 
 impl LauncherWorkers {
-    /// Stops the reconciler, retention loops, consumer and lease
-    /// heartbeats, releasing the replica identity lease on a clean drain.
+    /// Stops the reconciler, outbox relay, retention loops, consumer and
+    /// lease heartbeats, releasing the replica identity lease on a clean
+    /// drain.
     pub async fn shutdown(self) {
-        self.reconcile_task.abort();
+        let _ = self.reconcile_shutdown.send(true);
+        let _ = self.outbox_shutdown.send(true);
         if let Some(task) = self.command_task {
             task.abort();
         }
+        let _ = self.reconcile_task.await;
+        let _ = self.outbox_task.await;
         self.retention_loops.shutdown().await;
         self.launcher.shutdown_leases().await;
     }

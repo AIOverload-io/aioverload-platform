@@ -241,7 +241,12 @@ async fn disabled_scenario(stack: &TestStack) -> TestResult {
     assert!(object_exists(stack, &orphan_key).await?);
 
     // nothing spawns with the default config
-    let loops = RetentionLoops::start(stack.store.clone(), Some(stack.objects()), config);
+    let loops = RetentionLoops::start(
+        stack.store.clone(),
+        Some(stack.objects()),
+        config,
+        "retention-test".to_string(),
+    );
     assert!(!loops.is_active(), "the disabled default spawns no loop");
     loops.shutdown().await;
 
@@ -254,6 +259,7 @@ async fn disabled_scenario(stack: &TestStack) -> TestResult {
             interval_secs: 0,
             ..RetentionConfig::default()
         },
+        "retention-test".to_string(),
     );
     assert!(!no_loop.is_active(), "interval 0 disables the loop");
     no_loop.shutdown().await;
@@ -267,6 +273,7 @@ async fn disabled_scenario(stack: &TestStack) -> TestResult {
             interval_secs: 3_600,
             ..enabled_retention()
         },
+        "retention-test".to_string(),
     );
     assert!(loops.is_active(), "the opted-in loop runs");
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;

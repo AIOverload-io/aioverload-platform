@@ -85,11 +85,13 @@ admit owner ∨ member ∨ org-admin; `edit`, `archive`, `restore`, the
 member and the repository operations are owner ∨ org-admin (the
 `owner_id` transfer is org-admin only); the list face is signed-in with
 SQL-scoped rows (own ∨ member, the org-admin unfiltered); the create is
-human-only — agents never self-organize. Six best-effort lifecycle
+human-only — agents never self-organize. Six lifecycle
 events (`workitems.v0.project.created`, `status_changed`,
 `project_member.added`/`removed`, `project_repository.registered`/
-`removed`, `correlation_id` = the project id) publish on the real
-effect only — never on replays, never authoritative.
+`removed`, `correlation_id` = the project id) commit to
+`workitems_outbox` in the same Postgres transaction as the real
+effect — never on replays — and are relayed at-least-once to
+JetStream (`WORKITEMS_EVENTS`), never authoritative.
 
 The WorkItem kind carries the same two arms since the members amendment
 (R0): a filed item resolves `owner` = its reporter and `members` = the

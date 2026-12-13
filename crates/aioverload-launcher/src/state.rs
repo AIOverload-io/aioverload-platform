@@ -687,6 +687,7 @@ impl Store {
         env_id: Option<Uuid>,
         session_id: Option<Uuid>,
     ) -> SharedResult<bool> {
+        let mut tx = self.pool.begin().await?;
         let updated = sqlx::query_file!(
             "queries/run_mark_spawned.sql",
             lease.run_id as Uuid,
@@ -695,10 +696,20 @@ impl Store {
             &lease.owner_replica_id as &str,
             lease.fencing_epoch as i64
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| format!("recording the spawn of run {} failed: {e}", lease.run_id))?;
-        Ok(updated.is_some())
+        if updated.is_none() {
+            return Ok(false);
+        }
+        let row = sqlx::query_file_as!(RunRow, "queries/run_get.sql", lease.run_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| format!("reading the spawned run {} failed: {e}", lease.run_id))?;
+        let run = row.into_record()?;
+        crate::outbox::enqueue_in(&mut tx, &crate::outbox::launched_event(&run)?).await?;
+        tx.commit().await?;
+        Ok(true)
     }
 
     /// The stop claims the run: the transition to [`RunStatus::Stopping`],
@@ -741,7 +752,8 @@ impl Store {
     /// or fenced to another epoch is a no-op (`false`), and from
     /// [`RunStatus::Stopping`] only the claiming stop's [`RunStatus::Stopped`]
     /// may land — the monitor's racing finalize is refused, so exactly one
-    /// terminal transition ever happens.
+    /// terminal transition ever happens. The `run.v0.completed` outbox row
+    /// commits in the same transaction as the terminal transition.
     ///
     /// # Errors
     ///
@@ -754,6 +766,7 @@ impl Store {
         error: Option<&str>,
     ) -> SharedResult<bool> {
         let id = lease.run_id;
+        let mut tx = self.pool.begin().await?;
         let closed = sqlx::query_file!(
             "queries/run_finish.sql",
             id as Uuid,
@@ -763,47 +776,58 @@ impl Store {
             &lease.owner_replica_id as &str,
             lease.fencing_epoch as i64
         )
-        .fetch_optional(&self.pool)
+        .fetch_optional(&mut *tx)
         .await
         .map_err(|e| format!("finishing the run {id} failed: {e}"))?;
         // first-writer-wins: the transition refuses a run already in a
         // terminal state, so `false` names the losing no-op — a stop
         // that raced the monitor, a finalizer that raced the stop
-        if closed.is_some() {
-            // the run's lifecycle ends on the transition that landed, and this
-            // is the one place every writer of a terminal status funnels
-            // through: the monitor's finalize, the explicit stop, a launch-time
-            // failure and the boot reconciler each win at most once
-            //
-            // `duration_ms` is deliberately absent: the run's start time is a
-            // column `run_finish.sql` does not return, so adding it is an extra
-            // RETURNING column plus a `.sqlx` cache refresh — not a new query
-            match status {
-                RunStatus::Succeeded => aioverload_shared::tracing::info!(
-                    run = %id,
-                    status = status.as_str(),
-                    "the run succeeded"
-                ),
-                RunStatus::Failed => aioverload_shared::tracing::error!(
-                    run = %id,
-                    status = status.as_str(),
-                    "the run failed"
-                ),
-                RunStatus::Stopped => aioverload_shared::tracing::warn!(
-                    run = %id,
-                    status = status.as_str(),
-                    "the run was stopped"
-                ),
-                // the transition above is written for terminal statuses only;
-                // this arm never claims an outcome
-                other => aioverload_shared::tracing::debug!(
-                    run = %id,
-                    status = other.as_str(),
-                    "the run changed state"
-                ),
-            }
+        let Some(closed) = closed else {
+            return Ok(false);
+        };
+        let start = closed.started_at.unwrap_or(closed.created_at);
+        let duration_ms = u64::try_from((Utc::now() - start).num_milliseconds()).unwrap_or(0);
+        let event = crate::outbox::completed_event(
+            id,
+            closed.session_id,
+            closed.agent_id,
+            status,
+            exit_code,
+            Some(duration_ms),
+            &closed.harness,
+            closed.env_id,
+        )?;
+        crate::outbox::enqueue_in(&mut tx, &event).await?;
+        tx.commit().await?;
+        // the run's lifecycle ends on the transition that landed, and this
+        // is the one place every writer of a terminal status funnels
+        // through: the monitor's finalize, the explicit stop, a launch-time
+        // failure and the boot reconciler each win at most once
+        match status {
+            RunStatus::Succeeded => aioverload_shared::tracing::info!(
+                run = %id,
+                status = status.as_str(),
+                "the run succeeded"
+            ),
+            RunStatus::Failed => aioverload_shared::tracing::error!(
+                run = %id,
+                status = status.as_str(),
+                "the run failed"
+            ),
+            RunStatus::Stopped => aioverload_shared::tracing::warn!(
+                run = %id,
+                status = status.as_str(),
+                "the run was stopped"
+            ),
+            // the transition above is written for terminal statuses only;
+            // this arm never claims an outcome
+            other => aioverload_shared::tracing::debug!(
+                run = %id,
+                status = other.as_str(),
+                "the run changed state"
+            ),
         }
-        Ok(closed.is_some())
+        Ok(true)
     }
 
     /// Every run still in flight or dangling — a read-only diagnostic
@@ -1195,6 +1219,20 @@ impl Store {
             .await
             .map_err(|e| format!("failed to record the failure of {command_id}: {e}"))?;
         Ok(())
+    }
+
+    /// The run id an envelope's committed journal row targets, read by
+    /// `StoreIdempotency::publish_recorded` after the outcome is durable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the read fails.
+    pub async fn envelope_run_id(&self, command_id: Uuid) -> SharedResult<Option<Uuid>> {
+        let row = sqlx::query_file!("queries/cmd_envelope_get.sql", command_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to read the envelope {command_id}: {e}"))?;
+        Ok(row.map(|row| row.run_id))
     }
 
     /// The envelope-level verdict for the messaging face: what a redelivery

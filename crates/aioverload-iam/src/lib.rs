@@ -101,7 +101,7 @@ pub mod principal;
 pub mod resource;
 pub mod token;
 
-pub use audit::{AuditEvent, AuditKind, AuditPublisher, AuditSink, BoxFuture};
+pub use audit::{AuditEvent, AuditKind, AuditPublisher, AuditSink, BoxFuture, OutboxAuditSink};
 pub use authorizer::{AuthContext, Authenticated, Authorizer, Decision, Resource};
 pub use guard::{Access, Guard, ResourceSpec, RouteContract, RouteRegistry, Who};
 pub use policy::{PolicySnapshot, PolicyStore};

@@ -422,16 +422,20 @@ async fn lifecycle_events_publish_on_nats() -> aioverload_sandbox::SharedResult<
     // (generic payload: the three events carry three payload types)
     let filter = SubjectFilter::new("sandbox.v0.env.>")?;
     let mut events = bus.subscribe::<serde_json::Value>(&filter).await?;
-    let events_publisher = aioverload_sandbox::events::EnvEvents::connected(bus.clone());
     let orchestrator = orchestrator().await?;
     let record = orchestrator
         .create_env(&manifest("svc-lifecycle", &[]), Uuid::now_v7())
         .await?;
     let env_id = record.env_id;
-    events_publisher.created(&record).await;
-    events_publisher.ready(&record).await;
+    for event in [
+        aioverload_sandbox::events::created_event(&record)?,
+        aioverload_sandbox::events::ready_event(&record)?,
+    ] {
+        bus.publish(&event.subject, &event.envelope).await?;
+    }
     orchestrator.destroy_env(env_id).await?;
-    events_publisher.destroyed(env_id, "test teardown").await;
+    let destroyed = aioverload_sandbox::events::destroyed_event(env_id, "test teardown")?;
+    bus.publish(&destroyed.subject, &destroyed.envelope).await?;
 
     // collect the three events (created, ready, destroyed), with a timeout
     let mut received = Vec::new();

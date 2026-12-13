@@ -301,8 +301,11 @@ impl Store {
         env_id: Uuid,
         record: &serde_json::Value,
     ) -> SharedResult<()> {
+        let env: crate::orchestrator::EnvRecord = serde_json::from_value(record.clone())
+            .map_err(|e| format!("the environment record of {env_id} does not parse: {e}"))?;
+        let mut tx = self.pool.begin().await?;
         let updated = sqlx::query_file!("queries/env_complete.sql", env_id, record)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(|e| format!("failed to complete the creation of {env_id}: {e}"))?;
         if updated.is_none() {
@@ -310,6 +313,51 @@ impl Store {
                 format!("the creation of {env_id} was no longer in flight at completion").into(),
             );
         }
+        crate::outbox::enqueue_in(&mut tx, &crate::events::created_event(&env)?).await?;
+        crate::outbox::enqueue_in(&mut tx, &crate::events::ready_event(&env)?).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Commits a successful destroy — the command journal completion (when
+    /// `command_id` is set), the get-or-create row delete, and the
+    /// `sandbox.v0.env.destroyed` outbox row — in one transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the command is no longer in flight or the
+    /// database fails.
+    pub async fn complete_destroy(
+        &self,
+        env_id: Uuid,
+        command_id: Option<Uuid>,
+        reason: &str,
+    ) -> SharedResult<()> {
+        let mut tx = self.pool.begin().await?;
+        if let Some(command_id) = command_id {
+            let updated = sqlx::query_file!(
+                "queries/cmd_complete.sql",
+                command_id,
+                serde_json::json!({ "destroyed": true }),
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("failed to complete the command {command_id}: {e}"))?;
+            if updated.is_none() {
+                return Err(format!(
+                    "the command {command_id} was reconciled while it executed; \
+                     its outcome could not be recorded"
+                )
+                .into());
+            }
+        }
+        sqlx::query_file!("queries/env_delete.sql", env_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| format!("failed to delete the creation row of {env_id}: {e}"))?;
+        crate::outbox::enqueue_in(&mut tx, &crate::events::destroyed_event(env_id, reason)?)
+            .await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -340,6 +388,20 @@ impl Store {
             .await
             .map_err(|e| format!("failed to delete the creation row of {env_id}: {e}"))?
             .is_some())
+    }
+
+    /// The environment id an envelope's committed journal row targets, read
+    /// by `StoreIdempotency::publish_recorded` after the outcome is durable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the read fails.
+    pub async fn envelope_env_id(&self, command_id: Uuid) -> SharedResult<Option<Uuid>> {
+        let row = sqlx::query_file!("queries/cmd_envelope_get.sql", command_id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| format!("failed to read the envelope {command_id}: {e}"))?;
+        Ok(row.map(|row| row.env_id))
     }
 
     /// The envelope-level verdict for the messaging face: what a redelivery
