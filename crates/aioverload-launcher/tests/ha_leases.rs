@@ -422,30 +422,38 @@ async fn two_api_replicas_stream_identical_gap_free_sequences_and_resume() -> Te
     let served_a = serve_launcher(&stack, &launcher_a).await?;
     let served_b = serve_launcher(&stack, &launcher_b).await?;
 
-    stack
-        .stubs
-        .hold_turns
-        .store(true, std::sync::atomic::Ordering::SeqCst);
     let run_id = Uuid::now_v7();
-    let launched = launcher_a
-        .launch(
-            &alice.token,
-            alice.principal_id,
-            &launch_request("stream me", run_id),
-            Some(alice.principal_id),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
-    let env_id = launched.into_inner().env_id.expect("env id");
-    let lease = RunLease {
+    let manifest = aioverload_launcher::config::profile_manifest(
+        &launcher_a.profiles["ours"],
         run_id,
-        owner_replica_id: "api-a".into(),
-        fencing_epoch: 1,
-    };
+        alice.principal_id,
+    )?;
+    let env =
+        aioverload_sandbox::SandboxClient::with_bearer_token(&stack.sandbox_base, &alice.token)?
+            .create_env(&manifest)
+            .await?;
+    let env_id = env.env_id;
+    let lease = stack
+        .store
+        .create_run(
+            run_id,
+            alice.principal_id,
+            "ours",
+            "ours",
+            "stream me",
+            false,
+            None,
+            Some(alice.principal_id),
+            "api-a",
+            Duration::from_millis(2_000),
+        )
+        .await?;
+    assert!(stack.store.mark_spawned(&lease, Some(env_id), None).await?);
+    launcher_a.live.open(run_id);
 
-    // Record 3 initial events on the active run (the held stub turn emits
-    // only when released, so seed the active prefix directly and broadcast
-    // on A).
+    // Record 3 initial events on the active run directly (no turn monitor
+    // is spawned, so the seeded sequence has exactly one writer) and
+    // broadcast on A.
     for seq in [1_i64, 2, 3] {
         let event = RunEvent::new(RunEvent::LOG, json!({ "initial_seq": seq }));
         assert_eq!(
