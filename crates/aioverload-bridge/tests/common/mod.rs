@@ -812,19 +812,35 @@ pub async fn wait_status_durable_nth(
     }
 }
 
-/// Awaits the correlated reply of one command on the deployment's reply
-/// channel, bounded; returns the reply payload (`{command_id, outcome}`).
-pub async fn await_reply(
+/// Subscribes (and flushes) the deployment's core-NATS reply channel before
+/// the caller publishes or answers a frame: core NATS only delivers to
+/// subscriptions registered at publish time, so subscribing after the
+/// trigger races a fast reply.
+pub async fn subscribe_replies(
     bus: &EventBus,
     deployment_id: Uuid,
-    command_id: Uuid,
-    timeout: Duration,
-) -> TestResult<Value> {
-    let mut replies = subscribe_envelopes(
+) -> TestResult<
+    impl futures::Stream<Item = TestResult<aioverload_events::EventEnvelope<Value>>>
+    + Send
+    + Unpin
+    + use<>,
+> {
+    subscribe_envelopes(
         bus,
         &format!("bridge.v0.deployment.{deployment_id}.evt.reply"),
     )
-    .await?;
+    .await
+}
+
+/// Awaits the correlated reply of one command on an already-open reply
+/// subscription, bounded; returns the reply payload (`{command_id, outcome}`).
+pub async fn await_reply(
+    replies: &mut (
+             impl futures::Stream<Item = TestResult<aioverload_events::EventEnvelope<Value>>> + Unpin
+         ),
+    command_id: Uuid,
+    timeout: Duration,
+) -> TestResult<Value> {
     let wait = tokio::time::timeout(timeout, async {
         while let Some(received) = replies.next().await {
             let received = received?;

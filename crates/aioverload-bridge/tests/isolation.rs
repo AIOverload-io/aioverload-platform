@@ -713,6 +713,9 @@ async fn caller_commands_never_cross_deployments_and_one_stop_leaves_the_other_w
         "message",
     )?;
 
+    let mut replies_a = subscribe_replies(&caller_a_bus, deployment_a).await?;
+    let mut replies_b = subscribe_replies(&caller_b_bus, deployment_b).await?;
+
     // caller A → deployment A: the full round-trip; agent B saw nothing
     let command_id = publish_command(
         &caller_a_bus,
@@ -729,13 +732,7 @@ async fn caller_commands_never_cross_deployments_and_one_stop_leaves_the_other_w
     let frame_b = agent_b.recv(Duration::from_secs(1)).await;
     assert!(frame_b.is_err(), "agent B saw nothing: {frame_b:?}");
     agent_a.send(&Frame::Done { command_id }).await?;
-    let reply = await_reply(
-        &caller_a_bus,
-        deployment_a,
-        command_id,
-        Duration::from_secs(5),
-    )
-    .await?;
+    let reply = await_reply(&mut replies_a, command_id, Duration::from_secs(5)).await?;
     assert_eq!(reply["outcome"]["Ok"]["done"], json!(true));
 
     // caller B → deployment B: works independently
@@ -756,17 +753,12 @@ async fn caller_commands_never_cross_deployments_and_one_stop_leaves_the_other_w
             command_id: command_id_b,
         })
         .await?;
-    let reply = await_reply(
-        &caller_b_bus,
-        deployment_b,
-        command_id_b,
-        Duration::from_secs(5),
-    )
-    .await?;
+    let reply = await_reply(&mut replies_b, command_id_b, Duration::from_secs(5)).await?;
     assert_eq!(reply["outcome"]["Ok"]["done"], json!(true));
 
     // stopping deployment A leaves deployment B fully working
     bridge_a.stop();
+    let mut stopped_a = subscribe_replies(&caller_a_bus, deployment_a).await?;
     let command_id = publish_command(
         &caller_a_bus,
         &minter,
@@ -774,13 +766,7 @@ async fn caller_commands_never_cross_deployments_and_one_stop_leaves_the_other_w
         json!({ "content": "anyone?" }),
     )
     .await?;
-    let reply = await_reply(
-        &caller_a_bus,
-        deployment_a,
-        command_id,
-        Duration::from_secs(3),
-    )
-    .await;
+    let reply = await_reply(&mut stopped_a, command_id, Duration::from_secs(3)).await;
     assert!(reply.is_err(), "deployment A is down: {reply:?}");
 
     let command_id_b = publish_command(
@@ -800,13 +786,7 @@ async fn caller_commands_never_cross_deployments_and_one_stop_leaves_the_other_w
             command_id: command_id_b,
         })
         .await?;
-    let reply = await_reply(
-        &caller_b_bus,
-        deployment_b,
-        command_id_b,
-        Duration::from_secs(5),
-    )
-    .await?;
+    let reply = await_reply(&mut replies_b, command_id_b, Duration::from_secs(5)).await?;
     assert_eq!(reply["outcome"]["Ok"]["done"], json!(true));
     bridge_b.stop();
     Ok(())
