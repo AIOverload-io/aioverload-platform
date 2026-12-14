@@ -562,6 +562,8 @@ async fn transient_engine_start_failure_is_not_journaled_and_same_envelope_heals
         .await?;
 
     let current_handler = Arc::new(Mutex::new(unavailable.handler.clone()));
+    let first_attempt = Arc::new(tokio::sync::Notify::new());
+    let attempt_finished = first_attempt.clone();
     let stream = commands::ensure_stream(&stack.bus, commands::DEFAULT_STREAM).await?;
     let consumer = commands::durable_consumer(&stream, commands::DEFAULT_DURABLE).await?;
     let guard = unavailable.guard.clone();
@@ -575,7 +577,12 @@ async fn transient_engine_start_failure_is_not_journaled_and_same_envelope_heals
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
                         .clone();
-                    async move { handler.handle(request).await }
+                    let attempt_finished = attempt_finished.clone();
+                    async move {
+                        let result = handler.handle(request).await;
+                        attempt_finished.notify_one();
+                        result
+                    }
                 },
             )
             .await;
@@ -616,23 +623,21 @@ async fn transient_engine_start_failure_is_not_journaled_and_same_envelope_heals
         .await?;
 
     // The transient failure leaves the reservation `pending` with NO final
-    // outcome, no approval row and no DBOS workflow.
-    let mut observed_pending = false;
-    for _ in 0..80 {
-        let row: Option<(String, Option<Vec<u8>>)> =
-            sqlx::query_as("SELECT status, outcome FROM command_journal WHERE command_id = $1")
-                .bind(command_id)
-                .fetch_optional(&stack.pool)
-                .await?;
-        if let Some((status, outcome)) = row {
-            assert_eq!(status, "pending", "a transient failure never completes");
-            assert!(outcome.is_none(), "no Final Err was recorded");
-            observed_pending = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    assert!(observed_pending, "the first delivery reserved the command");
+    // outcome, no approval row and no DBOS workflow. Wait for the first
+    // handler attempt itself: CommandGuard commits the `command_journal`
+    // (`pending`) reservation before the handler runs, and the handler
+    // claims the `executions` projection row later, so observing `pending`
+    // alone races the projection insert.
+    tokio::time::timeout(Duration::from_secs(10), first_attempt.notified())
+        .await
+        .map_err(|_| "the unavailable engine's start attempt did not finish")?;
+    let (status, outcome): (String, Option<Vec<u8>>) =
+        sqlx::query_as("SELECT status, outcome FROM command_journal WHERE command_id = $1")
+            .bind(command_id)
+            .fetch_one(&stack.pool)
+            .await?;
+    assert_eq!(status, "pending", "a transient failure never completes");
+    assert!(outcome.is_none(), "no Final Err was recorded");
     assert_eq!(execution_count(&stack, execution_id).await?, 1);
     assert_eq!(engine_count(&stack, execution_id).await?, 0);
     let (approvals_before,): (i64,) =
