@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Release a failed publish so a later pass retries it after the backoff.\nUPDATE sandbox_outbox\nSET lease_until = now() + $3 * interval '1 millisecond'\nWHERE id = $1\n  AND claim_id = $2\n  AND published_at IS NULL\nRETURNING id\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "sandbox_outbox",
+            "name": "id"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid",
+        "Float8"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "2628cf225407694adca6083cc4de500d617001b5a9e4d16b35fbdd55c882d35f"
+}

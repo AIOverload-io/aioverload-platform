@@ -1,0 +1,30 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "-- Complete one scheduled tick once, only under its current owner.\nUPDATE sandbox_scheduled_ticks\nSET completed_at = now(),\n    lease_until = now()\nWHERE job_name = $1\n  AND tick_id = $2\n  AND owner_replica_id = $3\n  AND completed_at IS NULL\nRETURNING job_name\n",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "job_name",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "sandbox_scheduled_ticks",
+            "name": "job_name"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "143482f8774f00e935ea0398f9655397f13a01e05b757bab33ef83f39613bb81"
+}
