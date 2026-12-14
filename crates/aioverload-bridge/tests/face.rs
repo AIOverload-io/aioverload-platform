@@ -175,6 +175,7 @@ async fn the_owner_messages_the_agent() -> TestResult<()> {
     let run = Uuid::now_v7().simple().to_string();
     let mut stack = boot_face(&run).await?;
     let mut outputs = subscribe_outputs(&stack.bus, stack.deployment_id).await?;
+    let mut replies = subscribe_replies(&stack.bus, stack.deployment_id).await?;
     let minter = IamMinter::new(&stack.iam.base, &stack.owner.token);
     let subject = command_subject_of(stack.deployment_id, "message");
     let command_id = publish_command(
@@ -215,13 +216,7 @@ async fn the_owner_messages_the_agent() -> TestResult<()> {
     stack.agent.send(&Frame::Done { command_id }).await?;
 
     // the reply arrives, correlated, with the ok outcome
-    let reply = await_reply(
-        &stack.bus,
-        stack.deployment_id,
-        command_id,
-        Duration::from_secs(5),
-    )
-    .await?;
+    let reply = await_reply(&mut replies, command_id, Duration::from_secs(5)).await?;
     assert_eq!(reply["command_id"], json!(command_id.to_string()));
     assert_eq!(reply["outcome"]["Ok"]["done"], json!(true));
 
@@ -253,6 +248,7 @@ async fn a_foreign_caller_is_denied() -> TestResult<()> {
     let mut denials = subscribe_envelopes(&stack.bus, "iam.v0.audit.deny").await?;
     let minter = IamMinter::new(&stack.iam.base, &stack.foreign.token);
     let subject = command_subject_of(stack.deployment_id, "message");
+    let mut replies = subscribe_replies(&stack.bus, stack.deployment_id).await?;
     let command_id = publish_command(
         &stack.bus,
         &minter,
@@ -262,13 +258,7 @@ async fn a_foreign_caller_is_denied() -> TestResult<()> {
     .await?;
 
     // no reply within the bounded wait — the denial is final, not a reply
-    let reply = await_reply(
-        &stack.bus,
-        stack.deployment_id,
-        command_id,
-        Duration::from_secs(3),
-    )
-    .await;
+    let reply = await_reply(&mut replies, command_id, Duration::from_secs(3)).await;
     assert!(reply.is_err(), "a denied command gets no reply: {reply:?}");
 
     // the agent never saw a frame
@@ -311,6 +301,7 @@ async fn a_duplicate_command_executes_once() -> TestResult<()> {
     let subject = command_subject_of(stack.deployment_id, "message");
     let envelope = EventEnvelope::new("bridge-tests", json!({ "content": "once" }));
     let command_id = envelope.id;
+    let mut replies = subscribe_replies(&stack.bus, stack.deployment_id).await?;
     stack
         .bus
         .publish_command(&subject, &envelope, &minter)
@@ -322,13 +313,7 @@ async fn a_duplicate_command_executes_once() -> TestResult<()> {
         "the agent got the message: {frame:?}"
     );
     stack.agent.send(&Frame::Done { command_id }).await?;
-    let first = await_reply(
-        &stack.bus,
-        stack.deployment_id,
-        command_id,
-        Duration::from_secs(5),
-    )
-    .await?;
+    let first = await_reply(&mut replies, command_id, Duration::from_secs(5)).await?;
     assert_eq!(first["outcome"]["Ok"]["done"], json!(true));
 
     // the duplicate: same envelope id, fresh proof, fresh Nats-Msg-Id —
@@ -479,8 +464,11 @@ async fn commands_wait_for_a_down_bridge() -> TestResult<()> {
     )
     .await?;
 
-    // the caller's bounded wait fails honestly
-    let reply = await_reply(&bus, deployment_id, command_id, Duration::from_secs(3)).await;
+    // the caller's bounded wait fails honestly; the flushed subscription
+    // stays open across the bridge's return so the queued reply cannot race
+    // a fresh core-NATS subscribe
+    let mut replies = subscribe_replies(&bus, deployment_id).await?;
+    let reply = await_reply(&mut replies, command_id, Duration::from_secs(3)).await;
     assert!(reply.is_err(), "no bridge, no reply: {reply:?}");
 
     // the bridge boots: the queued command is processed
@@ -510,7 +498,7 @@ async fn commands_wait_for_a_down_bridge() -> TestResult<()> {
         "the same command, from the queue"
     );
     agent.send(&Frame::Done { command_id }).await?;
-    let reply = await_reply(&bus, deployment_id, command_id, Duration::from_secs(5)).await?;
+    let reply = await_reply(&mut replies, command_id, Duration::from_secs(5)).await?;
     assert_eq!(reply["outcome"]["Ok"]["done"], json!(true));
     bridge.stop();
     Ok(())
@@ -534,6 +522,7 @@ async fn a_proof_for_another_subject_is_denied() -> TestResult<()> {
     let mut headers = async_nats::HeaderMap::new();
     headers.insert(PROOF_HEADER, proof.as_str());
     headers.insert(async_nats::header::NATS_MESSAGE_ID, command_id.to_string());
+    let mut replies = subscribe_replies(&stack.bus, stack.deployment_id).await?;
     stack
         .bus
         .client()
@@ -541,13 +530,7 @@ async fn a_proof_for_another_subject_is_denied() -> TestResult<()> {
         .await?;
 
     // denied: no reply, no agent frame
-    let reply = await_reply(
-        &stack.bus,
-        stack.deployment_id,
-        command_id,
-        Duration::from_secs(3),
-    )
-    .await;
+    let reply = await_reply(&mut replies, command_id, Duration::from_secs(3)).await;
     assert!(
         reply.is_err(),
         "a wrong-audience proof gets no reply: {reply:?}"
@@ -564,6 +547,7 @@ async fn a_stop_command_relays() -> TestResult<()> {
     let mut stack = boot_face(&run).await?;
     let minter = IamMinter::new(&stack.iam.base, &stack.owner.token);
     let subject = command_subject_of(stack.deployment_id, "stop");
+    let mut replies = subscribe_replies(&stack.bus, stack.deployment_id).await?;
     let command_id = publish_command(&stack.bus, &minter, &subject, json!({})).await?;
 
     let frame = stack.agent.recv(Duration::from_secs(5)).await?;
@@ -576,13 +560,7 @@ async fn a_stop_command_relays() -> TestResult<()> {
     assert_eq!(frame_command, command_id);
     stack.agent.send(&Frame::Stopped { command_id }).await?;
 
-    let reply = await_reply(
-        &stack.bus,
-        stack.deployment_id,
-        command_id,
-        Duration::from_secs(5),
-    )
-    .await?;
+    let reply = await_reply(&mut replies, command_id, Duration::from_secs(5)).await?;
     assert_eq!(reply["outcome"]["Ok"]["stopped"], json!(true));
     Ok(())
 }
