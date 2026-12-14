@@ -13,8 +13,8 @@
 //!   Anthropic, Ollama — one integration, every provider, with real
 //!   streaming;
 //! - [`ScriptedProvider`]: a deterministic, no-network provider for tests
-//!   — the honest answer to "no model calls in CI": real-provider
-//!   behavior is config-time, not test-time.
+//!   and offline bounded stack drills (a catalog profile with
+//!   `reference_prefix = "scripted"`), never a hosted model.
 //!
 //! The catalog ([`ModelCatalog`]) is data: the committed
 //! `catalogs/models.json` lists the profiles (each its rig reference
@@ -262,6 +262,24 @@ impl ModelRegistry {
                     .join(", ")
             )
         })?;
+        if profile.reference_prefix == "scripted" {
+            return Ok(Arc::new(ScriptedProvider::new(vec![
+                ScriptedStep::reply(vec![
+                    ModelItem::ToolCall(ModelToolCall {
+                        id: "call_scripted_1".into(),
+                        name: "exec".into(),
+                        arguments: serde_json::json!({
+                            "cmd": ["sh", "-c", "echo scripted-step-1; sleep 25; echo scripted-step-2"]
+                        }),
+                    }),
+                    ModelItem::Done(TokenUsage::default()),
+                ]),
+                ScriptedStep::reply(vec![
+                    ModelItem::Text("scripted turn completed".into()),
+                    ModelItem::Done(TokenUsage::default()),
+                ]),
+            ])));
+        }
         if profile.base_url_required && profile.base_url.as_deref().unwrap_or("").trim().is_empty()
         {
             return Err(format!(
@@ -296,11 +314,8 @@ impl ModelRegistry {
 }
 
 /// A deterministic, no-network provider: the scripted steps play back in
-/// order, one per `complete` call — the test-time stand-in that keeps
-/// real-provider behavior where it belongs, at config time.
-///
-/// The registry never selects it (it names no catalog profile); tests
-/// inject it directly.
+/// order, one per `complete` call — the test-time stand-in and offline
+/// bounded drill backend that keeps real-provider behavior at config time.
 #[derive(Debug)]
 pub struct ScriptedProvider {
     steps: std::sync::Arc<std::sync::Mutex<Vec<ScriptedStep>>>,
@@ -496,6 +511,31 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("base_url"), "{err}");
+    }
+
+    /// A catalog profile with `reference_prefix = "scripted"` connects the
+    /// offline bounded drill provider with no credential or network.
+    #[tokio::test]
+    async fn the_registry_connects_a_scripted_profile_offline() -> SharedResult<()> {
+        let catalog = ModelCatalog::load_committed()?.with_extras(vec![ModelProfile {
+            id: "offline".into(),
+            description: "offline drill".into(),
+            reference_prefix: "scripted".into(),
+            api_key_env: None,
+            base_url: None,
+            base_url_required: false,
+        }])?;
+        let provider = ModelRegistry::new(catalog)
+            .connect("offline", "drill")
+            .await?;
+        let first = collect(provider.complete(ModelRequest::default()).await?).await?;
+        assert!(
+            matches!(&first[0], ModelItem::ToolCall(call) if call.name == "exec"),
+            "the first step calls the sandbox exec tool: {first:?}"
+        );
+        let second = collect(provider.complete(ModelRequest::default()).await?).await?;
+        assert_eq!(second[0], ModelItem::Text("scripted turn completed".into()));
+        Ok(())
     }
 
     /// The scripted provider plays its steps back in order and fails when

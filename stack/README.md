@@ -1,33 +1,45 @@
-# The local stack (ADR-0032, M1b + M2; ADR-0038/ADR-0039 M2 cutover)
+# The local stack (ADR-0032, M1b + M2; ADR-0038/ADR-0039 M3 Compose HA)
 
 One Docker Compose stack running the platform's **single control-plane
-artifact** with authenticated NATS from the first boot: **postgres, nats,
-seaweedfs, `aioverload-app`, `aioverload-harness`** — plus the **API
-gateway** (Traefik OSS), the **six permanent containers**.
+artifact** in split active-active roles with authenticated NATS from the
+first boot: **postgres, nats, seaweedfs, `app-api-1`, `app-api-2`,
+`app-worker-1`, `app-worker-2`, `harness`, `gateway`** — the **nine
+permanent containers**.
 
-`aioverload-app` runs both the `api` and `worker` roles in one process with
-every hosted module `active` (IAM, launcher, Flow workflows, Factory
-workitems, official GitHub connector, sandbox and the presentation-only
-Portal). Each domain keeps its own Postgres database, NATS identity/ACLs
-and guarded contracts; `app` is the only writer, consumer, reconciler, DBOS
-executor and GC/retention owner per domain. The standalone IAM, launcher,
-workflows, workitems, sandbox, github-connector and Portal containers are
-retired. Only the gateway publishes a host port, loopback-only. The
-bootstrap and the smoke are transient one-shots, never permanent containers.
+Two stateless `app-api` replicas (`api-1`, `api-2`) serve guarded HTTP,
+the Portal and public probes/docs with the shared least-privilege
+`app-api` NATS identity — no DBOS executors, consumers, reconcilers, GC or
+Docker socket. Two `app-worker` replicas (`worker-1`, `worker-2`) run the
+DBOS executors and recovery, shared NATS durable consumers, reconcilers,
+transactional outbox relays and single-executor scheduled ticks, and are
+the **only** containers mounting `/var/run/docker.sock`. Every hosted
+module (IAM, launcher, Flow workflows, Factory workitems, official GitHub
+connector, sandbox) is `active` in both roles over its own Postgres
+database and guarded contracts. The standalone IAM, launcher, workflows,
+workitems, sandbox, github-connector, Portal and single-`app` containers
+are retired. Only the gateway publishes a host port, loopback-only,
+load-balancing both APIs without sticky sessions. The bootstrap and the
+smokes are transient one-shots, never permanent containers.
+
+**See [`docs/ha.md`](docs/ha.md)** for the full topology, NATS ACL matrix,
+phased boot, accepted failure semantics and explicit non-claims (no infra
+HA, no harness-session HA / live run migration).
 
 ## Prerequisites
 
-- Windows + Git Bash + Docker Desktop (the supported local target; `app`
-  mounts `/var/run/docker.sock` and runs as root — see "Limits").
+- Windows + Git Bash + Docker Desktop (the supported local target;
+  `app-worker-1` and `app-worker-2` mount `/var/run/docker.sock` and run
+  as root — see "Limits").
 - `openssl`, `sed`, `curl` (Git Bash ships them), Docker Compose v2.
 - About 15 GB of free disk for the first image build.
 
 ## Quick start
 
 ```sh
-bash stack/up.sh      # phased boot: secrets -> infra -> app -> identities -> app+harness -> definitions -> gateway
-bash stack/smoke.sh   # the replayable deployment smoke (topology, ACLs, guards, workflow, sandbox, Portal, audit, no-secret-logs)
-bash stack/down.sh    # stops the stack, PRESERVES the volumes (never -v)
+bash stack/up.sh        # phased boot: secrets -> infra -> worker-1 -> api-1+identities -> all replicas+harness -> definitions -> gateway
+bash stack/smoke.sh     # the replayable deployment smoke (9 containers, ACLs, dual-API guards/workflow/sandbox, Portal, audit, no-secret-logs)
+bash stack/smoke-ha.sh  # the M3 failover drill (worker kill/adoption, DBOS recovery, outbox dedup, single ticks, dual-API SSE, API kill)
+bash stack/down.sh      # stops the stack, PRESERVES the volumes (never -v)
 ```
 
 `up.sh` is resumable: every phase is idempotent. Re-running it after an
@@ -43,8 +55,8 @@ isolated stack — its own containers, network and volumes — without
 touching the default project's preserved volumes:
 
 ```sh
-export COMPOSE_PROJECT_NAME=aioverload-r3-$(openssl rand -hex 3)
-bash stack/up.sh && bash stack/smoke.sh
+export COMPOSE_PROJECT_NAME=aioverload-m3ha
+bash stack/up.sh && bash stack/smoke.sh && bash stack/smoke-ha.sh
 ```
 
 The container-name proofs of the smoke derive from the same variable, so
@@ -56,20 +68,25 @@ workitems live suite reads the same variable for its service-log scan.
 
 - `Dockerfile` — one multi-stage build for the three images (`app`,
   `harness`, `bootstrap`; shared build stage, BuildKit cache mounts,
-  `cargo --locked`, non-root runtime except `app`).
-- `compose.yml` — the six permanent services plus the `bootstrap`/`smoke-*`
-  one-shots (compose profiles, started explicitly only).
+  `cargo --locked`, non-root runtime except the control plane).
+- `compose.yml` — the nine permanent services (using YAML anchors for the
+  four `app-*` replicas) plus the `bootstrap`/`smoke-*` one-shots (compose
+  profiles, started explicitly only).
 - `gateway/` — the Traefik static/dynamic configuration, the TLS overlay
   and its certificate document (see "The gateway").
-- `config/app.toml` — the committed, non-secret control-plane config (binds
-  `0.0.0.0:8960` inside the private network, `api` + `worker`, every module
-  `active`, co-located module URLs on `http://127.0.0.1:8960`, harness at
-  `http://harness:8910`, the 12h token TTL).
+- `config/app.toml` — the shared, non-secret control-plane config (every
+  module `active`, IAM/Flow reads on `http://app-api:8960`, direct worker
+  sandbox NATS transport + private worker HTTP on `http://app-worker:8961`,
+  harness at `http://harness:8910`, 60s split command timeout, the 12h
+  token TTL, and the offline `ha-drill` launch profile). Compose sets
+  `APP_ROLES__*`, `APP_WORKER_BIND=0.0.0.0:8961` (workers) and
+  `APP_REPLICA__ID` per replica.
 - `config/harness.toml` — the separately deployed harness config (IAM and
-  sandbox tools both point at `http://app:8960`).
-- `nats/nats-server.conf.template` — the static per-module identities and
-  the exact ACL matrix, derived from the modules' code (see the comments
-  in the file).
+  sandbox tools both point at `http://app-api:8960`; `kimi` plus the
+  offline `ha-scripted` drill model).
+- `nats/nats-server.conf.template` — the static per-role identities
+  (including the least-privilege `app-api` identity) and the exact ACL
+  matrix, derived from the modules' code (see the comments in the file).
 - `postgres/initdb.sh` — first-boot creation of one user + one database
   per domain (`iam`, `sandbox`, `harness`, `launcher`, `connectors`,
   `workflows`, `workitems`).
@@ -77,31 +94,39 @@ workitems live suite reads the same variable for its service-log scan.
   into the bootstrap image).
 - `secrets-init.sh` — phase 0: generates `secrets/` ONCE and refuses to
   overwrite it.
-- `up.sh` / `down.sh` / `rotate-tokens.sh` / `smoke.sh` — the drivers.
+- `up.sh` / `down.sh` / `rotate-tokens.sh` / `smoke.sh` / `smoke-ha.sh` —
+  the drivers.
 - `smoke/` — the in-container proof scripts.
+- `docs/ha.md` — the M3 topology, identities and failure-semantics
+  reference.
 - `secrets/` — generated, git-ignored, `0700`. **Never commit it.**
 
 ## The boot sequence (`up.sh`)
 
-Because `aioverload-app` is the only HTTP face serving IAM's token
-exchange and principal administration, the phased boot is:
+Because `app-api` serves IAM's token exchange and principal administration
+while only a `worker` migrates the DBOS schema and bootstraps the day-one
+admin, the phased boot is:
 
 1. **Secrets** — `secrets-init.sh` generates synthetic local secrets once.
 2. **Images** — `docker compose --profile bootstrap build`.
 3. **Infra** — `postgres`, `nats`, `seaweedfs` become healthy.
-4. **Control plane (bootstrap)** — `app` starts with placeholder service
-   tokens: it migrates all six domain stores, syncs the composite Cedar
-   policies, bootstraps the day-one `admin` and serves `/healthz` `200`.
-5. **Identities** — the `bootstrap` one-shot calls `http://app:8960` to
-   create/reuse the four machine principals, exchange their API keys for
-   service tokens (written to `secrets/env/*-service.token.env`), and
-   ensure the `artifacts` bucket on SeaweedFS.
-6. **App + harness** — `app` is recreated with the minted tokens, then the
-   separately deployed `harness` starts.
+4. **`worker-1` first boot** — `app-worker-1` starts alone with placeholder
+   service tokens: it migrates all six domain stores + the DBOS schema,
+   syncs the composite Cedar policies, bootstraps the day-one `admin`,
+   claims `worker-1` and binds its private `:8961` face (no concurrent
+   first-boot migration/admin race).
+5. **`api-1` + identities** — `app-api-1` starts and serves
+   `http://app-api:8960`; the `bootstrap` one-shot creates/reuses the four
+   machine principals, exchanges their API keys for service tokens
+   (written to `secrets/env/*-service.token.env`), and ensures the
+   `artifacts` bucket on SeaweedFS.
+6. **All replicas + harness** — `app-worker-1` and `app-api-1` are
+   recreated with the minted tokens; `app-worker-2`, `app-api-2` and the
+   separately deployed `harness` start.
 7. **Definitions** — the `bootstrap` one-shot publishes `story-refinement`
-   and `story-implementation` through `http://app:8960` with the admin
+   and `story-implementation` through `http://app-api:8960` with the admin
    token.
-8. **Gateway** — Traefik starts and routes to `http://app:8960`.
+8. **Gateway** — Traefik starts and load-balances `app-api-1` + `app-api-2`.
 
 ## The gateway (ADR-0032 §4)
 
@@ -109,8 +134,10 @@ The gateway is the stack's sole public ingress: **Traefik OSS** (pinned
 `traefik:v3.6.25`), configured by static files — no Docker provider, no
 socket, no dashboard, no API, no plugin, no custom proxy code. It
 publishes the stack's only host port, loopback-only:
-`127.0.0.1:8080 -> :8080`. Every router forwards to the single
-`aioverload-app` service (`http://app:8960`):
+`127.0.0.1:8080 -> :8080`. Every router forwards to the load-balanced
+`app-api` service (`http://app-api-1:8960` + `http://app-api-2:8960`, no
+sticky sessions, active `/healthz` + passive health checks and a
+connection-failure retry):
 
 - **The central webhook ingress** is exactly `POST /webhooks/github`. A
   `forwardAuth` middleware (v3.6: `forwardBody: true`,
@@ -172,18 +199,23 @@ posture, and the certificate never enters the committed tree.
 ## Secrets
 
 `secrets-init.sh` generates, once: the Postgres superuser and per-domain
-database passwords, the seven NATS passwords (`iam`, `sandbox`, `harness`,
-`launcher`, `workflows`, `workitems`, `github-connector`), the admin
-bootstrap password, the Ed25519 token signing keypair, the S3 credential
-pair and the GitHub webhook secret. It renders `secrets/nats-server.conf`
-from the committed template and writes three env files:
+database passwords, the eight NATS passwords (`app-api`, `iam`, `sandbox`,
+`harness`, `launcher`, `workflows`, `workitems`, `github-connector`), the
+admin bootstrap password, the Ed25519 token signing keypair, the S3
+credential pair and the GitHub webhook secret. It renders
+`secrets/nats-server.conf` from the committed template and writes four env
+files:
 
 - `secrets/env/iam.env` — the IAM database, NATS identity, token signing
   keypair and day-one admin password;
 - `secrets/env/app.env` — the five hosted domain modules (sandbox,
   launcher, workflows, workitems, github-connector), each with its own
   database URL, NATS user/password, guard public key and S3/webhook
-  settings;
+  settings (used as-is by `app-worker-1` and `app-worker-2`);
+- `secrets/env/app-api.env` — mounted **last** on `app-api-1` and
+  `app-api-2` only: overrides every hosted module's NATS user/password to
+  the shared least-privilege `app-api` identity (split command publishes +
+  correlated replies only; no `$JS.API`, no audit/lifecycle publishes);
 - `secrets/env/harness.env` — the separately deployed harness only (its own
   database, NATS identity, guard public key, S3 credentials and
   `KIMI_API_KEY`).
@@ -192,7 +224,7 @@ The bootstrap state (`secrets/bootstrap/state.json`, the machine API keys
 with their ids) is mounted into no daemon — only the bootstrap one-shot
 reads it. The minted service tokens land in
 `secrets/env/{workitems-service,workflows-service,github-connector-service,launcher-service}.token.env`,
-mounted only on `app`.
+mounted on the four `app-api-*` / `app-worker-*` replicas.
 
 The local admin login name lives in `secrets/bootstrap/admin-username`
 (written as `admin` at generation): the bootstrap and the smoke read it, so
@@ -211,8 +243,9 @@ The bootstrap's one-shots (`bootstrap`, `smoke-http`) run as the host user
 on native Linux (`STACK_UID`/`STACK_GID`, defaulting to `id -u`/`id -g`,
 which the CI also sets explicitly) so a checkout's `0700` secrets dir stays
 writable/readable; on MSYS/Git Bash (Docker Desktop) the default uid is
-kept because the share maps host files for any container uid. Only `app`
-runs as root (for the Docker socket); `harness` runs as `aioverload`.
+kept because the share maps host files for any container uid. Only
+`app-worker-1` and `app-worker-2` run as root (for the Docker socket);
+`harness` runs as `aioverload`.
 
 Optional inputs, never committed and never printed:
 
@@ -266,73 +299,119 @@ bash stack/rotate-tokens.sh
 ```
 
 re-exchanges the stored machine API keys for fresh tokens through
-`http://app:8960` (the bootstrap is idempotent) and recreates `app`. There
-is no token manager; the API-key exchange/refresh follow-up is a recorded
-gap.
+`http://app-api:8960` (the bootstrap is idempotent) and recreates
+`app-worker-2` + `app-api-2`, then `app-worker-1` + `app-api-1`, so the
+gateway and command faces stay served throughout. There is no token
+manager; the API-key exchange/refresh follow-up is a recorded gap.
 
 ## What the smoke proves
 
 `stack/smoke.sh` is replayable and asserts, against the live stack:
 
-- the **six** permanent containers are healthy and **zero** standalone
-  daemon or Portal containers exist; exactly one host port is published,
-  loopback-only (the gateway's `127.0.0.1:8080`);
-- the seven NATS identities work (each module's own stream answers) and
-  are denied everywhere else (another module's stream, a foreign subject),
-  with a wrong password refused;
+- the **nine** permanent containers are healthy, the four `app-*` replicas
+  carry their exact distinct `APP_REPLICA__ID` / `APP_ROLES__*` values, and
+  **zero** standalone daemon, Portal or legacy single-`app` containers
+  exist; exactly one host port is published, loopback-only (the gateway's
+  `127.0.0.1:8080`);
+- the eight NATS identities work (each role's own stream/subscriptions
+  answer) and are denied everywhere else (another module's stream, a
+  foreign subject), with a wrong password refused — including the
+  `app-api` identity's exact command-publish/reply-subscribe allow list
+  and its denial on `$JS.API`, audit and lifecycle subjects;
 - no module can publish COMMANDS to itself (an explicit `deny` over each
-  own-domain `.cmd.>` family); co-located `workitems → Flow` rides the
-  app's in-process guarded `LocalFlowCommands` port, so the `workitems`
-  NATS identity is **denied** both publishing an execution start and
-  subscribing execution replies, while workflows → run stop / action invoke,
-  workitems → its action outcome and github-connector → `import_external`
-  still pass;
-- the app-owned composite `GET /healthz` (`{"status":"ok"}`),
-  `GET /openapi.json` (covering every module's paths) and
+  own-domain `.cmd.>` family); split `workitems → Flow` rides the
+  `workflows` (worker) or `app-api` (API) bus via `StartClient`, so the
+  `workitems` NATS identity stays **denied** on execution commands/replies,
+  while `launcher → SANDBOX_CMD`, workflows → run stop / action invoke /
+  execution start, workitems → its action outcome and github-connector /
+  `app-api` → `import_external` pass;
+- BOTH `app-api-1` and `app-api-2` directly answer composite `GET /healthz`
+  (`{"status":"ok"}`), `GET /openapi.json` and
   `GET /v0/openapi/{iam,launcher,workflows,workitems,sandbox,connectors}`
-  answer `200` on the private face (`/v0/openapi/not-a-module` is `404`);
-- every guarded HTTP face on `app` and `harness` answers `401` anonymously;
-  the four minted service tokens verify and are NOT org-admin (`403` on
-  IAM's admin route); a garbage token is `401`;
+  (`/v0/openapi/not-a-module` is `404`), while the workers' private `:8961`
+  face answers `/healthz` and guard-denies (`403` undeclared contract) on
+  non-sandbox routes;
+- every guarded HTTP face on `app-api` and `harness` answers `401`
+  anonymously; the four minted service tokens verify and are NOT org-admin
+  (`403` on IAM's admin route); a garbage token is `401`;
 - `story-refinement` and `story-implementation` are published and listed
   through the app's guarded workflows API;
 - **real admin vs outsider behavior**: an admin-created project/Epic/Story
   is readable by the admin and refused (`403`) to a disposable outsider on
   item read, project read, transition, definition publish, sandbox exec and
   sandbox destroy, with zero state change and denials audited;
-- **real workflow execution on the app's DBOS executor**: a published
-  approval workflow waits on its human gate, refuses the outsider (`403`),
-  accepts the assigned approver and reaches `completed` with the `gate`
-  step `approved`; a second execution is cancelled by its owner to
-  `cancelled`;
-- **real Docker sandbox lifecycle through `app`**: create (`201`), owner-gated
-  NDJSON `exec` (stdout + exit code 0), workspace file copy in/out with
-  exact byte round-trip, destroy (`204`), re-read `404`, and host-side
-  verification that the exact container, network and volume are gone;
+- **real workflow execution on the workers' DBOS executor**: a published
+  approval workflow started via `app-api-2` waits on its human gate,
+  refuses the outsider (`403`), accepts the assigned approver and reaches
+  `completed` with the `gate` step `approved`; a second execution is
+  cancelled by its owner to `cancelled`;
+- **real Docker sandbox lifecycle across BOTH APIs**: `app-api-1` creates
+  (`201`), `app-api-2` reads (Postgres `StoreOwners`), lists (org-admin
+  worker HTTP exception), runs an idempotent NATS `exec` and reads a file
+  back, `app-api-1` runs a streaming NDJSON `exec` (forwarded to the worker
+  HTTP face) and copies the file in, outsiders are denied (`403`) on BOTH
+  APIs, `app-api-2` destroys (`204`), `app-api-1` fails closed on re-read,
+  and the host verifies the exact container, network and volume are gone;
 - **harness path**: `harness` is healthy, denies anonymous (`401`) and
-  outsider (`403`) session reads, and accepts the app's org-admin token
-  (backed by `http://app:8960` IAM) to a `404` unknown-session read;
-- iam's audit trail carries a denied decision from every module — the
-  per-module audit publish proof over the authenticated bus;
+  outsider (`403`) session reads, and accepts the org-admin token (backed
+  by `http://app-api:8960` IAM) to a `403` unknown-session read;
+- iam's audit trail carries a denied decision from every module — written
+  to each domain's Postgres outbox and relayed by the workers;
 - the gateway: an anonymous read via the gateway is a `401` and lands in
   the audit trail; the admin exchange and an authenticated read ride the
-  gateway; `/v0/definitions`, `/v0/envs`, `/v0/sessions`, `/v0/harnesses`,
-  `/webhooks/github/verify`, `/healthz`, `/openapi.json`,
-  `/v0/openapi/iam` and unknown routes are `404`; an anonymous
-  `POST /v0/delegations` is a `401`; a forged webhook delivery is a `401`
-  at forwardAuth and its delivery id never appears in the app logs; a
-  signed ping acks `200` with no execution started;
+  gateway with **no sticky cookie**; `/v0/definitions`, `/v0/envs`,
+  `/v0/sessions`, `/v0/harnesses`, `/webhooks/github/verify`, `/healthz`,
+  `/openapi.json`, `/v0/openapi/iam` and unknown routes are `404`; an
+  anonymous `POST /v0/delegations` is a `401`; a forged webhook delivery is
+  a `401` at forwardAuth and its delivery id never appears in the app logs;
+  a signed ping acks `200` with no execution started;
 - the Portal served by `app-api`: `/` serves the page with the strict
   self-only CSP, the three assets serve, unknown portal paths are `404`,
-  the anonymous API guards stay intact beside the portal routes, `app`
-  alone mounts the Docker socket (keeping the App PEM out of `docker
-  inspect`), and `harness` runs non-root with no socket and no other
-  domain's credentials;
+  the anonymous API guards stay intact beside the portal routes, ONLY
+  `app-worker-1` and `app-worker-2` mount the Docker socket (keeping the
+  App PEM out of `docker inspect`), and `harness` runs non-root with no
+  socket and no other domain's credentials;
 - no secret value appears in any container log — a scan over every
   credential-shaped env value (the Ed25519 signing key included), proven
   to bite by a synthetic marker planted in a throwaway container's log,
   plus synthetic signature/bearer probes proving the gateway's access log
   drops headers; git ignores `secrets/`.
+
+## What the HA drill proves (`smoke-ha.sh`)
+
+`stack/smoke-ha.sh` runs real container kills (`docker kill` with
+auto-restart disabled during the outage) against the offline `ha-drill`
+profile — no vendor call, no seeded output:
+
+- **Single-executor ticks:** distinct live `launcher_replicas` and
+  `dbos_executor_leases` for `worker-1`/`worker-2`; every completed tick in
+  `workitems`/`launcher`/`sandbox` has `attempts = 1`, both workers win
+  launcher ticks, and the survivor keeps completing new buckets while its
+  peer is dead.
+- **Outbox takeover + same-id dedup:** an outbox row whose claim expired
+  under a dead owner is taken over and published once; clearing
+  `published_at` to simulate a crash after JetStream's ack but before the
+  mark triggers a republication with the **same `Nats-Msg-Id`**, leaving
+  the `LAUNCHER_EVENTS` message count unchanged (one visible copy).
+- **Worker kill mid-run:** a real `ours` + `ha-drill` run (real Docker
+  `exec` with a 25s bounded sleep) and a 35s DBOS timer workflow are active
+  on `worker-1`/`worker-2`; `app-api-1` streams SSE `seq 1..2`; the owning
+  worker is SIGKILLed. The run is **not** stolen before its 30s lease
+  expires; the peer then adopts it (`fencing_epoch + 1`), destroys the
+  environment once (zero Docker container/network/volume residue), records
+  **one** `run.v0.completed`, and `app-api-2`'s SSE tail closes at terminal
+  state with gap-free `seq`. DBOS dead-executor recovery completes the
+  timer workflow. Restarting the killed worker duplicates nothing.
+- **Healthy dual-API SSE:** a second bounded run streams from `app-api-2`,
+  resumes on `app-api-1` (`after_seq` / `Last-Event-ID`), delivers
+  `scripted-step-1` + `scripted-step-2` + the final agent message with
+  contiguous `seq`, closes `succeeded` with zero Docker residue, and
+  replays identically after termination.
+- **API kill:** `app-api-1` is SIGKILLed; 15 consecutive gateway reads,
+  the Portal, anonymous `401` guards, outsider `403` denials, a full
+  guarded sandbox create/exec/destroy on `app-api-2`, and a guarded
+  workflow start through the gateway all succeed. `app-api-1` then
+  restarts healthy.
 
 ## The Portal (M2)
 
@@ -386,7 +465,7 @@ export IAM_TOKEN=$(curl -s -X POST http://127.0.0.1:8080/v0/tokens/exchange \
 # -e IAM_TOKEN forwards the EXPORTED variable WITHOUT putting it on a
 # command line (an unexported shell variable would not reach the container)
 docker compose -f compose.yml run --rm -e IAM_TOKEN bootstrap \
-  --server-url http://app:8960 \
+  --server-url http://app-api:8960 \
   principals-create --kind human --name portal-tester \
   --password 'portal-m2-local-only-disposable' \
   --scopes events.agent,events.run
@@ -403,7 +482,7 @@ the name is taken — the account is then simply re-enabled (below).
 
 Disable it (e.g. before handing the machine over) and re-enable it — the
 CLI has no disable/enable subcommand yet, so these ride the existing
-guarded routes from inside the `app` container:
+guarded routes from inside the `app-api-1` container:
 
 ```sh
 cd stack
@@ -412,10 +491,10 @@ export IAM_TOKEN=$(curl -s -X POST http://127.0.0.1:8080/v0/tokens/exchange \
   -H 'content-type: application/json' \
   -d "{\"username\":\"$ADMIN_USERNAME\",\"password\":\"$(cat secrets/bootstrap/admin-password)\"}" \
   | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
-TESTER_ID=$(docker compose -f compose.yml exec -T app \
+TESTER_ID=$(docker compose -f compose.yml exec -T app-api-1 \
   curl -s -H "Authorization: Bearer $IAM_TOKEN" http://127.0.0.1:8960/v0/principals \
   | sed -n 's/.*"id":"\([^"]*\)","kind":"human","name":"portal-tester".*/\1/p')
-docker compose -f compose.yml exec -T app \
+docker compose -f compose.yml exec -T app-api-1 \
   curl -s -X POST -H "Authorization: Bearer $IAM_TOKEN" \
   "http://127.0.0.1:8960/v0/principals/$TESTER_ID/disable"   # or /enable
 ```
@@ -494,7 +573,7 @@ Prerequisites:
   `powershell -NoProfile -Command "[Environment]::GetEnvironmentVariable('KIMI_API_KEY','User')"`
   written into the harness env file, and
   `cp /c/Users/<you>/Downloads/<app>.private-key.pem secrets/github-app.pem`,
-  then `docker compose -f stack/compose.yml up -d --force-recreate app harness`;
+  then `docker compose -f stack/compose.yml up -d --force-recreate app-api-1 app-api-2 app-worker-1 app-worker-2 harness`;
 - the `gh` CLI is authenticated (the verification/merge leg — its token is
   never read, and no pull request but the scenario's own is ever touched);
 - the local admin is the one `secrets/bootstrap/admin-username` names (the
@@ -548,8 +627,15 @@ recipe (the deployment smoke proves its HTTP surface; scenario 5 asserts
 the external-reference DATA the Portal renders, the rendering itself is
 unit-tested client-side and stays a manual browser recipe).
 
-## Limits (honest, M1+M2)
+## Limits (honest, M3 Compose HA)
 
+- **Control-plane HA only — no infra HA, no harness-session HA**: one
+  `postgres`, one `nats` and one `seaweedfs` container; losing any of them
+  stops the stack. A run whose owning worker dies is adopted after lease
+  expiry, cleaned up once and closed `failed` (or `stopped`) — its
+  in-flight model turn is **not** live-migrated or resumed on the peer
+  (see [`docs/ha.md`](docs/ha.md)). Single-host Docker Desktop only; no
+  Kubernetes or multi-host claim, and no M4–M6 features.
 - **The Portal is presentation-only and local**: no database, no NATS, no
   credential of its own, no authorization logic — and no production claim.
   Its token rides the tab's `sessionStorage` (XSS-readable in principle;
@@ -559,21 +645,21 @@ unit-tested client-side and stays a manual browser recipe).
   Story→PR happy path stays the opt-in live smoke (R3 / M2b). The gateway
   routes the connector's webhook ingress, but no GitHub App points at the
   loopback — deliveries arrive only when an operator tunnels one in, and
-  the deployment smoke itself never calls GitHub or a model.
+  the deployment + HA smokes never call GitHub or a model.
 - **The gateway is the local-development posture**: plain HTTP on the
   loopback by default (TLS is the opt-in overlay above), static
   credentials nowhere near it, and no production claim.
-- **SSE and artifact Range streaming through the gateway** is a
-  config-level property (no response write timeout, no response
-  buffering); the live traversal proof is the live smoke's (a Range read
-  and the SSE output head of a real run).
+- **SSE and artifact Range streaming through the gateway**: no response
+  write timeout and no response buffering; the HA drill proves live SSE
+  head + cross-API resume + terminal close on a real run, and the opt-in
+  live smoke proves artifact Range reads.
 - **SeaweedFS runs without ACL enforcement** (the stock local posture):
   the S3 credentials in the env files are real values the clients sign
   with, but the server does not verify them. The private Compose network
   is the only boundary — this is NOT a production posture.
-- **The app runs as root and holds the Docker socket** — it is the only
-  container that does (ADR-0038 §4: no `--privileged`, the socket never
-  enters `harness` or an agent). On Docker Desktop the socket is
+- **Only `app-worker-1` and `app-worker-2` run as root and hold the Docker
+  socket** (ADR-0038 §4: no `--privileged`, the socket never enters an
+  `app-api`, `harness` or an agent). On Docker Desktop the socket is
   root-owned, hence the root user; the local threat (a developer's own
   Docker daemon) is named, not hidden.
 - **The 12h token TTL** bounds both the services and the local human
@@ -581,22 +667,19 @@ unit-tested client-side and stays a manual browser recipe).
 - **NATS monitoring (8222) is unauthenticated** but container-internal
   (no host publish), like every other face.
 - **The launcher machine is not an org-admin** (the smoke proves it):
-  service-driven runs are owner-gated end to end. The residual gap: a
-  human launching directly over the launcher HTTP face owns the
-  environment, and the launcher's non-admin teardown token cannot destroy
-  it — the sandbox GC (24h) reaps it. The factory path (workflows →
-  launcher command face) is service-driven and unaffected.
+  on split `app-api`, `POST /v0/agents` hands off to a worker's
+  `LaunchDefinedAgent`, which drives the sandbox with the launcher service
+  token (service-owned environment, the human recorded as run owner and
+  initiator) so teardown and failover cleanup never need an org-admin.
 - **Token/key custody is local files** (`secrets/`, `0700`), not a KMS.
-- **Single-owner local posture, no HA claim**: one `app` process owns every
-  domain. Active-active HA (per-run leases/fencing, cross-replica replay,
-  transactional outbox, concurrent recovery) is M3+ work, not claimed here.
 
 ## Destroying the stack
 
-`down.sh` never deletes data. To destroy everything, explicitly:
+`down.sh` never deletes data. To destroy everything, explicitly (with the
+same `COMPOSE_PROJECT_NAME` you booted with, e.g. `aioverload-m3ha`):
 
 ```sh
-docker compose -f stack/compose.yml down --remove-orphans
-docker volume rm aioverload-stack_pgdata aioverload-stack_natsdata aioverload-stack_seaweedfsdata
+export COMPOSE_PROJECT_NAME=aioverload-m3ha   # or aioverload-stack for the default
+docker compose -f stack/compose.yml down -v --remove-orphans
 rm -rf stack/secrets   # then: stack/up.sh regenerates from zero
 ```

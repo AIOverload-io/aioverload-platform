@@ -1,15 +1,19 @@
-# The gateway's routes (ADR-0032 §4, ADR-0038/ADR-0039 M2 cutover): the
+# The gateway's routes (ADR-0032 §4, ADR-0038/ADR-0039 M3 Compose HA): the
 # central webhook ingress, the fixed API prefixes and the Portal, ALL
-# served by the single `aioverload-app` face (`app:8960`). Everything else
-# answers 404 — no router matches `/v0/definitions`, `/v0/envs`,
-# `/v0/sessions`, `/v0/harnesses`, `/webhooks/github/verify`, the
-# app-private `/healthz`, `/openapi.json`, `/v0/openapi/{module}` or any
-# unknown route. The app's module IAM guards stay the only authorization
-# layer: Authorization and the query string ride through untouched, and
-# every decision is audited by the owning module. The Portal is
-# presentation-only: it receives no credential and makes no decision — the
-# browser calls the guarded prefixes below same-origin with the caller's
-# bearer.
+# load-balanced across `app-api-1:8960` and `app-api-2:8960` (`app-api`)
+# with NO sticky sessions — every request carries its own bearer and every
+# run/workflow state lives in Postgres/JetStream, so any API replica serves
+# any request. Active (`/healthz` every 3s) and passive health checks plus
+# a connection-failure retry take a killed API replica out of rotation
+# without dropping reads. Everything else answers 404 — no router matches
+# `/v0/definitions`, `/v0/envs`, `/v0/sessions`, `/v0/harnesses`,
+# `/webhooks/github/verify`, the app-private `/healthz`, `/openapi.json`,
+# `/v0/openapi/{module}` or any unknown route. The app's module IAM guards
+# stay the only authorization layer: Authorization and the query string
+# ride through untouched, and every decision is audited by the owning
+# module. The Portal is presentation-only: it receives no credential and
+# makes no decision — the browser calls the guarded prefixes below
+# same-origin with the caller's bearer.
 http:
   routers:
     # The central webhook ingress: exactly POST /webhooks/github. The
@@ -19,21 +23,25 @@ http:
     # reaches the connector's real route.
     github-webhook:
       rule: "Path(`/webhooks/github`) && Method(`POST`)"
-      service: app
+      service: app-api
       middlewares:
         - github-verify
         - webhook-rate-limit
 
     # The Portal: the index at exactly `/` and its compiled-in assets under
-    # `/assets/`, served by `app-api`. No middleware, no credential: static
-    # bytes and the strict CSP; the portal's own 404 covers anything else
-    # under those prefixes.
+    # `/assets/`, served by `app-api`. No credential: static bytes and the
+    # strict CSP; the portal's own 404 covers anything else under those
+    # prefixes.
     portal-root:
       rule: "Path(`/`)"
-      service: app
+      service: app-api
+      middlewares:
+        - api-retry
     portal-assets:
       rule: "PathPrefix(`/assets/`)"
-      service: app
+      service: app-api
+      middlewares:
+        - api-retry
 
     # The fixed API prefixes, segment-aware by regular expression:
     # PathPrefix is a plain string prefix on Traefik 3.6 (/v0/itemsx would
@@ -48,10 +56,11 @@ http:
     # guarded call like any other.
     api:
       rule: "PathRegexp(`^/v0/(tokens/exchange|audit|delegations|principals|items|projects|agents|executions)(/|$)`)"
-      service: app
+      service: app-api
       middlewares:
         - api-rate-limit
         - api-buffering
+        - api-retry
 
   middlewares:
     # forwardAuth (Traefik v3.6): the connector verifies the raw-body HMAC
@@ -63,7 +72,7 @@ http:
     # gateway is the edge, client-supplied X-Forwarded-* are untrusted.
     github-verify:
       forwardAuth:
-        address: "http://app:8960/webhooks/github/verify"
+        address: "http://app-api:8960/webhooks/github/verify"
         forwardBody: true
         preserveRequestMethod: true
         maxBodySize: 1048576
@@ -89,9 +98,26 @@ http:
       buffering:
         maxRequestBodyBytes: 2097152
         memRequestBodyBytes: 1048576
+    # Re-issues a request only when a backend never answered (e.g. its
+    # container was just killed, before the health check ejects it). Every
+    # API command behind these routes is idempotent by its deterministic
+    # command/run id, and responses that already started never retry.
+    api-retry:
+      retry:
+        attempts: 3
+        initialInterval: 100ms
 
   services:
-    app:
+    app-api:
       loadBalancer:
         servers:
-          - url: "http://app:8960"
+          - url: "http://app-api-1:8960"
+          - url: "http://app-api-2:8960"
+        healthCheck:
+          path: /healthz
+          interval: 3s
+          unhealthyInterval: 2s
+          timeout: 1s
+        passiveHealthCheck:
+          maxFailedAttempts: 1
+          failureWindow: 3s

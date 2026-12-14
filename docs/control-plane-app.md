@@ -436,3 +436,8 @@ only:
 
 Remaining out of scope: the external-issue webhook leg (the GitHub App
 webhook remains inactive; no vendor setting was changed) and M3–M7 work.
+
+> **M3 update:** the single-`app` six-container layout above is the M2
+> historical record. The current Compose stack runs two `app-api` and two
+> `app-worker` replicas (nine permanent containers) — see
+> [`stack/docs/ha.md`](../stack/docs/ha.md).

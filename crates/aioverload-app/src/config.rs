@@ -522,27 +522,62 @@ mod tests {
     }
 
     #[test]
-    fn the_compose_stack_config_is_the_single_active_owner() {
-        let config = AppConfig::load_with_env(
-            Some(Path::new(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../../stack/config/app.toml"
-            ))),
+    fn the_compose_stack_config_drives_both_split_roles() {
+        let file = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../stack/config/app.toml"
+        ));
+        let worker = AppConfig::load_with_env(
+            Some(file),
             &[],
-            std::iter::empty::<(&str, &str)>(),
+            [
+                ("APP_ROLES__API", "false"),
+                ("APP_ROLES__WORKER", "true"),
+                ("APP_WORKER_BIND", "0.0.0.0:8961"),
+                ("APP_REPLICA__ID", "worker-1"),
+                ("APP_SANDBOX__WORKER_URL", "http://app-worker:8961"),
+            ],
         )
-        .expect("stack/config/app.toml parses");
-        assert!(config.roles.api && config.roles.worker);
-        for (name, mode) in config.modules.entries() {
+        .expect("stack/config/app.toml parses for a worker");
+        assert!(!worker.roles.api && worker.roles.worker);
+        assert_eq!(worker.worker_bind_addr(), "0.0.0.0:8961");
+        assert_eq!(worker.launcher.replica.id, "worker-1");
+        assert_eq!(worker.workflows.replica.id, "worker-1");
+        assert_eq!(
+            worker.launcher.sandbox.transport,
+            aioverload_launcher::config::SandboxTransport::Nats
+        );
+        assert_eq!(worker.launcher.sandbox.url, "http://app-worker:8961");
+        assert!(worker.validate().is_ok());
+
+        let api = AppConfig::load_with_env(
+            Some(file),
+            &[],
+            [
+                ("APP_ROLES__API", "true"),
+                ("APP_ROLES__WORKER", "false"),
+                ("APP_REPLICA__ID", "api-1"),
+                ("APP_SANDBOX__WORKER_URL", "http://app-worker:8961"),
+            ],
+        )
+        .expect("stack/config/app.toml parses for an api");
+        assert!(api.roles.api && !api.roles.worker);
+        assert_eq!(api.replica.id, "api-1");
+        assert_eq!(
+            api.sandbox.worker_url.as_deref(),
+            Some("http://app-worker:8961")
+        );
+        for (name, mode) in api.modules.entries() {
             assert_eq!(mode, ModuleMode::Active, "{name} is active in the stack");
         }
-        assert_eq!(config.launcher.harness_api.url, "http://harness:8910");
-        assert_eq!(config.launcher.sandbox.url, "http://127.0.0.1:8960");
-        assert_eq!(config.workflows.guard.iam_url, "http://127.0.0.1:8960");
+        assert_eq!(api.launcher.harness_api.url, "http://harness:8910");
+        assert_eq!(api.workflows.guard.iam_url, "http://app-api:8960");
+        assert_eq!(api.command_timeout_ms, 60_000);
+        assert!(api.launcher.profiles.contains_key("ha-drill"));
         assert_eq!(
-            config.github.github.repositories["smoke"].owner_repo,
+            api.github.github.repositories["smoke"].owner_repo,
             "AIOverload-io/factory-smoke"
         );
-        assert!(config.validate().is_ok());
+        assert!(api.validate().is_ok());
     }
 }

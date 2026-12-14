@@ -49,7 +49,17 @@ async fn api_only_and_passive_boot_without_docker_and_runtime_calls_fail_honestl
 
     // 1. Active api-only boot: zero workers/executors start, and neither
     //    assembly nor any sandbox route touches the unreachable Docker
-    //    endpoint.
+    //    endpoint. On Unix, point DOCKER_HOST at a nonexistent Unix socket
+    //    too: bollard's connect_with_defaults checks socket existence at
+    //    construction time, so an API without the socket mounted must not
+    //    construct a Docker client at all.
+    #[cfg(unix)]
+    unsafe {
+        std::env::set_var(
+            "DOCKER_HOST",
+            "unix:///nonexistent/aioverload-lazy-docker.sock",
+        );
+    }
     let mut api_config = infra.app_config(
         RolesConfig {
             api: true,
@@ -145,6 +155,10 @@ async fn api_only_and_passive_boot_without_docker_and_runtime_calls_fail_honestl
     server.abort();
 
     // 2. Passive api+worker boot: also zero Docker requirement at assembly.
+    #[cfg(unix)]
+    unsafe {
+        std::env::set_var("DOCKER_HOST", format!("tcp://127.0.0.1:{closed_port}"));
+    }
     let mut passive_config = infra.app_config(
         RolesConfig {
             api: true,

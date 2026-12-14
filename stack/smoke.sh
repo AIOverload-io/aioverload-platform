@@ -1,28 +1,31 @@
 #!/usr/bin/env bash
 # The replayable deployment smoke of the local stack (ADR-0032 M1b,
-# ADR-0038/ADR-0039 M2 cutover). Run after up.sh; safe to re-run. Proves,
+# ADR-0038/ADR-0039 M3 Compose HA). Run after up.sh; safe to re-run. Proves,
 # against the live stack:
 #
-#   1. the six permanent containers are healthy (postgres, nats, seaweedfs,
-#      app, harness, gateway) and ZERO standalone daemon/portal containers
-#      exist;
+#   1. the nine permanent containers are healthy (postgres, nats, seaweedfs,
+#      app-api-1, app-api-2, app-worker-1, app-worker-2, harness, gateway)
+#      with deterministic distinct replica ids and ZERO standalone
+#      daemon/portal/legacy single-app containers;
 #   2. exactly one host port is published, loopback-only (the gateway);
-#   3. the NATS ACL matrix holds (smoke/nats-acl.sh: per-module positive
-#      and negative proofs, co-located workitems->Flow off the bus, wrong
+#   3. the NATS ACL matrix holds (smoke/nats-acl.sh: per-role positive and
+#      negative proofs, least-privilege app-api command/reply-only identity,
+#      direct worker->sandbox and split workitems->Flow paths, wrong
 #      password refused);
-#   4. the app-owned composite /healthz, /openapi.json and
-#      /v0/openapi/{module}, the guarded HTTP faces, the minted tokens, the
-#      definitions, a real workflow approval + cancellation, a real Docker
-#      sandbox exec + file round-trip + teardown with zero host residue,
-#      the harness guarded path and the audit trail (smoke/http-audit.sh);
-#   5. the gateway: the fixed routes forward to the app with the guards
-#      sovereign, the forbidden/private routes 404, a forged webhook dies
-#      at forwardAuth without reaching the app's connector route, a signed
-#      ping acks without a business run;
+#   4. BOTH app-api replicas' composite /healthz, /openapi.json and
+#      /v0/openapi/{module}, the restricted worker private HTTP face, the
+#      guarded HTTP faces, the minted tokens, the definitions, a real
+#      workflow approval + cancellation, a real Docker sandbox lifecycle
+#      exercised across BOTH APIs with zero host residue, the harness
+#      guarded path and the audit trail (smoke/http-audit.sh);
+#   5. the gateway: the fixed routes load-balance to both APIs (no sticky
+#      cookie) with the guards sovereign, the forbidden/private routes 404,
+#      a forged webhook dies at forwardAuth without reaching the connector
+#      route, a signed ping acks without a business run;
 #   6. the Portal served by app-api: `/` and the assets serve with the
-#      strict CSP, unknown paths 404, the API guards stay intact, `app`
-#      alone mounts the Docker socket, and `harness` holds neither the
-#      socket nor any other domain's credentials;
+#      strict CSP, unknown paths 404, the API guards stay intact, ONLY the
+#      two app-workers mount the Docker socket, and `harness` holds neither
+#      the socket nor any other domain's credentials;
 #   7. no secret value appears in any container log;
 #   8. git ignores the secrets directory.
 #
@@ -65,11 +68,11 @@ COMPOSE=(docker compose -f compose.yml)
 # unset, the default project is exactly the historical `aioverload-stack`.
 PROJECT_NAME="${COMPOSE_PROJECT_NAME:-aioverload-stack}"
 
-echo "== 1. the six permanent containers are healthy and no standalone daemon exists =="
-EXPECTED="postgres nats seaweedfs app harness gateway"
-PS="$("${COMPOSE[@]}" ps --format '{{.Name}} {{.Status}}')"
+echo "== 1. the nine permanent containers are healthy and no standalone daemon exists =="
+EXPECTED="postgres nats seaweedfs app-api-1 app-api-2 app-worker-1 app-worker-2 harness gateway"
+PS="$("${COMPOSE[@]}" ps --format '{{.Service}} {{.Status}}')"
 for name in $EXPECTED; do
-    line="$(echo "$PS" | grep -F "$PROJECT_NAME-$name-" || true)"
+    line="$(echo "$PS" | awk -v s="$name" '$1 == s {print; exit}')"
     if [ -z "$line" ]; then
         echo "FAIL: $name is not running"
         exit 1
@@ -79,14 +82,32 @@ for name in $EXPECTED; do
         *) echo "FAIL: $name is not healthy: $line"; exit 1 ;;
     esac
 done
-ALL_PS="$("${COMPOSE[@]}" ps -a --format '{{.Name}}')"
-for retired in iam sandbox launcher workflows workitems github-connector portal; do
-    if echo "$ALL_PS" | grep -qF "$PROJECT_NAME-$retired-"; then
-        echo "FAIL: retired standalone container $retired is present"
+ALL_SERVICES="$("${COMPOSE[@]}" ps -a --format '{{.Service}}')"
+for retired in app iam sandbox launcher workflows workitems github-connector portal; do
+    if echo "$ALL_SERVICES" | grep -qx "$retired"; then
+        echo "FAIL: retired standalone/legacy container service $retired is present"
         exit 1
     fi
 done
-echo "ok: zero standalone daemon or portal containers exist"
+echo "ok: zero standalone daemon, portal or legacy single-app containers exist"
+
+# Deterministic, distinct replica identities and split role flags.
+for pair in "app-api-1:api-1:true:false" "app-api-2:api-2:true:false" \
+            "app-worker-1:worker-1:false:true" "app-worker-2:worker-2:false:true"; do
+    svc="${pair%%:*}"; rest="${pair#*:}"
+    rid="${rest%%:*}"; rest="${rest#*:}"
+    want_api="${rest%%:*}"; want_worker="${rest#*:}"
+    cid="$("${COMPOSE[@]}" ps --format '{{.Name}}' | grep -F "$PROJECT_NAME-$svc-" | head -n 1)"
+    env_json="$(docker inspect --format '{{json .Config.Env}}' "$cid")"
+    for kv in "APP_REPLICA__ID=$rid" "APP_ROLES__API=$want_api" "APP_ROLES__WORKER=$want_worker"; do
+        if echo "$env_json" | grep -qF "\"$kv\""; then
+            echo "ok: $svc carries $kv"
+        else
+            echo "FAIL: $svc misses $kv in its environment"
+            exit 1
+        fi
+    done
+done
 
 echo "== 2. exactly one host port is published, loopback-only (the gateway) =="
 PORTS="$("${COMPOSE[@]}" ps --format '{{.Name}} {{.Ports}}')"
@@ -172,16 +193,24 @@ code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' "$GW/v0/principals")
 if [ "$code" = "401" ]; then echo "ok: anonymous GET /v0/principals via the gateway -> 401"; else echo "FAIL: anonymous GET /v0/principals via the gateway -> $code (want 401 — 404 means the route is not forwarded)"; exit 1; fi
 
 # 5.3 the admin exchange and an authenticated read ride the gateway (the
-# login name rides a file so a rotated local admin keeps working)
+# login name rides a file so a rotated local admin keeps working); the
+# load balancer sets NO sticky-session cookie.
 ADMIN_PASSWORD=$(cat secrets/bootstrap/admin-password)
 ADMIN_USERNAME=$(cat secrets/bootstrap/admin-username 2>/dev/null || echo admin)
-ADMIN_TOKEN=$(curl -s -X POST "$GW/v0/tokens/exchange" \
+EXCHANGE_HEADERS="$(mktemp)"
+ADMIN_TOKEN=$(curl -s -D "$EXCHANGE_HEADERS" -X POST "$GW/v0/tokens/exchange" \
     -H 'content-type: application/json' \
     -d "{\"username\":\"$ADMIN_USERNAME\",\"password\":\"$ADMIN_PASSWORD\"}" \
     | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+if grep -iq '^set-cookie:' "$EXCHANGE_HEADERS"; then
+    rm -f "$EXCHANGE_HEADERS"
+    echo "FAIL: the gateway set a sticky-session cookie"
+    exit 1
+fi
+rm -f "$EXCHANGE_HEADERS"
 if [ -z "$ADMIN_TOKEN" ]; then echo "FAIL: the admin exchange via the gateway returned no token"; exit 1; fi
 code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' -H "Authorization: Bearer $ADMIN_TOKEN" "$GW/v0/projects")
-if [ "$code" = "200" ]; then echo "ok: the admin exchange and an authenticated read ride the gateway"; else echo "FAIL: authenticated /v0/projects via the gateway -> $code (want 200)"; exit 1; fi
+if [ "$code" = "200" ]; then echo "ok: the admin exchange and an authenticated read ride the gateway (no sticky cookie)"; else echo "FAIL: authenticated /v0/projects via the gateway -> $code (want 200)"; exit 1; fi
 
 # 5.4 the gateway-probe denial is audited (the bus relay is asynchronous,
 # so the read retries briefly; `since` keeps the proof unambiguous across
@@ -230,7 +259,7 @@ if [ "$EXECS_AFTER" -ne "$EXECS_BEFORE" ]; then echo "FAIL: the signed ping move
 echo "ok: the signed ping started no workflow run"
 
 sleep 1
-APP_LOGS="$("${COMPOSE[@]}" logs --no-color app 2>&1)"
+APP_LOGS="$("${COMPOSE[@]}" logs --no-color app-api-1 app-api-2 app-worker-1 app-worker-2 2>&1)"
 if echo "$APP_LOGS" | grep -qF "$DELIVERY_BAD"; then
     echo "FAIL: the forged delivery id appears in the app logs (it reached the webhook route)"
     exit 1
@@ -287,35 +316,44 @@ echo "ok: the unknown portal paths -> 404"
 code=$(curl -s -o "$CURL_DEVNULL" -w '%{http_code}' "$GW/v0/projects")
 if [ "$code" = "401" ]; then echo "ok: anonymous /v0/projects via the gateway -> 401 (the guards stay sovereign)"; else echo "FAIL: anonymous /v0/projects via the gateway -> $code (want 401)"; exit 1; fi
 
-# 6.4 only `app` mounts the Docker socket; `harness` is non-root, has no
-# socket and holds no other domain's database URL, the token signing key or
-# the Postgres superuser password
-APP_CONTAINER="$("${COMPOSE[@]}" ps --format '{{.Name}}' | grep -F "$PROJECT_NAME-app-" || true)"
-HARNESS_CONTAINER="$("${COMPOSE[@]}" ps --format '{{.Name}}' | grep -F "$PROJECT_NAME-harness-" || true)"
-if [ -z "$APP_CONTAINER" ] || [ -z "$HARNESS_CONTAINER" ]; then
-    echo "FAIL: the app or harness container is not running"
+# 6.4 ONLY `app-worker-1` and `app-worker-2` mount the Docker socket; the
+# APIs, gateway and infra never do; `harness` is non-root, has no socket
+# and holds no other domain's database URL, the token signing key or the
+# Postgres superuser password
+HARNESS_CONTAINER="$("${COMPOSE[@]}" ps --format '{{.Service}} {{.Name}}' | awk '$1 == "harness" {print $2; exit}')"
+if [ -z "$HARNESS_CONTAINER" ]; then
+    echo "FAIL: the harness container is not running"
     exit 1
 fi
 for name in $EXPECTED; do
-    cid="$("${COMPOSE[@]}" ps --format '{{.Name}}' | grep -F "$PROJECT_NAME-$name-" || true)"
+    cid="$("${COMPOSE[@]}" ps --format '{{.Service}} {{.Name}}' | awk -v s="$name" '$1 == s {print $2; exit}')"
     [ -n "$cid" ] || continue
     mounts="$(docker inspect --format '{{json .Mounts}}' "$cid")"
-    if [ "$name" = "app" ]; then
-        if ! echo "$mounts" | grep -q 'docker.sock'; then
-            echo "FAIL: the app does not mount the Docker socket"
-            exit 1
-        fi
-        app_env="$(docker inspect --format '{{json .Config.Env}}' "$cid")"
-        if echo "$app_env" | grep -q 'PRIVATE KEY'; then
-            echo "FAIL: the GitHub App private key appears in the app's inspectable env"
-            exit 1
-        fi
-    elif echo "$mounts" | grep -q 'docker.sock'; then
-        echo "FAIL: $name mounts the Docker socket (only app may)"
-        exit 1
-    fi
+    case "$name" in
+        app-worker-1|app-worker-2)
+            if ! echo "$mounts" | grep -q 'docker.sock'; then
+                echo "FAIL: $name does not mount the Docker socket"
+                exit 1
+            fi
+            ;;
+        *)
+            if echo "$mounts" | grep -q 'docker.sock'; then
+                echo "FAIL: $name mounts the Docker socket (only app-worker-1/2 may)"
+                exit 1
+            fi
+            ;;
+    esac
+    case "$name" in
+        app-api-*|app-worker-*)
+            app_env="$(docker inspect --format '{{json .Config.Env}}' "$cid")"
+            if echo "$app_env" | grep -q 'PRIVATE KEY'; then
+                echo "FAIL: the GitHub App private key appears in $name's inspectable env"
+                exit 1
+            fi
+            ;;
+    esac
 done
-echo "ok: the app alone mounts the Docker socket (and keeps the App PEM out of docker inspect)"
+echo "ok: only app-worker-1 and app-worker-2 mount the Docker socket (and the App PEM stays out of docker inspect)"
 
 HARNESS_USER="$(docker inspect --format '{{.Config.User}}' "$HARNESS_CONTAINER")"
 if [ "$HARNESS_USER" != "aioverload" ]; then

@@ -32,8 +32,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
           target/release/aioverload-iam-cli \
           /out/
 
-# The shared runtime: non-root by default (the control plane is the
-# documented exception — it alone receives the Docker socket).
+# The shared runtime: non-root by default (the control-plane workers are the
+# documented exception — they alone receive the Docker socket).
 FROM debian:trixie-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -41,17 +41,18 @@ RUN apt-get update \
     && groupadd --gid 10001 aioverload \
     && useradd --uid 10001 --gid aioverload --no-create-home --shell /usr/sbin/nologin aioverload
 
-# The control plane (ADR-0038/ADR-0039): one process running both the `api`
-# and `worker` roles, hosting IAM, launcher, Flow workflows, Factory
-# workitems, official GitHub connector, sandbox and the presentation-only
-# Portal over their per-domain stores.
+# The control plane (ADR-0038/ADR-0039): one artifact run as two `app-api`
+# replicas (guarded HTTP + Portal, no socket, no background loops) and two
+# `app-worker` replicas (DBOS, consumers, reconcilers, outbox relays, GC and
+# Docker), hosting IAM, launcher, Flow workflows, Factory workitems,
+# official GitHub connector and sandbox over their per-domain stores.
 FROM runtime AS app
 COPY --from=build /out/aioverload-app /usr/local/bin/aioverload-app
 # The committed harness adapter catalog, referenced by app.toml's
 # launcher.catalog.file.
 COPY crates/aioverload-launcher/catalog/harnesses.toml /etc/aioverload/harnesses.toml
-# The app alone drives the container engine: compose mounts
-# /var/run/docker.sock on this service only and the service runs as root
+# Only app-worker-1/2 drive the container engine: compose mounts
+# /var/run/docker.sock on those two services only and they run as root
 # (Docker Desktop's socket is root-owned). Never --privileged; documented
 # in stack/README.md.
 USER root

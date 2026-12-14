@@ -1,13 +1,13 @@
 #!/bin/sh
-# The NATS ACL proofs of the local stack (ADR-0032 M1b, ADR-0038/ADR-0039),
-# run as a one-shot in the nats-box image on the private network. For every
-# one of the seven module/harness identities (six hosted in `app`, one in
-# `harness`): a positive proof (its own stream or subscription answers) and
-# negative proofs (another module's stream and subject are denied). A wrong
-# password is refused. Finally the workflows identity publishes one forged
-# action command (no publisher proof) so the connector's guard produces a
-# denied-and-audited decision — the connector's audit-trail proof, asserted
-# by http-audit.sh.
+# The NATS ACL proofs of the local stack (ADR-0032 M1b, ADR-0038/ADR-0039
+# M3 Compose HA), run as a one-shot in the nats-box image on the private
+# network. For every one of the eight identities (six worker domain
+# identities, `harness`, and the split `app-api` identity): a positive proof
+# (its own stream or subscription answers) and negative proofs (another
+# module's stream and subject are denied). A wrong password is refused.
+# Finally the workflows identity publishes one forged action command (no
+# publisher proof) so the connector's guard produces a denied-and-audited
+# decision — the connector's audit-trail proof, asserted by http-audit.sh.
 #
 # The service passwords are read from the mounted secrets, never printed.
 # NATS_ACL_SERVER / NATS_ACL_ENVDIR override the coordinates for an
@@ -23,6 +23,7 @@ pw() {
 }
 
 IAM_PW=$(pw iam.env IAM_NATS__PASSWORD)
+APP_API_PW=$(pw app-api.env STACK_APP_API_NATS_PASSWORD)
 SANDBOX_PW=$(pw app.env SANDBOX_EVENTS__NATS_PASSWORD)
 HARNESS_PW=$(pw harness.env HARNESS_EVENTS__NATS_PASSWORD)
 LAUNCHER_PW=$(pw app.env LAUNCHER_EVENTS__NATS_PASSWORD)
@@ -70,6 +71,26 @@ expect_sub_ok "iam subscribes iam.v0.audit.>" "iam.v0.audit.>" --user iam --pass
 expect_sub_denied "iam cannot subscribe sandbox.v0.>" "sandbox.v0.>" --user iam --password "$IAM_PW"
 expect_denied "iam cannot read SANDBOX_CMD" stream info SANDBOX_CMD --user iam --password "$IAM_PW"
 
+# app-api — the split API replicas' shared least-privilege identity:
+# command publishes + correlated replies only, zero $JS.API admin, zero
+# audit or lifecycle publishes, zero foreign subscriptions.
+expect_sub_ok "app-api subscribes sandbox replies" "sandbox.v0.env.*.evt.reply" --user app-api --password "$APP_API_PW"
+expect_sub_ok "app-api subscribes launcher replies" "launcher.v0.run.*.evt.reply" --user app-api --password "$APP_API_PW"
+expect_sub_ok "app-api subscribes workflow execution replies" "workflows.v0.execution.*.evt.reply" --user app-api --password "$APP_API_PW"
+expect_sub_ok "app-api subscribes workflow approval replies" "workflows.v0.approval.*.evt.reply" --user app-api --password "$APP_API_PW"
+expect_sub_ok "app-api subscribes publish acks (_INBOX.>)" "_INBOX.>" --user app-api --password "$APP_API_PW"
+expect_denied "app-api cannot read SANDBOX_CMD" stream info SANDBOX_CMD --user app-api --password "$APP_API_PW"
+expect_denied "app-api cannot read LAUNCHER_CMD" stream info LAUNCHER_CMD --user app-api --password "$APP_API_PW"
+expect_denied "app-api cannot read WORKFLOWS_CMD" stream info WORKFLOWS_CMD --user app-api --password "$APP_API_PW"
+expect_sub_denied "app-api cannot subscribe the audit trail" "iam.v0.audit.>" --user app-api --password "$APP_API_PW"
+expect_sub_denied "app-api cannot subscribe run.v0.completed" "run.v0.completed" --user app-api --password "$APP_API_PW"
+expect_denied "app-api cannot publish audit facts" pub "iam.v0.audit.deny" probe --user app-api --password "$APP_API_PW"
+expect_denied "app-api cannot publish sandbox lifecycle" pub "sandbox.v0.env.created" probe --user app-api --password "$APP_API_PW"
+expect_denied "app-api cannot publish run lifecycle" pub "run.v0.completed" probe --user app-api --password "$APP_API_PW"
+expect_denied "app-api cannot publish workflow definition commands" pub "workflows.v0.definition.v1.cmd.publish" probe --user app-api --password "$APP_API_PW"
+expect_denied "app-api cannot publish workitems item commands" pub "workitems.v0.item.0192c0de-0000-7000-8000-0000000000cc.cmd.assign" probe --user app-api --password "$APP_API_PW"
+expect_denied "app-api cannot publish harness session commands" pub "harness.v0.session.0192c0de-0000-7000-8000-0000000000cc.cmd.stop" probe --user app-api --password "$APP_API_PW"
+
 # sandbox — its own stream only.
 expect_ok "sandbox reads SANDBOX_CMD" stream info SANDBOX_CMD --user sandbox --password "$SANDBOX_PW"
 expect_denied "sandbox cannot read WORKFLOWS_CMD" stream info WORKFLOWS_CMD --user sandbox --password "$SANDBOX_PW"
@@ -112,21 +133,30 @@ ID="0192c0de-0000-7000-8000-0000000000cc"
 expect_denied "sandbox cannot publish its own env commands" pub "sandbox.v0.env.$ID.cmd.destroy" probe --user sandbox --password "$SANDBOX_PW"
 expect_denied "harness cannot publish its own session commands" pub "harness.v0.session.$ID.cmd.stop" probe --user harness --password "$HARNESS_PW"
 expect_denied "launcher cannot publish its own run commands" pub "launcher.v0.run.$ID.cmd.stop" probe --user launcher --password "$LAUNCHER_PW"
-expect_denied "workflows cannot publish execution commands" pub "workflows.v0.execution.$ID.cmd.cancel" probe --user workflows --password "$WORKFLOWS_PW"
 expect_denied "workitems cannot publish its own item commands" pub "workitems.v0.item.$ID.cmd.assign" probe --user workitems --password "$WORKITEMS_PW"
 
 # The legitimate cross-module command publishes still work (the denies
 # above must not break the proven path): workflows drives runs and action
 # invokes, workitems publishes its action outcomes, and the connector
 # publishes exactly the import_external workitems command (ADR-0035 §6).
-# Co-located workitems -> Flow rides the app's in-process guarded
-# LocalFlowCommands port (ADR-0038 §6): the workitems NATS identity can
-# neither publish an execution command nor subscribe the execution replies.
-expect_denied "workitems cannot publish an execution start (in-process Flow port)" pub "workflows.v0.execution.$ID.cmd.start" probe --user workitems --password "$WORKITEMS_PW"
-expect_sub_denied "workitems cannot subscribe the execution replies (in-process Flow port)" "workflows.v0.execution.*.evt.reply" --user workitems --password "$WORKITEMS_PW"
+# In split mode there is no in-process LocalFlowCommands: workitems::ops
+# drives Flow through StartClient on the workflows bus (worker) or the
+# app-api bus (API), while the workitems NATS identity itself stays denied.
+expect_denied "workitems cannot publish an execution start (rides the workflows/app-api bus)" pub "workflows.v0.execution.$ID.cmd.start" probe --user workitems --password "$WORKITEMS_PW"
+expect_sub_denied "workitems cannot subscribe the execution replies" "workflows.v0.execution.*.evt.reply" --user workitems --password "$WORKITEMS_PW"
 expect_ok "workitems publishes its action outcome" pub "workflows.v0.action.workitems.$ID.evt.completed" probe --user workitems --password "$WORKITEMS_PW"
 expect_ok "workflows publishes a run stop" pub "launcher.v0.run.$ID.cmd.stop" probe --user workflows --password "$WORKFLOWS_PW"
 expect_ok "workflows publishes an action invoke" pub "workflows.v0.action.github.$ID.cmd.invoke" probe --user workflows --password "$WORKFLOWS_PW"
+expect_ok "workflows publishes an execution start (split StartClient)" pub "workflows.v0.execution.$ID.cmd.start" probe --user workflows --password "$WORKFLOWS_PW"
+expect_sub_ok "workflows subscribes the execution replies (split StartClient)" "workflows.v0.execution.*.evt.reply" --user workflows --password "$WORKFLOWS_PW"
+expect_denied "workflows still cannot publish definition commands" pub "workflows.v0.definition.v1.cmd.publish" probe --user workflows --password "$WORKFLOWS_PW"
+expect_denied "workflows still cannot publish approval commands" pub "workflows.v0.approval.$ID.cmd.decide" probe --user workflows --password "$WORKFLOWS_PW"
+expect_ok "launcher publishes a sandbox env command (direct worker leg)" pub "sandbox.v0.env.$ID.cmd.inspect" probe --user launcher --password "$LAUNCHER_PW"
+expect_sub_ok "launcher subscribes the sandbox replies" "sandbox.v0.env.*.evt.reply" --user launcher --password "$LAUNCHER_PW"
+expect_ok "app-api publishes a run stop" pub "launcher.v0.run.$ID.cmd.stop" probe --user app-api --password "$APP_API_PW"
+expect_ok "app-api publishes an execution start" pub "workflows.v0.execution.$ID.cmd.start" probe --user app-api --password "$APP_API_PW"
+expect_ok "app-api publishes an approval decide" pub "workflows.v0.approval.$ID.cmd.decide" probe --user app-api --password "$APP_API_PW"
+expect_ok "app-api publishes the webhook import command" pub "workitems.v0.item.$ID.cmd.import_external" probe --user app-api --password "$APP_API_PW"
 expect_ok "github-connector publishes the import command" pub "workitems.v0.item.$ID.cmd.import_external" probe --user github-connector --password "$CONNECTOR_PW"
 
 # The connector's confinement is EXACT (ADR-0035 §6, ADR-0036): no other
