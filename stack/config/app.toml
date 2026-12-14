@@ -1,19 +1,22 @@
-# The aioverload-app control-plane config of the local stack (non-secret
-# values only; ADR-0038 as revised by ADR-0039): ONE process running both
-# `api` and `worker` with every hosted module `active` — the single owner
-# of each domain store and NATS command face. Secrets arrive via the
-# environment (secrets/env/iam.env, secrets/env/app.env and the four minted
-# *-service.token.env files).
+# Shared non-secret config of the local stack's aioverload-app processes
+# (ADR-0038 as revised by ADR-0039, M3 Compose HA): compose.yml runs two
+# `app-api` replicas (`APP_ROLES__API=true`, `APP_ROLES__WORKER=false`) and
+# two `app-worker` replicas (`APP_ROLES__API=false`, `APP_ROLES__WORKER=true`,
+# `APP_WORKER_BIND=0.0.0.0:8961`), each with its own deterministic
+# `APP_REPLICA__ID` (`api-1`, `api-2`, `worker-1`, `worker-2`). Every hosted
+# module is `active`; only workers run DBOS executors, consumers, reconcilers,
+# outbox relays and GC, and only workers mount the Docker socket. Secrets
+# arrive via the environment (secrets/env/*.env and the minted tokens).
+
+# Bounded wait of a split `app-api` on a worker command reply (cold sandbox
+# image starts included).
+command_timeout_ms = 60000
 
 [http]
-# Inside the container the app binds every interface; no host port is
+# Inside the container the API binds every interface; no host port is
 # published — the face stays on the private stack network behind the
 # gateway.
 bind = "0.0.0.0:8960"
-
-[roles]
-api = true
-worker = true
 
 [modules.iam]
 mode = "active"
@@ -47,15 +50,20 @@ reload_seconds = 30
 rate_limit_per_minute = 100
 
 [launcher.iam]
-# Co-located modules reach the app's own composed HTTP face on loopback.
-url = "http://127.0.0.1:8960"
+# Split processes reach IAM's guarded HTTP face on the load-balanced API
+# alias (reads and token/proof minting only; never a worker command).
+url = "http://app-api:8960"
 # The delegated agent token carries exactly this subset; the launcher
 # machine holds events.agent + events.run so the strict-subset rule passes.
 delegation_scopes = ["events.agent"]
 
 [launcher.sandbox]
-url = "http://127.0.0.1:8960"
-transport = "http"
+# Service-driven worker launches ride the sandbox's NATS command face
+# directly (no worker -> api -> worker hop); the private worker HTTP face
+# serves caller-driven launches and streaming/secret exceptions without
+# touching an API replica.
+url = "http://app-worker:8961"
+transport = "nats"
 
 # The separately deployed own harness (ADR-0032 §6): the caller's bearer
 # rides HTTP, never JetStream. message_timeout_ms covers a full
@@ -84,6 +92,16 @@ tools = ["exec", "read_file", "write_file"]
 [launcher.profiles.story-implementer.manifest]
 toolsets = ["shell"]
 
+# Offline bounded drill profile (stack/smoke-ha.sh): a real `ours` session
+# and real Docker exec driven by the harness's no-network `scripted`
+# provider — never a vendor call.
+[launcher.profiles.ha-drill]
+provider_profile = "ha-scripted"
+model = "bounded"
+tools = ["exec"]
+[launcher.profiles.ha-drill.manifest]
+toolsets = ["shell"]
+
 [launcher.artifacts]
 prefix = "launcher"
 [launcher.artifacts.s3]
@@ -93,20 +111,20 @@ region = "us-east-1"
 allow_http = true
 
 [workflows.guard]
-iam_url = "http://127.0.0.1:8960"
+iam_url = "http://app-api:8960"
 
 [workflows.launcher]
-url = "http://127.0.0.1:8960"
+url = "http://app-api:8960"
 
 [workflows.engine]
 app_name = "aioverload-workflows"
 app_version = "0.1.0"
 
 [workitems.guard]
-iam_url = "http://127.0.0.1:8960"
+iam_url = "http://app-api:8960"
 
 [workitems.workflows]
-url = "http://127.0.0.1:8960"
+url = "http://app-api:8960"
 
 [workitems.story_workflow]
 name = "story-refinement"
@@ -120,14 +138,14 @@ version = 1
 interval_secs = 15
 
 [sandbox.guard]
-iam_url = "http://127.0.0.1:8960"
+iam_url = "http://app-api:8960"
 
 [sandbox.gc]
 max_age_secs = 86400
 interval_secs = 3600
 
 [github.guard]
-iam_url = "http://127.0.0.1:8960"
+iam_url = "http://app-api:8960"
 
 [github.github]
 app_id = "6130437"

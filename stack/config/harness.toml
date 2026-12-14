@@ -9,13 +9,14 @@
 bind = "0.0.0.0:8910"
 
 [guard]
-iam_url = "http://app:8960"
+iam_url = "http://app-api:8960"
 
-# The harness's sandbox tools ride the app's guarded sandbox HTTP API with
-# the session caller's bearer.
+# The harness's sandbox tools ride the guarded API's sandbox HTTP face with
+# the session caller's bearer (app-api forwards streaming NDJSON exec to the
+# private worker face; idempotent file copies ride SANDBOX_CMD).
 [tools]
 sandbox_transport = "http"
-sandbox_url = "http://app:8960"
+sandbox_url = "http://app-api:8960"
 
 # The rollout session log lands in the shared artifacts bucket (its own
 # sessions/ prefix); the store is the platform SeaweedFS.
@@ -35,3 +36,10 @@ reference_prefix = "openai"
 api_key_env = "KIMI_API_KEY"
 base_url = "https://api.kimi.ai/coding/v1"
 base_url_required = true
+
+# Offline bounded drill model (stack/smoke-ha.sh): no credential, no
+# network — one `exec` tool call with a bounded sleep, then a final reply.
+[[catalogs.models]]
+id = "ha-scripted"
+description = "Offline bounded HA drill provider"
+reference_prefix = "scripted"

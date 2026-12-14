@@ -1,33 +1,36 @@
 #!/bin/sh
 # The guarded-HTTP, token, workflow, sandbox, harness and audit proofs of
-# the local stack (ADR-0032 M1b, ADR-0038/ADR-0039 M2 cutover), run as a
+# the local stack (ADR-0032 M1b, ADR-0038/ADR-0039 M3 Compose HA), run as a
 # one-shot on the private network:
 #
-# 1. the app-owned composite /healthz, /openapi.json and
-#    /v0/openapi/{module} answer on app:8960, and every hosted module's
-#    guarded face plus the separately deployed harness deny the anonymous
-#    caller with 401 (each 401 an audited guard decision);
+# 1. the app-owned composite /healthz and /openapi.json answer on BOTH
+#    app-api replicas directly (plus /v0/openapi/{module}), the workers'
+#    private :8961 face serves only /healthz + guarded sandbox routes, and
+#    every hosted module's guarded face plus the separately deployed
+#    harness deny the anonymous caller with 401 (each 401 an audited guard
+#    decision);
 # 2. the bootstrap-minted service tokens are VALID (a 403, not a 401, on
 #    iam's org-admin route) and NONE of the four machines is an org-admin
 #    (the least-privilege proof); a garbage token is a 401;
 # 3. the two committed workflow definitions are published and listed
 #    through the app's guarded workflows API;
 # 4. iam's audit trail carries a denied decision from every module — the
-#    per-module audit publish proof, end to end over the authenticated bus
-#    (the connector's comes from the forged command of nats-acl.sh);
-# 5. real single-owner journeys through the app: admin vs outsider matrix
-#    on Factory items/projects, a real DBOS workflow execution (pending
+#    per-module audit outbox + worker relay proof, end to end (the
+#    connector's comes from the forged command of nats-acl.sh);
+# 5. real journeys across the split APIs: admin vs outsider matrix on
+#    Factory items/projects, a real DBOS workflow execution (pending
 #    approval, outsider denial, human approval to `completed`, plus a
 #    timer execution cancelled to `cancelled`), a real Docker sandbox
-#    environment through app:8960 (create, owner-gated NDJSON exec, file
+#    environment exercised across app-api-1 and app-api-2 (create, read,
+#    list, idempotent NATS exec, streaming worker-HTTP exec, file
 #    round-trip, destroy), and the harness's guarded session read backed by
-#    the app's IAM.
+#    the APIs' IAM.
 #
 # Secrets (the admin password, the service tokens) are read from the
 # mounted secrets and never printed.
 set -eu
 
-APP="http://app:8960"
+APP="http://app-api:8960"
 HARNESS="http://harness:8910"
 failures=0
 pass() { echo "ok: $1"; }
@@ -52,12 +55,25 @@ json_field() {
     sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p" "$1" | head -n 1
 }
 
-# 1. the app-owned composite probes and docs (public read-only on app-api).
-expect_status "app composite /healthz" 200 "$APP/healthz"
-if grep -q '"status":"ok"' /tmp/smoke-last-body; then
-    pass "app composite /healthz reports ok"
+# 1. the app-owned composite probes and docs (public read-only on BOTH
+# app-api replicas directly), plus the workers' restricted private face.
+for api in http://app-api-1:8960 http://app-api-2:8960 "$APP"; do
+    expect_status "$api composite /healthz" 200 "$api/healthz"
+    if grep -q '"status":"ok"' /tmp/smoke-last-body; then
+        pass "$api composite /healthz reports ok"
+    else
+        bad "$api composite /healthz did not report ok"
+    fi
+    expect_status "$api composite /openapi.json" 200 "$api/openapi.json"
+done
+expect_status "worker-1 private /healthz" 200 "http://app-worker-1:8961/healthz"
+expect_status "worker-2 private /healthz" 200 "http://app-worker-2:8961/healthz"
+expect_status "the worker private face guard-denies non-sandbox routes (undeclared contract)" 403 "http://app-worker:8961/v0/principals"
+expect_status "the worker private face guard-denies the Portal" 403 "http://app-worker:8961/"
+if grep -q 'no action/resource contract is declared' /tmp/smoke-last-body; then
+    pass "the worker private face denies undeclared routes at the guard"
 else
-    bad "app composite /healthz did not report ok"
+    bad "the worker private face refusal was not the guard's undeclared-contract denial"
 fi
 expect_status "app composite /openapi.json" 200 "$APP/openapi.json"
 for path in /healthz /v0/principals /v0/agents /v0/executions /v0/items /v0/envs /webhooks/github; do
@@ -239,13 +255,18 @@ else
     bad "the execution did not reach cancelled: $(head -c 300 /tmp/smoke-cancel.json)"
 fi
 
-# 5c. Real Docker sandbox environment through app:8960: create, owner-gated
-# NDJSON exec, workspace file round-trip, destroy, and 404 on re-read. The
-# exact container/network/volume names are printed for smoke.sh to prove
-# zero host Docker residue.
+# 5c. Real Docker sandbox environment exercised ACROSS BOTH API replicas
+# (app-api-1 and app-api-2): create on api-1, read + org-admin list +
+# idempotent NATS exec + copy-out on api-2, streaming NDJSON exec (private
+# worker HTTP) + copy-in on api-1, owner-gated denials on BOTH APIs,
+# destroy on api-2, and fail-closed re-read on api-1. The exact
+# container/network/volume names are printed for smoke.sh to prove zero
+# host Docker residue.
+API1="http://app-api-1:8960"
+API2="http://app-api-2:8960"
 ENV_ID="0192c0de-0000-7000-8002-$(printf '%012x' "$(date +%s)")"
-expect_status "create the smoke sandbox environment" 201 -H "$AUTH" -H 'content-type: application/json' \
-    -X POST "$APP/v0/envs?env_id=$ENV_ID" \
+expect_status "api-1 creates the smoke sandbox environment" 201 -H "$AUTH" -H 'content-type: application/json' \
+    -X POST "$API1/v0/envs?env_id=$ENV_ID" \
     -d "{\"name\":\"smoke-$RUN_TAG\",\"owner\":\"$ADMIN_ID\",\"toolsets\":[\"shell\"]}"
 ENV_CONTAINER=$(json_field /tmp/smoke-last-body primary_container)
 ENV_NETWORK=$(sed -n 's/.*"network":{"name":"\([^"]*\)".*/\1/p' /tmp/smoke-last-body | head -n 1)
@@ -255,30 +276,50 @@ if [ -n "$ENV_CONTAINER" ] && [ -n "$ENV_NETWORK" ] && [ -n "$ENV_VOLUME" ]; the
 else
     bad "the sandbox environment record misses its resource names"
 fi
-expect_status "outsider execs in the admin's environment" 403 -H "$OUT_AUTH" -H 'content-type: application/json' \
-    -X POST "$APP/v0/envs/$ENV_ID/exec" -d '{"cmd":["true"]}'
-expect_status "outsider destroys the admin's environment" 403 -H "$OUT_AUTH" -X DELETE "$APP/v0/envs/$ENV_ID"
-expect_status "admin execs in the smoke environment" 200 -H "$AUTH" -H 'content-type: application/json' \
-    -X POST "$APP/v0/envs/$ENV_ID/exec" \
+expect_status "api-2 reads the environment created on api-1 (Postgres StoreOwners)" 200 -H "$AUTH" "$API2/v0/envs/$ENV_ID"
+expect_status "api-2 lists environments (org-admin worker HTTP exception)" 200 -H "$AUTH" "$API2/v0/envs"
+if grep -q "$ENV_ID" /tmp/smoke-last-body; then
+    pass "api-2's environment list includes the api-1 environment"
+else
+    bad "api-2's environment list missed $ENV_ID"
+fi
+expect_status "outsider reads on api-1" 403 -H "$OUT_AUTH" "$API1/v0/envs/$ENV_ID"
+expect_status "outsider reads on api-2" 403 -H "$OUT_AUTH" "$API2/v0/envs/$ENV_ID"
+expect_status "outsider execs on api-1" 403 -H "$OUT_AUTH" -H 'content-type: application/json' \
+    -X POST "$API1/v0/envs/$ENV_ID/exec" -d '{"cmd":["true"]}'
+expect_status "outsider execs on api-2" 403 -H "$OUT_AUTH" -H 'content-type: application/json' \
+    -X POST "$API2/v0/envs/$ENV_ID/exec" -d '{"cmd":["true"]}'
+expect_status "outsider destroys on api-1" 403 -H "$OUT_AUTH" -X DELETE "$API1/v0/envs/$ENV_ID"
+expect_status "outsider destroys on api-2" 403 -H "$OUT_AUTH" -X DELETE "$API2/v0/envs/$ENV_ID"
+expect_status "api-2 idempotent NATS exec" 200 -H "$AUTH" -H 'content-type: application/json' \
+    -X POST "$API2/v0/envs/$ENV_ID/exec" \
     -d "{\"cmd\":[\"sh\",\"-c\",\"echo smoke-ok\"],\"command_id\":\"0192c0de-0000-7000-8003-$(printf '%012x' "$(date +%s)")\"}"
 if grep -q 'smoke-ok' /tmp/smoke-last-body && grep -q '"type":"exit","code":0' /tmp/smoke-last-body; then
-    pass "the sandbox exec streamed stdout and exit code 0"
+    pass "api-2's NATS exec returned stdout and exit code 0"
 else
-    bad "the sandbox exec output was unexpected: $(head -c 300 /tmp/smoke-last-body)"
+    bad "api-2's NATS exec output was unexpected: $(head -c 300 /tmp/smoke-last-body)"
 fi
-expect_status "copy a file into the workspace" 200 -H "$AUTH" -H 'content-type: application/json' \
-    -X POST "$APP/v0/envs/$ENV_ID/files" \
+expect_status "api-1 streaming NDJSON exec (no command_id, forwarded to worker HTTP)" 200 -H "$AUTH" -H 'content-type: application/json' \
+    -X POST "$API1/v0/envs/$ENV_ID/exec" \
+    -d '{"cmd":["sh","-c","echo smoke-stream-ok"]}'
+if grep -q 'smoke-stream-ok' /tmp/smoke-last-body && grep -q '"type":"exit","code":0' /tmp/smoke-last-body; then
+    pass "api-1's streaming exec relayed the worker NDJSON stream"
+else
+    bad "api-1's streaming exec output was unexpected: $(head -c 300 /tmp/smoke-last-body)"
+fi
+expect_status "api-1 copies a file into the workspace" 200 -H "$AUTH" -H 'content-type: application/json' \
+    -X POST "$API1/v0/envs/$ENV_ID/files" \
     -d '{"direction":"in","files":[{"path":"smoke.txt","content_base64":"c21va2UtYXJ0aWZhY3Q="}]}'
 if grep -q '"copied":1' /tmp/smoke-last-body; then pass "the file copy wrote one file"; else bad "the file copy did not report copied:1"; fi
-expect_status "read the file back from the workspace" 200 -H "$AUTH" -H 'content-type: application/json' \
-    -X POST "$APP/v0/envs/$ENV_ID/files" -d '{"direction":"out","paths":["smoke.txt"]}'
+expect_status "api-2 reads the file back from the workspace" 200 -H "$AUTH" -H 'content-type: application/json' \
+    -X POST "$API2/v0/envs/$ENV_ID/files" -d '{"direction":"out","paths":["smoke.txt"]}'
 if grep -q '"content_base64":"c21va2UtYXJ0aWZhY3Q="' /tmp/smoke-last-body; then
-    pass "the workspace file round-trip preserved the exact bytes"
+    pass "the cross-API workspace file round-trip preserved the exact bytes"
 else
     bad "the workspace file round-trip mismatched: $(head -c 300 /tmp/smoke-last-body)"
 fi
-expect_status "destroy the smoke sandbox environment" 204 -H "$AUTH" -X DELETE "$APP/v0/envs/$ENV_ID"
-expect_status "re-read the destroyed environment (fail-closed unknown resolver, no existence oracle)" 403 -H "$AUTH" "$APP/v0/envs/$ENV_ID"
+expect_status "api-2 destroys the smoke sandbox environment" 204 -H "$AUTH" -X DELETE "$API2/v0/envs/$ENV_ID"
+expect_status "api-1 re-reads the destroyed environment (fail-closed unknown resolver)" 403 -H "$AUTH" "$API1/v0/envs/$ENV_ID"
 if grep -q 'unknown to the attribute resolver' /tmp/smoke-last-body; then
     pass "the destroyed environment is gone from the resolver"
 else

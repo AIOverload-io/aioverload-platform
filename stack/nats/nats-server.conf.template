@@ -1,21 +1,29 @@
-# The local stack's NATS server (ADR-0032 M1b, ADR-0038/ADR-0039 M2
-# cutover): static per-module user/password identities with exact subject
-# ACLs, rendered by secrets-init.sh from this template (the __*_NATS_PASSWORD__
-# placeholders become the generated secrets; the rendered file is git-ignored).
+# The local stack's NATS server (ADR-0032 M1b, ADR-0038/ADR-0039 M3 Compose
+# HA): static per-role identities with exact subject ACLs, rendered by
+# secrets-init.sh from this template (the __*_NATS_PASSWORD__ placeholders
+# become the generated secrets; the rendered file is git-ignored).
 #
-# Six identities connect from inside the single `aioverload-app` process
-# (iam, sandbox, launcher, workflows, workitems, github-connector — one
-# connection per hosted module) and `harness` connects from the separately
-# deployed harness container. The matrix is derived from the modules' code,
-# not copied from a table:
+# The two `app-worker` replicas hold the six domain identities (iam,
+# sandbox, launcher, workflows, workitems, github-connector — one connection
+# per hosted module); the separately deployed harness holds `harness`; and
+# the two stateless `app-api` replicas share the distinct least-privilege
+# `app-api` identity, which ONLY publishes split commands and subscribes
+# their correlated replies — no $JS.API stream/consumer admin, no audit or
+# lifecycle publishes (API guard decisions commit to Postgres `*_outbox`
+# in the same transaction and are relayed by workers). The matrix is
+# derived from the modules' code, not copied from a table:
 #
-# - every module publishes its own lifecycle/reply subjects and
+# - every worker module publishes its own lifecycle/reply subjects and
 #   iam.v0.audit.> (the guard's audit trail); only iam subscribes there;
 # - every JetStream command-face owner gets exactly its own stream's
 #   $JS.API STREAM/CONSUMER/MSG.NEXT and $JS.ACK subjects;
-# - co-located `workitems -> Flow` rides the app's guarded in-process
-#   `LocalFlowCommands` port (ADR-0038 §6), so `workitems` holds NO
-#   workflows.v0.execution.*.cmd.> publish or *.evt.reply subscription;
+# - in split mode there is no in-process `LocalFlowCommands`: `workitems`
+#   drives Flow through `StartClient` on the workflows bus, so `app-api`
+#   and `workflows` publish workflows.v0.execution.*.cmd.{start,cancel}
+#   and subscribe workflows.v0.execution.*.evt.reply;
+# - service-driven worker launches ride `launcher -> SANDBOX_CMD` directly
+#   (sandbox.v0.env.*.cmd.> + *.evt.reply), never a worker -> api -> worker
+#   hop;
 # - cross-module publishes on the bus are exactly the proven ones:
 #   workflows -> launcher.v0.run.*.cmd.> (the agent step's run create and
 #   the cancel chain's run stop), the action outcomes ->
@@ -43,6 +51,35 @@ jetstream {
 
 authorization {
   users: [
+    # app-api (shared by the two stateless API replicas): publishes ONLY
+    # the split command verbs a guarded API request hands to workers, and
+    # subscribes ONLY their correlated replies plus _INBOX acks. No
+    # $JS.API.*, no iam.v0.audit.>, no lifecycle subjects, no workitems
+    # command verbs.
+    { user: app-api, password: "__APP_API_NATS_PASSWORD__", permissions: {
+        publish: [
+          "sandbox.v0.env.*.cmd.create",
+          "sandbox.v0.env.*.cmd.inspect",
+          "sandbox.v0.env.*.cmd.exec",
+          "sandbox.v0.env.*.cmd.copy-in",
+          "sandbox.v0.env.*.cmd.copy-out",
+          "sandbox.v0.env.*.cmd.destroy",
+          "launcher.v0.run.*.cmd.create",
+          "launcher.v0.run.*.cmd.stop",
+          "workflows.v0.execution.*.cmd.start",
+          "workflows.v0.execution.*.cmd.signal",
+          "workflows.v0.execution.*.cmd.cancel",
+          "workflows.v0.approval.*.cmd.decide",
+          "workitems.v0.item.*.cmd.import_external"
+        ],
+        subscribe: [
+          "_INBOX.>",
+          "sandbox.v0.env.*.evt.reply",
+          "launcher.v0.run.*.evt.reply",
+          "workflows.v0.execution.*.evt.reply",
+          "workflows.v0.approval.*.evt.reply"
+        ] } },
+
     # iam-server: the audit trail's publisher, its durable IAM_AUDIT
     # consumer and its outbox relay.
     { user: iam, password: "__IAM_NATS_PASSWORD__", permissions: {
@@ -100,13 +137,16 @@ authorization {
           deny: ["harness.v0.session.*.cmd.>"] },
         subscribe: ["_INBOX.>"] } },
 
-    # launcher: run/agent lifecycle + command replies; LAUNCHER_CMD.
+    # launcher: run/agent lifecycle + command replies; LAUNCHER_CMD; plus
+    # direct service-driven sandbox commands (SANDBOX_CMD) so a worker's
+    # LaunchDefinedAgent never hops through app-api to reach Docker.
     { user: launcher, password: "__LAUNCHER_NATS_PASSWORD__", permissions: {
         publish: {
           allow: [
             "launcher.v0.>",
             "agent.v0.>",
             "run.v0.>",
+            "sandbox.v0.env.*.cmd.>",
             "iam.v0.audit.>",
             "$JS.API.STREAM.INFO.LAUNCHER_EVENTS",
             "$JS.API.STREAM.CREATE.LAUNCHER_EVENTS",
@@ -120,13 +160,15 @@ authorization {
             "$JS.ACK.LAUNCHER_CMD.>"
           ],
           deny: ["launcher.v0.run.*.cmd.>"] },
-        subscribe: ["_INBOX.>"] } },
+        subscribe: ["_INBOX.>", "sandbox.v0.env.*.evt.reply"] } },
 
     # workflows: execution lifecycle + replies + the action invokes, the
     # agent step's run create/stop on the launcher's stream; WORKFLOWS_CMD
     # and the WORKFLOWS_EFFECTS outcome stream (whose outcome consumer is
-    # ack-less, so no $JS.ACK there). It never publishes execution,
-    # definition or approval commands — it consumes them.
+    # ack-less, so no $JS.ACK there). In split mode `workitems::ops` on a
+    # worker reaches Flow through `StartClient` on this bus (no in-process
+    # LocalFlowCommands), so execution start/cancel + reply are allowed;
+    # definition and approval commands stay denied (consumed, never sent).
     { user: workflows, password: "__WORKFLOWS_NATS_PASSWORD__", permissions: {
         publish: {
           allow: [
@@ -155,15 +197,14 @@ authorization {
           ],
           deny: [
             "workflows.v0.definition.*.cmd.>",
-            "workflows.v0.execution.*.cmd.>",
             "workflows.v0.approval.*.cmd.>"
           ] },
-        subscribe: ["_INBOX.>", "run.v0.completed"] } },
+        subscribe: ["_INBOX.>", "run.v0.completed", "workflows.v0.execution.*.evt.reply"] } },
 
     # workitems: item/project lifecycle + replies and its own action
     # outcomes; WORKITEMS_CMD (with the additive stream/durable updates of
     # ADR-0029 §8) and WORKITEMS_ACTION_CMD. Execution start/cancel rides
-    # the app's in-process guarded Flow port, never this bus identity.
+    # the workflows bus identity (`StartClient`), never this bus identity.
     { user: workitems, password: "__WORKITEMS_NATS_PASSWORD__", permissions: {
         publish: {
           allow: [

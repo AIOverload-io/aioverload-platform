@@ -224,11 +224,14 @@ impl HarnessApiClient {
             let body = response.text().await.unwrap_or_default();
             return Err(format!("the harness daemon refused the message: {status} {body}").into());
         }
-        let body = response
-            .text()
-            .await
-            .map_err(|e| format!("reading the turn's event stream failed: {e}"))?;
-        for line in body.lines().filter(|line| !line.trim().is_empty()) {
+        use futures::StreamExt;
+        let emit = |line: &[u8], on_line: &mut dyn FnMut(RunEvent)| -> SharedResult<()> {
+            let line = std::str::from_utf8(line)
+                .map_err(|e| format!("reading the turn's event stream failed: invalid UTF-8: {e}"))?
+                .trim();
+            if line.is_empty() {
+                return Ok(());
+            }
             match serde_json::from_str::<SessionEventWire>(line) {
                 Ok(wire) => on_line(RunEvent::new(&wire.data.kind, wire.data.data)),
                 Err(_) => on_line(RunEvent::new(
@@ -236,6 +239,21 @@ impl HarnessApiClient {
                     serde_json::json!({ "line": line }),
                 )),
             }
+            Ok(())
+        };
+        let mut stream = response.bytes_stream();
+        let mut buffer: Vec<u8> = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            let chunk =
+                chunk.map_err(|e| format!("reading the turn's event stream failed: {e}"))?;
+            buffer.extend_from_slice(&chunk);
+            while let Some(newline) = buffer.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = buffer.drain(..=newline).collect();
+                emit(&line, &mut on_line)?;
+            }
+        }
+        if !buffer.is_empty() {
+            emit(&buffer, &mut on_line)?;
         }
         Ok(())
     }
@@ -346,5 +364,112 @@ mod tests {
         let fingerprint = client.token_fingerprint();
         assert!(!fingerprint.contains("verysecret"), "{fingerprint}");
         assert!(!fingerprint.contains("v4.public"), "{fingerprint}");
+    }
+
+    /// `send_message_stream` buffers raw bytes until a full line arrives:
+    /// a multibyte UTF-8 character split across chunks is never decoded
+    /// lossily or emitted early, the completed line is delivered while the
+    /// body is still open, and a trailing unterminated line decodes at EOF.
+    #[tokio::test]
+    async fn send_message_stream_yields_lines_before_the_body_ends() -> SharedResult<()> {
+        use axum::response::IntoResponse;
+        // "héllo 界": `é` is 2 bytes (0xc3 0xa9), `界` is 3 bytes (0xe7 0x95 0x8c).
+        // Chunk 1 ends after the first byte of `界`; chunk 2 completes the
+        // character and the line; chunk 3 is an unterminated line closed by EOF.
+        let first_line = "{\"data\":{\"kind\":\"agent_message\",\"data\":{\"content\":\"héllo 界";
+        let split_at = first_line.len() - "界".len() + 1;
+        let chunk1 = bytes::Bytes::from(first_line.as_bytes()[..split_at].to_vec());
+        assert_eq!(chunk1.last(), Some(&0xe7));
+        let chunk2 = bytes::Bytes::from_static(b"\x95\x8c\"}}}\n");
+        let chunk3 = bytes::Bytes::from_static(
+            b"{\"data\":{\"kind\":\"exit\",\"data\":{\"reason\":\"answered\"}}}",
+        );
+
+        let sent_chunk1 = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_chunk2 = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release_chunk3 = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (s1, r2, r3) = (
+            sent_chunk1.clone(),
+            release_chunk2.clone(),
+            release_chunk3.clone(),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let router = axum::Router::new().route(
+                "/v0/sessions/{id}/messages",
+                axum::routing::post(move || {
+                    let (s1, r2, r3) = (s1.clone(), r2.clone(), r3.clone());
+                    async move {
+                        let stream =
+                            futures::stream::unfold((0, s1, r2, r3), move |(step, s1, r2, r3)| {
+                                let (c1, c2, c3) = (chunk1.clone(), chunk2.clone(), chunk3.clone());
+                                async move {
+                                    match step {
+                                        0 => {
+                                            s1.notify_one();
+                                            Some((Ok::<_, std::io::Error>(c1), (1, s1, r2, r3)))
+                                        }
+                                        1 => {
+                                            r2.notified().await;
+                                            Some((Ok(c2), (2, s1, r2, r3)))
+                                        }
+                                        2 => {
+                                            r3.notified().await;
+                                            Some((Ok(c3), (3, s1, r2, r3)))
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                            });
+                        axum::body::Body::from_stream(stream).into_response()
+                    }
+                }),
+            );
+            let _ = axum::serve(listener, router).await;
+        });
+
+        let client = HarnessApiClient::new(&format!("http://{addr}"), "tok")?;
+        let (seen_tx, mut seen_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(String, serde_json::Value)>();
+        let call = tokio::spawn(async move {
+            client
+                .send_message_stream(Uuid::now_v7(), "hi", move |event| {
+                    let _ = seen_tx.send((event.kind, event.data));
+                })
+                .await
+        });
+
+        sent_chunk1.notified().await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(
+            seen_rx.try_recv().is_err(),
+            "no event may be emitted while a line (and its split UTF-8 char) is incomplete"
+        );
+
+        release_chunk2.notify_one();
+        let (kind, data) = tokio::time::timeout(std::time::Duration::from_secs(2), seen_rx.recv())
+            .await
+            .expect("the completed line arrived before the body closed")
+            .expect("the agent_message event");
+        assert_eq!(kind, "agent_message");
+        assert_eq!(
+            data["content"], "héllo 界",
+            "the split UTF-8 char decoded intact"
+        );
+        assert!(
+            seen_rx.try_recv().is_err(),
+            "the exit chunk has not been released yet: delivery is incremental"
+        );
+
+        release_chunk3.notify_one();
+        let (kind, data) = tokio::time::timeout(std::time::Duration::from_secs(2), seen_rx.recv())
+            .await?
+            .expect("the trailing unterminated line decoded at EOF");
+        assert_eq!(kind, "exit");
+        assert_eq!(data["reason"], "answered");
+        call.await??;
+        server.abort();
+        Ok(())
     }
 }

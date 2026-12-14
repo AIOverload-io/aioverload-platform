@@ -117,7 +117,11 @@ impl App {
         let connectors_active = config.modules.connectors.mode.is_active();
 
         let iam = IamModule::assemble(config.iam.clone(), extra_contracts, iam_active).await?;
-        let sandbox = SandboxModule::assemble(config.sandbox.clone(), sandbox_active).await?;
+        let sandbox = if config.roles.worker {
+            SandboxModule::assemble(config.sandbox.clone(), sandbox_active).await?
+        } else {
+            SandboxModule::assemble_api(config.sandbox.clone(), sandbox_active).await?
+        };
         let launcher = LauncherModule::assemble(config.launcher.clone(), launcher_active).await?;
 
         let (workflows, workflows_engine) = if config.roles.worker && workflows_active {
@@ -303,8 +307,8 @@ impl App {
             } else {
                 self.jetstream_workflow_commands()?
             };
-        let sandbox_router = if sandbox_active && !self.config.roles.worker {
-            self.sandbox.api_router()?
+        let sandbox_router = if !self.config.roles.worker {
+            self.sandbox.api_router(!sandbox_active)?
         } else {
             self.sandbox.router(!sandbox_active)
         };
